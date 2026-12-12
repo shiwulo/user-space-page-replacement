@@ -1,0 +1,176 @@
+git_head: NONE (original source directory)
+source_package: Ubuntu linux-source-7.0.0 7.0.0-44.44
+kernel_release: 7.0.14-upager-lab
+pristine_tarball_sha256: fc43404bae2f9ef4e4be5c772128f7995c7643014d7ae361ceaa94498eaeff3f
+staging_pristine_commit: b7e6aa71cd171a09819dcbd0557cbca1aa276a7d
+7195e971c956f5d98d41d11d657863ef0c90424d412dcc8cc6f72241637271b3  kernel/build/.config
+7295e7058906eb7c8db755a635e9c0f5d5812309e9e264b05304d214849834f7  kernel/build/arch/x86/boot/bzImage
+3b62287a6c1e786214921b8bfb7f51f55e856a9349122ae22c5c3d4c94961315  docs/01-random-reclaim.patch
+57c16d69bec929942802ed4cbe3bafe0addfb5ed1943c99b4e0b028fb6e60675  docs/02b-classic-userspace.patch
+f2b6b1c5765ec569ce202e19db0b3647d3607f36b45325afd5e18ec7a9b60bf3  kernel/linux-source-7.0.0/mm/vmscan.c
+bb1c4d92bce7fe46ec6de6e22ff3baa08fbca2b6114dcb39c38fcbd0f199a03e  kernel/linux-source-7.0.0/mm/upager_lab.inc
+163364665bb30a634995fdedae226a5ae2353f2cb8ac910bfdfe4343dcc1a069  kernel/build/vmlinux
+2302e8110cb90a594cf51a0a40b5b335d36911b41026be70f58daefe6cb8848a  kernel/build/mm/vmscan.o
+0bcf180ecd7fb153e44bdf06a1bb924e5ba4cc2df7f4da7c1742b30792e2e765  kernel/build/mm/workingset.o
+5ba7876ce3896e27919994738d8d0a8e33a993cc21ded5649d2b62fa5c5b40ee  kernel/build/mm/swap.o
+84f1f5d1a9da0bb91b47b2cfe4ee991eeb3bf52332a17320721ce60f46eb2e3a  kernel/build/mm/rmap.o
+bc07cd910e4b0cbbeb2e89722e14718c2350bb683716c80f763866ae20d364eb  kernel/build/mm/memcontrol.o
+cbd82c60070ab09488e62e0c665d9f076f3d07aab8fa07473c76d2034072060f  kernel/build/mm/page_alloc.o
+CONFIG_BPF_SYSCALL=y
+CONFIG_MEMCG=y
+CONFIG_KALLSYMS=y
+CONFIG_HZ=250
+CONFIG_LRU_GEN=y
+CONFIG_DEBUG_FS=y
+CONFIG_TRACING=y
+CONFIG_KPROBE_EVENTS=y
+CONFIG_BPF_EVENTS=y
+GUEST_TRACEFS_SNAPSHOT=PENDING
+GUEST_KALLSYMS_SNAPSHOT=PENDING
+A1_BROAD_PROBE=PENDING
+2302e8110cb90a594cf51a0a40b5b335d36911b41026be70f58daefe6cb8848a  kernel/build/mm/vmscan.o
+030b3ce101b4bb47a5f81b747883d4a613d39655baacc10e5cbca81c4971ba8c  kernel/build/mm/.vmscan.o.cmd
+0bcf180ecd7fb153e44bdf06a1bb924e5ba4cc2df7f4da7c1742b30792e2e765  kernel/build/mm/workingset.o
+3dee1070d0d2ae051a89cc9c95c821fa910bb2e858034db7440aeabc7665999c  kernel/build/mm/.workingset.o.cmd
+5ba7876ce3896e27919994738d8d0a8e33a993cc21ded5649d2b62fa5c5b40ee  kernel/build/mm/swap.o
+80d5e0a908e67581c60740f3a6d3f4b8243e9c1d550e167b88905af8a4a48c80  kernel/build/mm/.swap.o.cmd
+be237a3acb8a2d7bb5ba22ad865b786318310c9db0dbbee623168cfddbec20fc  kernel/build/mm/swap_state.o
+be8103dfbe771db0b20a98281e0f3d5b5d572a692575b9a84253deefed644ff6  kernel/build/mm/.swap_state.o.cmd
+84f1f5d1a9da0bb91b47b2cfe4ee991eeb3bf52332a17320721ce60f46eb2e3a  kernel/build/mm/rmap.o
+9caf4f031788bd2470e18790a955fde12518a49fe8cb3afbb4ef215cd0802d3d  kernel/build/mm/.rmap.o.cmd
+bc07cd910e4b0cbbeb2e89722e14718c2350bb683716c80f763866ae20d364eb  kernel/build/mm/memcontrol.o
+1e79df002e07f9a6c51caddec9be387285bd2f62cf21297987f0daa7eab388c5  kernel/build/mm/.memcontrol.o.cmd
+cbd82c60070ab09488e62e0c665d9f076f3d07aab8fa07473c76d2034072060f  kernel/build/mm/page_alloc.o
+0980d94d3269d3f342e0e0be47e4a3efee2198dc852147781efceab6a6a425cb  kernel/build/mm/.page_alloc.o.cmd
+CONFIG_HOTPLUG_CPU=y
+CONFIG_KPROBES=y
+CONFIG_KPROBE_EVENTS=y
+CONFIG_FTRACE=y
+CONFIG_LRU_GEN=y
+CONFIG_LRU_GEN_WALKS_MMU=y
+# CONFIG_LRU_GEN_STATS is not set
+CONFIG_LRU_GEN_ENABLED=y
+CONFIG_SWAP=y
+CONFIG_MEMCG=y
+# CONFIG_MEMCG_V1 is not set
+# CONFIG_NUMA is not set
+CONFIG_DEBUG_INFO_NONE=y
+CONFIG_BPF_SYSCALL=y
+CONFIG_BPF_EVENTS=y
+CONFIG_KALLSYMS=y
+
+SYMBOLS kernel/build/vmlinux
+ffffffff8139ceb0 t lru_gen_is_active.isra.0
+ffffffff8139cef0 t lru_gen_add_folio
+ffffffff8139d390 t lru_gen_del_folio.constprop.0
+ffffffff8139df40 t lru_gen_clear_refs
+ffffffff813a3280 t lru_gen_seq_open
+ffffffff813a32a0 t lru_gen_seq_stop
+ffffffff813a3640 t lru_gen_seq_next
+ffffffff813a3680 t lru_gen_seq_start
+ffffffff813a37b0 t lru_gen_set_refs
+ffffffff813a3a00 t lru_gen_folio_seq.constprop.0
+ffffffff813a3e40 t lru_gen_seq_show
+ffffffff813a4680 t lru_gen_is_active.isra.0
+ffffffff813a47f0 t lru_gen_update_size
+ffffffff813a49c0 t lru_gen_del_folio
+ffffffff813a4b60 t lru_gen_add_folio.constprop.0
+ffffffff813a58b0 t try_to_inc_max_seq
+ffffffff813a6190 t lru_gen_rotate_memcg
+ffffffff813a85b0 t evict_folios
+ffffffff813a8df0 t lru_gen_shrink_lruvec
+ffffffff813a8e70 t lru_gen_seq_write
+ffffffff813a9c70 t shrink_lruvec
+ffffffff813aa5e0 T lru_gen_add_mm
+ffffffff813aa670 T lru_gen_del_mm
+ffffffff813aa730 T lru_gen_migrate_mm
+ffffffff813aa790 T lru_gen_look_around
+ffffffff813aaa60 T lru_gen_online_memcg
+ffffffff813aaae0 T lru_gen_offline_memcg
+ffffffff813aab00 T lru_gen_release_memcg
+ffffffff813aaba0 T lru_gen_soft_reclaim
+ffffffff813aabd0 T lru_gen_init_pgdat
+ffffffff813aac20 T lru_gen_init_lruvec
+ffffffff813aace0 T lru_gen_init_memcg
+ffffffff813aad10 T lru_gen_exit_memcg
+ffffffff813ab0c0 t shrink_node
+ffffffff813ab770 t balance_pgdat
+ffffffff813b8d60 T workingset_eviction
+ffffffff813b9100 T workingset_refault
+ffffffff813c5080 t lru_gen_is_active.isra.0
+ffffffff813c52e0 t lru_gen_add_folio.constprop.0
+ffffffff813c5510 t lru_gen_del_folio.constprop.0
+ffffffff813f0db0 t mem_cgroup_css_offline
+ffffffff8162aea0 d lru_gen_ro_fops
+ffffffff8162afc0 d lru_gen_rw_fops
+ffffffff8162b0e0 d lru_gen_seq_ops
+ffffffff8162b100 d lru_gen_attr_group
+ffffffff818d1fa0 d lru_gen_attrs
+ffffffff818d1fc0 d lru_gen_enabled_attr
+ffffffff818d1fe0 d lru_gen_min_ttl_attr
+ffffffff818d2060 D lru_gen_caps
+ffffffff8191ef98 d lru_gen_min_ttl
+
+SYMBOLS kernel/build/mm/vmscan.o
+                 U workingset_eviction
+0000000000000000 d lru_gen_min_ttl
+0000000000000040 d lru_gen_attrs
+0000000000000060 d lru_gen_enabled_attr
+0000000000000080 d lru_gen_min_ttl_attr
+0000000000000100 D lru_gen_caps
+0000000000000d20 r lru_gen_ro_fops
+0000000000000e40 r lru_gen_rw_fops
+0000000000000f60 r lru_gen_seq_ops
+0000000000000f80 r lru_gen_attr_group
+00000000000035c0 t lru_gen_seq_open
+00000000000035e0 t lru_gen_seq_stop
+0000000000003980 t lru_gen_seq_next
+00000000000039c0 t lru_gen_seq_start
+0000000000003af0 t lru_gen_set_refs
+0000000000003d40 t lru_gen_folio_seq.constprop.0
+0000000000004180 t lru_gen_seq_show
+00000000000049c0 t lru_gen_is_active.isra.0
+0000000000004b30 t lru_gen_update_size
+0000000000004d00 t lru_gen_del_folio
+0000000000004ea0 t lru_gen_add_folio.constprop.0
+0000000000005bf0 t try_to_inc_max_seq
+00000000000064d0 t lru_gen_rotate_memcg
+00000000000088f0 t evict_folios
+0000000000009130 t lru_gen_shrink_lruvec
+00000000000091b0 t lru_gen_seq_write
+0000000000009fb0 t shrink_lruvec
+000000000000a920 T lru_gen_add_mm
+000000000000a9b0 T lru_gen_del_mm
+000000000000aa70 T lru_gen_migrate_mm
+000000000000aad0 T lru_gen_look_around
+000000000000ada0 T lru_gen_online_memcg
+000000000000ae20 T lru_gen_offline_memcg
+000000000000ae40 T lru_gen_release_memcg
+000000000000aee0 T lru_gen_soft_reclaim
+000000000000af10 T lru_gen_init_pgdat
+000000000000af60 T lru_gen_init_lruvec
+000000000000b020 T lru_gen_init_memcg
+000000000000b050 T lru_gen_exit_memcg
+000000000000b400 t shrink_node
+000000000000bab0 t balance_pgdat
+
+SYMBOLS kernel/build/mm/workingset.o
+                 U lru_gen_caps
+00000000000003f0 T workingset_eviction
+0000000000000790 T workingset_refault
+
+SYMBOLS kernel/build/mm/swap_state.o
+                 U workingset_refault
+
+SYMBOLS kernel/build/mm/rmap.o
+                 U lru_gen_caps
+                 U lru_gen_look_around
+
+SYMBOLS kernel/build/mm/memcontrol.o
+                 U lru_gen_exit_memcg
+                 U lru_gen_init_memcg
+                 U lru_gen_migrate_mm
+                 U lru_gen_offline_memcg
+                 U lru_gen_online_memcg
+                 U lru_gen_release_memcg
+0000000000003aa0 t mem_cgroup_css_offline
