@@ -53,6 +53,9 @@
 #include <linux/shmem_fs.h>
 #include <linux/ctype.h>
 #include <linux/debugfs.h>
+#include <linux/mutex.h>
+#include <linux/uaccess.h>
+#include <linux/wait.h>
 #include <linux/khugepaged.h>
 #include <linux/rculist_nulls.h>
 #include <linux/random.h>
@@ -74,6 +77,8 @@
 struct scan_control {
 	/* How many pages shrink_list() should reclaim */
 	unsigned long nr_to_reclaim;
+	/* Guest-only cap on synchronous userspace selections per reclaim. */
+	unsigned int upager_offers;
 
 	/*
 	 * Nodemask of nodes allowed by the caller. If NULL, all nodes
@@ -1969,12 +1974,47 @@ static int current_may_throttle(void)
  * shrink_inactive_list() is a helper for shrink_node().  It returns the number
  * of reclaimed pages
  */
+/* Keep the guest experimental choice on the ordinary LRU under its lock. */
+static bool up_classic_eligible(struct folio *f, struct lruvec *lv,
+                               struct scan_control *sc)
+{
+ return !lru_gen_enabled() && folio_test_lru(f) && folio_test_anon(f) &&
+        !folio_test_active(f) && !folio_test_unevictable(f) && folio_evictable(f) &&
+        folio_nr_pages(f) == 1 && folio_zonenum(f) <= sc->reclaim_idx &&
+        !folio_test_writeback(f) && !folio_maybe_dma_pinned(f) &&
+        folio_memcg(f) == lruvec_memcg(lv) && folio_pgdat(f) == lruvec_pgdat(lv);
+}
+
+static bool up_classic_isolate(struct folio *picked, struct lruvec *lv,
+                              struct scan_control *sc, struct list_head *dst)
+{
+ struct folio *f;
+ unsigned int checked = 0;
+ lockdep_assert_held(&lv->lru_lock);
+ if (!up_classic_eligible(picked, lv, sc))
+  return false;
+ list_for_each_entry_reverse(f, &lv->lists[LRU_INACTIVE_ANON], lru) {
+  if (++checked > 64)
+   return false;
+  if (f != picked)
+   continue;
+  if (!folio_test_clear_lru(f))
+   return false;
+  folio_get(f); /* isolation ref; caller drops its snapshot ref */
+  lruvec_del_folio(lv, f);
+  list_add(&f->lru, dst);
+  return true;
+ }
+ return false;
+}
+
 static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 		struct lruvec *lruvec, struct scan_control *sc,
-		enum lru_list lru)
+		enum lru_list lru, struct folio **picked)
 {
 	LIST_HEAD(folio_list);
 	unsigned long nr_scanned;
+	struct folio *snapshot = picked ? *picked : NULL;
 	unsigned int nr_reclaimed = 0;
 	unsigned long nr_taken;
 	struct reclaim_stat stat;
@@ -2000,8 +2040,14 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 
 	spin_lock_irq(&lruvec->lru_lock);
 
-	nr_taken = isolate_lru_folios(nr_to_scan, lruvec, &folio_list,
-				     &nr_scanned, sc, lru);
+	if (snapshot) {
+		nr_taken = nr_scanned = up_classic_isolate(snapshot, lruvec, sc, &folio_list);
+		if (nr_taken)
+			trace_mm_vmscan_lru_isolate(sc->reclaim_idx, sc->order, 1, 1, 0, 1, lru);
+	} else {
+		nr_taken = isolate_lru_folios(nr_to_scan, lruvec, &folio_list,
+					     &nr_scanned, sc, lru);
+	}
 
 	__mod_node_page_state(pgdat, NR_ISOLATED_ANON + file, nr_taken);
 	item = PGSCAN_KSWAPD + reclaimer_offset(sc);
@@ -2014,6 +2060,10 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 
 	if (nr_taken == 0)
 		return 0;
+	if (snapshot) {
+		*picked = NULL;
+		folio_put(snapshot);
+	}
 
 	nr_reclaimed = shrink_folio_list(&folio_list, pgdat, sc, &stat, false,
 					 lruvec_memcg(lruvec));
@@ -2252,7 +2302,7 @@ static unsigned long shrink_list(enum lru_list lru, unsigned long nr_to_scan,
 		return 0;
 	}
 
-	return shrink_inactive_list(nr_to_scan, lruvec, sc, lru);
+	return shrink_inactive_list(nr_to_scan, lruvec, sc, lru, NULL);
 }
 
 /*
@@ -4652,6 +4702,8 @@ static int isolate_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 	return 0;
 }
 
+#include "upager_lab.inc"
+
 static int evict_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 			struct scan_control *sc, int swappiness)
 {
@@ -4666,13 +4718,20 @@ static int evict_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 	struct reclaim_stat stat;
 	struct lru_gen_mm_walk *walk;
 	bool skip_retry = false;
+	bool user_selected;
+	unsigned long selected_pfn = 0;
 	struct lru_gen_folio *lrugen = &lruvec->lrugen;
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
 
+	scanned = up_choose(lruvec, sc, swappiness, &type, &list);
+	user_selected = scanned > 0;
+	if (user_selected)
+		selected_pfn = folio_pfn(list_first_entry(&list, struct folio, lru));
 	spin_lock_irq(&lruvec->lru_lock);
 
-	scanned = isolate_folios(nr_to_scan, lruvec, sc, swappiness, &type, &list);
+	if (!user_selected)
+		scanned = isolate_folios(nr_to_scan, lruvec, sc, swappiness, &type, &list);
 
 	scanned += try_to_inc_min_seq(lruvec, swappiness);
 
@@ -4687,6 +4746,10 @@ retry:
 	reclaimed = shrink_folio_list(&list, pgdat, sc, &stat, false, memcg);
 	sc->nr.unqueued_dirty += stat.nr_unqueued_dirty;
 	sc->nr_reclaimed += reclaimed;
+	if (user_selected && reclaimed) {
+		WRITE_ONCE(up_picked_pfn, selected_pfn);
+		atomic64_add(reclaimed, &up_reclaimed);
+	}
 	trace_mm_vmscan_lru_shrink_inactive(pgdat->node_id,
 			scanned, reclaimed, &stat, sc->priority,
 			type ? LRU_INACTIVE_FILE : LRU_INACTIVE_ANON);
@@ -5708,6 +5771,9 @@ static int __init init_lru_gen(void)
 	if (sysfs_create_group(mm_kobj, &lru_gen_attr_group))
 		pr_err("lru_gen: failed to create sysfs group\n");
 
+	debugfs_create_file("upager_request", 0400, NULL, NULL, &up_request_fops);
+	debugfs_create_file("upager_reply", 0200, NULL, NULL, &up_reply_fops);
+	debugfs_create_file("upager_stats", 0400, NULL, NULL, &up_stats_fops);
 	debugfs_create_file_aux_num("lru_gen", 0644, NULL, NULL, false,
 				    &lru_gen_rw_fops);
 	debugfs_create_file_aux_num("lru_gen_full", 0444, NULL, NULL, true,
@@ -5753,6 +5819,17 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	}
 
 	get_scan_count(lruvec, sc, nr);
+#ifdef CONFIG_LRU_GEN
+	if (nr[LRU_INACTIVE_ANON] && up_classic_scope(lruvec, sc)) {
+		unsigned long nr_chosen = up_classic_reclaim(lruvec, sc);
+
+		nr_reclaimed += nr_chosen;
+		if (nr_reclaimed >= nr_to_reclaim) {
+			sc->nr_reclaimed += nr_reclaimed;
+			return;
+		}
+	}
+#endif
 
 	/* Record the original scan target for proportional adjustments later */
 	memcpy(targets, nr, sizeof(nr));
