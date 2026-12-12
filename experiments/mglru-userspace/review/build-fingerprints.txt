@@ -1,0 +1,30 @@
+git_head: NONE (original source directory)
+source_package: Ubuntu linux-source-7.0.0 7.0.0-44.44
+kernel_release: 7.0.14-upager-lab
+pristine_tarball_sha256: fc43404bae2f9ef4e4be5c772128f7995c7643014d7ae361ceaa94498eaeff3f
+staging_pristine_commit: b7e6aa71cd171a09819dcbd0557cbca1aa276a7d
+7195e971c956f5d98d41d11d657863ef0c90424d412dcc8cc6f72241637271b3  kernel/build/.config
+7295e7058906eb7c8db755a635e9c0f5d5812309e9e264b05304d214849834f7  kernel/build/arch/x86/boot/bzImage
+3b62287a6c1e786214921b8bfb7f51f55e856a9349122ae22c5c3d4c94961315  docs/01-random-reclaim.patch
+57c16d69bec929942802ed4cbe3bafe0addfb5ed1943c99b4e0b028fb6e60675  docs/02b-classic-userspace.patch
+f2b6b1c5765ec569ce202e19db0b3647d3607f36b45325afd5e18ec7a9b60bf3  kernel/linux-source-7.0.0/mm/vmscan.c
+bb1c4d92bce7fe46ec6de6e22ff3baa08fbca2b6114dcb39c38fcbd0f199a03e  kernel/linux-source-7.0.0/mm/upager_lab.inc
+163364665bb30a634995fdedae226a5ae2353f2cb8ac910bfdfe4343dcc1a069  kernel/build/vmlinux
+2302e8110cb90a594cf51a0a40b5b335d36911b41026be70f58daefe6cb8848a  kernel/build/mm/vmscan.o
+0bcf180ecd7fb153e44bdf06a1bb924e5ba4cc2df7f4da7c1742b30792e2e765  kernel/build/mm/workingset.o
+5ba7876ce3896e27919994738d8d0a8e33a993cc21ded5649d2b62fa5c5b40ee  kernel/build/mm/swap.o
+84f1f5d1a9da0bb91b47b2cfe4ee991eeb3bf52332a17320721ce60f46eb2e3a  kernel/build/mm/rmap.o
+bc07cd910e4b0cbbeb2e89722e14718c2350bb683716c80f763866ae20d364eb  kernel/build/mm/memcontrol.o
+cbd82c60070ab09488e62e0c665d9f076f3d07aab8fa07473c76d2034072060f  kernel/build/mm/page_alloc.o
+CONFIG_BPF_SYSCALL=y
+CONFIG_MEMCG=y
+CONFIG_KALLSYMS=y
+CONFIG_HZ=250
+CONFIG_LRU_GEN=y
+CONFIG_DEBUG_FS=y
+CONFIG_TRACING=y
+CONFIG_KPROBE_EVENTS=y
+CONFIG_BPF_EVENTS=y
+GUEST_TRACEFS_SNAPSHOT=PENDING
+GUEST_KALLSYMS_SNAPSHOT=PENDING
+A1_BROAD_PROBE=PENDING
