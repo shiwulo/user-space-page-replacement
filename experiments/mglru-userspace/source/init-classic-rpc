@@ -1,0 +1,20 @@
+#!/bin/busybox sh
+export PATH=/bin:/sbin
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mkdir -p /sys/fs/cgroup /sys/kernel/debug
+mount -t cgroup2 none /sys/fs/cgroup
+mount -t debugfs none /sys/kernel/debug
+echo +memory > /sys/fs/cgroup/cgroup.subtree_control
+mkdir -p /sys/fs/cgroup/pagerlab
+echo "CLASSIC_RPC_BOOT $(uname -r)"
+mkswap /dev/vda && swapon /dev/vda || { echo 'RPC_SETUP_FAILED'; poweroff -f; }
+echo 0 > /sys/kernel/mm/lru_gen/enabled || { echo CLASSIC_DISABLE_FAILED; poweroff -f; }
+echo "CLASSIC_RPC_ENABLED=$(cat /sys/kernel/mm/lru_gen/enabled)"
+for mode in ok bad off ; do
+ /bin/reclaim-rpc-test "$mode"
+ echo "RPC_TEST_$mode=$?"
+done
+sync
+poweroff -f

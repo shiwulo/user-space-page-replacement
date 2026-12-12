@@ -1,0 +1,18 @@
+#!/bin/busybox sh
+export PATH=/bin:/sbin
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mkdir -p /sys/fs/cgroup
+mount -t cgroup2 none /sys/fs/cgroup || true
+echo "VM_BOOT $(uname -r)"
+printf "STOCK_MGLRU="; cat /sys/kernel/mm/lru_gen/enabled || true
+if test -b /dev/vda && mkswap /dev/vda && swapon /dev/vda; then
+ cat /proc/swaps
+ /bin/pager-smoke
+ echo "PAGER_SMOKE_EXIT=$?"
+else
+ echo "PAGER_SMOKE_EXIT=91"
+fi
+sync
+poweroff -f

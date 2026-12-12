@@ -1,0 +1,223 @@
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -1974,12 +1974,47 @@
+  * shrink_inactive_list() is a helper for shrink_node().  It returns the number
+  * of reclaimed pages
+  */
++/* Keep the guest experimental choice on the ordinary LRU under its lock. */
++static bool up_classic_eligible(struct folio *f, struct lruvec *lv,
++                               struct scan_control *sc)
++{
++ return !lru_gen_enabled() && folio_test_lru(f) && folio_test_anon(f) &&
++        !folio_test_active(f) && !folio_test_unevictable(f) && folio_evictable(f) &&
++        folio_nr_pages(f) == 1 && folio_zonenum(f) <= sc->reclaim_idx &&
++        !folio_test_writeback(f) && !folio_maybe_dma_pinned(f) &&
++        folio_memcg(f) == lruvec_memcg(lv) && folio_pgdat(f) == lruvec_pgdat(lv);
++}
++
++static bool up_classic_isolate(struct folio *picked, struct lruvec *lv,
++                              struct scan_control *sc, struct list_head *dst)
++{
++ struct folio *f;
++ unsigned int checked = 0;
++ lockdep_assert_held(&lv->lru_lock);
++ if (!up_classic_eligible(picked, lv, sc))
++  return false;
++ list_for_each_entry_reverse(f, &lv->lists[LRU_INACTIVE_ANON], lru) {
++  if (++checked > 64)
++   return false;
++  if (f != picked)
++   continue;
++  if (!folio_test_clear_lru(f))
++   return false;
++  folio_get(f); /* isolation ref; caller drops its snapshot ref */
++  lruvec_del_folio(lv, f);
++  list_add(&f->lru, dst);
++  return true;
++ }
++ return false;
++}
++
+ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
+ 		struct lruvec *lruvec, struct scan_control *sc,
+-		enum lru_list lru)
++		enum lru_list lru, struct folio **picked)
+ {
+ 	LIST_HEAD(folio_list);
+ 	unsigned long nr_scanned;
++	struct folio *snapshot = picked ? *picked : NULL;
+ 	unsigned int nr_reclaimed = 0;
+ 	unsigned long nr_taken;
+ 	struct reclaim_stat stat;
+@@ -2005,8 +2040,14 @@
+ 
+ 	spin_lock_irq(&lruvec->lru_lock);
+ 
+-	nr_taken = isolate_lru_folios(nr_to_scan, lruvec, &folio_list,
+-				     &nr_scanned, sc, lru);
++	if (snapshot) {
++		nr_taken = nr_scanned = up_classic_isolate(snapshot, lruvec, sc, &folio_list);
++		if (nr_taken)
++			trace_mm_vmscan_lru_isolate(sc->reclaim_idx, sc->order, 1, 1, 0, 1, lru);
++	} else {
++		nr_taken = isolate_lru_folios(nr_to_scan, lruvec, &folio_list,
++					     &nr_scanned, sc, lru);
++	}
+ 
+ 	__mod_node_page_state(pgdat, NR_ISOLATED_ANON + file, nr_taken);
+ 	item = PGSCAN_KSWAPD + reclaimer_offset(sc);
+@@ -2019,6 +2060,10 @@
+ 
+ 	if (nr_taken == 0)
+ 		return 0;
++	if (snapshot) {
++		*picked = NULL;
++		folio_put(snapshot);
++	}
+ 
+ 	nr_reclaimed = shrink_folio_list(&folio_list, pgdat, sc, &stat, false,
+ 					 lruvec_memcg(lruvec));
+@@ -2257,7 +2302,7 @@
+ 		return 0;
+ 	}
+ 
+-	return shrink_inactive_list(nr_to_scan, lruvec, sc, lru);
++	return shrink_inactive_list(nr_to_scan, lruvec, sc, lru, NULL);
+ }
+ 
+ /*
+@@ -5774,6 +5819,17 @@
+ 	}
+ 
+ 	get_scan_count(lruvec, sc, nr);
++#ifdef CONFIG_LRU_GEN
++	if (nr[LRU_INACTIVE_ANON] && up_classic_scope(lruvec, sc)) {
++		unsigned long nr_chosen = up_classic_reclaim(lruvec, sc);
++
++		nr_reclaimed += nr_chosen;
++		if (nr_reclaimed >= nr_to_reclaim) {
++			sc->nr_reclaimed += nr_reclaimed;
++			return;
++		}
++	}
++#endif
+ 
+ 	/* Record the original scan target for proportional adjustments later */
+ 	memcpy(targets, nr, sizeof(nr));
+--- a/mm/upager_lab.inc
++++ b/mm/upager_lab.inc
+@@ -96,6 +96,91 @@
+ 		!strcmp(current->comm, "upager-test");
+ }
+ 
++/* Called only with up_call held and without the LRU lock or a block plug. */
++static int up_ask(struct scan_control *sc, unsigned int n)
++{
++ int reply;
++	spin_lock(&up_lock);
++	up_seq++;
++	up_nr = n;
++	up_pending = true;
++	WRITE_ONCE(up_reply, -1);
++	spin_unlock(&up_lock);
++	sc->upager_offers++;
++	atomic64_inc(&up_offer);
++	/* No LRU lock held. Never entered from device or allocation reclaim. */
++	wait_event_timeout(up_wait, READ_ONCE(up_reply) >= 0 ||
++			   !atomic_read(&up_open), msecs_to_jiffies(30));
++	spin_lock(&up_lock);
++	reply = READ_ONCE(up_reply);
++	up_pending = false;
++	spin_unlock(&up_lock);
++
++ return reply;
++}
++
++static bool up_classic_scope(struct lruvec *lv, struct scan_control *sc)
++{
++ return !lru_gen_enabled() && sc->proactive && !root_reclaim(sc) &&
++        sc->target_mem_cgroup == lruvec_memcg(lv) && sc->may_swap &&
++        sc->may_unmap && (sc->gfp_mask & __GFP_IO) &&
++        !strcmp(current->comm, "upager-classic");
++}
++
++static unsigned long up_classic_reclaim(struct lruvec *lv, struct scan_control *sc)
++{
++ struct folio *f, *choices[UP_N], *selected = NULL;
++ unsigned int n = 0, seen = 0, i;
++ unsigned long reclaimed = 0, pfn = 0;
++ int reply;
++
++ if (sc->upager_offers >= UP_MAX_OFFERS || !atomic_read(&up_open) ||
++     !mutex_trylock(&up_call)) {
++  atomic64_inc(&up_fallback);
++  return 0;
++ }
++ lru_add_drain();
++ spin_lock_irq(&lv->lru_lock);
++ list_for_each_entry_reverse(f, &lv->lists[LRU_INACTIVE_ANON], lru) {
++  if (++seen > 64)
++   break;
++  if (up_classic_eligible(f, lv, sc) && folio_try_get(f)) {
++   choices[n++] = f;
++   if (n == UP_N)
++    break;
++  }
++ }
++ spin_unlock_irq(&lv->lru_lock);
++ if (!n)
++  goto out;
++ reply = up_ask(sc, n);
++ if (reply >= 0 && reply < n) {
++  selected = choices[reply];
++  pfn = folio_pfn(selected);
++ }
++ for (i = 0; i < n; i++)
++  if (choices[i] != selected)
++   folio_put(choices[i]);
++ if (!selected)
++  goto out;
++ reclaimed = shrink_inactive_list(1, lv, sc, LRU_INACTIVE_ANON, &selected);
++ if (selected) {
++  folio_put(selected);
++  goto out;
++ }
++ atomic64_inc(&up_honored);
++ if (reclaimed) {
++  WRITE_ONCE(up_picked_pfn, pfn);
++  atomic64_add(reclaimed, &up_reclaimed);
++ }
++ mutex_unlock(&up_call);
++ return reclaimed;
++out:
++ atomic64_inc(&up_fallback);
++ mutex_unlock(&up_call);
++ return 0;
++}
++
+ static int up_choose(struct lruvec *lv, struct scan_control *sc, int swappiness,
+ 		     int *type, struct list_head *dst)
+ {
+@@ -141,21 +226,7 @@
+ 	if (!n)
+ 		goto finish;
+ 
+-	spin_lock(&up_lock);
+-	up_seq++;
+-	up_nr = n;
+-	up_pending = true;
+-	WRITE_ONCE(up_reply, -1);
+-	spin_unlock(&up_lock);
+-	sc->upager_offers++;
+-	atomic64_inc(&up_offer);
+-	/* No LRU lock held. Never entered from device or allocation reclaim. */
+-	wait_event_timeout(up_wait, READ_ONCE(up_reply) >= 0 ||
+-			   !atomic_read(&up_open), msecs_to_jiffies(30));
+-	spin_lock(&up_lock);
+-	reply = READ_ONCE(up_reply);
+-	up_pending = false;
+-	spin_unlock(&up_lock);
++	reply = up_ask(sc, n);
+ 
+ 	if (reply >= 0 && reply < n) {
+ 		f = choices[reply];
