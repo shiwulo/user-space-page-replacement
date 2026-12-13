@@ -31,7 +31,7 @@
 - **第一次：送完整快照。** kernel 在 daemon 建立連線時，送出指定 cgroup 的候選頁、識別碼、世代與快照版本。daemon 建立本地副本，再用 PEBS／IBS 資料更新順位。
 - **之後：定期批次送差異。** 兩次更新之間，kernel 合併同一頁的變動；到更新時間，只送新增、撤銷和狀態改變，不重傳整份清冊。沒有變動就不送頁面清單。更新間隔先做成可調參數，不在這裡先定死。
 - **漏一批就重同步。** 差異帶起始與結束版本。daemon 只把差異套到相符的版本，整批套完才發布新排序；版本接不上、佇列溢出或 daemon 重啟，就重取完整快照。撤銷後若識別碼重用，要換世代。
-- **不為了等更新卡住回收。** kernel 查詢時，daemon 用最近完整套用的版本回覆。過期候選由 kernel 逐頁重驗並跳過；若沒有可用結果，走原定備援。
+- **不為了等更新卡住回收。** kernel 查詢時，daemon 用最近完整套用的版本回覆。差異送得晚，只會讓 daemon 推薦過期候選，不應造成誤換出。kernel 在隔離的當下以現行狀態逐頁重驗；沒通過就不換出該頁，繼續試清單上的下一頁。若沒有可用結果，走原定備援。
 
 ### 哪些頁可以交給 daemon？
 
@@ -77,3 +77,7 @@ kernel 查 `folio` 與回收狀態，先排除不符合回收範圍、不可驅�
 - [原型請求與回覆](https://github.com/shiwulo/user-space-page-replacement/blob/6519f41b0a14c1dff427b8627b76b6a53dd492a9/mm/upager_lab.inc)
 - [回收分支](https://github.com/shiwulo/user-space-page-replacement/blob/6519f41b0a14c1dff427b8627b76b6a53dd492a9/mm/vmscan.c)
 - [M1 schema 的證據邊界](experiments/mglru-userspace/review/M1-schema-provenance.md)
+
+### 怎麼回報被跳過的頁？
+
+這是正常競態，不是整批失敗。kernel 以同一筆 `write_id`／`req_id` 回報給 userspace daemon：哪個候選 ID 被跳過、原因（例如世代過期、資格已撤銷、目前無法安全隔離），以及本批實際回收多少頁。daemon 可先將被撤銷或過期的候選移除，不必等下一批差異；暫時無法回收的候選不一律永久移除。管理工具可顯示跳過原因與實際回收頁數；不改 `memory.reclaim` 原有的寫入回傳格式，也不回傳 kernel 指標。回報是旁路，不為此多等一次 daemon。
