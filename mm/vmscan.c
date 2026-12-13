@@ -73,6 +73,7 @@
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/vmscan.h>
+#include <trace/events/upager.h>
 
 struct scan_control {
 	/* How many pages shrink_list() should reclaim */

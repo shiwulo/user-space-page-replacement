@@ -1,0 +1,3 @@
+# M1 offline schema baseline, not a G1–G8 runtime implementation
+
+The kernel includes nine upager event declarations. This commit does not connect their semantic runtime emitters. The prototype still uses the previous reclaim RPC; do not treat its test result as an M1 verdict. A schema guest built before committing equivalent source passed tracefs/perf fd checks. Build the next guest from a clean commit and retain the exact commit, config, header, vmlinux and bzImage hashes; use that exact boot's tracefs id and format. A new image requires a fresh audit and runtime reconciliation. No guest binaries or raw kernel address snapshots are tracked here.
