@@ -12,13 +12,35 @@
 
 不是等 `memory.reclaim` 發生才開始找頁或讀計數器。**kernel 預先告知哪些頁可以列入候選；daemon 在背景持續收 PEBS／IBS 樣本，維護一份冷頁順位。**
 
-```text
-平時   kernel ── 初始候選集合、後續新增／撤銷 ──→ daemon
-       PEBS／IBS ── 記憶體存取樣本 ───────────→ 更新冷熱分數與排序
+```mermaid
+sequenceDiagram
+    participant K as Kernel
+    participant D as Userspace daemon
+    participant P as PEBS / IBS
+    K->>D: 啟動時送完整候選清冊與版本
+    loop 定期更新
+        K-->>D: 有變動才送新增、撤銷與狀態差異
+        P-->>D: 背景收集記憶體存取樣本
+        D->>D: 更新候選頁的冷熱排序
+    end
+    Note over K,D: 若版本接不上，重新取得完整快照
+    K->>D: 要回收最多 N 頁
+    D-->>K: 回傳已排好的候選清單（冷頁優先）
+```
 
-請求   kernel ── cgroup、要回收的頁數上限、請求 ID ──→ daemon
-       kernel ←── 已排好的候選頁清單（冷的排前面）──── daemon
-       kernel 逐頁重新驗證 → 隔離 → 回收或換出
+### 選到過期頁時會怎樣？
+
+```mermaid
+flowchart TD
+    A["Kernel 收到 daemon 的候選清單"] --> B["取下一個候選頁"]
+    B --> C{"Kernel 查 folio：<br/>這頁現在仍可安全回收？"}
+    C -->|是| D["隔離並嘗試回收<br/>成功才計入實際回收數"]
+    C -->|否| E["不換出這頁<br/>記下候選 ID 與跳過原因"]
+    D --> F{"還需要頁面<br/>且清單尚未用完？"}
+    E --> F
+    F -->|是| B
+    F -->|否| G["仍有缺額時走 kernel 原定備援"]
+    G --> H["回報 daemon：跳過原因與實際回收數<br/>管理工具可顯示給使用者"]
 ```
 
 1. **先給完整候選集合，之後定期送差異。** 候選資格不是回收保證，也不會為了維持清冊把頁永久釘住。
