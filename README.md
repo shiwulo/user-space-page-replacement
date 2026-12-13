@@ -8,6 +8,107 @@
 
 第一階段只改 **QEMU guest 內，指定 cgroup 的匿名頁，以及管理者主動寫入 `memory.reclaim` 的路徑**。不改 host；`memory.max`、`memory.high`、配置記憶體觸發的直接回收以及背景 `kswapd` 不等 daemon。驗收中的「MGLRU 呼叫為零」也只指指定測試窗和必驗路徑，不是整顆 kernel 都不再用 MGLRU。
 
+## 架構總覽：上面是 userspace，下面是 kernel space
+
+```mermaid
+flowchart TB
+    subgraph U["User space｜維護冷熱、決定推薦順序"]
+        direction LR
+        UC["候選清冊副本<br/>Candidate Table"]
+        US["PEBS／IBS 樣本讀取器<br/>依位址與世代歸屬樣本"]
+        UR["冷熱評分器<br/>發布已排序的冷頁清單"]
+        UD["選頁 daemon<br/>只讀已發布的清單"]
+        UM["管理工具<br/>顯示回收數與跳過原因"]
+        UC --> UR
+        US --> UR
+        UR --> UD
+        UD --> UM
+    end
+
+    subgraph K["Kernel space｜決定候選資格、實際隔離和回收"]
+        direction LR
+        KC["候選管理器<br/>folio、候選 ID、世代、版本"]
+        KP["perf_event<br/>PEBS／IBS 取樣出口"]
+        KQ["行政回收入口<br/>memory.reclaim"]
+        KV["依現況重驗並隔離 folio"]
+        KR["原有回收路徑<br/>解除映射／換出"]
+        KF["原定備援路徑"]
+        KQ --> KV
+        KV -->|驗證及隔離成功| KR
+        KV -->|安全候選不足| KF
+    end
+
+    UC <-->|首次取快照；之後定期差異| KC
+    US <-->|設定取樣；讀取樣本| KP
+    UD <-->|收請求；回候選清單| KQ
+    UM <-->|讀取回收結果與跳過原因| KV
+
+    classDef u fill:#eaf4ff,stroke:#4386bb,color:#102e46
+    classDef k fill:#fef1df,stroke:#b17d36,color:#472e10
+    class UC,US,UR,UD,UM u
+    class KC,KP,KQ,KV,KR,KF k
+```
+
+藍色的 userspace 不碰 `folio`；橘色的 kernel 不做冷熱策略。跨界箭頭傳的是資料和請求，不是 kernel 指標。圖中的直接回呼只指 guest 內指定 cgroup 的行政回收；`memory.max`、`memory.high`、配置記憶體與 `kswapd` 不等 daemon。
+
+### 關鍵資料結構（概念，不是已凍結的 ABI）
+
+| 名稱 | 維護者 | 關鍵欄位／用途 |
+|---|---|---|
+| `KernelCandidates` | kernel | 依 cgroup 保存 `candidate_id → {generation, folio 關聯}`，以及清冊版本與待送差異。只由 kernel 依安全的引用與鎖規則查 folio。 |
+| `Snapshot` / `Delta` | kernel → daemon | 快照含 `cgroup, version, entries[]`；差異含 `base_version, new_version, add[], remove[], change[]`。必要的位址關聯只供目標工作集的取樣歸屬，不帶 kernel 指標。 |
+| `DaemonCandidates` | daemon | 候選清冊副本與每頁的 `generation, heat_score, last_observed`；用可驗證的行程／位址／存續期間關聯配對取樣，不能只憑位址。 |
+| `RankedSnapshot` | daemon | 不可變的排序副本：`cgroup, candidate_version, ordered_ids[]`。背景更新後一次切換，請求不必等重排。 |
+| `PickRequest` / `PickReply` | 雙向 | 請求帶 `write_id, req_id, cgroup, max_pages`；回覆綁定交易 ID，帶 `candidate_version` 與有序的 `(candidate_id, generation)`。清冊版本可比 kernel 舊，但不可冒充新的交易。 |
+| `ReclaimResult` | kernel → daemon／管理工具 | `write_id, req_id, actual_reclaimed, skipped[]`；每個跳過項目帶候選 ID 與原因。回報不阻塞回收。 |
+
+### 演算法一：同步清冊與更新排序
+
+```text
+kernel 初次連線：
+    發送同一版本的完整候選快照
+
+kernel 定期更新：
+    合併自上一版本累積的新增、撤銷、狀態變更
+    若有差異，發送 Delta(base_version, new_version, changes)
+    若無法維持連續版本，通知 daemon 重新取快照
+
+daemon 背景工作：
+    收到快照 → 替換本地清冊
+    收到差異 → 版本相接才整批套用；否則重取快照
+    收到取樣 → 核對行程、位址與該頁存續期間
+                 無法對應或來自舊世代就不更新目前頁的分數
+    對目前候選更新分數、排序、一次發布新的 RankedSnapshot
+
+daemon 收到 PickRequest：
+    讀取最近一次完整發布的 RankedSnapshot
+    從該 cgroup 的排序取最多 max_pages 筆
+    回傳請求 ID、清冊版本及候選 ID／世代；不重新掃描或等待取樣
+```
+
+### 演算法二：kernel 驗證候選並回收
+
+```text
+admin_reclaim(cgroup, requested_pages):
+    建立 write_id，初始化整筆純等待預算
+    在不持有 LRU 鎖時，送 PickRequest 並在剩餘預算內等回覆
+    如果無回覆、交易 ID 不符或已超時：
+        記錄原因，走原定備援
+
+    對回覆中的唯一候選逐頁處理，直到實際回收量達標：
+        以必需的鎖與引用查 ID、世代與當前 folio
+        若過期、不屬於該 cgroup 或現在不可安全隔離：
+            記錄此候選與原因；不換出，繼續下一頁
+        否則：
+            在重驗保護下隔離，再交給 kernel 既有回收路徑
+            只有實際回收成功才累加；失敗按原路徑處置並記因
+
+    非阻塞發布：實際回收數、跳過原因
+    若仍缺頁，按原定備援處理剩餘量
+```
+
+上面是目標設計的虛擬碼，不代表現有原型已具備背景取樣、批次候選或這套回報介面。
+
 ## 核心設計：先公布候選頁，平時排序，需要時取清單
 
 不是等 `memory.reclaim` 發生才開始找頁或讀計數器。**kernel 預先告知哪些頁可以列入候選；daemon 在背景持續收 PEBS／IBS 樣本，維護一份冷頁順位。**
