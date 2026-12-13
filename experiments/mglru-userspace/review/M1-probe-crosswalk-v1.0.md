@@ -29,7 +29,7 @@
    - Active semantic payloads **`1` (`lru_gen_shrink_node`)** and **`3` (`lru_gen_age_node`)** are **`ENTER`-only** (`action=1`); do not expect or require `EFFECT` for IDs `1` or `3`.
    - Active semantic payloads **`7` (`lru_gen_eviction`)** and **`8` (`lru_gen_refault`)** emit **`ENTER` (`action=1`) and `EFFECT` (`action=2`)**, and **each action is counted separately**.
 3. **Tracefs event ID vs. QEMU semantic payload ID:**
-   - The **tracefs event ID** received when opening or inspecting tracefs (assigned per built kernel/boot for `upager:native_semantic` and read from tracefs `id`/`format`) is **distinct from** the **`native_semantic_id` (`u16`, values `1`–`10`)** carried in the `upager:native_semantic` event payload inside QEMU. Never equate or cross-map tracefs event IDs with semantic payload IDs `1`–`10`.
+   - The **tracefs event ID** received when opening or inspecting tracefs (assigned per built kernel/boot for `upager:native_semantic` and read from tracefs `id`/`format`) is **distinct from** the `upager:native_semantic` payload field **`native_semantic_id` (`u16`)**, where `1`–`10` is the canonical reserved namespace rather than ten runtime emitters: in pinned `c4d37309`, only `{1,3,7,8}` write `upager:native_semantic` payloads at runtime while the other six (`{2,4,5,6,9,10}`) are observed via entry kprobes; never equate or cross-map tracefs event IDs with payload `native_semantic_id`.
 4. **Native kprobes are not semantic payload emitters:**
    - Native entry kprobes attached to compiled kernel symbols (`2`, `4`, `5`, `6`, `9`, `10`) are independent entry-observation probes and **must not** be treated as, counted as, or substituted for `upager:native_semantic` payload emissions (`native_semantic_id` / `action`).
 
