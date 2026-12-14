@@ -22,7 +22,7 @@
 
 | ID | 前置 | 負責 | 完成條件與現況 |
 |---|---|---|---|
-| I1 | — | 整合端 | 核對受控整合樹與公開樹差異，確認九支 emitter、端點、loader、runner 版本。缺件先補，保存回退映像。待整合證據 |
+| I1 | — | 整合端 | [公開版指紋](i1-fingerprints.md)已核對。待核對受控整合樹與公開樹差異，確認九支 emitter、端點、loader、runner 版本。缺件先補，保存回退映像。待整合證據 |
 | I2 | I1 | 整合端 | 凍結 commit、patch、config、vmlinux、映像及工具 SHA，固定 CPU 與開機身分。建置改變要重做受影響項目 |
 | A0 | I2 | 整合端 | [候選映像診斷](a0/README.md)完成 81 欄與 18 次 perf 開啟核對。最終映像待 I2 固定後重取。
 | A1P | C3,A0 | 整合端、agy | [root 診斷](diagnostic-findings.md)兩個 vCPU 各見 58 次 ID 1，仍缺完整對照。清冊與同建置物件、語意邊及寬探逐一對帳，交代未解析項和正式 fixture，不跨窗補證 |
@@ -56,7 +56,7 @@ D1–D4 是後續 /dev/upager 提案，不追加至 M1 門檻。各批次依證�
 
 ## 獨立 userspace 策略原型
 
-在 [userspace-policy 的 P1–P10 工作計畫](https://github.com/shiwulo/user-space-page-replacement/blob/d333bc285637c29a134884edfa74b9eb34df98ca/experiments/mglru-userspace/review/work-plan.md) 分別追蹤批次排序、active 降級、相鄰兩輪身分對應、匿名與檔案比例及壓力前預選。每次 guest 測量的適用範圍、失敗窗與摘要指紋收錄於[批次實驗紀錄](https://github.com/shiwulo/user-space-page-replacement/blob/d333bc285637c29a134884edfa74b9eb34df98ca/experiments/mglru-userspace/review/batch-experiments.md)。
+在 [userspace-policy 的 P1–P10 工作計畫](https://github.com/shiwulo/user-space-page-replacement/blob/1e5eabcc92f827252e546649482161b90fc72670/experiments/mglru-userspace/review/work-plan.md) 分別追蹤批次排序、active 降級、相鄰兩輪身分對應、匿名與檔案比例及壓力前預選。每次 guest 測量的適用範圍、失敗窗與摘要指紋收錄於[批次實驗紀錄](https://github.com/shiwulo/user-space-page-replacement/blob/1e5eabcc92f827252e546649482161b90fc72670/experiments/mglru-userspace/review/batch-experiments.md)。
 
 截至該版本，非 root cgroup 的指定 writer 可讓 daemon 選匿名與乾淨檔案基頁。單節點、MGLRU 關閉的獨立 guest 另外測了降低 memory.max、配置觸頂及 kswapd 的乾淨檔案頁預選，逐頁對照偏移與駐留。清單用完時仍由核心維持進展。一般系統壓力、長時間運作、多節點、髒頁與大頁的替換政策仍待驗證。
 
@@ -64,6 +64,6 @@ D1–D4 是後續 /dev/upager 提案，不追加至 M1 門檻。各批次依證�
 
 後續雙槽交接與匿名頁試驗另用獨立映像。乾淨檔案頁三輪降限時，暫停 daemon 可量出 2,484 頁原生實收。匿名頁則分列換出提交與真正實收，單次降限內由 daemon 再選乾淨 swap cache。退役完成通知版本八窗各實收 576–585 頁，皆與預選實收一致，其中一窗仍另有 32 頁原生掃描。這些數字僅適用該單節點 guest。
 
-同窗檔案頁試驗以兩份遮罩預先指定降級及可回收的子集。全選與交錯半選分別轉交 1536 與 768 頁，各實收 267 頁。兩組的缺頁位置均吻合第二份清單的前 267 項。此結果依賴單節點傳統 LRU、乾淨檔案頁與預先授權。下一步分開驗證匿名頁降級、換出與實收。
+同窗檔案頁試驗以兩份遮罩預先指定降級及可回收的子集。全選與交錯半選分別轉交 1536 與 768 頁，各實收 267 頁。兩組的缺頁位置均吻合第二份清單的前 267 項。此結果依賴單節點傳統 LRU、乾淨檔案頁與預先授權。活躍匿名頁八個策略窗各送出 4096 頁，其中 3552 頁留在 swap cache，實收 544 頁皆來自原生路徑。待驗同窗再選。
 
 這些結果不修改 M0–M4 門檻。正式 B 仍未驗收，不把獨立映像結果拼入正式測量。
