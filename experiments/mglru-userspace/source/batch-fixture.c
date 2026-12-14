@@ -70,12 +70,16 @@ int main(int argc, char **argv)
 	check(target && target < pages, "target");
 	int off = !strcmp(mode, "off"), bad = !strcmp(mode, "bad");
 	int silent = !strcmp(mode, "silent"), zero = !strcmp(mode, "zero");
+	int file = !strcmp(mode, "file") || !strcmp(mode, "file-zero");
+	zero |= !strcmp(mode, "file-zero");
 	int dup = !strcmp(mode, "duplicate");
 	int ready[2], done[2], notify[2], stop[2];
 	check(!pipe2(ready, O_CLOEXEC) && !pipe2(done, O_CLOEXEC), "pipes");
 	size_t len = PAGE * pages;
-	unsigned char *area = mmap(NULL, len, PROT_READ | PROT_WRITE,
-				   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	int disk = file ? open("/dev/vdb", O_RDONLY) : -1;
+	check(!file || disk >= 0, "disk");
+	unsigned char *area = mmap(NULL, len, file ? PROT_READ : PROT_READ | PROT_WRITE,
+				   file ? MAP_SHARED : MAP_PRIVATE | MAP_ANONYMOUS, disk, 0);
 	check(area != MAP_FAILED, "mmap");
 	pid_t child = fork();
 	check(child >= 0, "fork");
@@ -85,8 +89,14 @@ int main(int argc, char **argv)
 		int cg = open(CG "cgroup.procs", O_WRONLY);
 		check(cg >= 0 && write(cg, "0", 1) == 1, "cgroup");
 		close(cg);
-		for (size_t i = 0; i < len; i++)
-			area[i] = tag(i);
+		if (file)
+			check(!madvise(area, len, MADV_RANDOM), "random access");
+		for (size_t i = 0; i < len; i++) {
+			if (!file)
+				area[i] = tag(i);
+			else if (area[i] != tag(i))
+				_exit(3);
+		}
 		check(!madvise(area, len, MADV_COLD), "cold");
 		signal_fd(ready[1]);
 		await_fd(done[0]);
@@ -127,7 +137,7 @@ int main(int argc, char **argv)
 	unsigned long scanned = counter(CG "memory.stat", "pgscan");
 	unsigned long stolen = counter(CG "memory.stat", "pgsteal");
 	unsigned long cache = counter(CG "memory.stat", "swapcached");
-	int n = snprintf(buf, sizeof(buf), "%u swappiness=max", target * PAGE);
+	int n = snprintf(buf, sizeof(buf), "%u swappiness=%s", target * PAGE, file ? "0" : "max");
 	ssize_t wr = write(writer, buf, n);
 	int err = wr < 0 ? errno : 0;
 	close(writer);
@@ -175,6 +185,6 @@ int main(int argc, char **argv)
 		return !(err == EAGAIN && !swapped && !picks && !got &&
 			 consumed == (unsigned)zero && rounds == (unsigned)!off && rejects == (unsigned)bad &&
 			 (off ? wait == 0 : (zero ? wait > 0 : wait >= 25000000)));
-	return !(wr == n && !err && got == goal && swapped >= got && rounds && consumed == rounds &&
+	return !(wr == n && !err && got == goal && (file ? (!swapped && pages - present == got) : swapped >= got) && rounds && consumed == rounds &&
 		 rejects == (dup ? rounds : 0));
 }

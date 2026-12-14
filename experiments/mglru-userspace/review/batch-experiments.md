@@ -49,3 +49,23 @@
 ### 交換快取對帳
 
 另跑小目標八窗與大目標十窗，全部符合「present + swapped = 工作集頁數」及「swapped = 實收 + 同一 memcg 的 swapcached 增量頁數」。這支持額外換出的頁仍在交換快取的解釋。僅適用此靜止、無共享的匿名工作集，無法由總數還原逐頁寫回順序。兩次序列 SHA-256 為 `d98eb405fa4baa6da488e5fa34a98b7c385cc0f722ec367d541cce8a5005dbe9` 和 `678b802362b9ef41f396a3f9df0ff509ad783290268d9431b9d1b1a6f488ad0c`。
+
+## 乾淨檔案頁與重現
+
+實驗 writer 明確指定 swappiness=0 時僅交付 inactive file 單頁，禁止交換與寫回。max 維持匿名路徑。兩者在隔離前均重驗類別與資格。檔案工作集由唯讀 virtio block 映射建立，未使用 tmpfs。空選保留全部 8192 個 present PTE，回 EAGAIN。陽性由 daemon 選 128 頁，隔離、實收、pgsteal 均 128，剩 8064 個 present PTE，無 swap，完整讀回通過。未涵蓋髒檔、共享寫入與多頁 folio。
+
+在具備 KVM、靜態 C 開發環境、cpio、Python 3 的 x86-64 主機，使用本分支編譯且內建 memcg、MGLRU、debugfs、swap、virtio block、initramfs 的核心和靜態 BusyBox。從可寫的空目錄執行，QEMU 可指向本機韌體啟動包裝程式。腳本僅掛載新建的 guest 磁碟，每次保留獨立輸出目錄。切勿直接在主機執行 batch-init。
+
+```sh
+export KERNEL=/path/to/bzImage BUSYBOX=/path/to/busybox
+for suite in file small large; do
+    /path/to/repo/experiments/mglru-userspace/source/run-batch-guest.sh "$suite" || exit 1
+done
+```
+
+重現腳本三次開機依序通過 2、8、10 例。SHA-256 如下。
+
+- 映像 `cec28d9c0a8682b4cc3797402a3c64f2c1e16651fe8bde618976d5f5b0d7d6b0`
+- file `a047b6b6ca292842f16d386134856c72d0b1a8becab61033954627260e3d98bd`
+- small `0f3cdc676518d4a6a15d61e39f74a041e4339438ec086d84c616414315e890e1`
+- large `992cb5bd968740e49543499debf17d0f9eb2d1e55ba264015347053cab0bbbd4`

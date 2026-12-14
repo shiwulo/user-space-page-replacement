@@ -205,12 +205,12 @@ static int ub_ask(struct up_batch_offer *offer, u64 *mask)
 	return rc;
 }
 
-/* Single-node anonymous fixture. Snapshot references never cross an RPC round. */
+/* Single-node inactive fixture. Snapshot references never cross an RPC round. */
 static int ub_round(struct lruvec *lv, struct scan_control *sc, unsigned long left,
-		    struct folio **choices)
+		    struct folio **choices, enum lru_list lru)
 {
 	struct up_batch_offer offer = {};
-	struct list_head *head = &lv->lists[LRU_INACTIVE_ANON];
+	struct list_head *head = &lv->lists[lru];
 	struct list_head *front, *back, *pos;
 	struct folio *f;
 	unsigned int seen = 0, i, count = 0, isolated = 0;
@@ -232,11 +232,12 @@ static int ub_round(struct lruvec *lv, struct scan_control *sc, unsigned long le
 		else
 			back = back->prev;
 		f = list_entry(pos, struct folio, lru);
-		if (!up_classic_eligible(f, lv, sc) || !folio_try_get(f))
+		if (!up_classic_eligible(f, lv, sc, is_file_lru(lru)) || !folio_try_get(f))
 			continue;
 		i = offer.count++;
 		choices[i] = f;
-		offer.flags[i] = (folio_test_referenced(f) ? UP_BATCH_REFERENCED : 0) |
+		offer.flags[i] = (is_file_lru(lru) ? UP_BATCH_FILE : 0) |
+				 (folio_test_referenced(f) ? UP_BATCH_REFERENCED : 0) |
 				 (folio_test_dirty(f) ? UP_BATCH_DIRTY : 0) |
 				 (folio_test_swapcache(f) && !folio_mapped(f) ?
 				  UP_BATCH_UNMAPPED_SWAP : 0);
@@ -263,7 +264,7 @@ static int ub_round(struct lruvec *lv, struct scan_control *sc, unsigned long le
 		unsigned int end = i + min(count - i, 64U);
 
 		isolated = 0;
-		got = shrink_inactive_list(end - i, lv, sc, LRU_INACTIVE_ANON,
+		got = shrink_inactive_list(end - i, lv, sc, lru,
 					   &choices[i]);
 		for (; i < end; i++) {
 			if (choices[i])
@@ -290,8 +291,8 @@ static int ub_reclaim(struct mem_cgroup *memcg, unsigned long target, int swappi
 		.nr_to_reclaim = target, .target_mem_cgroup = memcg,
 		.gfp_mask = GFP_HIGHUSER_MOVABLE, .priority = DEF_PRIORITY,
 		.reclaim_idx = MAX_NR_ZONES - 1, .proactive_swappiness = &swappiness,
-		.proactive = 1, .may_swap = 1, .may_unmap = 1,
-		.may_writepage = 1, .no_demotion = 1,
+		.proactive = 1, .may_swap = !!swappiness, .may_unmap = 1,
+		.may_writepage = !!swappiness, .no_demotion = 1,
 	};
 	struct lruvec *lv;
 	struct folio **choices;
@@ -300,7 +301,7 @@ static int ub_reclaim(struct mem_cgroup *memcg, unsigned long target, int swappi
 
 	mutex_lock(&ub_control);
 	if (ub_writer != current || mem_cgroup_is_root(memcg) ||
-	    lru_gen_enabled() || swappiness != SWAPPINESS_ANON_ONLY ||
+	    lru_gen_enabled() || (swappiness && swappiness != SWAPPINESS_ANON_ONLY) ||
 	    num_node_state(N_MEMORY) != 1 || current->reclaim_state
 #ifdef CONFIG_BLOCK
 	    || current->plug
@@ -326,7 +327,8 @@ static int ub_reclaim(struct mem_cgroup *memcg, unsigned long target, int swappi
 	while (ub_stats.reclaimed < target && ub_stats.rounds < 1024) {
 		u64 before = ub_stats.reclaimed;
 
-		rc = ub_round(lv, &sc, target - before, choices);
+		rc = ub_round(lv, &sc, target - before, choices,
+			      swappiness ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE);
 		if (rc)
 			break;
 		if (ub_stats.reclaimed == before) {

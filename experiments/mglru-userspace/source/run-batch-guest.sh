@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0
+# Run only on a KVM host with a matching experimental x86-64 kernel.
+set -euo pipefail
+umask 077
+case ${1:-} in
+    small|large|file) suite=$1 ;;
+    *) echo "usage: KERNEL=... BUSYBOX=... $0 small|large|file" >&2; exit 2 ;;
+esac
+src=$(cd "$(dirname "$0")" && pwd)
+run=$(mktemp -d "$PWD/batch-run.XXXXXXXX")
+echo "$run"
+mkdir -p "$run"/root/{bin,dev,proc,sys} "$run/include/linux"
+cp "${KERNEL:?set KERNEL to bzImage}" "$run/bzImage"
+cp "${BUSYBOX:?set BUSYBOX to static busybox}" "$run/root/bin/busybox"
+cp "$src/batch-init" "$run/root/init"
+cp "$src/../../../include/uapi/linux/upager_batch.h" "$run/include/linux/"
+cd "$run"
+for name in batch-daemon batch-fixture; do
+    "${CC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror -static -Iinclude \
+        "$src/$name.c" -o "root/bin/$name"
+done
+truncate -s 256M swap.raw
+drives=(-drive file=swap.raw,if=virtio,format=raw,cache=none)
+touch "root/$suite"
+if [[ $suite == file ]]; then
+    python3 - <<'PY'
+with open("data.raw", "xb") as disk:
+    disk.write(bytes(1 + (i // 4096 * 13 + i // 251) % 251 for i in range(33554432)))
+PY
+    drives+=(-drive file=data.raw,if=virtio,format=raw,readonly=on)
+fi
+(cd root && find . -print0 | cpio --null -o -H newc --quiet | gzip -1 > ../initrd.gz)
+sha256sum bzImage initrd.gz root/init root/bin/* *.raw > manifest.before
+timeout -k 5 120 "${QEMU:-qemu-system-x86_64}" \
+    -machine q35,accel=kvm -cpu host -smp 2,maxcpus=2 -m 768M \
+    -nographic -monitor none -nic none -nodefaults -no-reboot \
+    -kernel bzImage -initrd initrd.gz -serial stdio "${drives[@]}" \
+    -append 'console=ttyS0 rdinit=/init loglevel=3 upager_lab_driver=1 transparent_hugepage=never oops=panic panic=1' \
+    </dev/null >serial.raw 2>qemu.err
+sha256sum serial.raw > manifest.after
+python3 "$src/check_batch_run.py" "$suite" serial.raw

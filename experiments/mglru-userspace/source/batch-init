@@ -20,6 +20,9 @@ if [ -f /large ]; then
     cases="cold drain drain cold cold drain drain cold cold drain"
     target=16384
 fi
+if [ -f /file ]; then
+    cases="file-zero file"
+fi
 failed=0
 for mode in $cases; do
     $b mkdir /sys/fs/cgroup/pagerlab

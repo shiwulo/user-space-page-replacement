@@ -30,8 +30,10 @@ int main(int argc, char **argv)
 	int silent = !strcmp(mode, "silent"), bad = !strcmp(mode, "bad");
 	int duplicate = !strcmp(mode, "duplicate"), zero = !strcmp(mode, "zero");
 	int random = !strcmp(mode, "random");
+	int file = !strcmp(mode, "file") || !strcmp(mode, "file-zero");
+	zero |= !strcmp(mode, "file-zero");
 	int drain = !strcmp(mode, "drain");
-	if (!silent && !bad && !duplicate && !zero && !random && !drain && strcmp(mode, "cold"))
+	if (!silent && !bad && !duplicate && !zero && !random && !file && !drain && strcmp(mode, "cold"))
 		return 2;
 	int fd = open("/sys/kernel/debug/upager_batch", O_RDWR | O_CLOEXEC | O_NONBLOCK);
 	if (fd < 0) {
@@ -59,6 +61,9 @@ int main(int argc, char **argv)
 		if (bytes != sizeof(q) || !q.count || q.count > UP_BATCH_MAX ||
 		    !q.limit || q.limit > q.count)
 			return 4;
+		for (unsigned i = 0; i < q.count; i++)
+			if (!!(q.flags[i] & UP_BATCH_FILE) != file)
+				return 4;
 		requests++;
 		if (silent) {
 			p[0].fd = -1;

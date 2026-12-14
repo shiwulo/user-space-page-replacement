@@ -1979,24 +1979,28 @@ static int current_may_throttle(void)
  */
 /* Keep the guest experimental choice on the ordinary LRU under its lock. */
 static bool up_classic_eligible(struct folio *f, struct lruvec *lv,
-                               struct scan_control *sc)
+				struct scan_control *sc, bool file)
 {
- return !lru_gen_enabled() && folio_test_lru(f) && folio_test_anon(f) &&
-        !folio_test_active(f) && !folio_test_unevictable(f) && folio_evictable(f) &&
-        folio_nr_pages(f) == 1 && folio_zonenum(f) <= sc->reclaim_idx &&
-        !folio_test_writeback(f) && !folio_maybe_dma_pinned(f) &&
-        folio_memcg(f) == lruvec_memcg(lv) && folio_pgdat(f) == lruvec_pgdat(lv);
+	if (file != folio_is_file_lru(f))
+		return false;
+	if (file ? (folio_test_dirty(f) || !folio_mapping(f)) : !folio_test_anon(f))
+		return false;
+	return !lru_gen_enabled() && folio_test_lru(f) && !folio_test_active(f) &&
+	       !folio_test_unevictable(f) && folio_evictable(f) &&
+	       folio_nr_pages(f) == 1 && folio_zonenum(f) <= sc->reclaim_idx &&
+	       !folio_test_writeback(f) && !folio_maybe_dma_pinned(f) &&
+	       folio_memcg(f) == lruvec_memcg(lv) && folio_pgdat(f) == lruvec_pgdat(lv);
 }
 
 /* Each caller holds a snapshot ref from this lruvec. Revalidate under its
- * lock after every userspace wait. Only base pages on the classic anon LRU
+ * lock after every userspace wait. Only base pages on the classic inactive LRUs
  * are eligible. The snapshot ref is released outside the lock.
  */
 static bool up_classic_isolate(struct folio *f, struct lruvec *lv,
-			       struct scan_control *sc, struct list_head *dst)
+			       struct scan_control *sc, struct list_head *dst, bool file)
 {
 	lockdep_assert_held(&lv->lru_lock);
-	if (!up_classic_eligible(f, lv, sc) || folio_is_file_lru(f) ||
+	if (!up_classic_eligible(f, lv, sc, file) ||
 #ifdef CONFIG_LRU_GEN
 	    folio_lru_gen(f) >= 0 ||
 #endif
@@ -2048,7 +2052,7 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 		nr_taken = 0;
 		nr_scanned = nr_to_scan;
 		for (slot = 0; slot < nr_to_scan; slot++) {
-			if (up_classic_isolate(picked[slot], lruvec, sc, &folio_list)) {
+			if (up_classic_isolate(picked[slot], lruvec, sc, &folio_list, file)) {
 				isolated_mask |= BIT_ULL(slot);
 				nr_taken++;
 			}
