@@ -68,7 +68,7 @@ static int stage(int fd, enum up_select_policy policy, uint64_t *seq, unsigned *
 	return 0;
 }
 
-static int monitor(int fd)
+static int monitor(int fd, int interval)
 {
 	int64_t start = now_ms(), changed = start;
 	uint32_t prior = 0;
@@ -90,7 +90,7 @@ static int monitor(int fd)
 			changed = now;
 			prior = b.taken;
 		}
-		if (now - start >= 1400 || b.dropped || !b.queued ||
+		if (now - start >= interval || b.dropped || !b.queued ||
 		    (b.taken && b.queued < 384 && now - changed >= 50))
 			break;
 		usleep(25000);
@@ -110,61 +110,81 @@ static int retire(int fd, struct up_pre_stats *b)
 	return ETIMEDOUT;
 }
 
-static int run(int ctl, int cg, enum up_select_policy policy)
+struct selection {
+	int fd;
+	unsigned count;
+	uint64_t gen;
+};
+
+static int fill(struct selection *slot, int ctl, int cg, int parent,
+		enum up_select_policy policy, uint64_t *seq, uint64_t *rounds)
+{
+	int fd = parent < 0 ? ioctl(ctl, UP_PRE_BIND, &cg) : ioctl(parent, UP_PRE_NEXT);
+	int rc;
+
+	if (fd < 0)
+		return errno;
+	rc = stopping ? EINTR : stage(fd, policy, seq, &slot->count);
+	if (rc) {
+		close(fd);
+		return rc;
+	}
+	slot->fd = fd;
+	slot->gen = ++*rounds;
+	printf("STAGED generation=%" PRIu64 " seq=%" PRIu64 " selected=%u\n",
+	       slot->gen, *seq, slot->count);
+	return 0;
+}
+
+static int finish(struct selection slot, uint64_t *consumed, uint64_t *reclaimed)
+{
+	struct up_pre_stats b;
+	int rc = retire(slot.fd, &b);
+	int err = close(slot.fd) ? errno : 0;
+
+	if (rc)
+		return rc;
+	if (slot.count != b.selected || b.selected != b.taken + b.queued + b.dropped ||
+	    b.taken != b.direct || b.kswapd || b.reclaimed > b.isolated || b.isolated > b.taken)
+		return EPROTO;
+	*consumed += b.taken;
+	*reclaimed += b.reclaimed;
+	printf("RETIRED generation=%" PRIu64 " taken=%u isolated=%u reclaimed=%u "
+	       "unused=%u expired=%u fallback=%llu\n", slot.gen, b.taken, b.isolated,
+	       b.reclaimed, b.queued, b.dropped, b.fallback);
+	return err ? err : (ferror(stdout) ? EIO : 0);
+}
+
+static int run(int ctl, int cg, enum up_select_policy policy, int depth)
 {
 	uint64_t seq = 0, rounds = 0, consumed = 0, reclaimed = 0;
-	int err = 0;
+	struct selection slots[2] = {};
+	int n = 0, err = 0;
 
-	while (!stopping) {
-		struct up_pre_stats b;
-		unsigned count = 0;
-		int fd = ioctl(ctl, UP_PRE_BIND, &cg);
+	while ((!stopping && !err) || n) {
+		while (!stopping && !err && n < depth) {
+			int rc = fill(&slots[n], ctl, cg, n ? slots[0].fd : -1,
+				      policy, &seq, &rounds);
 
-		if (fd < 0) {
-			if (errno != EAGAIN && errno != EBUSY && errno != EINTR) {
-				err = errno;
-				break;
+			if (!rc) {
+				n++;
+				continue;
 			}
-			if (!stopping)
-				usleep(100000);
-			continue;
-		}
-		int rc = stopping ? EINTR : stage(fd, policy, &seq, &count);
-		if (rc) {
-			close(fd);
-			if (rc != ESTALE && rc != EAGAIN && rc != EINTR) {
+			if (rc != EAGAIN && rc != EBUSY && rc != EINTR && rc != ESTALE)
 				err = rc;
-				break;
-			}
-			if (!stopping)
+			else if (!n && !stopping)
 				usleep(100000);
+			break;
+		}
+		if (!n)
 			continue;
-		}
-		rounds++;
-		printf("STAGED generation=%" PRIu64 " seq=%" PRIu64 " selected=%u\n", rounds, seq, count);
-		err = monitor(fd);
-		rc = retire(fd, &b);
-		if (close(fd) && !err)
-			err = errno;
-		if (rc) {
+		if (!err && !stopping)
+			err = monitor(slots[0].fd, 1400 / depth);
+		int rc = finish(slots[0], &consumed, &reclaimed);
+		if (rc)
 			err = rc;
-			break;
-		}
-		if (count != b.selected || b.selected != b.taken + b.queued + b.dropped ||
-		    b.taken != b.direct || b.kswapd || b.reclaimed > b.isolated || b.isolated > b.taken) {
-			err = EPROTO;
-			break;
-		}
-		consumed += b.taken;
-		reclaimed += b.reclaimed;
-		printf("RETIRED generation=%" PRIu64 " taken=%u isolated=%u reclaimed=%u "
-		       "unused=%u expired=%u fallback=%llu\n", rounds, b.taken, b.isolated,
-		       b.reclaimed, b.queued, b.dropped, b.fallback);
-		if (err || ferror(stdout)) {
-			if (!err)
-				err = EIO;
-			break;
-		}
+		if (--n)
+			slots[0] = slots[1];
 	}
 	printf("STOP generations=%" PRIu64 " taken=%" PRIu64 " reclaimed=%" PRIu64 " error=%d\n",
 	       rounds, consumed, reclaimed, err);
@@ -175,9 +195,10 @@ int main(int argc, char **argv)
 {
 	struct sigaction sa = { .sa_handler = stop };
 
-	if (argc != 5 || strcmp(argv[1], "--cgroup") || strcmp(argv[3], "--policy") ||
+	if ((argc != 5 && argc != 6) || (argc == 6 && strcmp(argv[5], "--prefetch")) ||
+	    strcmp(argv[1], "--cgroup") || strcmp(argv[3], "--policy") ||
 	    (strcmp(argv[4], "cold") && strcmp(argv[4], "random"))) {
-		fprintf(stderr, "usage: upager-policyd --cgroup PATH --policy cold|random\n");
+		fprintf(stderr, "usage: upager-policyd --cgroup PATH --policy cold|random [--prefetch]\n");
 		return 2;
 	}
 	sigemptyset(&sa.sa_mask);
@@ -190,7 +211,8 @@ int main(int argc, char **argv)
 		perror("upager-policyd open");
 		return 2;
 	}
-	int err = run(ctl, cg, !strcmp(argv[4], "cold") ? UP_POLICY_COLD_FIRST : UP_POLICY_RANDOM);
+	int err = run(ctl, cg, !strcmp(argv[4], "cold") ? UP_POLICY_COLD_FIRST : UP_POLICY_RANDOM,
+		      argc == 6 ? 2 : 1);
 	close(ctl);
 	close(cg);
 	if (err)

@@ -348,3 +348,40 @@ service 套件以三個行程分開負載、政策和壓力控制。只有負載
 - service 序列 `71f1dde0b5a63530156de88652dcab4bc28a03a11f08d80d7e6d5afc3dc9862c`
 - service 序列 `876e6d39926bac1d4ee7b4a7fa75b0de9f07811dcce77db0ce5001bd4e34a741`
 - small 序列 `763289e1be06a7271e328cb5b8a5899dcdfd1aa383bd72489532d963f829bb7e`
+
+### P9 雙槽與原生回收對照
+
+UP_PRE_NEXT 從外部已提交的選頁 fd 建立同一 cgroup 的下一份清單。兩份票含在途引用為上限。掃描前將前票所有已選頁位址雜湊至 8 KiB 位圖，只比較位址，不解參照舊頁。碰撞會額外排除候選，第二次掃描上限 5,120 項。準備清單的互斥鎖不進入回收路徑，取得候選仍在 LRU 鎖內，尚未測量關中斷時間。消費耗盡或到期可切至已提交的下一票。關閉或退役亦可交接，未提交的票仍不可消費。
+
+同一核心 27 次開機、61 案。handoff 三次均先以兩批 1,024 與 838 頁完成單次降限。確認後票全部候選與前票已選頁偏移互斥，實收符合各自 FIFO 前綴。另驗拒絕提前建票與第三票、取消備票、前票先關閉或到期。三輪總量為 3,236、3,814、3,236 頁，各與直接掃描、實收及缺頁數吻合。
+
+stream 使用 random 策略加 --prefetch，等前兩批提交，三輪由 32 MiB 降到 28 MiB。各輪間仍重新讀回、冷卻及等計費，後兩輪不等 daemon 回覆。stream-stall 在兩批提交後以 SIGSTOP 暫停 daemon，結束才送 SIGTERM 與 SIGCONT。兩組各三次開機，每次正常組預選實收 4,501／4,501 頁，暫停組 2,048／4,532 頁，差額 2,484 頁由核心實收。fallback 每次 84 次，無法細分備援原因。此處為總量核對，逐頁對照見 handoff。結果只適用此負載和計時，未量測長時間連續壓力。
+
+- 映像 SHA-256 `eca8cdb8c3caa4bd8a48cb5330c648bf22da499543495c1a82ebfc2128c832ca`
+- age-anon 序列 `88ab23edb5e21de6ff2f726a0fc1cf2007526dae9486bdec9e2b0197fa70d604`
+- age 序列 `757d936fc3963e2cad23e26dde31b4d7cee35f5816e66b4a8090a9ec41137458`
+- bulk 序列 `4f8215d1ee1b3f6d2864a8da60ef1eefc24076f17c965d71ce2d1086bffc33b6`
+- charge 序列 `13ddad63f14ad49806c3f69e0f6ec6d33c47733d943ff2b404113d8ffd488b94`
+- controls 序列 `66513715951724ba41a1c8c93f89864a76b39c6e9ac87078175008c0f72ae5f5`
+- file 序列 `ac8b5ba09acdf424477f4c25e2d62ef6ff7d3c75026fc3ca701c7c47c573a073`
+- follow 序列 `c769e8b76f7881ba83662f380ceb493f177201c238cff685a7a1e012cb569bae`
+- handoff 序列 `8e22fa9977f42a78255d02605cf36dcf9cbece8fde7fc0d5208a4f087860c612`
+- handoff 序列 `82ee32072b7157f7410126a92f9b1aeb32367f908841d8d13ddfb1b0e91bdf75`
+- handoff 序列 `e3fb17ef7af8a856f1de6afef7f969f88448c7ca1d403731679313f1811bfbca`
+- kswapd-empty 序列 `24bde01a37e3b431deca38b2269812444787b66f3aabee7ecd20cfdf47f0040c`
+- kswapd-expire 序列 `ced387003352feaa4954138980293e90c3171cd2029ffa26401567507ef1fe43`
+- kswapd-native 序列 `1a30abe396a52843989ee1241e948d72d45a0f57aa2c8aed9da6b16443413672`
+- kswapd 序列 `dcfd8c1f13b8800cd6ec26212daa710c572cc86d38efb1c4975694366f3ae520`
+- large 序列 `5806d9a0914504d3a8eba0d80f7a9106ff17ab677c4d4fb2aac0b3629d8cf94e`
+- mixed 序列 `a2ccffbe3976cdcc7dc4c4faaa7f3f8a3c22349e380bd170ba99b5e4b6983cc5`
+- policyd-random 序列 `fa3ee6036bcf94172d94dcdbbf7e93b6a61500da387d61bedcd8475e04475a0f`
+- policyd 序列 `1eeac08e0f5f4fa2242633ebde57039bd881dd8eee1f060fdf401ffb6d83ff9b`
+- pressure 序列 `69d44b569fc341d6026e1d279e9c0a7d363110a8c9c1557d1853df7539390fed`
+- service 序列 `9140708b6d5012c8ce209272f0de110bfa6b1eddbf4334e6c285442d1dc1ba6a`
+- small 序列 `bc0f28b24642fc7dc491e64cb3807d00e8361e6da69efa767d2e853cef37f3f6`
+- stream-stall 序列 `40cdddd5e5391b45773607a7a513c0a4ebee646fcf75cf69205e10e6ecf87298`
+- stream-stall 序列 `8d46bc4a55011ad31b7babdc65a7e583bc88f9dc643e92d5f642eb7e7eee6825`
+- stream-stall 序列 `4da3976a33a0dfa57e87af742db1de55806029753e778524e04409913e64414b`
+- stream 序列 `6422f0ce72bb690620db05623f7e3fdc809d49f8cdde916efdf3d12d65c0df36`
+- stream 序列 `2ad5c9a40a838a5dbee9e3a296e869cc6cbf1519c945716fb51973297998180b`
+- stream 序列 `6c02fea61840903f235b9045be3975353e24968a4e7cf38940cbfe6e0d4dc8d2`

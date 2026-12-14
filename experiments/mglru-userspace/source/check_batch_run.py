@@ -10,6 +10,55 @@ def check(ok, context):
         raise ValueError(context)
 
 
+def verify_stream(take, mode):
+    stall = mode == "stream-stall"
+    if stall:
+        check(take("PAUSED ") == "PAUSED after=2", mode)
+    missing = 0
+    for phase in range(3):
+        line = take("WAVE ")
+        gen = 0 if phase else 2
+        m = re.fullmatch(rf"WAVE phase={phase} generation={gen} absent=(\d+)", line)
+        check(m and 1024 <= int(m[1]) <= 8192, line)
+        missing += int(m[1])
+    staged = {}
+    seq = taken = reclaimed = retired = fallbacks = 0
+    while True:
+        line = take(("STAGED ", "RETIRED ", "STOP "))
+        if line.startswith("STOP "):
+            break
+        if line.startswith("STAGED "):
+            gen = len(staged) + 1
+            m = re.fullmatch(rf"STAGED generation={gen} seq=(\d+) selected=(\d+)", line)
+            check(m and gen <= retired + 2 and int(m[1]) >= seq + 4, line)
+            seq, staged[gen] = map(int, m.groups())
+            check(0 < staged[gen] <= 1024, line)
+            continue
+        retired += 1
+        m = re.fullmatch(rf"RETIRED generation={retired} taken=(\d+) isolated=(\d+) reclaimed=(\d+) "
+                         r"unused=(\d+) expired=(\d+) fallback=(\d+)", line)
+        check(m and retired in staged and len(staged) >= 2, line)
+        n, isolated, got, unused, expired, calls = map(int, m.groups())
+        check(got <= isolated <= n and n + unused + expired == staged[retired], line)
+        check(retired > 2 or (staged[retired] == 1024 and got > 0), line)
+        taken += n
+        reclaimed += got
+        fallbacks += calls
+    check(retired == len(staged) >= 2 and reclaimed <= missing, staged)
+    check(line == f"STOP generations={retired} taken={taken} reclaimed={reclaimed} error=0", line)
+    line = take("DIRECT ")
+    m = re.fullmatch(r"DIRECT scan=(\d+) steal=(\d+)", line)
+    check(m and int(m[2]) == missing and int(m[1]) >= missing, line)
+    line = take("POLICY ")
+    check(line == f"POLICY scan={m[1]} steal={missing} bg=0 data_ok=1 oom=0", line)
+    if stall:
+        check(retired == 2 and taken == reclaimed == 2048 < missing and fallbacks > 0, staged)
+    else:
+        check(retired >= 3 and reclaimed > 2048, staged)
+    check(take("END ") == f"END {mode} 0", line)
+    print(f"preselected={reclaimed} other={missing - reclaimed} total={missing} fallback_calls={fallbacks}")
+
+
 def verify(path, suite):
     large = suite == "large"
     cases = ("cold drain drain cold cold drain drain cold cold drain" if large
@@ -28,13 +77,13 @@ def verify(path, suite):
         cases = [suite]
     if suite == "controls":
         cases = ["bulk-late", "bulk-expire", "bulk-exhaust", "bulk-stale", "bulk-locked"]
-    if suite == "service":
-        cases = ["service"]
+    if suite in ("service", "handoff", "stream", "stream-stall"):
+        cases = [suite]
     if suite.startswith("policyd"):
         cases = ["random" if suite == "policyd-random" else "cold"]
     lines = path.read_text(errors="replace").splitlines()
     check(not any(re.search(r"BUG:|WARNING:|Kernel panic|Oops:", s) for s in lines), path)
-    records = iter(s for s in lines if s.startswith(("WAVE ", "POLICY ", "STAGED ", "RETIRED ", "STOP ", "BATCH", "READY ", "SERVICE", "PRE ", "ZONE", "PRESS ", "START ", "END ", "DAEMON ")))
+    records = iter(s for s in lines if s.startswith(("PAUSED ", "DIRECT ", "HANDOFF", "WAVE ", "POLICY ", "STAGED ", "RETIRED ", "STOP ", "BATCH", "READY ", "SERVICE", "PRE ", "ZONE", "PRESS ", "START ", "END ", "DAEMON ")))
 
     def take(prefix):
         line = next(records, "")
@@ -58,6 +107,24 @@ def verify(path, suite):
     take("BATCH_BOOT ")
     for mode in cases:
         check(take("START ") == "START " + mode, mode)
+        if suite.startswith("stream"):
+            verify_stream(take, mode)
+            continue
+        if suite == "handoff":
+            total = 0
+            for phase in range(3):
+                line = take("HANDOFF ")
+                first = 0 if phase else 1024
+                m = re.fullmatch(rf"HANDOFF phase={phase} first={first} second=(\d+) absent=(\d+)", line)
+                check(m, line)
+                second, absent = map(int, m.groups())
+                check(1 <= second <= 1024 and first + second == absent, line)
+                total += absent
+            line = take("HANDOFF_COMPLETE ")
+            check(line == f"HANDOFF_COMPLETE total={total} scan={total} steal={total} "
+                  f"direct_scan={total} direct_steal={total}", line)
+            check(take("END ") == "END handoff 0", mode)
+            continue
         if suite.startswith("policyd"):
             waves = {}
             for i in range(3):
@@ -211,6 +278,6 @@ def verify(path, suite):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk", "charge", "kswapd", "kswapd-native", "kswapd-empty", "kswapd-expire", "controls", "service", "policyd", "policyd-random"):
-        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd[-native|-empty|-expire]|controls|service|policyd[-random] serial.raw")
+    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk", "charge", "kswapd", "kswapd-native", "kswapd-empty", "kswapd-expire", "controls", "stream", "stream-stall", "handoff", "service", "policyd", "policyd-random"):
+        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd[-native|-empty|-expire]|controls|stream[-stall]|handoff|service|policyd[-random] serial.raw")
     verify(Path(sys.argv[2]), sys.argv[1])

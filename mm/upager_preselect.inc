@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/file.h>
+#include <linux/hash.h>
 #include <linux/anon_inodes.h>
 
 /* Single-use file-page selection for the guest pressure experiment. */
@@ -13,18 +14,38 @@ struct ub_ticket {
 	unsigned int capacity;
 	struct up_pre_stats stats;
 	unsigned long deadline;
-	bool committed, expired, background, retired;
+	bool committed, expired, background, retired, counted;
 	u32 unused, expired_at_retire;
 };
 
 static DEFINE_SPINLOCK(ub_ticket_lock);
-static struct ub_ticket *ub_live;
+static DEFINE_MUTEX(ub_build_lock);
+static struct ub_ticket *ub_live, *ub_next;
+static unsigned int ub_count;
+
+static void ub_advance(struct ub_ticket *t)
+{
+	lockdep_assert_held(&ub_ticket_lock);
+	if (ub_live == t) {
+		WRITE_ONCE(ub_live, ub_next);
+		ub_next = NULL;
+	} else if (ub_next == t) {
+		ub_next = NULL;
+	}
+}
+
 static u64 ub_serial;
 
 static void ub_ticket_put(struct kref *ref)
 {
 	struct ub_ticket *t = container_of(ref, struct ub_ticket, refs);
 
+	/* Count even closed tickets while reclaim still holds references. */
+	if (t->counted) {
+		spin_lock(&ub_ticket_lock);
+		ub_count--;
+		spin_unlock(&ub_ticket_lock);
+	}
 	mem_cgroup_put(t->memcg);
 	kvfree(t->offer);
 	kvfree(t->pages);
@@ -56,8 +77,7 @@ static int ub_ticket_close(struct inode *inode, struct file *file)
 	if (!t)
 		return 0;
 	spin_lock(&ub_ticket_lock);
-	if (ub_live == t)
-		WRITE_ONCE(ub_live, NULL);
+	ub_advance(t);
 	spin_unlock(&ub_ticket_lock);
 	cancel_delayed_work_sync(&t->expiry);
 	ub_expire(&t->expiry.work);
@@ -65,8 +85,9 @@ static int ub_ticket_close(struct inode *inode, struct file *file)
 	return 0;
 }
 
-static int ub_create(struct file *file, unsigned int windows, bool background,
-		     struct mem_cgroup *target)
+static int ub_pre_snapshot(struct file *file, unsigned int windows, bool background,
+		     struct mem_cgroup *target, struct ub_ticket *parent,
+		       unsigned long *exclude)
 {
 	struct scan_control sc = { .reclaim_idx = MAX_NR_ZONES - 1 };
 	struct ub_ticket *t;
@@ -74,6 +95,7 @@ static int ub_create(struct file *file, unsigned int windows, bool background,
 	struct folio *f;
 	unsigned int seen = 0, i, count = 0;
 	unsigned int limit = windows == 1 ? 64 : windows * UP_BATCH_MAX;
+	unsigned int scan_limit = limit * 2 + (parent ? parent->stats.selected : 0);
 	int rc = -EBUSY;
 
 	if (lru_gen_enabled() || num_node_state(N_MEMORY) != 1 || !current->mm)
@@ -111,8 +133,10 @@ static int ub_create(struct file *file, unsigned int windows, bool background,
 	list_for_each_entry_reverse(f, &lv->lists[LRU_INACTIVE_FILE], lru) {
 		struct up_batch_offer *q;
 
-		if (++seen > limit * 2 || count == limit)
+		if (++seen > scan_limit || count == limit)
 			break;
+		if (exclude && test_bit(hash_ptr(f, 16), exclude))
+			continue;
 		if (!up_classic_eligible(f, lv, &sc, true, false) || !folio_try_get(f))
 			continue;
 		q = &t->offer[count / UP_BATCH_MAX];
@@ -130,7 +154,8 @@ static int ub_create(struct file *file, unsigned int windows, bool background,
 		rc = -ENODEV;
 		goto out;
 	}
-	if (ub_live || ub_serial > U64_MAX - windows) {
+	if (ub_live != parent || ub_next || ub_count != !!parent ||
+	    ub_serial > U64_MAX - windows) {
 		spin_unlock(&ub_ticket_lock);
 		goto out;
 	}
@@ -141,7 +166,12 @@ static int ub_create(struct file *file, unsigned int windows, bool background,
 	t->stats.queued = count;
 	t->deadline = jiffies + 2 * HZ;
 	file->private_data = t;
-	WRITE_ONCE(ub_live, t);
+	t->counted = true;
+	ub_count++;
+	if (parent)
+		ub_next = t;
+	else
+		WRITE_ONCE(ub_live, t);
 	spin_unlock(&ub_ticket_lock);
 	schedule_delayed_work(&t->expiry, 2 * HZ);
 	return 0;
@@ -152,19 +182,56 @@ out:
 	return rc;
 }
 
+static int ub_create(struct file *file, unsigned int windows, bool background,
+		     struct mem_cgroup *target, struct ub_ticket *parent)
+{
+	unsigned long *exclude = NULL;
+	unsigned int i;
+	int rc = -EBUSY;
+
+	if (!mutex_trylock(&ub_build_lock))
+		return -EBUSY;
+	spin_lock(&ub_ticket_lock);
+	if (ub_live != parent || ub_next || ub_count != !!parent ||
+	    (parent && (!parent->committed || parent->retired))) {
+		spin_unlock(&ub_ticket_lock);
+		goto out;
+	}
+	spin_unlock(&ub_ticket_lock);
+	if (parent) {
+		/*
+		 * The ioctl holds the parent file. After commit its compacted
+		 * array is immutable, even for consumed slots. Hash addresses
+		 * only, never dereference them. Collisions skip extra candidates.
+		 */
+		exclude = kvcalloc(BITS_TO_LONGS(BIT(16)), sizeof(*exclude), GFP_KERNEL);
+		if (!exclude) {
+			rc = -ENOMEM;
+			goto out;
+		}
+		for (i = 0; i < parent->stats.selected; i++)
+			__set_bit(hash_ptr(parent->pages[i], 16), exclude);
+	}
+	rc = ub_pre_snapshot(file, windows, background, target, parent, exclude);
+out:
+	kvfree(exclude);
+	mutex_unlock(&ub_build_lock);
+	return rc;
+}
+
 static int ub_ticket_open(struct inode *inode, struct file *file)
 {
-	return ub_create(file, 1, false, NULL);
+	return ub_create(file, 1, false, NULL, NULL);
 }
 
 static int ub_bulk_open(struct inode *inode, struct file *file)
 {
-	return ub_create(file, UP_PRE_WINDOWS, false, NULL);
+	return ub_create(file, UP_PRE_WINDOWS, false, NULL, NULL);
 }
 
 static int ub_background_open(struct inode *inode, struct file *file)
 {
-	return ub_create(file, UP_BG_WINDOWS, true, NULL);
+	return ub_create(file, UP_BG_WINDOWS, true, NULL, NULL);
 }
 
 static ssize_t ub_ticket_read(struct file *file, char __user *buf, size_t n, loff_t *off)
@@ -311,11 +378,15 @@ free:
 	return rc;
 }
 
+static long ub_successor(struct file *file);
+
 static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct ub_ticket *t = file->private_data;
 	struct up_pre_stats stats;
 
+	if (cmd == UP_PRE_NEXT)
+		return ub_successor(file);
 	if (cmd == UP_PRE_INDICES)
 		return ub_indices(t, (void __user *)arg);
 	if (cmd != UP_PRE_STATS && cmd != UP_PRE_RETIRE)
@@ -331,14 +402,19 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 			return -EINVAL;
 		}
 		t->retired = true;
+		ub_advance(t);
 		t->unused = t->stats.queued;
 		t->expired_at_retire = t->stats.dropped;
+		if (time_after_eq(jiffies, t->deadline)) {
+			t->expired_at_retire += t->unused;
+			t->unused = 0;
+		}
 	}
 	stats = t->stats;
 	if (t->retired) {
 		stats.queued = t->unused;
 		stats.dropped = t->expired_at_retire;
-		if (stats.taken != stats.direct + stats.kswapd) {
+		if (cmd == UP_PRE_RETIRE && stats.taken != stats.direct + stats.kswapd) {
 			spin_unlock(&ub_ticket_lock);
 			return -EAGAIN;
 		}
@@ -370,14 +446,50 @@ static const struct file_operations ub_bound_ops = {
 	.write = ub_ticket_write, .unlocked_ioctl = ub_ticket_ioctl,
 };
 
+static int ub_install(struct mem_cgroup *memcg, struct ub_ticket *parent)
+{
+	struct file *ticket;
+	int fd, rc;
+
+	fd = get_unused_fd_flags(O_CLOEXEC);
+	if (fd < 0)
+		return fd;
+	ticket = anon_inode_getfile("[upager-selection]", &ub_bound_ops, NULL, O_RDWR);
+	if (IS_ERR(ticket)) {
+		rc = PTR_ERR(ticket);
+		goto put_fd;
+	}
+	rc = ub_create(ticket, UP_PRE_WINDOWS, false, memcg, parent);
+	if (rc) {
+		fput(ticket);
+		goto put_fd;
+	}
+	fd_install(fd, ticket);
+	return fd;
+put_fd:
+	put_unused_fd(fd);
+	return rc;
+}
+
+static long ub_successor(struct file *file)
+{
+	struct ub_ticket *t = file->private_data;
+
+	if (file->f_op != &ub_bound_ops || !capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (!current->mm || mm_match_cgroup(current->mm, t->memcg) ||
+	    css_is_dying(&t->memcg->css))
+		return -ENODEV;
+	return ub_install(t->memcg, t);
+}
+
 /* Resolve an explicit controller, never the controller of an ancestor. */
 static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 {
 	struct cgroup_subsys_state *css;
 	struct cgroup *cg;
-	struct file *ticket;
 	struct mem_cgroup *memcg;
-	int cgfd, fd, rc;
+	int cgfd, rc;
 
 	if (cmd != UP_PRE_BIND)
 		return -ENOTTY;
@@ -396,26 +508,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	if (css->cgroup != cg || css_is_dying(css) || mem_cgroup_is_root(memcg) ||
 	    (current->mm && mm_match_cgroup(current->mm, memcg)))
 		goto put_css;
-	fd = get_unused_fd_flags(O_CLOEXEC);
-	if (fd < 0) {
-		rc = fd;
-		goto put_css;
-	}
-	ticket = anon_inode_getfile("[upager-selection]", &ub_bound_ops, NULL, O_RDWR);
-	if (IS_ERR(ticket)) {
-		rc = PTR_ERR(ticket);
-		goto put_fd;
-	}
-	rc = ub_create(ticket, UP_PRE_WINDOWS, false, memcg);
-	if (rc) {
-		fput(ticket);
-		goto put_fd;
-	}
-	fd_install(fd, ticket);
-	rc = fd;
-	goto put_css;
-put_fd:
-	put_unused_fd(fd);
+	rc = ub_install(memcg, NULL);
 put_css:
 	css_put(css);
 put_cg:
@@ -446,6 +539,12 @@ static noinline bool ub_consume(struct lruvec *lv, struct scan_control *sc,
 		goto skip;
 	if (t->background ? cgroup_reclaim(sc) : sc->target_mem_cgroup != t->memcg)
 		goto skip;
+	if (ub_next && ub_next->stats.queued && ub_next->committed && !ub_next->expired &&
+	    time_before(jiffies, ub_next->deadline) &&
+	    (t->expired || !t->stats.queued || time_after_eq(jiffies, t->deadline))) {
+		ub_advance(t);
+		t = ub_live;
+	}
 	if (t->expired || !t->stats.queued || time_after_eq(jiffies, t->deadline)) {
 		t->stats.fallback++;
 		goto skip;

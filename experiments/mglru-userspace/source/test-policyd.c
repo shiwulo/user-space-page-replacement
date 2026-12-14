@@ -114,7 +114,7 @@ int main(void)
 
 	for (scenario = RETRY; scenario <= BAD_STATS; scenario++) {
 		stopping = retires = polls = writes = closes = sleeps = 0;
-		assert(run(1, 2, UP_POLICY_RANDOM) == errors[scenario]);
+		assert(run(1, 2, UP_POLICY_RANDOM, 1) == errors[scenario]);
 		assert(retires == attempts[scenario] && sleeps == waits[scenario]);
 		assert(closes == 1 && writes == (scenario != CANCEL && scenario != EMPTY));
 	}

@@ -55,12 +55,17 @@ if [ -f /service ]; then
 fi
 if [ -f /policyd ]; then cases=cold; fi
 if [ -f /policyd-random ]; then cases=random; fi
+if [ -f /stream ]; then cases=stream; fi
+if [ -f /stream-stall ]; then cases=stream-stall; fi
+if [ -f /handoff ]; then cases=handoff; fi
 failed=0
 for mode in $cases; do
     $b mkdir /sys/fs/cgroup/pagerlab
     echo START "$mode"
     rc=0
-    if [ -f /policyd ] || [ -f /policyd-random ]; then
+    if [ -f /handoff ]; then
+        /bin/handoff-fixture || rc=$?
+    elif [ -f /stream ] || [ -f /stream-stall ] || [ -f /policyd ] || [ -f /policyd-random ]; then
         /bin/policyd-fixture "$mode" || rc=$?
     elif [ -f /service ]; then
         /bin/service-fixture || rc=$?

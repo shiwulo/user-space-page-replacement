@@ -41,6 +41,8 @@ struct up_pre_stats {
  * queued and dropped freeze at retirement. Close releases unused pages.
  */
 #define UP_PRE_RETIRE _IOR(0xb7, 7, struct up_pre_stats)
+/* Prepare one disjoint successor on an externally bound selection fd. */
+#define UP_PRE_NEXT _IO(0xb7, 8)
 
 struct up_batch_offer {
 	__aligned_u64 seq;
