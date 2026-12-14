@@ -2014,7 +2014,7 @@ static bool up_classic_isolate(struct folio *f, struct lruvec *lv,
 
 static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 		struct lruvec *lruvec, struct scan_control *sc,
-		enum lru_list lru, struct folio **picked)
+		enum lru_list lru, struct folio **picked, unsigned int *pageout)
 {
 	LIST_HEAD(folio_list);
 	unsigned long nr_scanned;
@@ -2088,6 +2088,8 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 	nr_reclaimed = shrink_folio_list(&folio_list, pgdat, sc, &stat, false,
 					 lruvec_memcg(lruvec));
 
+	if (pageout)
+		*pageout = stat.nr_pageout;
 	spin_lock_irq(&lruvec->lru_lock);
 	move_folios_to_lru(lruvec, &folio_list);
 
@@ -2313,7 +2315,7 @@ unsigned long reclaim_pages(struct list_head *folio_list)
 
 #if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
 static bool ub_consume(struct lruvec *lv, struct scan_control *sc,
-		       unsigned long nr_to_scan, unsigned long *reclaimed);
+		       enum lru_list lru, unsigned long nr_to_scan, unsigned long *reclaimed);
 #endif
 
 static unsigned long shrink_list(enum lru_list lru, unsigned long nr_to_scan,
@@ -2328,14 +2330,14 @@ static unsigned long shrink_list(enum lru_list lru, unsigned long nr_to_scan,
 	}
 
 #if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
-	if (lru == LRU_INACTIVE_FILE) {
+	if (lru == LRU_INACTIVE_FILE || lru == LRU_INACTIVE_ANON) {
 		unsigned long reclaimed;
 
-		if (ub_consume(lruvec, sc, nr_to_scan, &reclaimed))
+		if (ub_consume(lruvec, sc, lru, nr_to_scan, &reclaimed))
 			return reclaimed;
 	}
 #endif
-	return shrink_inactive_list(nr_to_scan, lruvec, sc, lru, NULL);
+	return shrink_inactive_list(nr_to_scan, lruvec, sc, lru, NULL, NULL);
 }
 
 /*

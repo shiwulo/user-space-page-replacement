@@ -14,6 +14,7 @@
 #include "upager_select_batch.h"
 
 static volatile sig_atomic_t stopping;
+static int anonymous, drain;
 
 static void stop(int sig)
 {
@@ -41,20 +42,33 @@ static int stage(int fd, enum up_select_policy policy, uint64_t *seq, unsigned *
 	if (n != sizeof(q))
 		return n < 0 ? errno : EPROTO;
 	for (unsigned w = 0; w < UP_PRE_WINDOWS; w++) {
-		uint64_t masks[UP_BATCH_WORDS];
+		uint64_t masks[UP_BATCH_WORDS] = {};
+		unsigned selected = 0;
 
 		if (!q[w].seq || q[w].seq <= last || q[w].count > UP_BATCH_MAX ||
 		    q[w].limit > q[w].count || q[w].limit > 256)
 			return EPROTO;
 		for (unsigned i = 0; i < q[w].count; i++)
-			if ((q[w].flags[i] & (UP_BATCH_FILE | UP_BATCH_DIRTY | UP_BATCH_ACTIVE)) != UP_BATCH_FILE)
+			if ((q[w].flags[i] & UP_BATCH_ACTIVE) ||
+			    (anonymous ? (q[w].flags[i] & UP_BATCH_FILE) :
+			     (q[w].flags[i] & (UP_BATCH_FILE | UP_BATCH_DIRTY)) != UP_BATCH_FILE))
 				return EPROTO;
-		if (up_select_batch(q[w].flags, q[w].count, q[w].limit, policy,
-				    UINT64_C(927351) + q[w].seq, masks))
-			return EPROTO;
+		if (drain) {
+			for (unsigned i = 0; i < q[w].count && selected < q[w].limit; i++)
+				if ((q[w].flags[i] & (UP_BATCH_UNMAPPED_SWAP | UP_BATCH_DIRTY)) ==
+				    UP_BATCH_UNMAPPED_SWAP) {
+					up_mask_set(masks, i);
+					selected++;
+				}
+		} else {
+			selected = q[w].limit;
+			if (up_select_batch(q[w].flags, q[w].count, selected, policy,
+					    UINT64_C(927351) + q[w].seq, masks))
+				return EPROTO;
+		}
 		last = r[w].seq = q[w].seq;
 		memcpy(r[w].mask, masks, sizeof(masks));
-		total += q[w].limit;
+		total += selected;
 	}
 	if (!total)
 		return EAGAIN;
@@ -123,7 +137,8 @@ static int fill(struct selection *slot, int ctl, int cg, int parent,
 	slot->created = now_ms();
 	if (slot->created < 0)
 		return errno;
-	int fd = parent < 0 ? ioctl(ctl, UP_PRE_BIND, &cg) : ioctl(parent, UP_PRE_NEXT);
+	unsigned long cmd = anonymous ? UP_PRE_BIND_ANON : UP_PRE_BIND;
+	int fd = parent < 0 ? ioctl(ctl, cmd, &cg) : ioctl(parent, UP_PRE_NEXT);
 	int rc;
 
 	if (fd < 0)
@@ -144,13 +159,25 @@ static int finish(struct selection slot, uint64_t *consumed, uint64_t *reclaimed
 {
 	struct up_pre_stats b;
 	int rc = retire(slot.fd, &b);
+	unsigned pageout = 0;
+
+	if (anonymous && !rc) {
+		while (ioctl(slot.fd, UP_PRE_PAGEOUT, &pageout)) {
+			if (errno == EINTR)
+				continue;
+			rc = errno;
+			break;
+		}
+	}
 	int err = close(slot.fd) ? errno : 0;
 
 	if (rc)
 		return rc;
-	if (slot.count != b.selected || b.selected != b.taken + b.queued + b.dropped ||
+	if (pageout > b.isolated || slot.count != b.selected || b.selected != b.taken + b.queued + b.dropped ||
 	    b.taken != b.direct || b.kswapd || b.reclaimed > b.isolated || b.isolated > b.taken)
 		return EPROTO;
+	if (anonymous)
+		printf("PAGEOUT generation=%" PRIu64 " submitted=%u\n", slot.gen, pageout);
 	*consumed += b.taken;
 	*reclaimed += b.reclaimed;
 	printf("RETIRED generation=%" PRIu64 " taken=%u isolated=%u reclaimed=%u "
@@ -180,7 +207,8 @@ static int run(int ctl, int cg, enum up_select_policy policy, int depth)
 				usleep(1000);
 				continue;
 			}
-			if (rc != EAGAIN && rc != EBUSY && rc != EINTR && rc != ESTALE)
+			if (rc != EAGAIN && rc != EBUSY && rc != EINTR && rc != ESTALE &&
+			    !(anonymous && rc == ENOSPC))
 				err = rc;
 			else if (!n && !stopping)
 				usleep(100000);
@@ -205,12 +233,25 @@ int main(int argc, char **argv)
 {
 	struct sigaction sa = { .sa_handler = stop };
 
-	if ((argc != 5 && argc != 6) || (argc == 6 && strcmp(argv[5], "--prefetch")) ||
+	int depth = 1;
+
+	while (argc > 5) {
+		if (!anonymous && !strcmp(argv[argc - 1], "--anon"))
+			anonymous = 1;
+		else if (depth == 1 && !strcmp(argv[argc - 1], "--prefetch"))
+			depth = 2;
+		else
+			break;
+		argc--;
+	}
+	if (argc != 5 ||
 	    strcmp(argv[1], "--cgroup") || strcmp(argv[3], "--policy") ||
-	    (strcmp(argv[4], "cold") && strcmp(argv[4], "random"))) {
-		fprintf(stderr, "usage: upager-policyd --cgroup PATH --policy cold|random [--prefetch]\n");
+	    (strcmp(argv[4], "cold") && strcmp(argv[4], "random") &&
+	     (!anonymous || strcmp(argv[4], "drain")))) {
+		fprintf(stderr, "usage: upager-policyd --cgroup PATH --policy cold|random|drain [--prefetch] [--anon]\n");
 		return 2;
 	}
+	drain = !strcmp(argv[4], "drain");
 	sigemptyset(&sa.sa_mask);
 	if (sigaction(SIGINT, &sa, NULL) || sigaction(SIGTERM, &sa, NULL))
 		return 2;
@@ -222,7 +263,7 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	int err = run(ctl, cg, !strcmp(argv[4], "cold") ? UP_POLICY_COLD_FIRST : UP_POLICY_RANDOM,
-		      argc == 6 ? 2 : 1);
+		      depth);
 	close(ctl);
 	close(cg);
 	if (err)

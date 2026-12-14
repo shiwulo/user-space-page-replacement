@@ -392,7 +392,7 @@ ask:
 		}
 		isolated = 0;
 		got = shrink_inactive_list(end - i, lv, sc, lru,
-					   &choices[i]);
+					   &choices[i], NULL);
 		for (; i < end; i++) {
 			if (choices[i])
 				folio_put(choices[i]);

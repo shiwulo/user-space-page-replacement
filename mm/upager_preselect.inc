@@ -3,19 +3,20 @@
 #include <linux/hash.h>
 #include <linux/anon_inodes.h>
 
-/* Single-use file-page selection for the guest pressure experiment. */
+/* Bounded inactive-page selection for the guest pressure experiment. */
 struct ub_ticket {
 	struct kref refs;
 	struct delayed_work expiry;
 	struct mem_cgroup *memcg;
 	unsigned int windows, head;
+	enum lru_list lru;
 	struct up_batch_offer *offer;
 	struct folio **pages;
 	unsigned int capacity;
 	struct up_pre_stats stats;
 	unsigned long deadline;
 	bool committed, expired, background, retired, counted;
-	u32 unused, expired_at_retire;
+	u32 unused, expired_at_retire, pageout;
 };
 
 static DEFINE_SPINLOCK(ub_ticket_lock);
@@ -87,7 +88,7 @@ static int ub_ticket_close(struct inode *inode, struct file *file)
 
 static int ub_pre_snapshot(struct file *file, unsigned int windows, bool background,
 		     struct mem_cgroup *target, struct ub_ticket *parent,
-		       unsigned long *exclude)
+		       unsigned long *exclude, enum lru_list lru)
 {
 	struct scan_control sc = { .reclaim_idx = MAX_NR_ZONES - 1 };
 	struct ub_ticket *t;
@@ -125,22 +126,29 @@ static int ub_pre_snapshot(struct file *file, unsigned int windows, bool backgro
 		rc = -EOPNOTSUPP;
 		goto out;
 	}
+	if (lru == LRU_INACTIVE_ANON && mem_cgroup_get_nr_swap_pages(t->memcg) <= 0) {
+		rc = -ENOSPC;
+		goto out;
+	}
+	t->lru = lru;
 	t->windows = windows;
 	t->background = background;
 	lv = mem_cgroup_lruvec(t->memcg, NODE_DATA(first_node(node_states[N_MEMORY])));
 	lru_add_drain();
 	spin_lock_irq(&lv->lru_lock);
-	list_for_each_entry_reverse(f, &lv->lists[LRU_INACTIVE_FILE], lru) {
+	list_for_each_entry_reverse(f, &lv->lists[lru], lru) {
 		struct up_batch_offer *q;
 
 		if (++seen > scan_limit || count == limit)
 			break;
 		if (exclude && test_bit(hash_ptr(f, 16), exclude))
 			continue;
-		if (!up_classic_eligible(f, lv, &sc, true, false) || !folio_try_get(f))
+		if (!up_classic_eligible(f, lv, &sc, is_file_lru(lru), false) ||
+		    (!is_file_lru(lru) && !folio_test_swapbacked(f)) ||
+		    !folio_try_get(f))
 			continue;
 		q = &t->offer[count / UP_BATCH_MAX];
-		q->flags[q->count++] = ub_folio_flags(f, LRU_INACTIVE_FILE);
+		q->flags[q->count++] = ub_folio_flags(f, lru);
 		t->pages[count++] = f;
 	}
 	spin_unlock_irq(&lv->lru_lock);
@@ -183,7 +191,7 @@ out:
 }
 
 static int ub_create(struct file *file, unsigned int windows, bool background,
-		     struct mem_cgroup *target, struct ub_ticket *parent)
+		     struct mem_cgroup *target, struct ub_ticket *parent, enum lru_list lru)
 {
 	unsigned long *exclude = NULL;
 	unsigned int i;
@@ -212,7 +220,7 @@ static int ub_create(struct file *file, unsigned int windows, bool background,
 		for (i = 0; i < parent->stats.selected; i++)
 			__set_bit(hash_ptr(parent->pages[i], 16), exclude);
 	}
-	rc = ub_pre_snapshot(file, windows, background, target, parent, exclude);
+	rc = ub_pre_snapshot(file, windows, background, target, parent, exclude, lru);
 out:
 	kvfree(exclude);
 	mutex_unlock(&ub_build_lock);
@@ -221,17 +229,17 @@ out:
 
 static int ub_ticket_open(struct inode *inode, struct file *file)
 {
-	return ub_create(file, 1, false, NULL, NULL);
+	return ub_create(file, 1, false, NULL, NULL, LRU_INACTIVE_FILE);
 }
 
 static int ub_bulk_open(struct inode *inode, struct file *file)
 {
-	return ub_create(file, UP_PRE_WINDOWS, false, NULL, NULL);
+	return ub_create(file, UP_PRE_WINDOWS, false, NULL, NULL, LRU_INACTIVE_FILE);
 }
 
 static int ub_background_open(struct inode *inode, struct file *file)
 {
-	return ub_create(file, UP_BG_WINDOWS, true, NULL, NULL);
+	return ub_create(file, UP_BG_WINDOWS, true, NULL, NULL, LRU_INACTIVE_FILE);
 }
 
 static ssize_t ub_ticket_read(struct file *file, char __user *buf, size_t n, loff_t *off)
@@ -385,8 +393,22 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 	struct ub_ticket *t = file->private_data;
 	struct up_pre_stats stats;
 
+	if (cmd == UP_PRE_PAGEOUT) {
+		u32 submitted;
+
+		spin_lock(&ub_ticket_lock);
+		if (!t->retired || t->stats.taken != t->stats.direct + t->stats.kswapd) {
+			spin_unlock(&ub_ticket_lock);
+			return -EAGAIN;
+		}
+		submitted = t->pageout;
+		spin_unlock(&ub_ticket_lock);
+		return put_user(submitted, (u32 __user *)arg);
+	}
 	if (cmd == UP_PRE_NEXT)
 		return ub_successor(file);
+	if (cmd == UP_PRE_INDICES && t->lru != LRU_INACTIVE_FILE)
+		return -EOPNOTSUPP;
 	if (cmd == UP_PRE_INDICES)
 		return ub_indices(t, (void __user *)arg);
 	if (cmd != UP_PRE_STATS && cmd != UP_PRE_RETIRE)
@@ -446,7 +468,7 @@ static const struct file_operations ub_bound_ops = {
 	.write = ub_ticket_write, .unlocked_ioctl = ub_ticket_ioctl,
 };
 
-static int ub_install(struct mem_cgroup *memcg, struct ub_ticket *parent)
+static int ub_install(struct mem_cgroup *memcg, struct ub_ticket *parent, enum lru_list lru)
 {
 	struct file *ticket;
 	int fd, rc;
@@ -459,7 +481,7 @@ static int ub_install(struct mem_cgroup *memcg, struct ub_ticket *parent)
 		rc = PTR_ERR(ticket);
 		goto put_fd;
 	}
-	rc = ub_create(ticket, UP_PRE_WINDOWS, false, memcg, parent);
+	rc = ub_create(ticket, UP_PRE_WINDOWS, false, memcg, parent, lru);
 	if (rc) {
 		fput(ticket);
 		goto put_fd;
@@ -480,7 +502,7 @@ static long ub_successor(struct file *file)
 	if (!current->mm || mm_match_cgroup(current->mm, t->memcg) ||
 	    css_is_dying(&t->memcg->css))
 		return -ENODEV;
-	return ub_install(t->memcg, t);
+	return ub_install(t->memcg, t, t->lru);
 }
 
 /* Resolve an explicit controller, never the controller of an ancestor. */
@@ -491,7 +513,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	struct mem_cgroup *memcg;
 	int cgfd, rc;
 
-	if (cmd != UP_PRE_BIND)
+	if (cmd != UP_PRE_BIND && cmd != UP_PRE_BIND_ANON)
 		return -ENOTTY;
 	if (!(ctl->f_mode & FMODE_WRITE) || !capable(CAP_SYS_ADMIN))
 		return -EPERM;
@@ -508,7 +530,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	if (css->cgroup != cg || css_is_dying(css) || mem_cgroup_is_root(memcg) ||
 	    (current->mm && mm_match_cgroup(current->mm, memcg)))
 		goto put_css;
-	rc = ub_install(memcg, NULL);
+	rc = ub_install(memcg, NULL, cmd == UP_PRE_BIND_ANON ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE);
 put_css:
 	css_put(css);
 put_cg:
@@ -522,18 +544,24 @@ static const struct file_operations ub_bind_ops = {
 
 /* Never ask userspace from reclaim. Fall through if unavailable. */
 static noinline bool ub_consume(struct lruvec *lv, struct scan_control *sc,
-			       unsigned long nr_to_scan, unsigned long *reclaimed)
+			       enum lru_list lru, unsigned long nr_to_scan, unsigned long *reclaimed)
 {
 	struct folio *picks[32];
 	struct ub_ticket *t;
-	unsigned int n, i, isolated = 0;
+	unsigned int n, i, isolated = 0, pageout = 0;
 	unsigned long got;
 
-	if (!nr_to_scan || sc->proactive || !READ_ONCE(ub_live) ||
-	    !spin_trylock(&ub_ticket_lock))
+	if (!nr_to_scan || sc->proactive || !READ_ONCE(ub_live))
+		return false;
+	if (lru == LRU_INACTIVE_ANON &&
+	    (current_is_kswapd() || !sc->may_swap || !sc->may_unmap || !sc->may_writepage ||
+	     !(sc->gfp_mask & __GFP_IO) || sc->target_mem_cgroup != lruvec_memcg(lv) ||
+	     mem_cgroup_get_nr_swap_pages(lruvec_memcg(lv)) <= 0))
+		return false;
+	if (!spin_trylock(&ub_ticket_lock))
 		return false;
 	t = ub_live;
-	if (!t || t->retired || !t->committed || t->memcg != lruvec_memcg(lv) ||
+	if (!t || t->lru != lru || t->retired || !t->committed || t->memcg != lruvec_memcg(lv) ||
 	    css_is_dying(&t->memcg->css) ||
 	    lru_gen_enabled() || t->background != !!current_is_kswapd())
 		goto skip;
@@ -558,27 +586,30 @@ static noinline bool ub_consume(struct lruvec *lv, struct scan_control *sc,
 	t->head += n;
 	spin_unlock(&ub_ticket_lock);
 
-	got = shrink_inactive_list(n, lv, sc, LRU_INACTIVE_FILE, picks);
+	got = shrink_inactive_list(n, lv, sc, lru, picks, &pageout);
 	for (i = 0; i < n; i++) {
 		if (picks[i])
 			folio_put(picks[i]);
 		else
 			isolated++;
 	}
-	if (!isolated)
+	if (!isolated) {
 		got = 0;
+		pageout = 0;
+	}
 	spin_lock(&ub_ticket_lock);
+	t->pageout += pageout;
 	t->stats.isolated += isolated;
 	t->stats.reclaimed += got;
 	if (t->background)
 		t->stats.kswapd += n;
 	else
 		t->stats.direct += n;
-	if (!got)
+	if (!got && !pageout)
 		t->stats.fallback++;
 	spin_unlock(&ub_ticket_lock);
 	kref_put(&t->refs, ub_ticket_put);
-	if (!got)
+	if (!got && !pageout)
 		return false;
 	*reclaimed = got;
 	return true;

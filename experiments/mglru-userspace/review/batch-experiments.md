@@ -400,3 +400,33 @@ stream 使用 random 策略加 --prefetch，等前兩批提交，三輪由 32 Mi
 - stream 序列 `d795a63b35de24e1730974e5b08b3676e235ca6699e3faa5b8c4cae2910b70f0`
 - stream 序列 `af00f918849673a21ae00644aef81d305cb38e4e8b2a6b54b102fc0b9a179c87`
 - stream 序列 `c9e5df34498a1bf85d7ea8655df567921e515ba2c3a180b4fc7ee1b2b36926e2`
+
+### P9 匿名頁的換出和回收
+
+新命令 --anon 以 UP_PRE_BIND_ANON 指定 inactive anon。只在可換出、可解除映射、可寫出且容許 IO 的目標直接壓力消費，保留 swap 額度檢查。額度耗盡時也不預選既有 swap cache。無權查詢匿名票的檔案偏移。成功送出 pageout 時同一批不立刻補掃，仍只把實收加入 reclaimed。UP_PRE_PAGEOUT 於退役後分列提交量，無法證明寫入成功。
+
+三種套件各三次開機，32 MiB 私有非零基頁，guest 關閉 zswap。先驗 memory.swap.max=0 拒綁。swap-native 的原生實收分別為 1,075、1,089、1,029 頁。swap-policy 將 memory.max 調至 30 MiB，三次 cold 策略均送出 2,048 頁，預選直接實收零，原生實收 576 頁，餘 1,472 頁在 swap cache。
+
+swap-drain 先執行同樣的第一階段，結束該 daemon，再由新 daemon 只選未映射且乾淨的 swap cache，降至 28 MiB。三次第二階段均由預選實收 643 頁，沒有新增換出，快取降至 829 頁。兩階段合計實收 1,219 頁，交換 PTE 2,048 個。控制端明確分兩階段，尚未證明單次降限可完成兩趟自主選頁。
+
+每階段退役後三次取樣 vda 在途為零，間隔 10 ms。末端驗 present + swapped = 8,192、swapped = direct + cached = swap.current / 4096、direct ≤ pswpout ≤ swapped，排除匿名以外實收、背景掃描、換入、零頁與 lazyfree，再逐位元組讀回。取樣不能證明所有時刻都靜止。另驗八組 daemon 模擬，九份匿名紀錄共拒絕 703 個變造案例。以下包括同映像的既有套件回歸。
+
+- 映像 SHA-256 `3a76ba0a6b9791c8838116354a24c9f9f80cb6fd8162635d2d238c7ea92f7259`
+- swap-drain 序列 `9db2bb4c941fd39f4fc75adb6154b2c7c7c48f798072bb69315e1e98a1b8ec62`
+- swap-drain 序列 `238aa26e7ff714a118f6103c8802c926ff03f6e1c1fc48b1bbf80d082250b441`
+- swap-drain 序列 `c4ec6d0716e38a67fa08057e9e02d9cd856ef41f74bf6590a099a6a7eb7c9a9c`
+- swap-native 序列 `200a79451088cfb999573417dc897872540906124ab192747a057452b8746de6`
+- swap-native 序列 `16f26d366875b1f29e851a7e6a0d1181169e3fc8cacfdf37a1a1c23232237d94`
+- swap-native 序列 `4adbc04ca38665c4ef6c65de0d34ef019776a7b5daa45fcc7f2c00e8a1f85dc6`
+- swap-policy 序列 `ef9d20dc520214b9da086f92e3b2ff8da43df8b7ecb7348eeedc848bfaf100d2`
+- swap-policy 序列 `9feb1a84379a1535c493d0c83d69af93516f341c3d30cc1a6564501874eea4eb`
+- swap-policy 序列 `85e4b76e555269a029303abd7b457d9a4e7e1ca96b144b642b5cef037c82f240`
+- age-anon 序列 `83cec374a7c81d9e12adf3d497c692fbd4079be4419833bb175a8f2bfefa4ea5`
+- bulk 序列 `008f621296a9ecf7b866e6f9d3904fc9ec05934e2cb59cdc399ff7902e2fd898`
+- handoff 序列 `126ecd2f751d492d941409f52b3ceee2bdadfa4949ef5f30a563f1f5f0b77bc9`
+- kswapd 序列 `3c36bf18da5400d051e255bc90021040dda6f458480a191e8369dce0237f9f95`
+- mixed 序列 `5423ef5ef72617f2c0167a7f6983641bcf14e7c1f9effada7b496a2f4d43b52d`
+- pressure 序列 `1a088f5e24c9d09154e6b554ef337f0f5ff4185eb32c1e974b4b57c1243e81a6`
+- service 序列 `aad7e219dc92a4ec4199c362ebc192cfda57727c14fb54361d2ab30f98afbea5`
+- small 序列 `9d4141e93a494de8ec74d1e03abc8a1c97eac7d84592b458368dacf58d013da7`
+- stream 序列 `b657b6914d8de2eb877c1f62db8a23f4b00a38100328f18dad154008b589e93e`

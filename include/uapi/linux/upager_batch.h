@@ -43,6 +43,9 @@ struct up_pre_stats {
 #define UP_PRE_RETIRE _IOR(0xb7, 7, struct up_pre_stats)
 /* Prepare one disjoint successor on an externally bound selection fd. */
 #define UP_PRE_NEXT _IO(0xb7, 8)
+#define UP_PRE_BIND_ANON _IOW(0xb7, 9, __s32)
+/* Successful pageout submissions, available after retirement. */
+#define UP_PRE_PAGEOUT _IOR(0xb7, 10, __u32)
 
 struct up_batch_offer {
 	__aligned_u64 seq;
