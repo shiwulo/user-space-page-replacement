@@ -3,6 +3,7 @@
 #include "batch-test.h"
 #include <linux/upager_batch.h>
 #include <sys/ioctl.h>
+#include <sched.h>
 
 enum { PAGES = 8192, LEN = PAGES * PAGE };
 
@@ -65,17 +66,43 @@ int main(int argc, char **argv)
 
 	check(argc == 2 && p != MAP_FAILED && !pipe2(ready, O_CLOEXEC) &&
 	      !pipe2(resume, O_CLOEXEC), "setup");
+	int hot = !strcmp(argv[1], "swap-hot") || !strcmp(argv[1], "swap-warm");
 	int recycle = !strcmp(argv[1], "swap-recycle");
-	int native = !strcmp(argv[1], "swap-native");
+	int native = !strcmp(argv[1], "swap-native") || !strcmp(argv[1], "swap-warm");
 	pid_t load = fork();
 	check(load >= 0, "load");
 	if (!load) {
 		close(ready[0]);
 		close(resume[1]);
+		unsigned char *scratch = NULL;
+		if (hot) {
+			cpu_set_t cpus;
+
+			CPU_ZERO(&cpus);
+			CPU_SET(1, &cpus);
+			check(!sched_setaffinity(0, sizeof(cpus), &cpus), "pin");
+			scratch = mmap(NULL, PAGE, PROT_READ | PROT_WRITE,
+				       MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+			check(scratch != MAP_FAILED, "scratch");
+			*scratch = 1;
+			check(!resident(p, PAGES), "prefault mincore stack");
+		}
 		control(CG "cgroup.procs", "0");
 		for (unsigned i = 0; i < LEN; i++)
 			p[i] = tag(i);
 		check(!madvise(p, LEN, MADV_COLD) && resident(p, PAGES) == PAGES, "cold");
+		if (hot) {
+			int mem = open("/proc/self/mem", O_RDONLY);
+			unsigned char c;
+
+			check(mem >= 0, "warm fd");
+			for (unsigned pass = 0; pass < 3; pass++)
+				for (unsigned i = 0; i < LEN; i += PAGE)
+					check(pread(mem, &c, 1, (off_t)(uintptr_t)(p + i)) == 1 &&
+					      c == tag(i), "warm");
+			close(mem);
+			check(!madvise(scratch, PAGE, MADV_COLD), "drain");
+		}
 		signal_fd(ready[1]);
 		await_fd(resume[0]);
 		for (unsigned i = 0; i < LEN; i++)
@@ -86,11 +113,21 @@ int main(int argc, char **argv)
 	close(ready[1]);
 	close(resume[0]);
 	await_fd(ready[0]);
+	if (hot) {
+		for (int i = 0; i < 60 && counter(CG "memory.stat", "active_anon") < LEN; i++)
+			usleep(50000);
+		unsigned long active = counter(CG "memory.stat", "active_anon");
+		unsigned long inactive = counter(CG "memory.stat", "inactive_anon");
+
+		printf("ANON_START active=%lu inactive=%lu\n", active, inactive);
+		fflush(stdout);
+		check(active == LEN && !inactive, "active baseline");
+	}
 	int ctl = open("/sys/kernel/debug/upager_policy", O_RDWR | O_CLOEXEC);
 	int cg = open(CG, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
 	check(ctl >= 0 && cg >= 0, "control");
 	control(CG "memory.swap.max", "0");
-	check(ioctl(ctl, UP_PRE_BIND_ANON, &cg) == -1 && errno == ENOSPC, "swap off");
+	check(ioctl(ctl, hot ? UP_PRE_BIND_CHAIN_ANON : UP_PRE_BIND_ANON, &cg) == -1 && errno == ENOSPC, "swap off");
 	control(CG "memory.swap.max", "max");
 	char path[80];
 	snprintf(path, sizeof(path), "/proc/%d/pagemap", load);
@@ -110,15 +147,20 @@ int main(int argc, char **argv)
 		check(native || daemon >= 0, "policy");
 		if (!daemon) {
 			check(dup2(log, 1) == 1, "stdout");
+			if (hot) {
+				execl("/bin/upager-policyd", "upager-policyd", "--cgroup", CG,
+				      "--policy", "random", "--age-anon", "--follow-all", NULL);
+				_exit(127);
+			}
 			execl("/bin/upager-policyd", "upager-policyd", "--cgroup", CG,
 			      "--policy", recycle ? "recycle" : phase ? "drain" : "cold", "--prefetch", "--anon", NULL);
 			_exit(127);
 		}
 		close(log);
 		if (!native) {
-			for (int i = 0; i < 300 && staged() < (phase ? 1 : 2); i++)
+			for (int i = 0; i < 300 && staged() < (phase || hot ? 1 : 2); i++)
 				usleep(10000);
-			check(phase ? staged() >= 1 : staged() == 2, "preselection");
+			check(phase || hot ? staged() >= 1 : staged() == 2, "preselection");
 		}
 		control(CG "memory.max", phase ? "29360128" : "31457280");
 		current = value(CG "memory.current");
@@ -157,6 +199,9 @@ int main(int argc, char **argv)
 	      counter(CG "memory.stat", "pgsteal_direct") == anon &&
 	      counter(CG "memory.stat", "pgscan") == scan && !file && !bg &&
 	      anon > 0 && anon <= out && out <= swapped, "swap totals");
+	if (hot)
+		printf("ANON_END refill=%lu deact=%lu\n", counter(CG "memory.stat", "pgrefill"),
+		       counter(CG "memory.stat", "pgdeactivate"));
 	printf("ACCOUNT direct_scan=%lu bytes=%lu swap=%lu in=%lu zero=%lu lazy=%lu\n",
 	       scan, current, value(CG "memory.swap.current"), counter(CG "memory.stat", "pswpin"),
 	       counter(CG "memory.stat", "swpout_zero"), counter(CG "memory.stat", "pglazyfreed"));

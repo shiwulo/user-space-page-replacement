@@ -83,12 +83,28 @@ def verify_hot(take, mode):
 def verify_swap(take, mode):
     prior = seq = sent = pre = scans = 0
     recycle = mode == "swap-recycle"
+    hot = mode in ("swap-hot", "swap-warm")
+    if hot:
+        check(take("ANON_START ") == "ANON_START active=33554432 inactive=0", mode)
     observed = second = 0
     for phase in range(2 if mode == "swap-drain" else 1):
         check(take("SWAP_PHASE ") == f"SWAP_PHASE id={phase}", phase)
         staged = {}
         retired = got = taken = submitted = fallbacks = 0
-        if mode != "swap-native":
+        if mode == "swap-hot":
+            check(take("STAGED ") == "STAGED generation=1 seq=16 selected=4096", mode)
+            check(take("PAGEOUT ") == "PAGEOUT generation=1 submitted=4096", mode)
+            check(take("DEACTIVATE ") == "DEACTIVATE generation=1 aged=4096", mode)
+            line = take("FOLLOW ")
+            check(re.fullmatch(r"FOLLOW generation=1 approved=4096 cancelled=0 forwarded=4096 taken=4096 "
+                               r"queued=0 expired=0 isolated=4096 reclaimed=0 fallback=\d+", line), line)
+            line = take("RETIRED ")
+            check(re.fullmatch(r"RETIRED generation=1 taken=4096 isolated=4096 reclaimed=0 "
+                               r"unused=0 expired=0 fallback=\d+", line), line)
+            check(take("STOP ") == "STOP generations=1 taken=8192 reclaimed=0 error=0", mode)
+            # Only the inactive stage contributes to pgscan_direct.
+            taken = submitted = 4096
+        elif mode not in ("swap-native", "swap-warm"):
             while True:
                 line = take(("RESELECT " if recycle else "STAGED ", "PAGEOUT ", "WAITS " if recycle else "STOP "))
                 if recycle and line.startswith("WAITS "):
@@ -150,6 +166,10 @@ def verify_swap(take, mode):
         scans += taken
         sent += submitted
         pre += got
+    if hot:
+        line = take("ANON_END ")
+        m = re.fullmatch(r"ANON_END refill=(\d+) deact=(\d+)", line)
+        check(m and 0 < out <= int(m[1]) == int(m[2]) <= 8192, line)
     line = take("ACCOUNT ")
     account = line
     line = take("SWAP ")
@@ -161,6 +181,10 @@ def verify_swap(take, mode):
     present, swapped, cache, scan, total, direct, anon, written = map(int, m.groups())
     check(present + swapped == 8192 and swapped == steal + cached and cache == cached, line)
     check(steal == total == direct == anon and sent <= written == out and scan >= max(scans, steal), line)
+    if hot:
+        check(written == swapped and scan == written + steal, line)
+        if mode == "swap-hot":
+            check(written == submitted == 4096, line)
     check(take("SWAP_COMPLETE ") == "SWAP_COMPLETE data_ok=1 oom=0 disabled_rejected=1", mode)
     check(take("END ") == f"END {mode} 0", mode)
     if recycle:
@@ -244,7 +268,7 @@ def verify(path, suite):
         cases = ["random" if suite == "policyd-random" else "cold"]
     lines = path.read_text(errors="replace").splitlines()
     check(not any(re.search(r"BUG:|WARNING:|Kernel panic|Oops:", s) for s in lines), path)
-    records = iter(s for s in lines if s.startswith(("EXPIRED ", "FOLLOW ", "CHAIN ", "DEACTIVATE ", "HOT", "AGED ", "WAITS ", "RESELECT ", "SWAP", "ACCOUNT ", "PAGEOUT ", "POINT ", "PAUSED ", "DIRECT ", "HANDOFF", "WAVE ", "POLICY ", "STAGED ", "RETIRED ", "STOP ", "BATCH", "READY ", "SERVICE", "PRE ", "ZONE", "PRESS ", "START ", "END ", "DAEMON ")))
+    records = iter(s for s in lines if s.startswith(("ANON_", "EXPIRED ", "FOLLOW ", "CHAIN ", "DEACTIVATE ", "HOT", "AGED ", "WAITS ", "RESELECT ", "SWAP", "ACCOUNT ", "PAGEOUT ", "POINT ", "PAUSED ", "DIRECT ", "HANDOFF", "WAVE ", "POLICY ", "STAGED ", "RETIRED ", "STOP ", "BATCH", "READY ", "SERVICE", "PRE ", "ZONE", "PRESS ", "START ", "END ", "DAEMON ")))
 
     def take(prefix):
         line = next(records, "")
@@ -445,6 +469,6 @@ def verify(path, suite):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk", "charge", "kswapd", "kswapd-native", "kswapd-empty", "kswapd-expire", "controls", "hot-expire", "hot-fault", "hot-paired", "hot-chain", "hot-half", "hot-zero", "hot-daemon", "hot-policy", "hot-native", "hot-empty", "hot-even", "hot-odd", "swap-recycle", "swap-native", "swap-policy", "swap-drain", "stream", "stream-stall", "handoff", "service", "policyd", "policyd-random"):
-        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd[-native|-empty|-expire]|controls|hot-{expire,fault,paired,chain,half,zero,daemon,policy,native,empty,even,odd}|swap-{native,policy,drain,recycle}|stream[-stall]|handoff|service|policyd[-random] serial.raw")
+    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk", "charge", "kswapd", "kswapd-native", "kswapd-empty", "kswapd-expire", "controls", "hot-expire", "hot-fault", "hot-paired", "hot-chain", "hot-half", "hot-zero", "hot-daemon", "hot-policy", "hot-native", "hot-empty", "hot-even", "hot-odd", "swap-hot", "swap-warm", "swap-recycle", "swap-native", "swap-policy", "swap-drain", "stream", "stream-stall", "handoff", "service", "policyd", "policyd-random"):
+        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd[-native|-empty|-expire]|controls|hot-{expire,fault,paired,chain,half,zero,daemon,policy,native,empty,even,odd}|swap-{hot,warm,native,policy,drain,recycle}|stream[-stall]|handoff|service|policyd[-random] serial.raw")
     verify(Path(sys.argv[2]), sys.argv[1])

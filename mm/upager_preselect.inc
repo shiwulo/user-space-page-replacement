@@ -165,7 +165,7 @@ static int ub_pre_snapshot(struct file *file, unsigned int windows, bool backgro
 		rc = -EOPNOTSUPP;
 		goto out;
 	}
-	if (lru == LRU_INACTIVE_ANON && mem_cgroup_get_nr_swap_pages(t->memcg) <= 0) {
+	if (!is_file_lru(lru) && mem_cgroup_get_nr_swap_pages(t->memcg) <= 0) {
 		rc = -ENOSPC;
 		goto out;
 	}
@@ -618,7 +618,7 @@ static int ub_install(struct mem_cgroup *memcg, struct ub_ticket *parent, enum l
 		rc = PTR_ERR(ticket);
 		goto put_fd;
 	}
-	rc = ub_create(ticket, lru == LRU_ACTIVE_FILE ? UP_BG_WINDOWS : UP_PRE_WINDOWS,
+	rc = ub_create(ticket, is_active_lru(lru) ? UP_BG_WINDOWS : UP_PRE_WINDOWS,
 		       false, memcg, parent, lru, chain);
 	if (rc) {
 		fput(ticket);
@@ -652,7 +652,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	int cgfd, rc;
 
 	if (cmd != UP_PRE_BIND && cmd != UP_PRE_BIND_ANON && cmd != UP_PRE_BIND_AGE_FILE &&
-	    cmd != UP_PRE_BIND_CHAIN)
+	    cmd != UP_PRE_BIND_CHAIN && cmd != UP_PRE_BIND_CHAIN_ANON)
 		return -ENOTTY;
 	if (!(ctl->f_mode & FMODE_WRITE) || !capable(CAP_SYS_ADMIN))
 		return -EPERM;
@@ -669,10 +669,21 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	if (css->cgroup != cg || css_is_dying(css) || mem_cgroup_is_root(memcg) ||
 	    (current->mm && mm_match_cgroup(current->mm, memcg)))
 		goto put_css;
-	rc = ub_install(memcg, NULL,
-			cmd == UP_PRE_BIND_AGE_FILE || cmd == UP_PRE_BIND_CHAIN ?
-			LRU_ACTIVE_FILE : cmd == UP_PRE_BIND_ANON ?
-			LRU_INACTIVE_ANON : LRU_INACTIVE_FILE, cmd == UP_PRE_BIND_CHAIN);
+	switch (cmd) {
+	case UP_PRE_BIND_CHAIN_ANON:
+		rc = ub_install(memcg, NULL, LRU_ACTIVE_ANON, true);
+		break;
+	case UP_PRE_BIND_CHAIN:
+	case UP_PRE_BIND_AGE_FILE:
+		rc = ub_install(memcg, NULL, LRU_ACTIVE_FILE, cmd == UP_PRE_BIND_CHAIN);
+		break;
+	case UP_PRE_BIND_ANON:
+		rc = ub_install(memcg, NULL, LRU_INACTIVE_ANON, false);
+		break;
+	default:
+		rc = ub_install(memcg, NULL, LRU_INACTIVE_FILE, false);
+		break;
+	}
 put_css:
 	css_put(css);
 put_cg:
@@ -700,7 +711,7 @@ static noinline bool ub_consume(struct lruvec *lv, struct scan_control *sc,
 
 	if (!nr_to_scan || sc->proactive || !READ_ONCE(ub_live))
 		return false;
-	if (lru == LRU_INACTIVE_ANON &&
+	if (!is_file_lru(lru) &&
 	    (current_is_kswapd() || !sc->may_swap || !sc->may_unmap || !sc->may_writepage ||
 	     !(sc->gfp_mask & __GFP_IO) || sc->target_mem_cgroup != lruvec_memcg(lv) ||
 	     mem_cgroup_get_nr_swap_pages(lruvec_memcg(lv)) <= 0))
@@ -714,7 +725,8 @@ static noinline bool ub_consume(struct lruvec *lv, struct scan_control *sc,
 		goto skip;
 	if (t->background ? cgroup_reclaim(sc) : sc->target_mem_cgroup != t->memcg)
 		goto skip;
-	second = t->chain && lru == LRU_INACTIVE_FILE;
+	second = t->chain && !is_active_lru(lru) &&
+		 is_file_lru(t->lru) == is_file_lru(lru);
 	if (!second && t->lru != lru)
 		goto skip;
 	if (ub_next && ub_next->stats.queued && ub_next->committed && !ub_next->expired &&

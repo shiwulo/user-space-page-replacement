@@ -58,6 +58,7 @@ struct up_pre_chain {
 	__u32 authorized, cancelled;
 };
 #define UP_PRE_CHAIN _IOR(0xb7, 14, struct up_pre_chain)
+#define UP_PRE_BIND_CHAIN_ANON _IOW(0xb7, 15, __s32)
 
 struct up_batch_offer {
 	__aligned_u64 seq;

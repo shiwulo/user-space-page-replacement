@@ -2355,8 +2355,7 @@ static unsigned long shrink_list(enum lru_list lru, unsigned long nr_to_scan,
 #if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
 			unsigned long reclaimed;
 
-			if (lru == LRU_ACTIVE_FILE &&
-			    ub_consume(lruvec, sc, lru, nr_to_scan, &reclaimed))
+			if (ub_consume(lruvec, sc, lru, nr_to_scan, &reclaimed))
 				return 0;
 #endif
 			shrink_active_list(nr_to_scan, lruvec, sc, lru, NULL, NULL);
@@ -6009,9 +6008,16 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	 * rebalance the anon lru active/inactive ratio.
 	 */
 	if (can_age_anon_pages(lruvec, sc) &&
-	    inactive_is_low(lruvec, LRU_INACTIVE_ANON))
+	    inactive_is_low(lruvec, LRU_INACTIVE_ANON)) {
+#if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
+		unsigned long ignored;
+
+		if (ub_consume(lruvec, sc, LRU_ACTIVE_ANON, SWAP_CLUSTER_MAX, &ignored))
+			return;
+#endif
 		shrink_active_list(SWAP_CLUSTER_MAX, lruvec,
 				   sc, LRU_ACTIVE_ANON, NULL, NULL);
+	}
 }
 
 /* Use reclaim/compaction for costly allocs or under memory pressure */

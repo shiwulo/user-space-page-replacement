@@ -58,6 +58,8 @@ if [ -f /policyd-random ]; then cases=random; fi
 if [ -f /stream ]; then cases=stream; fi
 if [ -f /stream-stall ]; then cases=stream-stall; fi
 if [ -f /handoff ]; then cases=handoff; fi
+if [ -f /swap-hot ]; then cases=swap-hot; fi
+if [ -f /swap-warm ]; then cases=swap-warm; fi
 if [ -f /swap-native ]; then cases=swap-native; fi
 if [ -f /swap-policy ]; then cases=swap-policy; fi
 if [ -f /swap-drain ]; then cases=swap-drain; fi
@@ -70,7 +72,7 @@ for mode in $cases; do
     rc=0
     if [ -f "/$mode" ] && [ "${mode#hot-}" != "$mode" ]; then
         /bin/age-pressure "$mode" || rc=$?
-    elif [ -f /swap-recycle ] || [ -f /swap-drain ] || [ -f /swap-native ] || [ -f /swap-policy ]; then
+    elif [ -f /swap-hot ] || [ -f /swap-warm ] || [ -f /swap-recycle ] || [ -f /swap-drain ] || [ -f /swap-native ] || [ -f /swap-policy ]; then
         /bin/swap-fixture "$mode" || rc=$?
     elif [ -f /handoff ]; then
         /bin/handoff-fixture || rc=$?

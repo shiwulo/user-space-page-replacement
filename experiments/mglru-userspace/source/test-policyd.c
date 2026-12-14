@@ -31,6 +31,13 @@ static int next_attempts, retires, polls, writes, closes, sleeps;
 static short readiness;
 static int fake_poll(struct pollfd *pfd, nfds_t n, int timeout)
 {
+	if (chain) {
+		assert(!timeout && n == 1 && pfd->fd == 3 && pfd->events == POLLPRI);
+		if (polls == 1)
+			return 0;
+		pfd->revents = readiness;
+		return 1;
+	}
 	assert(recycle && n == 1 && pfd->fd == 3 && pfd->events == POLLPRI);
 	assert(timeout > 0 && timeout <= 5000);
 	pfd->revents = readiness;
@@ -63,7 +70,8 @@ static int fake_ioctl(int fd, unsigned long cmd, ...)
 	assert(fd == 3);
 	*b = (struct up_pre_stats){ .selected = 1, .taken = 1 };
 	if (cmd == UP_PRE_STATS) {
-		assert(!retires && !polls++);
+		assert(!retires && (chain || !polls));
+		polls++;
 		if (scenario == BAD_STATS) {
 			errno = EIO;
 			return -1;
@@ -85,7 +93,9 @@ static int fake_ioctl(int fd, unsigned long cmd, ...)
 static int fake_sleep(useconds_t us)
 {
 	sleeps++;
-	if (scenario == STALE || scenario == EMPTY) {
+	if (chain) {
+		assert(us == 25000 && sleeps == 1);
+	} else if (scenario == STALE || scenario == EMPTY) {
 		assert(us == 100000);
 		stop(SIGINT);
 	} else {
@@ -146,6 +156,14 @@ int main(void)
 	retires = 0;
 	readiness = POLLHUP;
 	assert(retire(3, &final) == EIO && retires == 2 && !sleeps);
-	puts("10 daemon scenarios passed");
+	chain = 2;
+	recycle = stopping = retires = 0;
+	for (int fail = 0; fail <= 1; fail++) {
+		polls = sleeps = 0;
+		readiness = fail ? POLLHUP : POLLPRI;
+		assert(monitor(3, 1400, now_ms()) == (fail ? EIO : 0));
+		assert(polls == 2 && sleeps == 1);
+	}
+	puts("12 daemon scenarios passed");
 	return 0;
 }
