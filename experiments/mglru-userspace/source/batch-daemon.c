@@ -30,7 +30,8 @@ int main(int argc, char **argv)
 	int silent = !strcmp(mode, "silent"), bad = !strcmp(mode, "bad");
 	int duplicate = !strcmp(mode, "duplicate"), zero = !strcmp(mode, "zero");
 	int random = !strcmp(mode, "random");
-	if (!silent && !bad && !duplicate && !zero && !random && strcmp(mode, "cold"))
+	int drain = !strcmp(mode, "drain");
+	if (!silent && !bad && !duplicate && !zero && !random && !drain && strcmp(mode, "cold"))
 		return 2;
 	int fd = open("/sys/kernel/debug/upager_batch", O_RDWR | O_CLOEXEC | O_NONBLOCK);
 	if (fd < 0) {
@@ -65,7 +66,19 @@ int main(int argc, char **argv)
 		}
 		struct up_batch_reply r = { .seq = q.seq };
 		uint64_t masks[UP_BATCH_WORDS] = {0};
-		if (!zero && up_select_batch(q.flags, q.count, q.limit,
+		unsigned cached = 0;
+		if (drain) {
+			for (unsigned i = 0; i < q.count && cached < q.limit; i++) {
+				if (q.flags[i] & UP_BATCH_UNMAPPED_SWAP) {
+					up_mask_set(masks, (uint16_t)i);
+					cached++;
+				}
+			}
+		}
+		/* Keep full windows productive while writeback is still in flight. */
+		if (cached && cached < 128 && q.limit == 256)
+			cached = 0;
+		if (!cached && !zero && up_select_batch(q.flags, q.count, q.limit,
 					    random ? UP_POLICY_RANDOM : UP_POLICY_COLD_FIRST,
 					    UINT64_C(927351) + requests, masks))
 			return 4;

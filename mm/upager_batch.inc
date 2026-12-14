@@ -210,6 +210,8 @@ static int ub_round(struct lruvec *lv, struct scan_control *sc, unsigned long le
 		    struct folio **choices)
 {
 	struct up_batch_offer offer = {};
+	struct list_head *head = &lv->lists[LRU_INACTIVE_ANON];
+	struct list_head *front, *back, *pos;
 	struct folio *f;
 	unsigned int seen = 0, i, count = 0, isolated = 0;
 	unsigned long got;
@@ -218,15 +220,26 @@ static int ub_round(struct lruvec *lv, struct scan_control *sc, unsigned long le
 
 	lru_add_drain();
 	spin_lock_irq(&lv->lru_lock);
-	list_for_each_entry_reverse(f, &lv->lists[LRU_INACTIVE_ANON], lru) {
-		if (++seen > 1024 || offer.count == UP_BATCH_MAX)
-			break;
+	/* Alternate ends, stopping before either cursor revisits a slot. */
+	front = head->next;
+	back = head->prev;
+	while (front != head && seen < 1024 && offer.count < UP_BATCH_MAX) {
+		pos = seen++ & 1 ? front : back;
+		if (front == back)
+			front = head;
+		else if (pos == front)
+			front = front->next;
+		else
+			back = back->prev;
+		f = list_entry(pos, struct folio, lru);
 		if (!up_classic_eligible(f, lv, sc) || !folio_try_get(f))
 			continue;
 		i = offer.count++;
 		choices[i] = f;
 		offer.flags[i] = (folio_test_referenced(f) ? UP_BATCH_REFERENCED : 0) |
-				 (folio_test_dirty(f) ? UP_BATCH_DIRTY : 0);
+				 (folio_test_dirty(f) ? UP_BATCH_DIRTY : 0) |
+				 (folio_test_swapcache(f) && !folio_mapped(f) ?
+				  UP_BATCH_UNMAPPED_SWAP : 0);
 	}
 	spin_unlock_irq(&lv->lru_lock);
 	if (!offer.count)

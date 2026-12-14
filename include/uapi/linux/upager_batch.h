@@ -9,6 +9,7 @@
 #define UP_BATCH_REFERENCED 1
 #define UP_BATCH_ACTIVE 2
 #define UP_BATCH_DIRTY 4
+#define UP_BATCH_UNMAPPED_SWAP 8
 struct up_batch_offer {
 	__aligned_u64 seq;
 	__u32 count;
