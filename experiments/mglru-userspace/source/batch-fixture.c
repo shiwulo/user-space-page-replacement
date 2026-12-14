@@ -82,6 +82,8 @@ int main(int argc, char **argv)
 	int off = !strcmp(mode, "off"), bad = !strcmp(mode, "bad");
 	int silent = !strcmp(mode, "silent"), zero = !strcmp(mode, "zero");
 	int disconnect = !strcmp(mode, "disconnect");
+	int mixed = !strcmp(mode, "mix32") || !strcmp(mode, "mix96");
+	unsigned quota = !strcmp(mode, "mix32") ? 32 : 96;
 	int decline = !strcmp(mode, "follow-zero");
 	int half = !strcmp(mode, "follow-half");
 	int follow = half || decline || !strcmp(mode, "follow");
@@ -93,11 +95,13 @@ int main(int argc, char **argv)
 	int ready[2], done[2], notify[2], stop[2];
 	check(!pipe2(ready, O_CLOEXEC) && !pipe2(done, O_CLOEXEC), "pipes");
 	size_t len = PAGE * pages;
-	int disk = file ? open("/dev/vdb", O_RDONLY) : -1;
-	check(!file || disk >= 0, "disk");
+	int disk = (file || mixed) ? open("/dev/vdb", O_RDONLY) : -1;
+	check(!(file || mixed) || disk >= 0, "disk");
 	unsigned char *area = mmap(NULL, len, file ? PROT_READ : PROT_READ | PROT_WRITE,
-				   file ? MAP_SHARED : MAP_PRIVATE | MAP_ANONYMOUS, disk, 0);
+				   file ? MAP_SHARED : MAP_PRIVATE | MAP_ANONYMOUS, file ? disk : -1, 0);
 	check(area != MAP_FAILED, "mmap");
+	unsigned char *data = mixed ? mmap(NULL, len, PROT_READ, MAP_SHARED, disk, 0) : area;
+	check(data != MAP_FAILED, "data");
 	pid_t child = fork();
 	check(child >= 0, "fork");
 	if (!child) {
@@ -106,15 +110,17 @@ int main(int argc, char **argv)
 		int cg = open(CG "cgroup.procs", O_WRONLY);
 		check(cg >= 0 && write(cg, "0", 1) == 1, "cgroup");
 		close(cg);
-		if (file)
-			check(!madvise(area, len, MADV_RANDOM), "random access");
+		if (file || mixed)
+			check(!madvise(data, len, MADV_RANDOM), "random access");
 		for (size_t i = 0; i < len; i++) {
 			if (!file)
 				area[i] = tag(i);
-			else if (area[i] != tag(i))
+			if ((file || mixed) && data[i] != tag(i))
 				_exit(3);
 		}
 		check(!madvise(area, len, MADV_COLD), "cold");
+		if (mixed)
+			check(!madvise(data, len, MADV_COLD), "cold file");
 		if (age) {
 			unsigned char c;
 			int warm = file ? disk : open("/proc/self/mem", O_RDONLY);
@@ -129,7 +135,7 @@ int main(int argc, char **argv)
 		signal_fd(ready[1]);
 		await_fd(done[0]);
 		for (size_t i = 0; i < len; i++)
-			if (area[i] != tag(i))
+			if (area[i] != tag(i) || (mixed && data[i] != tag(i)))
 				_exit(4);
 		_exit(0);
 	}
@@ -163,15 +169,15 @@ int main(int argc, char **argv)
 	unsigned long file_before = counter(CG "memory.stat", "file");
 	unsigned long fs = counter("/proc/vmstat", "pgsteal_file");
 	unsigned long as = counter("/proc/vmstat", "pgsteal_anon");
-	if (file)
-		check(resident(area, pages) == pages && file_before >= len, "file charge");
+	if (file || mixed)
+		check(resident(data, pages) == pages && file_before >= len, "file charge");
 	unsigned long deacts = counter("/proc/vmstat", "pgdeactivate");
 	unsigned long bg = counter("/proc/vmstat", "pgscan_kswapd");
 	unsigned long oom = counter(CG "memory.events", "oom_kill");
 	unsigned long scanned = counter(CG "memory.stat", "pgscan");
 	unsigned long stolen = counter(CG "memory.stat", "pgsteal");
 	unsigned long cache = counter(CG "memory.stat", "swapcached");
-	int n = snprintf(buf, sizeof(buf), "%u swappiness=%s", target * PAGE, file ? "0" : "max");
+	int n = snprintf(buf, sizeof(buf), "%u swappiness=%s", target * PAGE, mixed ? "100" : file ? "0" : "max");
 	ssize_t wr = write(writer, buf, n);
 	int err = wr < 0 ? errno : 0;
 	close(writer);
@@ -200,7 +206,7 @@ int main(int argc, char **argv)
 	fs = counter("/proc/vmstat", "pgsteal_file") - fs;
 	as = counter("/proc/vmstat", "pgsteal_anon") - as;
 	long file_delta = ((long)file_before - (long)counter(CG "memory.stat", "file")) / PAGE;
-	unsigned absent = file ? pages - resident(area, pages) : 0;
+	unsigned absent = (file || mixed) ? pages - resident(data, pages) : 0;
 	unsigned present = 0;
 	for (unsigned i = 0; i < pages; i++) {
 		uint64_t entry;
@@ -223,6 +229,9 @@ int main(int argc, char **argv)
 	if (file && (fs != got || as || absent != got || file_delta != (long)got ||
 		     present + got != pages || swapped || cache))
 		return 11;
+	if (mixed && (fs != quota || fs + as != got || file_delta != (long)fs ||
+		      absent != fs || swapped != as + cache || present + swapped != pages))
+		return 11;
 	if (stolen != got || scanned != picks)
 		return 11;
 	if (follow && (rounds != 2 || consumed != 2 || rejects != 1 || deacts != target))
@@ -235,6 +244,6 @@ int main(int argc, char **argv)
 		return !(err == EAGAIN && !swapped && !picks && !got &&
 			 consumed == (unsigned)zero && rounds == (unsigned)!off && rejects == (unsigned)bad &&
 			 (off ? wait == 0 : ((zero || disconnect) ? wait > 0 : wait >= 25000000)));
-	return !(wr == n && !err && got == goal && (file ? (!swapped && pages - present == got) : swapped >= got) && rounds && consumed == rounds &&
+	return !(wr == n && !err && got == goal && (file ? (!swapped && pages - present == got) : swapped >= (mixed ? as : got)) && rounds && consumed == rounds &&
 		 rejects == (dup ? rounds : (unsigned)follow));
 }

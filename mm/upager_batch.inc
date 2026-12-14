@@ -224,28 +224,22 @@ static int ub_ask(struct up_batch_offer *offer, u64 *mask)
 	return rc;
 }
 
-/* In follow mode only, transfer the active snapshot references to one
- * immediately adjacent RPC. Never reconstruct identity from a freed address.
- */
-static int ub_round(struct lruvec *lv, struct scan_control *sc, unsigned long left,
-		    struct folio **choices, enum lru_list lru, bool follow)
+static void ub_snapshot(struct lruvec *lv, struct scan_control *sc, enum lru_list lru,
+			struct up_batch_offer *offer, struct folio **choices,
+			unsigned int slots)
 {
-	struct up_batch_offer offer = {};
 	bool active = is_active_lru(lru);
 	struct list_head *head = &lv->lists[lru];
 	struct list_head *front, *back, *pos;
 	struct folio *f;
-	unsigned int seen = 0, i, count = 0, isolated = 0;
-	unsigned long got;
-	u64 mask[UP_BATCH_WORDS] = {};
-	int rc;
+	unsigned int seen = 0, i;
+	unsigned int stop = offer->count + slots;
 
-	lru_add_drain();
-	spin_lock_irq(&lv->lru_lock);
+	lockdep_assert_held(&lv->lru_lock);
 	/* Alternate ends, stopping before either cursor revisits a slot. */
 	front = head->next;
 	back = head->prev;
-	while (front != head && seen < 1024 && offer.count < UP_BATCH_MAX) {
+	while (front != head && seen < 2 * slots && offer->count < stop) {
 		pos = seen++ & 1 ? front : back;
 		if (front == back)
 			front = head;
@@ -256,15 +250,41 @@ static int ub_round(struct lruvec *lv, struct scan_control *sc, unsigned long le
 		f = list_entry(pos, struct folio, lru);
 		if (!up_classic_eligible(f, lv, sc, is_file_lru(lru), active) || !folio_try_get(f))
 			continue;
-		i = offer.count++;
+		i = offer->count++;
 		choices[i] = f;
-		offer.flags[i] = (active ? UP_BATCH_ACTIVE : 0) |
+		offer->flags[i] = (active ? UP_BATCH_ACTIVE : 0) |
 				 (is_file_lru(lru) ? UP_BATCH_FILE : 0) |
 				 (folio_test_referenced(f) ? UP_BATCH_REFERENCED : 0) |
 				 (folio_test_dirty(f) ? UP_BATCH_DIRTY : 0) |
 				 (!is_file_lru(lru) && folio_test_swapcache(f) &&
 				  !folio_mapped(f) ?
 				  UP_BATCH_UNMAPPED_SWAP : 0);
+	}
+}
+
+/* In follow mode only, transfer the active snapshot references to one
+ * immediately adjacent RPC. Never reconstruct identity from a freed address.
+ */
+static int ub_round(struct lruvec *lv, struct scan_control *sc, unsigned long left,
+		    struct folio **choices, enum lru_list lru, bool follow)
+{
+	struct up_batch_offer offer = {};
+	bool active = is_active_lru(lru);
+	bool mixed = *sc->proactive_swappiness == 100;
+	struct folio *f;
+	unsigned int i, count = 0, isolated = 0, anon = 0;
+	unsigned long got;
+	u64 mask[UP_BATCH_WORDS] = {};
+	int rc;
+
+	lru_add_drain();
+	spin_lock_irq(&lv->lru_lock);
+	if (mixed) {
+		/* A single lock prevents a folio from entering both snapshots. */
+		ub_snapshot(lv, sc, LRU_INACTIVE_ANON, &offer, choices, UP_BATCH_MAX / 2);
+		ub_snapshot(lv, sc, LRU_INACTIVE_FILE, &offer, choices, UP_BATCH_MAX / 2);
+	} else {
+		ub_snapshot(lv, sc, lru, &offer, choices, UP_BATCH_MAX);
 	}
 	spin_unlock_irq(&lv->lru_lock);
 	if (!offer.count)
@@ -273,9 +293,11 @@ ask:
 	offer.limit = min_t(unsigned long, left, min(offer.count, 256U));
 	rc = ub_ask(&offer, mask);
 	for (i = 0; i < offer.count; i++) {
-		if (mask[i / 64] & BIT_ULL(i % 64))
+		if (mask[i / 64] & BIT_ULL(i % 64)) {
+			if (!(offer.flags[i] & UP_BATCH_FILE))
+				anon++;
 			choices[count++] = choices[i];
-		else
+		} else
 			folio_put(choices[i]);
 	}
 	if (!count)
@@ -340,6 +362,13 @@ ask:
 	for (i = 0; i < count; ) {
 		unsigned int end = i + min(count - i, 64U);
 
+		if (mixed) {
+			lru = i < anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE;
+			if (i < anon)
+				end = min(end, anon);
+			sc->may_writepage = i < anon;
+			sc->may_swap = i < anon;
+		}
 		isolated = 0;
 		got = shrink_inactive_list(end - i, lv, sc, lru,
 					   &choices[i]);
@@ -378,7 +407,8 @@ static int ub_reclaim(struct mem_cgroup *memcg, unsigned long target, int swappi
 
 	mutex_lock(&ub_control);
 	if (ub_writer != current || mem_cgroup_is_root(memcg) ||
-	    lru_gen_enabled() || (swappiness && swappiness != SWAPPINESS_ANON_ONLY) ||
+	    lru_gen_enabled() || (swappiness == 100 && READ_ONCE(ub_mode)) ||
+	    (swappiness && swappiness != 100 && swappiness != SWAPPINESS_ANON_ONLY) ||
 	    num_node_state(N_MEMORY) != 1 || current->reclaim_state
 #ifdef CONFIG_BLOCK
 	    || current->plug

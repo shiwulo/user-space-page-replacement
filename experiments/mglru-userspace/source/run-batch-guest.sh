@@ -4,8 +4,8 @@
 set -euo pipefail
 umask 077
 case ${1:-} in
-    small|large|file|age|age-anon|follow) suite=$1 ;;
-    *) echo "usage: KERNEL=... BUSYBOX=... $0 small|large|file|age|age-anon|follow" >&2; exit 2 ;;
+    small|large|file|age|age-anon|follow|mixed) suite=$1 ;;
+    *) echo "usage: KERNEL=... BUSYBOX=... $0 small|large|file|age|age-anon|follow|mixed" >&2; exit 2 ;;
 esac
 src=$(cd "$(dirname "$0")" && pwd)
 run=$(mktemp -d "$PWD/batch-run.XXXXXXXX")
@@ -23,7 +23,7 @@ done
 truncate -s 256M swap.raw
 drives=(-drive file=swap.raw,if=virtio,format=raw,cache=none)
 touch "root/$suite"
-if [[ $suite == file || $suite == age || $suite == follow ]]; then
+if [[ $suite == file || $suite == age || $suite == follow || $suite == mixed ]]; then
     python3 - <<'PY'
 with open("data.raw", "xb") as disk:
     disk.write(bytes(1 + (i // 4096 * 13 + i // 251) % 251 for i in range(33554432)))

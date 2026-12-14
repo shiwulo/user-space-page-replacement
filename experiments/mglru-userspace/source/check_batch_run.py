@@ -18,6 +18,8 @@ def verify(path, suite):
         cases = [suite + "-zero", suite]
     if suite == "follow":
         cases.insert(1, "follow-half")
+    if suite == "mixed":
+        cases = ["mix32", "mix96"]
     lines = path.read_text(errors="replace").splitlines()
     check(not any(re.search(r"BUG:|WARNING:|Kernel panic|Oops:", s) for s in lines), path)
     records = iter(s for s in lines if s.startswith(("BATCH", "START ", "END ", "DAEMON ")))
@@ -44,7 +46,12 @@ def verify(path, suite):
         n = b["rounds"]
         got = b["reclaimed"]
         check(b["age_picks"] == b["aged"] == b["deacts"] == (128 if mode in ("age", "age-anon", "follow", "follow-zero", "follow-half") else 0), b)
-        if suite in ("file", "age", "follow"):
+        if suite == "mixed":
+            quota = 32 if mode == "mix32" else 96
+            check(b["file_steal"] == b["file_delta"] == b["absent"] == quota, b)
+            check(b["anon_steal"] + quota == got and b["present"] + b["swap"] == 8192, b)
+            check(b["swap"] == b["anon_steal"] + b["cached"] and b["cached"] >= 0, b)
+        elif suite in ("file", "age", "follow"):
             check(b["file_steal"] == b["file_delta"] == b["absent"] == got and not b["anon_steal"], b)
             check(b["present"] + got == 8192 and b["swap"] == b["cached"] == 0, b)
         else:
@@ -81,6 +88,6 @@ def verify(path, suite):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow"):
-        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow serial.raw")
+    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed"):
+        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed serial.raw")
     verify(Path(sys.argv[2]), sys.argv[1])

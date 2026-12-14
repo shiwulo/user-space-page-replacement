@@ -118,3 +118,23 @@ follow 套件由 daemon 要求 UP_BATCH_AGE_FOLLOW。第一輪選中並成功降
 - follow 序列 `565f025e295bf8834195da0587f1878a9e7f369e142b717f5ba0da5fdcbeb0d6`
 - large 序列 `1ee8ee4f1779676582c993e00b076a8f333670d565fb764f91380a3abd092774`
 - small 序列 `8e40b601ad0883f0ac67e45065bca1a1b0c1e5b856697ba0225a3049e68b7c89`
+
+## 混合工作集由 daemon 配額
+
+在實驗 writer 的 swappiness=100 窗，匿名與乾淨檔案基頁各有最多 256 個候選，兩邊合計最多提名 256 頁。核心按快照類別將同一個回覆拆成分開的隔離批次，檔案批次禁交換和寫回。其他 writer 不受影響。此模式不與 active 首輪併用。
+
+mixed 在同一 cgroup 內同時建立 32 MiB 匿名與 32 MiB 唯讀磁碟工作集。目標 128 頁，由 daemon 在第一輪要求 32 或 96 個檔案頁，其餘指定匿名頁。兩種配額皆按 pgsteal_file、pgsteal_anon、檔案駐留、記憶體用量及匿名 PTE 核對，兩份工作集全量讀回。第一輪檔案提名不保證實收，若失效，測試會因分類回收數不符而失敗。
+
+首測實收比例正確，額外換出 256、255 個匿名頁。修訂後續輪只選可見的未映射交換快取候選，缺少時一次只追加一頁，第二與第三輪允許各要求短暫等待一次。兩次重開機各測兩種配額，每次均達標。額外換出分別為 0、21 及 7、28 頁。樣本僅作機制診斷。
+
+- 首測序列 `a9a395d9ed4ee0b98d2e3953b0bdcb1cc37d33528f471c989aadcd1b6427261f`
+
+- 映像 SHA-256 `91a4d82bc4c5008a51c4bde266a53aa9f2e430dc8a9cd7e02a7910926d0a162b`
+- age-anon 序列 `b5a02970c547a2c67b03ba07f060a6f7dc1e3135fab8f83bf1408f7c49f0a48d`
+- age 序列 `d4caa7aa96c715b212115cedc78cd3aeeb31c7a681ab5036be3e5fbfa86e5579`
+- file 序列 `23a1107b8cafab6ae5eace8e97b995e22b10cccc79e0c1a7ff3aad170fd24b60`
+- follow 序列 `eaf3fd84e588a8a1d7cf7f203ce10ea2d9d3e73f0d67541adc04c151157e1e84`
+- large 序列 `32222adb9f576c65e9ba97627d19b2f43ce795d8afe4ae3abda2e18498fecd41`
+- mixed 序列 `e291bd35ca562152d8ea9e903e744383c354cca6f0623359f3cafc29400bf51c`
+- mixed 序列 `d9ce5323a69a8e1830eb7cb4ffc9248ff9257a6b7a6f6e2af4685578e2da61b3`
+- small 序列 `dcb0acc716f0639586e8af1e76920f03556268ec1140204484d95e1434ff4dea`

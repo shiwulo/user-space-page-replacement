@@ -32,6 +32,8 @@ int main(int argc, char **argv)
 	int disconnect = !strcmp(mode, "disconnect");
 	int duplicate = !strcmp(mode, "duplicate"), zero = !strcmp(mode, "zero");
 	int random = !strcmp(mode, "random");
+	int mixed = !strcmp(mode, "mix32") || !strcmp(mode, "mix96");
+	unsigned quota = !strcmp(mode, "mix32") ? 32 : 96;
 	int decline = !strcmp(mode, "follow-zero");
 	int half = !strcmp(mode, "follow-half");
 	int follow = half || decline || !strcmp(mode, "follow");
@@ -40,7 +42,7 @@ int main(int argc, char **argv)
 	int file = age_file || !strcmp(mode, "file") || !strcmp(mode, "file-zero");
 	zero |= !strcmp(mode, "age-anon-zero") || !strcmp(mode, "file-zero") || !strcmp(mode, "age-zero");
 	int drain = !strcmp(mode, "drain") || (age && !file);
-	if (!disconnect && !silent && !bad && !duplicate && !zero && !random && !age && !file && !drain && strcmp(mode, "cold"))
+	if (!mixed && !disconnect && !silent && !bad && !duplicate && !zero && !random && !age && !file && !drain && strcmp(mode, "cold"))
 		return 2;
 	int fd = open("/sys/kernel/debug/upager_batch", O_RDWR | O_CLOEXEC | O_NONBLOCK);
 	if (fd < 0) {
@@ -73,7 +75,7 @@ int main(int argc, char **argv)
 		    !q.limit || q.limit > q.count)
 			return 4;
 		for (unsigned i = 0; i < q.count; i++)
-			if (!!(q.flags[i] & UP_BATCH_FILE) != file ||
+			if ((!mixed && !!(q.flags[i] & UP_BATCH_FILE) != file) ||
 			    ((q.flags[i] & UP_BATCH_ACTIVE) && !age))
 				return 4;
 		if (follow) {
@@ -105,25 +107,61 @@ int main(int argc, char **argv)
 		}
 		struct up_batch_reply r = { .seq = q.seq };
 		uint64_t masks[UP_BATCH_WORDS] = {0};
-		unsigned cached = 0;
+		unsigned selected = 0;
+		if (mixed) {
+			unsigned want_file = requests == 1 ? quota : 0;
+			if (want_file > q.limit)
+				return 9;
+			for (unsigned i = 0; i < q.count && want_file; i++) {
+				if (q.flags[i] & UP_BATCH_FILE) {
+					up_mask_set(masks, (uint16_t)i);
+					want_file--;
+					selected++;
+				}
+			}
+			if (want_file)
+				return 9;
+			/* After the first submission, avoid filling a short batch
+			 * with new mappings while swap I/O completes.
+			 */
+			unsigned cap = q.limit;
+			for (unsigned pass = 0; pass < 2; pass++) {
+				if (pass && requests > 1) {
+					if (selected)
+						break;
+					if (requests <= 3)
+						usleep(250);
+					cap = 1;
+				}
+				for (unsigned i = 0; i < q.count && selected < cap; i++) {
+					if ((q.flags[i] & UP_BATCH_FILE) ||
+					    !!(q.flags[i] & UP_BATCH_UNMAPPED_SWAP) != !pass)
+						continue;
+					up_mask_set(masks, (uint16_t)i);
+					selected++;
+				}
+			}
+			if (!selected)
+				return 9;
+		}
 		if (drain) {
 			repeats = q.limit == last_limit ? repeats + 1 : 0;
 			last_limit = q.limit;
-			for (unsigned i = 0; i < q.count && cached < q.limit; i++) {
+			for (unsigned i = 0; i < q.count && selected < q.limit; i++) {
 				if (q.flags[i] & UP_BATCH_UNMAPPED_SWAP) {
 					up_mask_set(masks, (uint16_t)i);
-					cached++;
+					selected++;
 				}
 			}
 		}
 		/* Keep full windows productive while writeback is still in flight. */
-		if ((cached < 128 && q.limit == 256) ||
-		    (q.limit < 256 && repeats >= 4 && repeats % 4 == 0))
-			cached = 0;
+		if (drain && ((selected < 128 && q.limit == 256) ||
+		    (q.limit < 256 && repeats >= 4 && repeats % 4 == 0)))
+			selected = 0;
 		/* Give writes time to complete when the inactive pool is tiny. */
-		if (age && !file && requests > 2 && requests <= 5 && !cached && q.count < 128)
+		if (age && !file && requests > 2 && requests <= 5 && !selected && q.count < 128)
 			usleep(250);
-		if (!cached && !zero && up_select_batch(q.flags, q.count, q.limit,
+		if (!selected && !zero && up_select_batch(q.flags, q.count, q.limit,
 					    random ? UP_POLICY_RANDOM : UP_POLICY_COLD_FIRST,
 					    UINT64_C(927351) + requests, masks))
 			return 4;

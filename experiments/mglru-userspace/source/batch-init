@@ -32,6 +32,9 @@ fi
 if [ -f /follow ]; then
     cases="follow-zero follow-half follow"
 fi
+if [ -f /mixed ]; then
+    cases="mix32 mix96"
+fi
 failed=0
 for mode in $cases; do
     $b mkdir /sys/fs/cgroup/pagerlab
