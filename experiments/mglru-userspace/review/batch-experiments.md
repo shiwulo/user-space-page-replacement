@@ -430,3 +430,24 @@ swap-drain 先執行同樣的第一階段，結束該 daemon，再由新 daemon 
 - service 序列 `aad7e219dc92a4ec4199c362ebc192cfda57727c14fb54361d2ab30f98afbea5`
 - small 序列 `9d4141e93a494de8ec74d1e03abc8a1c97eac7d84592b458368dacf58d013da7`
 - stream 序列 `b657b6914d8de2eb877c1f62db8a23f4b00a38100328f18dad154008b589e93e`
+
+### P9 同一次降限的匿名再選
+
+swap-recycle 在單次 30 MiB 降限內使用 --policy recycle --anon --prefetch。每批 1,024 頁的匿名清單餘量低於或等於 256 時提供 POLLPRI，另在耗盡、退役或過期時通知。壓力端不等待策略回覆。遮罩壓縮移到鎖外，最後用鎖內狀態重驗確認引用仍有效。daemon 看到 pageout 實績後才改選乾淨未映射 swap cache，無票且無候選時可重回冷選。後續批次必須全選這類候選、零新增寫出，並且實際消費大於零才認定同窗再選有進展。events 只能證明 poll 觀察到就緒。候選類別取自快照，未逐頁追蹤 swap slot。
+
+探索版僅耗盡通知，五次中三次全部實收來自預選，一次另有 32 頁原生實收，一次未趕上再選，後者序列 `1ae3ceed31a28cb6acefccf1c190f0b5686f13ac07d87dcff553df568190c001`。提前通知後六次試驗均有預選實收 512 頁，另有 64 頁原生實收及 2 次備援呼叫。第一趟換出 1,591 至 1,687 頁。這些結果只通過再選進展檢查，未達全數預選。含回歸 13 次開機、17 案。
+
+- 映像 SHA-256 `fdb78a548b1214f1f047aaa56ccbe244880df3f0ce5701897a116368136a4e42`
+- controls 序列 `00a866d066ac01b0dd6f330624dc41af9087558208a3f863ca79d75909cc6dc7`
+- handoff 序列 `6c04ef83a7fa5d91c72835ce9573fb869b541ba81f2cd9a38748d4634d97949f`
+- service 序列 `729904a4666e30645bb02ad996f7f95b092716d29183e3d62f9d9cfbfa762aba`
+- stream 序列 `58789ac7bda590a98fbff7cc3b91e6735c9cb19104dfe9b8d6d0405aa81078a4`
+- swap-drain 序列 `6047f5b445ada75b5f3d4ffac1dba8605d6dc1f6e07b318d956d9b1d3a576af5`
+- swap-native 序列 `06a32cc07c1a48ed9646119dc3cfefada65f3120facfa390fb5573352031b74a`
+- swap-policy 序列 `9f5d3bd87f59788d1b23809658c1976edac1bf51f76813b5041aa7c8643d7f18`
+- swap-recycle 序列 `273f460eb785cf8885e7c303ef077915923986bb43c5507d1a608801b9f6bc47`
+- swap-recycle 序列 `b1057801382a5e11ddc554064f043b4d0221f459196a11b2105ddfd9ff2a73c1`
+- swap-recycle 序列 `6273e191e1f1f765b16b8d4d8ddccdf66b8abfb22e6728acef6405e85a076019`
+- swap-recycle 序列 `4b3db932790b9472299083ad55123d2b831c2f2d08f28099acc7bd47584997bb`
+- swap-recycle 序列 `563284a1481756511b9f9017f23724ce1541de95e06b94213e7068f661b229ea`
+- swap-recycle 序列 `66ee18fdd4ffaf4b7f0be95f18898978c64ce3371d2d951383729a0600966246`

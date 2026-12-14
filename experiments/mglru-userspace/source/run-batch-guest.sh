@@ -4,8 +4,8 @@
 set -euo pipefail
 umask 077
 case ${1:-} in
-    small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|swap-native|swap-drain|swap-policy|stream|stream-stall|handoff|policyd|policyd-random|service|controls|kswapd|kswapd-native|kswapd-empty|kswapd-expire) suite=$1 ;;
-    *) echo "usage: KERNEL=... BUSYBOX=... $0 small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|swap-native|swap-drain|swap-policy|stream|stream-stall|handoff|policyd|policyd-random|service|controls|kswapd|kswapd-native|kswapd-empty|kswapd-expire" >&2; exit 2 ;;
+    small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|swap-native|swap-recycle|swap-drain|swap-policy|stream|stream-stall|handoff|policyd|policyd-random|service|controls|kswapd|kswapd-native|kswapd-empty|kswapd-expire) suite=$1 ;;
+    *) echo "usage: KERNEL=... BUSYBOX=... $0 small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|swap-native|swap-recycle|swap-drain|swap-policy|stream|stream-stall|handoff|policyd|policyd-random|service|controls|kswapd|kswapd-native|kswapd-empty|kswapd-expire" >&2; exit 2 ;;
 esac
 src=$(cd "$(dirname "$0")" && pwd)
 run=$(mktemp -d "$PWD/batch-run.XXXXXXXX")

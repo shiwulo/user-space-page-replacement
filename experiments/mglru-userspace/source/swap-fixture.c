@@ -65,6 +65,7 @@ int main(int argc, char **argv)
 
 	check(argc == 2 && p != MAP_FAILED && !pipe2(ready, O_CLOEXEC) &&
 	      !pipe2(resume, O_CLOEXEC), "setup");
+	int recycle = !strcmp(argv[1], "swap-recycle");
 	int native = !strcmp(argv[1], "swap-native");
 	pid_t load = fork();
 	check(load >= 0, "load");
@@ -110,7 +111,7 @@ int main(int argc, char **argv)
 		if (!daemon) {
 			check(dup2(log, 1) == 1, "stdout");
 			execl("/bin/upager-policyd", "upager-policyd", "--cgroup", CG,
-			      "--policy", phase ? "drain" : "cold", "--prefetch", "--anon", NULL);
+			      "--policy", recycle ? "recycle" : phase ? "drain" : "cold", "--prefetch", "--anon", NULL);
 			_exit(127);
 		}
 		close(log);

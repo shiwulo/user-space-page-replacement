@@ -5,6 +5,7 @@
 #include <inttypes.h>
 #include <linux/upager_batch.h>
 #include <signal.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -14,7 +15,8 @@
 #include "upager_select_batch.h"
 
 static volatile sig_atomic_t stopping;
-static int anonymous, drain;
+static int anonymous, drain, recycle;
+static unsigned notifications;
 
 static void stop(int sig)
 {
@@ -31,7 +33,7 @@ static int64_t now_ms(void)
 	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-static int stage(int fd, enum up_select_policy policy, uint64_t *seq, unsigned *count)
+static int stage(int fd, enum up_select_policy policy, uint64_t *seq, unsigned *count, unsigned *clean)
 {
 	struct up_batch_offer q[UP_PRE_WINDOWS];
 	struct up_batch_reply r[UP_PRE_WINDOWS] = {};
@@ -66,6 +68,11 @@ static int stage(int fd, enum up_select_policy policy, uint64_t *seq, unsigned *
 					    UINT64_C(927351) + q[w].seq, masks))
 				return EPROTO;
 		}
+		for (unsigned i = 0; i < q[w].count; i++)
+			if ((masks[i / 64] & (UINT64_C(1) << (i % 64))) &&
+			    (q[w].flags[i] & (UP_BATCH_UNMAPPED_SWAP | UP_BATCH_DIRTY)) ==
+			    UP_BATCH_UNMAPPED_SWAP)
+				(*clean)++;
 		last = r[w].seq = q[w].seq;
 		memcpy(r[w].mask, masks, sizeof(masks));
 		total += selected;
@@ -107,7 +114,21 @@ static int monitor(int fd, int interval, int64_t created)
 		if (now - created >= 1400 || now - start >= interval || b.dropped || !b.queued ||
 		    (b.taken && b.queued < 384 && now - changed >= 50))
 			break;
-		usleep(25000);
+		if (recycle) {
+			struct pollfd pfd = { .fd = fd, .events = POLLPRI };
+			int rc = poll(&pfd, 1, 25);
+
+			if (rc < 0 && errno != EINTR)
+				return errno;
+			if (rc > 0 && pfd.revents != POLLPRI)
+				return EIO;
+			if (rc > 0) {
+				notifications++;
+				break;
+			}
+		} else {
+			usleep(25000);
+		}
 	}
 	return 0;
 }
@@ -143,13 +164,17 @@ static int fill(struct selection *slot, int ctl, int cg, int parent,
 
 	if (fd < 0)
 		return errno;
-	rc = stopping ? EINTR : stage(fd, policy, seq, &slot->count);
+	unsigned clean = 0;
+	rc = stopping ? EINTR : stage(fd, policy, seq, &slot->count, &clean);
 	if (rc) {
 		close(fd);
 		return rc;
 	}
 	slot->fd = fd;
 	slot->gen = ++*rounds;
+	if (recycle)
+		printf("RESELECT generation=%" PRIu64 " drain=%d selected=%u clean=%u events=%u\n",
+		       slot->gen, drain, slot->count, clean, notifications);
 	printf("STAGED generation=%" PRIu64 " seq=%" PRIu64 " selected=%u\n",
 	       slot->gen, *seq, slot->count);
 	return 0;
@@ -176,6 +201,8 @@ static int finish(struct selection slot, uint64_t *consumed, uint64_t *reclaimed
 	if (pageout > b.isolated || slot.count != b.selected || b.selected != b.taken + b.queued + b.dropped ||
 	    b.taken != b.direct || b.kswapd || b.reclaimed > b.isolated || b.isolated > b.taken)
 		return EPROTO;
+	if (recycle && pageout)
+		drain = 1;
 	if (anonymous)
 		printf("PAGEOUT generation=%" PRIu64 " submitted=%u\n", slot.gen, pageout);
 	*consumed += b.taken;
@@ -203,6 +230,8 @@ static int run(int ctl, int cg, enum up_select_policy policy, int depth)
 				n++;
 				continue;
 			}
+			if (recycle && drain && !n && rc == EAGAIN)
+				drain = 0;
 			if (n && rc == EBUSY && retries++ < 5 && !stopping) {
 				usleep(1000);
 				continue;
@@ -247,11 +276,13 @@ int main(int argc, char **argv)
 	if (argc != 5 ||
 	    strcmp(argv[1], "--cgroup") || strcmp(argv[3], "--policy") ||
 	    (strcmp(argv[4], "cold") && strcmp(argv[4], "random") &&
-	     (!anonymous || strcmp(argv[4], "drain")))) {
-		fprintf(stderr, "usage: upager-policyd --cgroup PATH --policy cold|random|drain [--prefetch] [--anon]\n");
+	     (!anonymous || (strcmp(argv[4], "drain") &&
+			     (depth != 2 || strcmp(argv[4], "recycle")))))) {
+		fprintf(stderr, "usage: upager-policyd --cgroup PATH --policy cold|random|drain|recycle [--prefetch] [--anon]\n");
 		return 2;
 	}
 	drain = !strcmp(argv[4], "drain");
+	recycle = !strcmp(argv[4], "recycle");
 	sigemptyset(&sa.sa_mask);
 	if (sigaction(SIGINT, &sa, NULL) || sigaction(SIGTERM, &sa, NULL))
 		return 2;
@@ -262,7 +293,7 @@ int main(int argc, char **argv)
 		perror("upager-policyd open");
 		return 2;
 	}
-	int err = run(ctl, cg, !strcmp(argv[4], "cold") ? UP_POLICY_COLD_FIRST : UP_POLICY_RANDOM,
+	int err = run(ctl, cg, (recycle || !strcmp(argv[4], "cold")) ? UP_POLICY_COLD_FIRST : UP_POLICY_RANDOM,
 		      depth);
 	close(ctl);
 	close(cg);

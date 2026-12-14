@@ -12,21 +12,34 @@ def check(ok, context):
 
 def verify_swap(take, mode):
     prior = seq = sent = pre = scans = 0
+    recycle = mode == "swap-recycle"
+    observed = second = 0
     for phase in range(2 if mode == "swap-drain" else 1):
         check(take("SWAP_PHASE ") == f"SWAP_PHASE id={phase}", phase)
         staged = {}
         retired = got = taken = submitted = fallbacks = 0
         if mode != "swap-native":
             while True:
-                line = take(("STAGED ", "PAGEOUT ", "STOP "))
+                line = take(("RESELECT " if recycle else "STAGED ", "PAGEOUT ", "STOP "))
                 if line.startswith("STOP "):
                     break
-                if line.startswith("STAGED "):
+                if line.startswith(("RESELECT ", "STAGED ")):
+                    if recycle:
+                        gen = len(staged) + 1
+                        m = re.fullmatch(rf"RESELECT generation={gen} drain={int(gen > 2)} selected=(\d+) "
+                                         r"clean=(\d+) events=(\d+)", line)
+                        check(m, line)
+                        count, clean, events = map(int, m.groups())
+                        check(events >= observed and events <= retired, line)
+                        check((count == 1024 and clean == events == 0) if gen <= 2
+                              else (clean == count and events > 0 and sent + submitted > 0), line)
+                        observed = events
+                        line = take("STAGED ")
                     gen = len(staged) + 1
                     m = re.fullmatch(rf"STAGED generation={gen} seq=(\d+) selected=(\d+)", line)
                     check(m and gen <= retired + 2 and int(m[1]) >= seq + 4, line)
                     seq, staged[gen] = map(int, m.groups())
-                    check(0 < staged[gen] <= 1024, line)
+                    check(0 < staged[gen] <= 1024 and (not recycle or staged[gen] == count), line)
                     continue
                 retired += 1
                 m = re.fullmatch(rf"PAGEOUT generation={retired} submitted=(\d+)", line)
@@ -38,7 +51,11 @@ def verify_swap(take, mode):
                 check(m, line)
                 n, isolated, reclaimed, unused, calls = map(int, m.groups())
                 check(max(sent_now, reclaimed) <= isolated <= n and n + unused == staged[retired], line)
-                if phase:
+                if recycle and retired <= 2:
+                    check(sent_now == n == isolated > 0 and not reclaimed, line)
+                if recycle and retired > 2:
+                    second += reclaimed
+                if phase or (recycle and retired > 2):
                     check(not sent_now and n == isolated == reclaimed, line)
                 submitted += sent_now
                 got += reclaimed
@@ -72,6 +89,9 @@ def verify_swap(take, mode):
     check(steal == total == direct == anon and sent <= written == out and scan >= max(scans, steal), line)
     check(take("SWAP_COMPLETE ") == "SWAP_COMPLETE data_ok=1 oom=0 disabled_rejected=1", mode)
     check(take("END ") == f"END {mode} 0", mode)
+    if recycle:
+        check(second == pre > 0 and sent == written == swapped and scans == pre + sent, mode)
+        print(f"events={observed} native_scan={scan-scans} fallback_calls={fallbacks}")
     print(f"policy_submitted={sent} policy_reclaimed={pre} other_reclaimed={steal-pre} cached={cached}")
 
 
@@ -150,7 +170,7 @@ def verify(path, suite):
         cases = ["random" if suite == "policyd-random" else "cold"]
     lines = path.read_text(errors="replace").splitlines()
     check(not any(re.search(r"BUG:|WARNING:|Kernel panic|Oops:", s) for s in lines), path)
-    records = iter(s for s in lines if s.startswith(("SWAP", "ACCOUNT ", "PAGEOUT ", "POINT ", "PAUSED ", "DIRECT ", "HANDOFF", "WAVE ", "POLICY ", "STAGED ", "RETIRED ", "STOP ", "BATCH", "READY ", "SERVICE", "PRE ", "ZONE", "PRESS ", "START ", "END ", "DAEMON ")))
+    records = iter(s for s in lines if s.startswith(("RESELECT ", "SWAP", "ACCOUNT ", "PAGEOUT ", "POINT ", "PAUSED ", "DIRECT ", "HANDOFF", "WAVE ", "POLICY ", "STAGED ", "RETIRED ", "STOP ", "BATCH", "READY ", "SERVICE", "PRE ", "ZONE", "PRESS ", "START ", "END ", "DAEMON ")))
 
     def take(prefix):
         line = next(records, "")
@@ -348,6 +368,6 @@ def verify(path, suite):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk", "charge", "kswapd", "kswapd-native", "kswapd-empty", "kswapd-expire", "controls", "swap-native", "swap-policy", "swap-drain", "stream", "stream-stall", "handoff", "service", "policyd", "policyd-random"):
-        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd[-native|-empty|-expire]|controls|swap-{native,policy,drain}|stream[-stall]|handoff|service|policyd[-random] serial.raw")
+    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk", "charge", "kswapd", "kswapd-native", "kswapd-empty", "kswapd-expire", "controls", "swap-recycle", "swap-native", "swap-policy", "swap-drain", "stream", "stream-stall", "handoff", "service", "policyd", "policyd-random"):
+        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd[-native|-empty|-expire]|controls|swap-{native,policy,drain,recycle}|stream[-stall]|handoff|service|policyd[-random] serial.raw")
     verify(Path(sys.argv[2]), sys.argv[1])
