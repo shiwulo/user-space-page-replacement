@@ -18,12 +18,16 @@ static int ub_open(struct inode *inode, struct file *file)
 {
 	int ret = 0;
 
+	/* A replacement daemon cannot inherit an in-flight writer's rounds. */
+	if (!mutex_trylock(&ub_control))
+		return -EBUSY;
 	spin_lock(&ub_lock);
 	if (ub_online)
 		ret = -EBUSY;
 	else
 		ub_online = true;
 	spin_unlock(&ub_lock);
+	mutex_unlock(&ub_control);
 	return ret;
 }
 
@@ -255,7 +259,8 @@ static int ub_round(struct lruvec *lv, struct scan_control *sc, unsigned long le
 				 (is_file_lru(lru) ? UP_BATCH_FILE : 0) |
 				 (folio_test_referenced(f) ? UP_BATCH_REFERENCED : 0) |
 				 (folio_test_dirty(f) ? UP_BATCH_DIRTY : 0) |
-				 (folio_test_swapcache(f) && !folio_mapped(f) ?
+				 (!is_file_lru(lru) && folio_test_swapcache(f) &&
+				  !folio_mapped(f) ?
 				  UP_BATCH_UNMAPPED_SWAP : 0);
 	}
 	spin_unlock_irq(&lv->lru_lock);

@@ -1,6 +1,6 @@
 # 指定 memory.reclaim 的批次選頁試驗
 
-使用獨立 2 vCPU、768 MiB QEMU/KVM guest，單一記憶體節點、256 MiB 私有 swap，MGLRU 關閉，僅測非 root cgroup 的匿名基頁。實驗 writer 開啟專用 fd，daemon 以選取集合決定要處理的候選。此路徑沒有 classic 自動補掃，未達目標回 EAGAIN，已回收的頁不回滾。其他程序與非管理壓力路徑維持原狀。這是獨立試驗，未取得正式 M1 驗收。
+使用獨立 2 vCPU、768 MiB QEMU/KVM guest，單一記憶體節點、256 MiB 私有 swap，MGLRU 關閉，起初測非 root cgroup 的匿名基頁，後續增加乾淨檔案頁與 active 降級。實驗 writer 開啟專用 fd，daemon 以選取集合決定要處理的候選。此路徑沒有 classic 自動補掃，未達目標回 EAGAIN，已回收的頁不回滾。其他程序與非管理壓力路徑維持原狀。這是獨立試驗，未取得正式 M1 驗收。
 
 ## 第一版　每輪最多 64 個候選、32 個選取
 
@@ -88,3 +88,19 @@ done
 - file 序列 `4d2bcc5d4ffa13087961536755b11d29fe4f47e30c966161464f39cb007e0d2b`
 - large 序列 `69ecceaccae3311ee1641427d1dbf1101eb2769cee35a00e13f1771e4d71a2ee`
 - small 序列 `fb98a9b9c9eec122a2d05291ef89912558921b77d950c6770e5000ccf6516b01`
+
+## 端點中斷與回收進展
+
+writer 操作期間持有 ub_control。新 daemon 的 open 與變更降級選項的 ioctl 都採 trylock，忙碌時回 EBUSY。close 仍能取消未回答的請求，喚醒 writer。small 新增 disconnect，收到請求時嘗試變更選項，確認 EBUSY 後不回覆就關閉。檢查 writer 回 EAGAIN、收到零回覆、無掃描與實收，再以後續案例驗證端點能重新使用。這沒有刻意製造兩個 daemon 搶同一筆的排程。
+
+首次回歸的大目標 drain 有一窗只實收 16273，剩 111 頁，等待 6260437 ns，回 EAGAIN。序列 SHA-256 為 `7f7aa58200ee62ac0d1cbfebb32a440fbab5811bdb94bb9967dbcfa2f157c5c4`。沒有逐頁歷史可判定是否重複提名同一頁。修訂後若小於 256 的提名上限連續不變，每四次重複讓冷頁排序重新選整批。這個上限也受可見候選數限制，並不等於精確剩餘量。
+
+修訂後六次獨立開機均通過，含兩次各十窗的大目標。以下列出 SHA-256。
+
+- 映像 `056f9d60bc9070f59fad32de1992430845d02d8380ec2cd95e09ce77eee206a0`
+- age-anon 序列 `9b0ac68b91fd3dfa1ef38fdfff841ba458f4f675b41ec04f46891838dc898e11`
+- age 序列 `546040d9771ed1cce4b8d3c09d871d78eaaac13cab2c38f13d2b51de3a0fbd6c`
+- file 序列 `c9df7fa2f89d86ad1767dcab69e6bbe26af325ba3a0cc5d6188cc417df0c643b`
+- large 序列 `23f50dbfbe04b4bcba64f933c6915fc6b38a7b165ce3f00e62b7c63f205dcb80`
+- large 序列 `73773b524a27f332481f8a1641b78a71c81677a13f4ff3baedaa2e56a4a8185b`
+- small 序列 `ee00d0f8e0ba721d952301a1755a7f887104f85eff75df721b741b7d86d027fc`

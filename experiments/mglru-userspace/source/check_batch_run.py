@@ -13,7 +13,7 @@ def check(ok, context):
 def verify(path, suite):
     large = suite == "large"
     cases = ("cold drain drain cold cold drain drain cold cold drain" if large
-             else "off zero bad silent duplicate random cold drain").split()
+             else "off zero bad silent disconnect duplicate random cold drain").split()
     if suite in ("file", "age", "age-anon"):
         cases = [suite + "-zero", suite]
     lines = path.read_text(errors="replace").splitlines()
@@ -56,7 +56,7 @@ def verify(path, suite):
         check(b["received"] == b["consumed"] + b["rejected"], b)
         if daemon is not None:
             check(daemon == dict(requests=n, picks=b["picked"] + b["age_picks"], rejected=b["rejected"]), b)
-        if mode in ("off", "zero", "bad", "silent", "file-zero", "age-zero", "age-anon-zero"):
+        if mode in ("off", "zero", "bad", "silent", "disconnect", "file-zero", "age-zero", "age-anon-zero"):
             check(b["err"] == -b["rc"] == 11 and b["swap"] == b["picked"] == 0, b)
             check(n == (mode != "off") and b["consumed"] == (mode in ("zero", "file-zero", "age-zero", "age-anon-zero")), b)
             check(b["rejected"] == (mode == "bad"), b)

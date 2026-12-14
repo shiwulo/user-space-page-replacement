@@ -81,6 +81,7 @@ int main(int argc, char **argv)
 	check(target && target < pages, "target");
 	int off = !strcmp(mode, "off"), bad = !strcmp(mode, "bad");
 	int silent = !strcmp(mode, "silent"), zero = !strcmp(mode, "zero");
+	int disconnect = !strcmp(mode, "disconnect");
 	int age_file = !strcmp(mode, "age") || !strcmp(mode, "age-zero");
 	int age = age_file || !strcmp(mode, "age-anon") || !strcmp(mode, "age-anon-zero");
 	int file = age_file || !strcmp(mode, "file") || !strcmp(mode, "file-zero");
@@ -221,10 +222,10 @@ int main(int argc, char **argv)
 		return 11;
 	if (stolen != got || scanned != picks)
 		return 11;
-	if (off || bad || zero || silent)
+	if (off || bad || zero || silent || disconnect)
 		return !(err == EAGAIN && !swapped && !picks && !got &&
 			 consumed == (unsigned)zero && rounds == (unsigned)!off && rejects == (unsigned)bad &&
-			 (off ? wait == 0 : (zero ? wait > 0 : wait >= 25000000)));
+			 (off ? wait == 0 : ((zero || disconnect) ? wait > 0 : wait >= 25000000)));
 	return !(wr == n && !err && got == goal && (file ? (!swapped && pages - present == got) : swapped >= got) && rounds && consumed == rounds &&
 		 rejects == (dup ? rounds : 0));
 }

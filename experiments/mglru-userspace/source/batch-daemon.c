@@ -29,6 +29,7 @@ int main(int argc, char **argv)
 		return 2;
 	const char *mode = argv[1];
 	int silent = !strcmp(mode, "silent"), bad = !strcmp(mode, "bad");
+	int disconnect = !strcmp(mode, "disconnect");
 	int duplicate = !strcmp(mode, "duplicate"), zero = !strcmp(mode, "zero");
 	int random = !strcmp(mode, "random");
 	int age_file = !strcmp(mode, "age") || !strcmp(mode, "age-zero");
@@ -36,7 +37,7 @@ int main(int argc, char **argv)
 	int file = age_file || !strcmp(mode, "file") || !strcmp(mode, "file-zero");
 	zero |= !strcmp(mode, "age-anon-zero") || !strcmp(mode, "file-zero") || !strcmp(mode, "age-zero");
 	int drain = !strcmp(mode, "drain") || (age && !file);
-	if (!silent && !bad && !duplicate && !zero && !random && !age && !file && !drain && strcmp(mode, "cold"))
+	if (!disconnect && !silent && !bad && !duplicate && !zero && !random && !age && !file && !drain && strcmp(mode, "cold"))
 		return 2;
 	int fd = open("/sys/kernel/debug/upager_batch", O_RDWR | O_CLOEXEC | O_NONBLOCK);
 	if (fd < 0) {
@@ -49,6 +50,7 @@ int main(int argc, char **argv)
 	if (argc == 4 && write(atoi(argv[2]), "R", 1) != 1)
 		return 2;
 	uint64_t requests = 0, picks = 0, rejects = 0, digest = 0;
+	unsigned last_limit = 0, repeats = 0;
 	for (;;) {
 		if (poll(p, 2, -1) < 0) {
 			if (errno == EINTR)
@@ -71,6 +73,11 @@ int main(int argc, char **argv)
 			    ((q.flags[i] & UP_BATCH_ACTIVE) && !age))
 				return 4;
 		requests++;
+		if (disconnect) {
+			if (ioctl(fd, UP_BATCH_AGE_FIRST) != -1 || errno != EBUSY)
+				return 7;
+			break;
+		}
 		if (silent) {
 			p[0].fd = -1;
 			continue;
@@ -79,6 +86,8 @@ int main(int argc, char **argv)
 		uint64_t masks[UP_BATCH_WORDS] = {0};
 		unsigned cached = 0;
 		if (drain) {
+			repeats = q.limit == last_limit ? repeats + 1 : 0;
+			last_limit = q.limit;
 			for (unsigned i = 0; i < q.count && cached < q.limit; i++) {
 				if (q.flags[i] & UP_BATCH_UNMAPPED_SWAP) {
 					up_mask_set(masks, (uint16_t)i);
@@ -87,7 +96,8 @@ int main(int argc, char **argv)
 			}
 		}
 		/* Keep full windows productive while writeback is still in flight. */
-		if (cached && cached < 128 && q.limit == 256)
+		if ((cached < 128 && q.limit == 256) ||
+		    (q.limit < 256 && repeats >= 4 && repeats % 4 == 0))
 			cached = 0;
 		/* Give writes time to complete when the inactive pool is tiny. */
 		if (age && !file && requests > 2 && requests <= 5 && !cached && q.count < 128)
