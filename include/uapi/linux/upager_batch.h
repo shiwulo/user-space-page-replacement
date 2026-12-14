@@ -37,6 +37,10 @@ struct up_pre_stats {
 /* Submit a cgroup v2 directory fd. Returns a new selection fd. */
 #define UP_PRE_BIND _IOW(0xb7, 6, __s32)
 #define UP_PRE_STATS _IOR(0xb7, 4, struct up_pre_stats)
+/* Stop new takes. Retry EAGAIN until in-flight reclaim completes.
+ * queued and dropped freeze at retirement. Close releases unused pages.
+ */
+#define UP_PRE_RETIRE _IOR(0xb7, 7, struct up_pre_stats)
 
 struct up_batch_offer {
 	__aligned_u64 seq;

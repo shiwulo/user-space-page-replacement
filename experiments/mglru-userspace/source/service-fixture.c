@@ -8,43 +8,7 @@
 #include <dirent.h>
 #include "upager_select_batch.h"
 
-enum { PHASES = 3, PAGES = 8192, LEN = PAGES * PAGE };
-
-static void control(const char *path, const char *value)
-{
-	int fd = open(path, O_WRONLY);
-	ssize_t n = strlen(value);
-
-	check(fd >= 0 && write(fd, value, n) == n, path);
-	close(fd);
-}
-
-static unsigned char *map_data(int fd)
-{
-	unsigned char *p = mmap(NULL, LEN, PROT_READ, MAP_SHARED, fd, 0);
-
-	check(p != MAP_FAILED && !madvise(p, LEN, MADV_RANDOM), "disk map");
-	return p;
-}
-
-static int workload(int ready, int resume)
-{
-	prctl(PR_SET_NAME, "page-load");
-	control(CG "cgroup.procs", "0");
-	unsigned char *p = map_data(open("/dev/vdb", O_RDONLY));
-
-	for (int phase = 0; phase <= PHASES; phase++) {
-		for (unsigned i = 0; i < LEN; i++)
-			if (p[i] != tag(i))
-				return 1;
-		if (phase == PHASES)
-			break;
-		check(!madvise(p, LEN, MADV_COLD) && resident(p, PAGES) == PAGES, "reset");
-		signal_fd(ready);
-		await_fd(resume);
-	}
-	return 0;
-}
+#include "policy-load.h"
 
 static int descriptor_count(void)
 {
@@ -95,6 +59,7 @@ static int policy(int events, int requests)
 		int fd = ioctl(ctl, UP_PRE_BIND, &cg);
 		check(fd >= 0 && (fcntl(fd, F_GETFD) & FD_CLOEXEC), "bind");
 		check(ioctl(ctl, UP_PRE_BIND, &cg) == -1 && errno == EBUSY, "busy ticket");
+		check(ioctl(fd, UP_PRE_RETIRE, &stats) == -1 && errno == EINVAL, "early retire");
 		check(read(fd, offers, sizeof(offers)) == sizeof(offers), "snapshot");
 		if (phase)
 			check(write(fd, old, sizeof(old)) == -1 && errno == ESTALE, "old selection");
@@ -148,6 +113,12 @@ static int policy(int events, int requests)
 		      stats.direct == stats.reclaimed && stats.reclaimed == steal &&
 		      scan == steal && steal >= 512 && steal == matched && steal == absent &&
 		      !stats.dropped && !stats.kswapd && !stats.fallback && !bg, "accounting");
+		struct up_pre_stats final;
+		check(ioctl(fd, UP_PRE_RETIRE, NULL) == -1 && errno == EFAULT, "copy fault");
+		if (!phase)
+			usleep(2200000); /* Cross expiry before retrying the frozen snapshot. */
+		check(!ioctl(fd, UP_PRE_RETIRE, &final) &&
+		      !memcmp(&final, &stats, sizeof(final)), "retire retry");
 		check(!close(fd), "retire");
 		signal_fd(events);
 	}

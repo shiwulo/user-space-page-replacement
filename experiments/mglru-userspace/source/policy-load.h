@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: GPL-2.0
+#ifndef UP_POLICY_LOAD_H
+#define UP_POLICY_LOAD_H
+#include "batch-test.h"
+#include <sys/prctl.h>
+
+enum { PHASES = 3, PAGES = 8192, LEN = PAGES * PAGE };
+
+static void control(const char *path, const char *value)
+{
+	int fd = open(path, O_WRONLY);
+	ssize_t n = strlen(value);
+
+	check(fd >= 0 && write(fd, value, n) == n, path);
+	close(fd);
+}
+
+static unsigned char *map_data(int fd)
+{
+	unsigned char *p = mmap(NULL, LEN, PROT_READ, MAP_SHARED, fd, 0);
+
+	check(p != MAP_FAILED && !madvise(p, LEN, MADV_RANDOM), "disk map");
+	return p;
+}
+
+static int workload(int ready, int resume)
+{
+	prctl(PR_SET_NAME, "page-load");
+	control(CG "cgroup.procs", "0");
+	unsigned char *p = map_data(open("/dev/vdb", O_RDONLY));
+
+	for (int phase = 0; phase <= PHASES; phase++) {
+		for (unsigned i = 0; i < LEN; i++)
+			if (p[i] != tag(i))
+				return 1;
+		if (phase == PHASES)
+			break;
+		check(!madvise(p, LEN, MADV_COLD) && resident(p, PAGES) == PAGES, "reset");
+		signal_fd(ready);
+		await_fd(resume);
+	}
+	return 0;
+}
+
+#endif

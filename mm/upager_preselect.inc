@@ -13,7 +13,8 @@ struct ub_ticket {
 	unsigned int capacity;
 	struct up_pre_stats stats;
 	unsigned long deadline;
-	bool committed, expired, background;
+	bool committed, expired, background, retired;
+	u32 unused, expired_at_retire;
 };
 
 static DEFINE_SPINLOCK(ub_ticket_lock);
@@ -317,10 +318,31 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 
 	if (cmd == UP_PRE_INDICES)
 		return ub_indices(t, (void __user *)arg);
-	if (cmd != UP_PRE_STATS)
+	if (cmd != UP_PRE_STATS && cmd != UP_PRE_RETIRE)
 		return -ENOTTY;
 	spin_lock(&ub_ticket_lock);
+	/* Stop admission under the same lock that charges taken. Completion
+	 * charges direct or kswapd only after all shrink results are final.
+	 * Expiry can still release references while the caller retries.
+	 */
+	if (cmd == UP_PRE_RETIRE && !t->retired) {
+		if (!t->committed) {
+			spin_unlock(&ub_ticket_lock);
+			return -EINVAL;
+		}
+		t->retired = true;
+		t->unused = t->stats.queued;
+		t->expired_at_retire = t->stats.dropped;
+	}
 	stats = t->stats;
+	if (t->retired) {
+		stats.queued = t->unused;
+		stats.dropped = t->expired_at_retire;
+		if (stats.taken != stats.direct + stats.kswapd) {
+			spin_unlock(&ub_ticket_lock);
+			return -EAGAIN;
+		}
+	}
 	spin_unlock(&ub_ticket_lock);
 	return copy_to_user((void __user *)arg, &stats, sizeof(stats)) ? -EFAULT : 0;
 }
@@ -371,7 +393,8 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	if (!css)
 		goto put_cg;
 	memcg = mem_cgroup_from_css(css);
-	if (css->cgroup != cg || css_is_dying(css) || mem_cgroup_is_root(memcg))
+	if (css->cgroup != cg || css_is_dying(css) || mem_cgroup_is_root(memcg) ||
+	    (current->mm && mm_match_cgroup(current->mm, memcg)))
 		goto put_css;
 	fd = get_unused_fd_flags(O_CLOEXEC);
 	if (fd < 0) {
@@ -417,7 +440,7 @@ static noinline bool ub_consume(struct lruvec *lv, struct scan_control *sc,
 	    !spin_trylock(&ub_ticket_lock))
 		return false;
 	t = ub_live;
-	if (!t || !t->committed || t->memcg != lruvec_memcg(lv) ||
+	if (!t || t->retired || !t->committed || t->memcg != lruvec_memcg(lv) ||
 	    css_is_dying(&t->memcg->css) ||
 	    lru_gen_enabled() || t->background != !!current_is_kswapd())
 		goto skip;

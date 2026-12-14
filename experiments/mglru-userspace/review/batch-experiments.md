@@ -317,3 +317,34 @@ service 套件以三個行程分開負載、政策和壓力控制。只有負載
 - service 序列 `3b3eea672a8ae5cb1074f5af3a734e6530175c62481cc8577a046371163f513e`
 - service 序列 `81f3ff48507a991dbf605f8fd24f54eb8568344f7721cb77ef539c3a566254c4`
 - small 序列 `22c597952a9d06c96469d9e6ebfa10d41f63736a62c5e206b7b4c8867636e162`
+
+### P9 常駐使用者空間策略與退役
+
+在隔離 guest 執行 `run-batch-guest.sh policyd` 或 `policyd-random`。控制端啟動 `upager-policyd --cgroup /sys/fs/cgroup/pagerlab --policy cold` 或 `random`，只讀取逐行輸出，最後送 SIGTERM。daemon 不繼承負載同步管線，不改 memory.max。控制端等無壓力刷新，三次從完整 32 MiB 降到 30 MiB，逐輪查 mincore 並讀回全部內容。這裡核對缺頁總數，逐頁身分另由 service 案例核對。
+
+每 25 ms 查詢，清單耗盡即輪替，餘量低於 384 且消費靜止至少 50 ms 或滿 1.4 秒亦輪替。空候選退避 100 ms。UP_PRE_RETIRE 在鎖內禁止新消費，凍結未用與過期數，等 taken 等於 direct 加 kswapd 才回傳。使用者端重試最多 5,000 次，每次間隔約 1 ms。失敗退出時 error 非零，總數只含完成對帳的世代。service 另驗未提交退役被拒、輸出位址錯誤後跨 2 秒到期再讀仍得到相同快照。
+
+冷頁優先三輪 976、687、687 頁，隨機三輪 975、687、686 頁。各六個世代，三個無消費，總數分別為 2,350 與 2,348，逐輪實收等於缺頁數，合計等於 pgscan、pgsteal，背景掃描為零。控制端等刷新才施壓，未涵蓋關閉與再綁定間的空窗。票內 fallback 只記部分備援呼叫。無法據此推論連續壓力覆蓋率或比較效能。
+
+以 runner 複製出的 include 目錄作為 -I，C11 編譯 test-policyd.c，ASan 與 UBSan 下七組模擬系統呼叫通過。包括中斷後多次 EAGAIN、重試耗盡、目標消失、停止、過期、空候選與統計讀取錯誤。這些時序由測試注入。test-policyd-log.py 對兩份序列各拒絕 112 次變造。
+
+- 映像 SHA-256 `c46853a65cf4169e2943b864259ec560398bd5403384e01a6a1e73ae3631d960`
+- age-anon 序列 `bf41077951ce73757195eb74f0ffc78bb57109ac12d9cdaba595d21738a8fdb3`
+- age 序列 `588b8525c3909697e31a3d6ea2a0384ec0e41a2fdef957173c91d2013be05309`
+- bulk 序列 `4b836fa43f9eecde86f21b98b2d6e9a8710e75124f60c09b1c6f7d566c4dfec2`
+- charge 序列 `6d48a99cc84d944b6088822eaf8ea76a7c130261667ff74c7780235f11a2e1f3`
+- controls 序列 `1fe3844a72a344feef4f6516da08ea17df632d7a2cad116a0b753ebc7c82cb20`
+- file 序列 `9cae89e189db3a148cfe02e3636f6b7985b9ac0da0d785ecf013b92b43fc77b3`
+- follow 序列 `d57d86947e847bcbbaf89e6c8c57a1fafbbb7b685df0e74743ada9635d5fd260`
+- kswapd-empty 序列 `51aa79d8c6e7671779149b0c5971d9bf5b4b4d858df3b0c0a3bd34e67af9a763`
+- kswapd-expire 序列 `751acc2903af0530f2ba8395f185b82876ee85106f41c09a337a6001bb467fc9`
+- kswapd-native 序列 `38eed5c21f9b772946cdf0c1acd3a5f25aaa4c930ffb2d7219019d648fea2fde`
+- kswapd 序列 `95de2c1dcae491aea196a37b3473b35a8d09d4064205e564fa23b66503a27497`
+- large 序列 `7847273eacaa588462b4f6c82b66593a985cfa583e54547fdd0c45a587cc24c7`
+- mixed 序列 `b7116ee8287780d78d90e8d44056c726e2c91e74a5a0c162c6d02f4982a2e00f`
+- policyd-random 序列 `4b311a8066862effbf2b3c2f56699f3cff532b218503cef7c35a4ce766d07b8b`
+- policyd 序列 `9b7f54b3d53eb696faab81087bef6a181f58f4a4b3b70cae2dc206b54fae72e8`
+- pressure 序列 `377f8f14e5694f55d940c927adbc5b744105dc82c08f584456457ed13361fc6a`
+- service 序列 `71f1dde0b5a63530156de88652dcab4bc28a03a11f08d80d7e6d5afc3dc9862c`
+- service 序列 `876e6d39926bac1d4ee7b4a7fa75b0de9f07811dcce77db0ce5001bd4e34a741`
+- small 序列 `763289e1be06a7271e328cb5b8a5899dcdfd1aa383bd72489532d963f829bb7e`

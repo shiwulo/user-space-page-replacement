@@ -30,9 +30,11 @@ def verify(path, suite):
         cases = ["bulk-late", "bulk-expire", "bulk-exhaust", "bulk-stale", "bulk-locked"]
     if suite == "service":
         cases = ["service"]
+    if suite.startswith("policyd"):
+        cases = ["random" if suite == "policyd-random" else "cold"]
     lines = path.read_text(errors="replace").splitlines()
     check(not any(re.search(r"BUG:|WARNING:|Kernel panic|Oops:", s) for s in lines), path)
-    records = iter(s for s in lines if s.startswith(("BATCH", "READY ", "SERVICE", "PRE ", "ZONE", "PRESS ", "START ", "END ", "DAEMON ")))
+    records = iter(s for s in lines if s.startswith(("WAVE ", "POLICY ", "STAGED ", "RETIRED ", "STOP ", "BATCH", "READY ", "SERVICE", "PRE ", "ZONE", "PRESS ", "START ", "END ", "DAEMON ")))
 
     def take(prefix):
         line = next(records, "")
@@ -56,6 +58,38 @@ def verify(path, suite):
     take("BATCH_BOOT ")
     for mode in cases:
         check(take("START ") == "START " + mode, mode)
+        if suite.startswith("policyd"):
+            waves = {}
+            for i in range(3):
+                line = take("WAVE ")
+                m = re.fullmatch(rf"WAVE phase={i} generation=(\d+) absent=(\d+)", line)
+                check(m, line)
+                gen, absent = map(int, m.groups())
+                check(gen > max(waves, default=1) and 512 <= absent <= 1024, line)
+                waves[gen] = absent
+            seq = total = 0
+            gen = 0
+            while True:
+                line = take(("STAGED ", "STOP "))
+                if line.startswith("STOP "):
+                    break
+                gen += 1
+                m = re.fullmatch(rf"STAGED generation={gen} seq=(\d+) selected=(\d+)", line)
+                check(m, line)
+                nxt, selected = map(int, m.groups())
+                check(nxt >= seq + 4 and 0 < selected <= 1024, line)
+                seq = nxt
+                n = waves.get(gen, 0)
+                check(not n or selected == 1024, line)
+                total += n
+                result = take("RETIRED ")
+                check(result == f"RETIRED generation={gen} taken={n} isolated={n} reclaimed={n} "
+                      f"unused={selected-n} expired=0 fallback=0", result)
+            check(gen >= max(waves) and total == sum(waves.values()), waves)
+            check(line == f"STOP generations={gen} taken={total} reclaimed={total} error=0", line)
+            check(take("POLICY ") == f"POLICY scan={total} steal={total} bg=0 data_ok=1 oom=0", total)
+            check(take("END ") == f"END {mode} 0", mode)
+            continue
         if suite == "service":
             last = 0
             for phase in range(3):
@@ -177,6 +211,6 @@ def verify(path, suite):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk", "charge", "kswapd", "kswapd-native", "kswapd-empty", "kswapd-expire", "controls", "service"):
-        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd[-native|-empty|-expire]|controls|service serial.raw")
+    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk", "charge", "kswapd", "kswapd-native", "kswapd-empty", "kswapd-expire", "controls", "service", "policyd", "policyd-random"):
+        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd[-native|-empty|-expire]|controls|service|policyd[-random] serial.raw")
     verify(Path(sys.argv[2]), sys.argv[1])

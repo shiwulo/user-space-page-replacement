@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: GPL-2.0
+/* Run the actual daemon loop against scripted system calls, without a guest. */
+#define _GNU_SOURCE
+#include <assert.h>
+#include <stdarg.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+static int fake_ioctl(int, unsigned long, ...);
+static int fake_sleep(useconds_t);
+static int fake_close(int);
+static ssize_t fake_read(int, void *, size_t);
+static ssize_t fake_write(int, const void *, size_t);
+
+#define ioctl fake_ioctl
+#define usleep fake_sleep
+#define close fake_close
+#define read fake_read
+#define write fake_write
+#define main policy_main
+#include "upager-policyd.c"
+#undef main
+
+enum scenario { RETRY, TIMEOUT, GONE, CANCEL, STALE, EMPTY, BAD_STATS };
+static enum scenario scenario;
+static int retires, polls, writes, closes, sleeps;
+
+static int fake_ioctl(int fd, unsigned long cmd, ...)
+{
+	va_list args;
+	va_start(args, cmd);
+	if (cmd == UP_PRE_BIND) {
+		va_end(args);
+		assert(fd == 1);
+		if (scenario == CANCEL)
+			stop(SIGTERM);
+		if (scenario == GONE && closes) {
+			errno = ENODEV;
+			return -1;
+		}
+		return 3;
+	}
+	struct up_pre_stats *b = va_arg(args, struct up_pre_stats *);
+	va_end(args);
+	assert(fd == 3);
+	*b = (struct up_pre_stats){ .selected = 1, .taken = 1 };
+	if (cmd == UP_PRE_STATS) {
+		assert(!retires && !polls++);
+		if (scenario == BAD_STATS) {
+			errno = EIO;
+			return -1;
+		}
+		return 0;
+	}
+	assert(cmd == UP_PRE_RETIRE);
+	retires++;
+	if (scenario == TIMEOUT || (scenario == RETRY && retires <= 4)) {
+		errno = retires == 1 ? EINTR : EAGAIN;
+		return -1;
+	}
+	b->direct = b->isolated = b->reclaimed = 1;
+	if (scenario == RETRY)
+		stop(SIGTERM);
+	return 0;
+}
+
+static int fake_sleep(useconds_t us)
+{
+	sleeps++;
+	if (scenario == STALE || scenario == EMPTY) {
+		assert(us == 100000);
+		stop(SIGINT);
+	} else {
+		assert(us == 1000 && retires);
+	}
+	return 0;
+}
+
+static int fake_close(int fd)
+{
+	assert(fd == 3 && !closes++);
+	return 0;
+}
+
+static ssize_t fake_read(int fd, void *buf, size_t len)
+{
+	struct up_batch_offer *q = buf;
+	assert(fd == 3 && len == UP_PRE_WINDOWS * sizeof(*q) && !stopping);
+	memset(buf, 0, len);
+	for (unsigned i = 0; i < UP_PRE_WINDOWS; i++)
+		q[i].seq = i + 1;
+	if (scenario != EMPTY)
+		q->count = q->limit = 1;
+	q->flags[0] = UP_BATCH_FILE;
+	return len;
+}
+
+static ssize_t fake_write(int fd, const void *buf, size_t len)
+{
+	const struct up_batch_reply *r = buf;
+	assert(fd == 3 && !writes++ && r->mask[0] == 1 && !stopping);
+	if (scenario == STALE) {
+		errno = ESTALE;
+		return -1;
+	}
+	return len;
+}
+
+int main(void)
+{
+	const int errors[] = { 0, ETIMEDOUT, ENODEV, 0, 0, 0, EIO };
+	const int attempts[] = { 5, 5000, 1, 0, 0, 0, 1 };
+	const int waits[] = { 4, 5000, 0, 0, 1, 1, 0 };
+
+	for (scenario = RETRY; scenario <= BAD_STATS; scenario++) {
+		stopping = retires = polls = writes = closes = sleeps = 0;
+		assert(run(1, 2, UP_POLICY_RANDOM) == errors[scenario]);
+		assert(retires == attempts[scenario] && sleeps == waits[scenario]);
+		assert(closes == 1 && writes == (scenario != CANCEL && scenario != EMPTY));
+	}
+	puts("7 daemon scenarios passed");
+	return 0;
+}
