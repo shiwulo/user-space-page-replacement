@@ -38,6 +38,8 @@ def verify(path, large):
         b = fields("BATCH")
         n = b["rounds"]
         got = b["reclaimed"]
+        check(b["present"] + b["swap"] == (32768 if large else 8192), b)
+        check(b["swap"] == got + b["cached"] and b["cached"] >= 0, b)
         check(b["target"] == (16384 if large else 128), b)
         check(b["data_ok"] == b["daemon_ok"] == 1 and b["bg"] == b["oom"] == 0, b)
         check(0 <= b["wait_ns"] <= 30000000 and 0 <= b["stalled"] <= n <= 1024, b)

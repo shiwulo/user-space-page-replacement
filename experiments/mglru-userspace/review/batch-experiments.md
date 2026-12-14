@@ -45,3 +45,7 @@
 - 失敗大目標序列 `62bd24c112dbfe3bc8c8b156d699ed21c14772997209143926b32de5fc2e22be`
 - 修訂後小目標序列 `961fe34fc7b771ddcb5cd6294f65e99fbe8af2d0b7cbaa7321c38b7bfd6f84c5`
 - 修訂後大目標序列 `831607ece56e6a4940afa735cdb250f7dd6e41eda60f52f9602af94355365d41`
+
+### 交換快取對帳
+
+另跑小目標八窗與大目標十窗，全部符合「present + swapped = 工作集頁數」及「swapped = 實收 + 同一 memcg 的 swapcached 增量頁數」。這支持額外換出的頁仍在交換快取的解釋。僅適用此靜止、無共享的匿名工作集，無法由總數還原逐頁寫回順序。兩次序列 SHA-256 為 `d98eb405fa4baa6da488e5fa34a98b7c385cc0f722ec367d541cce8a5005dbe9` 和 `678b802362b9ef41f396a3f9df0ff509ad783290268d9431b9d1b1a6f488ad0c`。

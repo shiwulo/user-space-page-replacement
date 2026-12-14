@@ -126,6 +126,7 @@ int main(int argc, char **argv)
 	unsigned long oom = counter(CG "memory.events", "oom_kill");
 	unsigned long scanned = counter(CG "memory.stat", "pgscan");
 	unsigned long stolen = counter(CG "memory.stat", "pgsteal");
+	unsigned long cache = counter(CG "memory.stat", "swapcached");
 	int n = snprintf(buf, sizeof(buf), "%u swappiness=max", target * PAGE);
 	ssize_t wr = write(writer, buf, n);
 	int err = wr < 0 ? errno : 0;
@@ -148,18 +149,21 @@ int main(int argc, char **argv)
 	scanned = counter(CG "memory.stat", "pgscan") - scanned;
 	stolen = counter(CG "memory.stat", "pgsteal") - stolen;
 	unsigned swapped = 0;
+	cache = (counter(CG "memory.stat", "swapcached") - cache) / PAGE;
+	unsigned present = 0;
 	for (unsigned i = 0; i < pages; i++) {
 		uint64_t entry;
 		off_t pos = (off_t)((uintptr_t)area / PAGE + i) * 8;
 		check(pread(pagemap, &entry, 8, pos) == 8, "pagemap");
 		swapped += (entry >> 62) & 1;
+		present += entry >> 63;
 	}
 	bg = counter("/proc/vmstat", "pgscan_kswapd") - bg;
 	oom = counter(CG "memory.events", "oom_kill") - oom;
 	signal_fd(done[1]);
 	int data_ok = join(child);
-	printf("BATCH mode=%s err=%d swap=%u bg=%lu oom=%lu daemon_ok=%d data_ok=%d scan=%lu steal=%lu %s",
-	       mode, err, swapped, bg, oom, daemon_ok, data_ok, scanned, stolen, buf);
+	printf("BATCH mode=%s err=%d swap=%u bg=%lu oom=%lu daemon_ok=%d data_ok=%d scan=%lu steal=%lu cached=%lu present=%u %s",
+	       mode, err, swapped, bg, oom, daemon_ok, data_ok, scanned, stolen, cache, present, buf);
 	if (!data_ok || oom)
 		return 20;
 	if (received != consumed + rejects || consumed > rounds || bg || !daemon_ok || goal != target || wait > 30000000 ||
