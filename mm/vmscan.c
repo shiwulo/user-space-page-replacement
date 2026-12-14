@@ -1997,7 +1997,10 @@ static bool up_classic_isolate(struct folio *f, struct lruvec *lv,
 {
 	lockdep_assert_held(&lv->lru_lock);
 	if (!up_classic_eligible(f, lv, sc) || folio_is_file_lru(f) ||
-	    folio_lru_gen(f) >= 0 || !folio_test_clear_lru(f))
+#ifdef CONFIG_LRU_GEN
+	    folio_lru_gen(f) >= 0 ||
+#endif
+	    !folio_test_clear_lru(f))
 		return false;
 	folio_get(f);
 	lruvec_del_folio(lv, f);
@@ -2021,7 +2024,7 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
 	bool stalled = false;
 
-	if (picked && WARN_ON_ONCE(nr_to_scan > UP_BATCH_MAX))
+	if (picked && WARN_ON_ONCE(nr_to_scan > 64))
 		return 0;
 
 	while (unlikely(too_many_isolated(pgdat, file, sc))) {

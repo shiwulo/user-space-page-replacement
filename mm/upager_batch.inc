@@ -5,7 +5,7 @@ static DECLARE_WAIT_QUEUE_HEAD(ub_queue);
 static struct task_struct *ub_writer;
 static bool ub_online, ub_pending, ub_answered;
 static struct up_batch_offer ub_offer;
-static u64 ub_mask;
+static u64 ub_mask[UP_BATCH_WORDS];
 static ktime_t ub_until;
 static struct {
 	u64 requested, rounds, picked, isolated, reclaimed, wait_ns, rejected;
@@ -59,6 +59,23 @@ static ssize_t ub_read(struct file *file, char __user *buf, size_t n, loff_t *of
 	return copy_to_user(buf, &offer, sizeof(offer)) ? -EFAULT : sizeof(offer);
 }
 
+static bool ub_valid_mask(const struct up_batch_reply *reply)
+{
+	unsigned int i, count = 0;
+
+	for (i = 0; i < UP_BATCH_WORDS; i++) {
+		unsigned int base = i * 64;
+		u64 bits = reply->mask[i];
+
+		if (!bits)
+			continue;
+		if (base >= ub_offer.count || fls64(bits) > ub_offer.count - base)
+			return false;
+		count += hweight64(bits);
+	}
+	return count <= ub_offer.limit;
+}
+
 static ssize_t ub_write(struct file *file, const char __user *buf, size_t n, loff_t *off)
 {
 	struct up_batch_reply reply;
@@ -75,12 +92,11 @@ static ssize_t ub_write(struct file *file, const char __user *buf, size_t n, lof
 	if (!ub_pending || reply.seq != ub_offer.seq ||
 	    !ktime_before(ktime_get(), ub_until))
 		rc = -ESTALE;
-	else if (hweight64(reply.mask) > ub_offer.limit ||
-		 (ub_offer.count < 64 && (reply.mask >> ub_offer.count)))
+	else if (!ub_valid_mask(&reply))
 		rc = -EINVAL;
 	else {
 		ub_stats.consumed++;
-		ub_mask = reply.mask;
+		memcpy(ub_mask, reply.mask, sizeof(ub_mask));
 		ub_answered = true;
 		ub_pending = false;
 	}
@@ -182,26 +198,28 @@ static int ub_ask(struct up_batch_offer *offer, u64 *mask)
 	ub_stats.wait_ns += ktime_to_ns(ktime_sub(ktime_get(), start));
 	ub_pending = false;
 	rc = ub_answered ? 0 : -EAGAIN;
-	*mask = ub_answered ? ub_mask : 0;
+	if (ub_answered)
+		memcpy(mask, ub_mask, sizeof(ub_mask));
 	spin_unlock(&ub_lock);
 	finish_wait(&ub_queue, &wait);
 	return rc;
 }
 
 /* Single-node anonymous fixture. Snapshot references never cross an RPC round. */
-static int ub_round(struct lruvec *lv, struct scan_control *sc, unsigned long left)
+static int ub_round(struct lruvec *lv, struct scan_control *sc, unsigned long left,
+		    struct folio **choices)
 {
 	struct up_batch_offer offer = {};
-	struct folio *choices[UP_BATCH_MAX], *f;
+	struct folio *f;
 	unsigned int seen = 0, i, count = 0, isolated = 0;
 	unsigned long got;
-	u64 mask = 0;
+	u64 mask[UP_BATCH_WORDS] = {};
 	int rc;
 
 	lru_add_drain();
 	spin_lock_irq(&lv->lru_lock);
 	list_for_each_entry_reverse(f, &lv->lists[LRU_INACTIVE_ANON], lru) {
-		if (++seen > 256 || offer.count == UP_BATCH_MAX)
+		if (++seen > 1024 || offer.count == UP_BATCH_MAX)
 			break;
 		if (!up_classic_eligible(f, lv, sc) || !folio_try_get(f))
 			continue;
@@ -213,10 +231,10 @@ static int ub_round(struct lruvec *lv, struct scan_control *sc, unsigned long le
 	spin_unlock_irq(&lv->lru_lock);
 	if (!offer.count)
 		return -EAGAIN;
-	offer.limit = min_t(unsigned long, left, min(offer.count, 32U));
-	rc = ub_ask(&offer, &mask);
+	offer.limit = min_t(unsigned long, left, min(offer.count, 256U));
+	rc = ub_ask(&offer, mask);
 	for (i = 0; i < offer.count; i++) {
-		if (mask & BIT_ULL(i))
+		if (mask[i / 64] & BIT_ULL(i % 64))
 			choices[count++] = choices[i];
 		else
 			folio_put(choices[i]);
@@ -225,19 +243,31 @@ static int ub_round(struct lruvec *lv, struct scan_control *sc, unsigned long le
 		return rc ? rc : -EAGAIN;
 
 	ub_stats.picked += count;
-	got = shrink_inactive_list(count, lv, sc, LRU_INACTIVE_ANON, choices);
-	for (i = 0; i < count; i++) {
-		if (choices[i])
-			folio_put(choices[i]);
-		else
-			isolated++;
+	/* The daemon ranks the full window. Only the isolation bookkeeping
+	 * is chunked, keeping the local bitmap and IRQ-off work bounded.
+	 */
+	for (i = 0; i < count; ) {
+		unsigned int end = i + min(count - i, 64U);
+
+		isolated = 0;
+		got = shrink_inactive_list(end - i, lv, sc, LRU_INACTIVE_ANON,
+					   &choices[i]);
+		for (; i < end; i++) {
+			if (choices[i])
+				folio_put(choices[i]);
+			else
+				isolated++;
+		}
+		ub_stats.isolated += isolated;
+		if (isolated)
+			ub_stats.reclaimed += got;
+		if (fatal_signal_pending(current)) {
+			for (; i < count; i++)
+				folio_put(choices[i]);
+			return -EINTR;
+		}
+		cond_resched();
 	}
-	ub_stats.isolated += isolated;
-	/* The throttle early exit can synthesize SWAP_CLUSTER_MAX before isolation. */
-	if (isolated)
-		ub_stats.reclaimed += got;
-	if (fatal_signal_pending(current))
-		return -EINTR;
 	return 0;
 }
 
@@ -251,6 +281,7 @@ static int ub_reclaim(struct mem_cgroup *memcg, unsigned long target, int swappi
 		.may_writepage = 1, .no_demotion = 1,
 	};
 	struct lruvec *lv;
+	struct folio **choices;
 	unsigned int flags, stalled = 0;
 	int rc = -EAGAIN;
 
@@ -265,6 +296,11 @@ static int ub_reclaim(struct mem_cgroup *memcg, unsigned long target, int swappi
 		mutex_unlock(&ub_control);
 		return -EOPNOTSUPP;
 	}
+	choices = kcalloc(UP_BATCH_MAX, sizeof(*choices), GFP_NOWAIT);
+	if (!choices) {
+		mutex_unlock(&ub_control);
+		return -ENOMEM;
+	}
 	spin_lock(&ub_lock);
 	memset(&ub_stats, 0, sizeof(ub_stats));
 	ub_stats.requested = target;
@@ -277,7 +313,7 @@ static int ub_reclaim(struct mem_cgroup *memcg, unsigned long target, int swappi
 	while (ub_stats.reclaimed < target && ub_stats.rounds < 1024) {
 		u64 before = ub_stats.reclaimed;
 
-		rc = ub_round(lv, &sc, target - before);
+		rc = ub_round(lv, &sc, target - before, choices);
 		if (rc)
 			break;
 		if (ub_stats.reclaimed == before) {
@@ -296,6 +332,7 @@ static int ub_reclaim(struct mem_cgroup *memcg, unsigned long target, int swappi
 	trace_mm_vmscan_memcg_reclaim_end(ub_stats.reclaimed);
 	memalloc_noreclaim_restore(flags);
 	set_task_reclaim_state(current, NULL);
+	kfree(choices);
 	ub_stats.result = rc;
 	mutex_unlock(&ub_control);
 	return rc;

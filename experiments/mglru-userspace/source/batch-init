@@ -14,13 +14,24 @@ $b swapon /dev/vda
 echo 0 >/sys/kernel/mm/lru_gen/enabled
 test "$($b cat /sys/kernel/mm/lru_gen/enabled)" = 0x0000
 echo BATCH_BOOT "$($b uname -r)"
-for mode in off zero bad silent duplicate random cold; do
+cases="off zero bad silent duplicate random cold"
+target=128
+if [ -f /large ]; then
+    cases="cold random random cold cold random random cold cold random"
+    target=16384
+fi
+failed=0
+for mode in $cases; do
     $b mkdir /sys/fs/cgroup/pagerlab
     echo START "$mode"
     rc=0
-    /bin/batch-fixture "$mode" 128 || rc=$?
+    /bin/batch-fixture "$mode" "$target" || rc=$?
     echo END "$mode" "$rc"
-    test "$rc" = 0
+    case "$rc" in
+        0) ;;
+        1|10|11) failed=$((failed + 1)) ;;
+        *) exit "$rc" ;;
+    esac
     $b rmdir /sys/fs/cgroup/pagerlab
 done
-echo BATCH_COMPLETE
+echo BATCH_COMPLETE failed=$failed

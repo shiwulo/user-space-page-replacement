@@ -124,6 +124,8 @@ int main(int argc, char **argv)
 	check(pagemap >= 0 && owner >= 0 && writer >= 0, "open");
 	unsigned long bg = counter("/proc/vmstat", "pgscan_kswapd");
 	unsigned long oom = counter(CG "memory.events", "oom_kill");
+	unsigned long scanned = counter(CG "memory.stat", "pgscan");
+	unsigned long stolen = counter(CG "memory.stat", "pgsteal");
 	int n = snprintf(buf, sizeof(buf), "%u swappiness=max", target * PAGE);
 	ssize_t wr = write(writer, buf, n);
 	int err = wr < 0 ? errno : 0;
@@ -143,6 +145,8 @@ int main(int argc, char **argv)
 	check(sscanf(buf, "target=%llu rounds=%llu picked=%llu isolated=%llu reclaimed=%llu wait_ns=%llu rejected=%llu rc=%d received=%llu consumed=%llu stalled=%llu",
 		     &goal, &rounds, &picks, &isolated, &got, &wait, &rejects, &rc,
 		     &received, &consumed, &stalled) == 11, "stats fields");
+	scanned = counter(CG "memory.stat", "pgscan") - scanned;
+	stolen = counter(CG "memory.stat", "pgsteal") - stolen;
 	unsigned swapped = 0;
 	for (unsigned i = 0; i < pages; i++) {
 		uint64_t entry;
@@ -154,11 +158,15 @@ int main(int argc, char **argv)
 	oom = counter(CG "memory.events", "oom_kill") - oom;
 	signal_fd(done[1]);
 	int data_ok = join(child);
-	printf("BATCH mode=%s err=%d swap=%u bg=%lu oom=%lu daemon_ok=%d data_ok=%d %s",
-	       mode, err, swapped, bg, oom, daemon_ok, data_ok, buf);
-	if (received != consumed + rejects || consumed > rounds || !data_ok || oom || bg || !daemon_ok || goal != target || wait > 30000000 ||
+	printf("BATCH mode=%s err=%d swap=%u bg=%lu oom=%lu daemon_ok=%d data_ok=%d scan=%lu steal=%lu %s",
+	       mode, err, swapped, bg, oom, daemon_ok, data_ok, scanned, stolen, buf);
+	if (!data_ok || oom)
+		return 20;
+	if (received != consumed + rejects || consumed > rounds || bg || !daemon_ok || goal != target || wait > 30000000 ||
 	    got > isolated || isolated > picks || rc != -err)
 		return 10;
+	if (stolen != got || scanned != picks)
+		return 11;
 	if (off || bad || zero || silent)
 		return !(err == EAGAIN && !swapped && !picks && !got &&
 			 consumed == (unsigned)zero && rounds == (unsigned)!off && rejects == (unsigned)bad &&

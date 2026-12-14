@@ -9,11 +9,11 @@
 #include <string.h>
 #include <unistd.h>
 #include <linux/upager_batch.h>
-#include "upager_select.h"
+#include "upager_select_batch.h"
 
-_Static_assert(sizeof(struct up_batch_offer) == 80, "offer layout");
-_Static_assert(sizeof(struct up_batch_reply) == 16, "reply layout");
-_Static_assert(UP_MAX_CANDIDATES == UP_BATCH_MAX, "batch size");
+_Static_assert(sizeof(struct up_batch_offer) == 528, "offer layout");
+_Static_assert(sizeof(struct up_batch_reply) == 72, "reply layout");
+_Static_assert(UP_BATCH_MAX_CANDIDATES == UP_BATCH_MAX, "batch size");
 
 static int send_reply(int fd, const struct up_batch_reply *r)
 {
@@ -64,12 +64,14 @@ int main(int argc, char **argv)
 			continue;
 		}
 		struct up_batch_reply r = { .seq = q.seq };
-		if (!zero)
-			r.mask = up_select_victims(q.flags, q.count, q.limit,
-					random ? UP_POLICY_RANDOM : UP_POLICY_COLD_FIRST,
-					UINT64_C(927351) + requests);
+		uint64_t masks[UP_BATCH_WORDS] = {0};
+		if (!zero && up_select_batch(q.flags, q.count, q.limit,
+					    random ? UP_POLICY_RANDOM : UP_POLICY_COLD_FIRST,
+					    UINT64_C(927351) + requests, masks))
+			return 4;
+		memcpy(r.mask, masks, sizeof(masks));
 		if (bad)
-			r.mask = UINT64_MAX;
+			memset(r.mask, 0xff, sizeof(r.mask));
 		int err = send_reply(fd, &r);
 		if (bad && err == EINVAL) {
 			rejects++;
@@ -80,8 +82,10 @@ int main(int argc, char **argv)
 			fprintf(stderr, "batch seq=%llu errno=%d\n", q.seq, err);
 			return 5;
 		}
-		picks += __builtin_popcountll(r.mask);
-		digest ^= r.mask;
+		for (size_t i = 0; i < UP_BATCH_WORDS; i++) {
+			picks += __builtin_popcountll(r.mask[i]);
+			digest = (digest * UINT64_C(1099511628211)) ^ r.mask[i];
+		}
 		if (duplicate) {
 			if (send_reply(fd, &r) != ESTALE)
 				return 6;
@@ -89,7 +93,7 @@ int main(int argc, char **argv)
 		}
 	}
 	printf("DAEMON mode=%s requests=%" PRIu64 " picks=%" PRIu64
-	       " rejected=%" PRIu64 " mask_xor=%016" PRIx64 "\n",
+	       " rejected=%" PRIu64 " mask_digest=%016" PRIx64 "\n",
 	       mode, requests, picks, rejects, digest);
 	return close(fd) != 0;
 }

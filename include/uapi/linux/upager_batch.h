@@ -4,7 +4,8 @@
 #include <linux/types.h>
 
 /* Experimental guest ABI. Indices are valid only for the named request. */
-#define UP_BATCH_MAX 64
+#define UP_BATCH_WORDS 8
+#define UP_BATCH_MAX (64 * UP_BATCH_WORDS)
 #define UP_BATCH_REFERENCED 1
 #define UP_BATCH_ACTIVE 2
 #define UP_BATCH_DIRTY 4
@@ -17,6 +18,6 @@ struct up_batch_offer {
 
 struct up_batch_reply {
 	__aligned_u64 seq;
-	__aligned_u64 mask;
+	__aligned_u64 mask[UP_BATCH_WORDS];
 };
 #endif
