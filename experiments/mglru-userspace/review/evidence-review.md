@@ -23,7 +23,7 @@
 
 ## 三層證據
 
-1. [離線欄位檢查器](check_m1_schema.py) 比對 v1.0、payload、TP_PROTO、__field 和賦值。兩個版本均為 9 個事件、81 個欄位出現次數，含 27 個共用欄位。變更正負號、錯接來源、刪欄三組負對照均被拒絕。仍需同映像 tracefs 的 ID、offset、size、signedness 及發送點證據。
+1. [離線欄位檢查器](check_m1_schema.py) 比對 v1.0、payload、TP_PROTO、__field 和賦值。兩個版本均為 9 個事件、81 個欄位出現次數，含 27 個共用欄位。變更正負號、錯接來源、刪欄三組負對照均被拒絕，後續另補兩組指標及一組 PFN 欄名負對照。仍需同映像 tracefs 的 ID、offset、size、signedness 及發送點證據。
 2. [附掛規格](../docs/03-ebpf-acceptance.md) 要求逐 CPU 的 fd 身分、生命期和陽性對照。兩個 vCPU 各 6 支入口與 1 支 canary，共 14 條 kprobe，核對型別、回傳長度及 missed 可查且為零。另有 18 條 tracepoint，核對 link ID，kprobe missed 記 N/A。缺掛、提前關閉或 fd 重用都不得通過。
 3. 每窗取得獨立 S0/S1。停新工作，等待 writer 完成與 complete 在 write_end 前發布。保持 daemon 可用，阻止新回覆並等在途 write 返回。同步端點、限時排空延遲紀錄，核對 pending、settling、received_pending、環形緩衝區遺失、ABI 錯誤與未知列舉。靜止時才取 S1，之後才切模式。若跨窗維持附掛，在末窗 S1 後卸載並查舊 link ID 已消失。保留查詢錯誤與超時。
 

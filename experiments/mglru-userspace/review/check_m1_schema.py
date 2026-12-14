@@ -8,6 +8,22 @@ import subprocess
 import sys
 
 
+def parse_fields(body, pattern):
+    """Accept only the scalar, one-field-per-line form in the frozen header."""
+    fields = []
+    for line in body.strip().splitlines():
+        if not line.strip():
+            continue
+        match = re.fullmatch(pattern, line.strip())
+        if not match:
+            raise ValueError(f'unsupported declaration: {line.strip()}')
+        kind, name = match.groups()
+        if kind not in {'u8', 'u16', 'u32', 's32', 'u64'} or 'pfn' in name.lower():
+            raise ValueError(f'unsupported field: {kind} {name}')
+        fields.append((name, kind))
+    return fields
+
+
 def compare(doc, header):
     common = re.findall(r'(\w+):([us]\d+)', doc.split('before its own fields')[0])
     table = doc.split('```text', 1)[1].split('```', 1)[0]
@@ -22,8 +38,12 @@ def compare(doc, header):
     for name, line in rows:
         expected = common + [tuple(x.split(':')) for x in line.split()]
         block = dict(blocks)[name]
-        fields = [(n, t) for t, n in re.findall(r'__field\((\w+),\s*(\w+)\)', block)]
-        payload = [(n, t) for t, n in re.findall(r'(\w+)\s+(\w+);', dict(structs)[name])]
+        # Reject unparsed declarations instead of silently skipping extra members.
+        entry = re.search(r'TP_STRUCT__entry\((.*?)\n\s*\),', block, re.S)
+        if not entry:
+            raise ValueError(f'{name}: missing entry')
+        fields = parse_fields(entry[1], r'__field\((\w+),\s*(\w+)\)')
+        payload = parse_fields(dict(structs)[name], r'(\w+)\s+(\w+);')
         assigns = re.findall(r'__entry->(\w+)\s*=\s*p->(\w+);', block)
         if fields != expected or payload != expected:
             raise ValueError(f'{name}: field name, type or order differs')
@@ -48,7 +68,10 @@ def main(revision):
     counts = compare(doc, header)
     print(sha, counts, sum(counts.values()))
     for old, new in [('__field(s32, rc)', '__field(u32, rc)'),
-                     ('p->req_id;', 'p->write_id;'), ('__field(u8, reason)', '')]:
+                     ('p->req_id;', 'p->write_id;'), ('__field(u8, reason)', ''),
+                     ('u16 abi_version;', 'void *ptr;\n u16 abi_version;'),
+                     ('u16 abi_version;', 'u64 raw_pfn;\n u16 abi_version;'),
+                     ('__field(u16, abi_version)', '__field(void *, ptr)\n __field(u16, abi_version)')]:
         try:
             compare(doc, header.replace(old, new, 1))
         except ValueError as exc:
