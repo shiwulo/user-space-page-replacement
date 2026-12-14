@@ -18,6 +18,7 @@
 #define UP_BATCH_FILE 16
 /* Slot i is the ith set bit of the preceding active reply, in bit order. */
 #define UP_BATCH_FOLLOWED 32
+#define UP_PRE_WINDOWS 4
 struct up_pre_stats {
 	__u32 selected, queued, taken, dropped;
 	__u32 isolated, reclaimed, direct, kswapd;

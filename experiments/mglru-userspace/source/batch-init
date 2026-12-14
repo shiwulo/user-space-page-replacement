@@ -38,12 +38,15 @@ fi
 if [ -f /pressure ]; then
     cases="native empty expire staged"
 fi
+if [ -f /bulk ]; then
+    cases="bulk bulk bulk"
+fi
 failed=0
 for mode in $cases; do
     $b mkdir /sys/fs/cgroup/pagerlab
     echo START "$mode"
     rc=0
-    if [ -f /pressure ]; then
+    if [ -f /pressure ] || [ -f /bulk ]; then
         /bin/pressure-fixture "$mode" || rc=$?
     else
         /bin/batch-fixture "$mode" "$target" || rc=$?

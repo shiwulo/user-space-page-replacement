@@ -180,3 +180,22 @@ upager_preselect 只允許一份使用中的快照。候選最多 64 頁，使�
 - mixed 序列 `dc79e9e0439b49f06ac0fdefd1ec586087edc62e72c360dc1f3b0c1b8507260d`
 - pressure 序列 `707416e0170f7a19a37d99e310d388e93fbd39d7209d5afcfd677dece14c1691`
 - small 序列 `6179f4eb22d4b2f5277a6d5a92c46bd1b7b308827e5cea5d01f76a5bd814f3c3`
+
+## 四批預提交與直接壓力
+
+bulk 使用 upager_bulk，一次讀取四組最多各 512 個候選，每組最多選 256 頁。所有序號與遮罩通過才接受整批。錯誤的末批遮罩回 EINVAL，錯序號同時帶錯遮罩先回 ESTALE，修正後可提交一次。重送已接受的集合回 ESTALE。每次消費仍最多 32 頁，未用完的引用在關閉或到期清理。兩秒為失效期限，實際釋放時間取決於工作佇列排程。取用後零實收改回原生掃描，計入 fallback_calls。
+
+沿用 32 MiB 唯讀映射與 30 MiB 上限。使用者空間從 2048 頁選 1024 頁。第一次三窗實收 975、976、975。第二次三窗為 975、975、976。每窗預選取用數、隔離數、實收數、pgscan、pgsteal、mincore 缺頁一致，剩餘 48 或 49 頁在取樣時仍排隊。其他實收、已記錄備援呼叫、kswapd 掃描、OOM 全為零，讀回正確。這是特定工作集的完整實收覆蓋。無法據此推論一般壓力、存取熱度判斷或長時間補充能力。
+
+首次外層命令因尚缺 bulk 參數解析而失敗。新增對應檢查後重驗原始序列通過，另重跑完整測試。首次序列 SHA-256 為 `14f755833297a425f994419ba532df78e3eab7818721f4515d33489b8219a49d`。
+
+- 映像 SHA-256 `f2bc5483f64471f241b36ba9e8fc4118dc07173635aabf2cb403b0811134e8b1`
+- age-anon 序列 `389cb0de95eec75641eacbea84dadf42f0f5d8c0f755b58e9473a7ed50c0c9fc`
+- age 序列 `0e3e4114055f6ae31b96815d7292931d86f5852cc91c2f00a227f42b9caca248`
+- bulk 序列 `07a1bf27475696e4ef201d0a1f09a54beb712fd2d64b1c83ae29a15228415c5b`
+- file 序列 `3e5bf529107d7a53beacc296420a2f98254764207fc13c01a8934c601e296f40`
+- follow 序列 `92461bf4244bd312da964ffa45192894aa34756c9349624de77382b9f20cc78e`
+- large 序列 `37ab176a86e1e381a238f83fe5e4c89ea2bb57b1a4672756d88910cf18dc1ce6`
+- mixed 序列 `c8499156ca9b8eeef8851b8dc5015ded9ab8c893257de3ca2d25a49ad6c311db`
+- pressure 序列 `c228e4a74a3358b350f573600c744c490481c71cdfa24392dfb870082cf56e9f`
+- small 序列 `648664725cf1d90a32c3079cde4dece6044f7d980b61c88b69359d3804f18830`

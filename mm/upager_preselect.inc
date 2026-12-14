@@ -4,8 +4,10 @@ struct ub_ticket {
 	struct kref refs;
 	struct delayed_work expiry;
 	struct mem_cgroup *memcg;
-	struct up_batch_offer offer;
-	struct folio *pages[64];
+	unsigned int windows;
+	struct up_batch_offer offer[UP_PRE_WINDOWS];
+	struct folio *pages[UP_PRE_WINDOWS * UP_BATCH_MAX];
+	struct folio *drop[UP_PRE_WINDOWS * UP_BATCH_MAX];
 	struct up_pre_stats stats;
 	unsigned long deadline;
 	bool committed, expired;
@@ -20,14 +22,13 @@ static void ub_ticket_put(struct kref *ref)
 	struct ub_ticket *t = container_of(ref, struct ub_ticket, refs);
 
 	mem_cgroup_put(t->memcg);
-	kfree(t);
+	kvfree(t);
 }
 
 /* Detach under the lock, then drop references outside it. */
 static void ub_expire(struct work_struct *work)
 {
 	struct ub_ticket *t = container_of(to_delayed_work(work), struct ub_ticket, expiry);
-	struct folio *drop[64];
 	unsigned int i, n;
 
 	spin_lock(&ub_ticket_lock);
@@ -35,10 +36,9 @@ static void ub_expire(struct work_struct *work)
 	n = t->stats.queued;
 	t->stats.queued = 0;
 	t->stats.dropped += n;
-	memcpy(drop, t->pages, n * sizeof(*drop));
 	spin_unlock(&ub_ticket_lock);
 	for (i = 0; i < n; i++)
-		folio_put(drop[i]);
+		folio_put(t->pages[i]);
 }
 
 static int ub_ticket_close(struct inode *inode, struct file *file)
@@ -46,7 +46,8 @@ static int ub_ticket_close(struct inode *inode, struct file *file)
 	struct ub_ticket *t = file->private_data;
 
 	spin_lock(&ub_ticket_lock);
-	WRITE_ONCE(ub_live, NULL);
+	if (ub_live == t)
+		WRITE_ONCE(ub_live, NULL);
 	spin_unlock(&ub_ticket_lock);
 	cancel_delayed_work_sync(&t->expiry);
 	ub_expire(&t->expiry.work);
@@ -54,16 +55,19 @@ static int ub_ticket_close(struct inode *inode, struct file *file)
 	return 0;
 }
 
-static int ub_ticket_open(struct inode *inode, struct file *file)
+static int ub_create(struct file *file, unsigned int windows)
 {
 	struct scan_control sc = { .reclaim_idx = MAX_NR_ZONES - 1 };
 	struct ub_ticket *t;
 	struct lruvec *lv;
+	struct folio *f;
+	unsigned int seen = 0, i, count = 0;
+	unsigned int limit = windows == 1 ? 64 : UP_PRE_WINDOWS * UP_BATCH_MAX;
 	int rc = -EBUSY;
 
 	if (lru_gen_enabled() || num_node_state(N_MEMORY) != 1 || !current->mm)
 		return -EOPNOTSUPP;
-	t = kzalloc(sizeof(*t), GFP_KERNEL);
+	t = kvzalloc(sizeof(*t), GFP_KERNEL);
 	if (!t)
 		return -ENOMEM;
 	kref_init(&t->refs);
@@ -73,74 +77,110 @@ static int ub_ticket_open(struct inode *inode, struct file *file)
 		rc = -EOPNOTSUPP;
 		goto out;
 	}
-	spin_lock(&ub_ticket_lock);
-	if (ub_live || ub_serial == U64_MAX) {
-		spin_unlock(&ub_ticket_lock);
-		goto out;
-	}
-	t->offer.seq = ++ub_serial;
-	WRITE_ONCE(ub_live, t);
-	spin_unlock(&ub_ticket_lock);
-	file->private_data = t;
+	t->windows = windows;
 	lv = mem_cgroup_lruvec(t->memcg, NODE_DATA(first_node(node_states[N_MEMORY])));
 	lru_add_drain();
 	spin_lock_irq(&lv->lru_lock);
-	ub_snapshot(lv, &sc, LRU_INACTIVE_FILE, &t->offer, t->pages, ARRAY_SIZE(t->pages));
-	spin_unlock_irq(&lv->lru_lock);
-	if (!t->offer.count) {
-		ub_ticket_close(inode, file);
-		return -EAGAIN;
+	list_for_each_entry_reverse(f, &lv->lists[LRU_INACTIVE_FILE], lru) {
+		struct up_batch_offer *q;
+
+		if (++seen > limit * 2 || count == limit)
+			break;
+		if (!up_classic_eligible(f, lv, &sc, true, false) || !folio_try_get(f))
+			continue;
+		q = &t->offer[count / UP_BATCH_MAX];
+		q->flags[q->count++] = ub_folio_flags(f, LRU_INACTIVE_FILE);
+		t->pages[count++] = f;
 	}
-	t->offer.limit = min(t->offer.count, 32U);
-	t->stats.queued = t->offer.count;
+	spin_unlock_irq(&lv->lru_lock);
+	if (!count) {
+		rc = -EAGAIN;
+		goto out;
+	}
+	spin_lock(&ub_ticket_lock);
+	if (ub_live || ub_serial > U64_MAX - windows) {
+		spin_unlock(&ub_ticket_lock);
+		goto out;
+	}
+	for (i = 0; i < windows; i++) {
+		t->offer[i].seq = ++ub_serial;
+		t->offer[i].limit = min(t->offer[i].count, windows == 1 ? 32U : 256U);
+	}
+	t->stats.queued = count;
 	t->deadline = jiffies + 2 * HZ;
+	file->private_data = t;
+	WRITE_ONCE(ub_live, t);
+	spin_unlock(&ub_ticket_lock);
 	schedule_delayed_work(&t->expiry, 2 * HZ);
 	return 0;
 out:
+	while (count)
+		folio_put(t->pages[--count]);
 	kref_put(&t->refs, ub_ticket_put);
 	return rc;
+}
+
+static int ub_ticket_open(struct inode *inode, struct file *file)
+{
+	return ub_create(file, 1);
+}
+
+static int ub_bulk_open(struct inode *inode, struct file *file)
+{
+	return ub_create(file, UP_PRE_WINDOWS);
 }
 
 static ssize_t ub_ticket_read(struct file *file, char __user *buf, size_t n, loff_t *off)
 {
 	struct ub_ticket *t = file->private_data;
 
-	return simple_read_from_buffer(buf, n, off, &t->offer, sizeof(t->offer));
+	return simple_read_from_buffer(buf, n, off, t->offer, t->windows * sizeof(t->offer[0]));
 }
 
 static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t n,
 			       loff_t *off)
 {
 	struct ub_ticket *t = file->private_data;
-	struct up_batch_reply r;
-	struct folio *drop[64];
-	unsigned int i, d = 0, keep = 0;
+	struct up_batch_reply r[UP_PRE_WINDOWS];
+	unsigned int i, j, d = 0, keep = 0;
+	int rc = -ESTALE;
 
-	if (n != sizeof(r))
+	if (n != sizeof(r[0]) * t->windows)
 		return -EMSGSIZE;
-	if (copy_from_user(&r, buf, n))
+	if (copy_from_user(r, buf, n))
 		return -EFAULT;
-	if (!ub_valid_mask(&r, &t->offer))
-		return -EINVAL;
 	spin_lock(&ub_ticket_lock);
-	if (t->committed || t->expired || time_after_eq(jiffies, t->deadline) ||
-	    r.seq != t->offer.seq) {
-		spin_unlock(&ub_ticket_lock);
-		return -ESTALE;
+	if (t->committed || t->expired || time_after_eq(jiffies, t->deadline))
+		goto fail;
+	for (i = 0; i < t->windows; i++)
+		if (r[i].seq != t->offer[i].seq)
+			goto fail;
+	for (i = 0; i < t->windows; i++) {
+		if (!ub_valid_mask(&r[i], &t->offer[i])) {
+			rc = -EINVAL;
+			goto fail;
+		}
 	}
-	for (i = 0; i < t->offer.count; i++) {
-		if (r.mask[0] & BIT_ULL(i))
-			t->pages[keep++] = t->pages[i];
-		else
-			drop[d++] = t->pages[i];
+	for (i = 0; i < t->windows; i++) {
+		for (j = 0; j < t->offer[i].count; j++) {
+			struct folio *f = t->pages[i * UP_BATCH_MAX + j];
+
+			if (r[i].mask[j / 64] & BIT_ULL(j % 64))
+				t->pages[keep++] = f;
+			else
+				t->drop[d++] = f;
+		}
 	}
 	t->stats.selected = keep;
 	t->stats.queued = keep;
 	t->committed = true;
 	spin_unlock(&ub_ticket_lock);
 	for (i = 0; i < d; i++)
-		folio_put(drop[i]);
+		folio_put(t->drop[i]);
 	return n;
+fail:
+	spin_unlock(&ub_ticket_lock);
+	return rc;
 }
 
 static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
@@ -162,6 +202,12 @@ static const struct file_operations ub_ticket_ops = {
 	.unlocked_ioctl = ub_ticket_ioctl,
 };
 
+static const struct file_operations ub_bulk_ops = {
+	.open = ub_bulk_open, .release = ub_ticket_close,
+	.read = ub_ticket_read, .write = ub_ticket_write,
+	.unlocked_ioctl = ub_ticket_ioctl,
+};
+
 /* Never ask userspace from reclaim. Fall through if unavailable. */
 static noinline bool ub_consume(struct lruvec *lv, struct scan_control *sc,
 			       unsigned long nr_to_scan, unsigned long *reclaimed)
@@ -179,12 +225,13 @@ static noinline bool ub_consume(struct lruvec *lv, struct scan_control *sc,
 	    lru_gen_enabled() || !cgroup_reclaim(sc) || current_is_kswapd() ||
 	    sc->target_mem_cgroup != t->memcg)
 		goto skip;
-	if (!t->stats.queued || time_after_eq(jiffies, t->deadline)) {
+	if (t->expired || !t->stats.queued || time_after_eq(jiffies, t->deadline)) {
 		t->stats.fallback++;
 		goto skip;
 	}
 	kref_get(&t->refs);
-	n = min_t(unsigned long, nr_to_scan, t->stats.queued);
+	n = min_t(unsigned long, nr_to_scan, ARRAY_SIZE(picks));
+	n = min(n, t->stats.queued);
 	t->stats.queued -= n;
 	t->stats.taken += n;
 	memcpy(picks, t->pages + t->stats.queued, n * sizeof(*picks));
@@ -202,12 +249,13 @@ static noinline bool ub_consume(struct lruvec *lv, struct scan_control *sc,
 	spin_lock(&ub_ticket_lock);
 	t->stats.isolated += isolated;
 	t->stats.reclaimed += got;
-	if (current_is_kswapd())
-		t->stats.kswapd += n;
-	else
-		t->stats.direct += n;
+	t->stats.direct += n;
+	if (!got)
+		t->stats.fallback++;
 	spin_unlock(&ub_ticket_lock);
 	kref_put(&t->refs, ub_ticket_put);
+	if (!got)
+		return false;
 	*reclaimed = got;
 	return true;
 skip:

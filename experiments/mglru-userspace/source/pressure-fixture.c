@@ -18,6 +18,7 @@ static int workload(const char *mode, int ready, int resume)
 {
 	const unsigned pages = 8192, len = pages * PAGE;
 	int empty = !strcmp(mode, "empty"), expire = !strcmp(mode, "expire");
+	int bulk = !strcmp(mode, "bulk");
 	int off = !strcmp(mode, "native");
 	struct up_pre_stats stats = {};
 	int fd = -1;
@@ -32,22 +33,36 @@ static int workload(const char *mode, int ready, int resume)
 	check(!madvise(data, len, MADV_COLD), "cold");
 	check(resident(data, pages) == pages && counter(CG "memory.stat", "file") >= len, "file");
 	if (!off) {
-		struct up_batch_offer q;
-		struct up_batch_reply r = {};
-		uint64_t masks[UP_BATCH_WORDS];
+		struct up_batch_offer offers[UP_PRE_WINDOWS];
+		struct up_batch_reply replies[UP_PRE_WINDOWS] = {};
+		unsigned windows = bulk ? UP_PRE_WINDOWS : 1;
+		ssize_t in = windows * sizeof(*offers), out = windows * sizeof(*replies);
 
-		fd = open("/sys/kernel/debug/upager_preselect", O_RDWR);
-		check(fd >= 0 && read(fd, &q, sizeof(q)) == sizeof(q), "offer");
-		check(q.seq && q.count == 64 && q.limit == 32, "bounds");
-		for (unsigned i = 0; i < q.count; i++)
-			check((q.flags[i] & (UP_BATCH_FILE | UP_BATCH_ACTIVE | UP_BATCH_DIRTY)) ==
-			      UP_BATCH_FILE, "candidate");
-		r.seq = q.seq;
-		check(!up_select_batch(q.flags, q.count, empty ? 0 : q.limit,
-				       UP_POLICY_COLD_FIRST, 927351, masks), "select");
-		memcpy(r.mask, masks, sizeof(masks));
-		check(write(fd, &r, sizeof(r)) == sizeof(r), "stage");
-		check(write(fd, &r, sizeof(r)) == -1 && errno == ESTALE, "duplicate");
+		fd = open(bulk ? "/sys/kernel/debug/upager_bulk" :
+			  "/sys/kernel/debug/upager_preselect", O_RDWR);
+		check(fd >= 0 && read(fd, offers, in) == in, "offer");
+		for (unsigned w = 0; w < windows; w++) {
+			struct up_batch_offer *q = &offers[w];
+			uint64_t masks[UP_BATCH_WORDS];
+
+			check(q->seq && q->seq == offers[0].seq + w &&
+			      q->count == (bulk ? 512 : 64) && q->limit == q->count / 2, "bounds");
+			for (unsigned i = 0; i < q->count; i++)
+				check((q->flags[i] & (UP_BATCH_FILE | UP_BATCH_ACTIVE | UP_BATCH_DIRTY)) ==
+				      UP_BATCH_FILE, "candidate");
+			replies[w].seq = q->seq;
+			check(!up_select_batch(q->flags, q->count, empty ? 0 : q->limit,
+					       UP_POLICY_COLD_FIRST, 927351 + w, masks), "select");
+			memcpy(replies[w].mask, masks, sizeof(masks));
+		}
+		struct up_batch_reply saved = replies[windows - 1];
+		memset(replies[windows - 1].mask, 0xff, sizeof(saved.mask));
+		check(write(fd, replies, out) == -1 && errno == EINVAL, "over quota");
+		replies[windows - 1].seq--;
+		check(write(fd, replies, out) == -1 && errno == ESTALE, "stale first");
+		replies[windows - 1] = saved;
+		check(write(fd, replies, out) == out, "stage");
+		check(write(fd, replies, out) == -1 && errno == ESTALE, "duplicate");
 		if (expire)
 			sleep(3);
 	}
@@ -77,6 +92,11 @@ static int workload(const char *mode, int ready, int resume)
 	       stats.reclaimed, stats.direct, stats.kswapd, stats.fallback, scan, got,
 	       got - stats.reclaimed, absent, bg, oom);
 	fflush(stdout);
+	if (bulk)
+		return !(stats.selected == 1024 && stats.queued + stats.taken == 1024 &&
+			 !stats.dropped && stats.taken == stats.direct && stats.direct == stats.isolated &&
+			 stats.isolated == stats.reclaimed && stats.reclaimed == got && got &&
+			 scan == got && absent == got && !stats.kswapd && !stats.fallback && !bg && !oom);
 	unsigned want = off || empty || expire ? 0 : 32;
 
 	return !(stats.selected == (off || empty ? 0 : 32) && stats.queued == 0 &&

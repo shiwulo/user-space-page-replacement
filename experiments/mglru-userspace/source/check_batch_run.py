@@ -22,6 +22,8 @@ def verify(path, suite):
         cases = ["mix32", "mix96"]
     if suite == "pressure":
         cases = ["native", "empty", "expire", "staged"]
+    if suite == "bulk":
+        cases = ["bulk"] * 3
     lines = path.read_text(errors="replace").splitlines()
     check(not any(re.search(r"BUG:|WARNING:|Kernel panic|Oops:", s) for s in lines), path)
     records = iter(s for s in lines if s.startswith(("BATCH", "PRESS ", "START ", "END ", "DAEMON ")))
@@ -43,6 +45,14 @@ def verify(path, suite):
     take("BATCH_BOOT ")
     for mode in cases:
         check(take("START ") == "START " + mode, mode)
+        if suite == "bulk":
+            b = fields("PRESS")
+            check(b["selected"] == b["queued"] + b["taken"] == 1024, b)
+            check(b["queued"] >= 0 and b["taken"] == b["isolated"] == b["direct"] == b["pre"], b)
+            check(0 < b["pre"] == b["scan"] == b["steal"] == b["absent"], b)
+            check(all(b[k] == 0 for k in ("dropped", "other", "kswapd", "fallback_calls", "bg", "oom")), b)
+            check(b["data_ok"] == 1 and take("END ") == "END bulk 0", b)
+            continue
         if suite == "pressure":
             b = fields("PRESS")
             want = 32 if mode == "staged" else 0
@@ -101,6 +111,6 @@ def verify(path, suite):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure"):
-        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure serial.raw")
+    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk"):
+        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure|bulk serial.raw")
     verify(Path(sys.argv[2]), sys.argv[1])
