@@ -8,35 +8,35 @@
 
 第一階段只改 **QEMU guest 內，指定 cgroup 的匿名頁，以及管理者主動寫入 `memory.reclaim` 的路徑**。不改 host；`memory.max`、`memory.high`、配置記憶體觸發的直接回收以及背景 `kswapd` 不等 daemon。驗收中的「MGLRU 呼叫為零」也只指指定測試窗和必驗路徑，不是整顆 kernel 都不再用 MGLRU。
 
-## 架構總覽：上面是 userspace，下面是 kernel space
+## 架構總覽：上面是 userspace，下面是 kernel space（提案 `/dev/upager`；現行原型為三個 `debugfs` 檔）
 
 ```mermaid
 flowchart TB
-    subgraph U["User space｜選頁 daemon"]
+    subgraph U["User space｜選頁 daemon（提案目標）"]
         direction LR
-        UC["read：同步候選清冊"]
+        UC["read：收快照／差異<br/>缺塊或溢出發 RESYNC"]
         US["mmap：讀 PEBS／IBS 樣本"]
-        UD["read：收選頁請求<br/>write：回傳冷頁 ID"]
-        UM["read：收回收結果"]
+        UD["read：收 PICK_REQ<br/>write：回 PICK_REPLY"]
+        UM["read：收 RESULT<br/>userspace_reclaimed／skipped／dropped_results"]
         UC --> UD
         US --> UD
         UD --> UM
     end
 
-    subgraph I["跨界介面（目標設計；尚未實作）"]
+    subgraph I["跨界介面（提案 /dev/upager；尚未實作，現行原型為 debugfs）"]
         direction LR
-        IS["① /dev/upager<br/>ioctl 取快照；read 取差異"]
+        IS["① /dev/upager（提案）<br/>ioctl BIND／RESYNC<br/>read SNAPSHOT／DELTA／RESYNC_NEEDED"]
         IP["② perf_event_open + mmap<br/>讀取樣環形緩衝區"]
-        IQ["③ /dev/upager<br/>read 請求；write 回覆"]
-        IR["④ /dev/upager<br/>read 結果與跳過原因"]
+        IQ["③ /dev/upager（提案）<br/>read PICK_REQ；write PICK_REPLY"]
+        IR["④ /dev/upager（提案）<br/>read RESULT（不含備援；溢出帶 dropped_results）"]
     end
 
     subgraph K["Kernel space｜保留 folio 與回收責任"]
         direction LR
-        KC["維護候選清冊"]
+        KC["維護候選清冊<br/>RESYNC 清殘塊；溢出發 RESYNC_NEEDED"]
         KP["perf_event 取樣"]
-        KQ["memory.reclaim<br/>送請求，限時等待"]
-        KV["重驗並隔離 folio<br/>回收成功才記帳"]
+        KQ["memory.reclaim<br/>送請求，限時等待，鎖內收單或結清逾時"]
+        KV["重驗、隔離與回收<br/>先定案並回報 userspace_reclaimed；缺額另走備援"]
         KQ --> KV
     end
 
@@ -59,22 +59,23 @@ flowchart TB
 
 ### 中間這條線：用什麼 Linux 介面、傳什麼？
 
-**目前原型與上圖不同。** 公開原型在 guest 裡用 [三個 debugfs 檔案](https://github.com/shiwulo/user-space-page-replacement/blob/1407fd20e63955f2522eec738d042a4a1c68ac86/mm/vmscan.c#L5775-L5777)：daemon 讀 `/sys/kernel/debug/upager_request` 拿到文字 `seq nr`（請求序號、候選數），寫入 `upager_reply` 的文字是 `seq slot`（選哪個**當輪**槽位），`upager_stats` 提供彙總計數。daemon 不是讀到長期候選清冊後再回一批頁。以下是**下一版設計提案**，不是已實作或凍結的 ABI，也不代表固定驗收映像採用同一份原型程式。
+**現行公開原型與上圖提案不同。** 現行公開原型在 guest 裡使用 [三個 `debugfs` 檔案](https://github.com/shiwulo/user-space-page-replacement/blob/1407fd20e63955f2522eec738d042a4a1c68ac86/mm/vmscan.c#L5775-L5777)：daemon 讀 `/sys/kernel/debug/upager_request` 拿到文字 `seq nr`（請求序號、當輪候選數），寫入 `upager_reply` 的文字是 `seq slot`（選哪個**當輪**槽位），`upager_stats` 提供彙總計數；原型並非透過 `/dev/upager` 維護長期候選清冊並批次回傳。以下是**下一版 `/dev/upager` 設計提案**，不是已實作或凍結的 ABI，也不代表固定驗收映像採用同一份原型程式。
 
-| 圖中介面 | Userspace 端 | Kernel 端 |
+| 圖中介面 | Userspace 端（提案 `/dev/upager`） | Kernel 端（提案 `/dev/upager`） |
 |---|---|---|
-| **① 候選清冊** | `open("/dev/upager")` 後，用 `ioctl(BIND, cgroup_fd)` 選定有權管理的 cgroup；`ioctl(RESYNC)` 要求重送快照。以 `read()` 接收 `SNAPSHOT`、`DELTA`。 | 驗證呼叫者與 cgroup；首次傳完整的同版本快照，後續批次送差異。每筆差異帶 `base_version → new_version`；接不上、分塊未收齊或佇列溢出時重取快照。 |
+| **① 候選清冊** | `open("/dev/upager")` 後，用 `ioctl(BIND, cgroup_fd)` 選定有權管理的 cgroup；版本斷鏈、分塊不齊或收到 `RESYNC_NEEDED` 時丟棄半套快照並以 `ioctl(RESYNC)` 重取快照。以 `read()` 接收 `SNAPSHOT_CHUNK`、`DELTA`、`RESYNC_NEEDED`；套用差異須對已提前移除之候選冪等。 | 驗證呼叫者與 cgroup；`BIND`／`RESYNC` 時先清空舊快照殘塊與過期差異（不影響優先 `PICK_REQ`），再送同版本分段快照。後續批次送 `DELTA(base_version → new_version)`；差異佇列溢出時標記溢出並送 `RESYNC_NEEDED`。 |
 | **② 記憶體取樣** | 透過 `perf_event_open()` 設定有權限且硬體支援的 PEBS／IBS 事件，`mmap()` 後讀取樣本；以行程及位址的有效期間對到候選頁。 | Linux perf 將支援的樣本寫入 perf ring buffer；與 `/dev/upager` 選頁請求是不同通道。guest 若不支援，不假造樣本；先以隨機順位驗證選頁。 |
-| **③ 選頁請求與回覆** | `poll()` 等通知、`read()` 收 `PICK_REQ`，從已排好的清單取最多 N 個，`write()` 回一筆 `PICK_REPLY`，不等新取樣。 | 行政回收送請求；只在整筆剩餘等待預算內等待。核對 `write_id + req_id + slot_epoch`；遲到、重複、無效回覆不採用。 |
-| **④ 回收結果** | `read()` 收 `RESULT`，用同一組交易 ID 對回請求；顯示實際回收量和跳過原因。 | 重驗、隔離及回收後非阻塞送出結果。daemon 沒在讀也不阻塞回收；通知若溢出要可偵測，不把缺失當成零。 |
+| **③ 選頁請求與回覆** | `poll()` 等通知、`read()` 收 `PICK_REQ`，從已發布清單取最多 `N` 個，`write()` 回一筆 `PICK_REPLY`（帶交易三元組 `write_id + req_id + slot_epoch` 與診斷用 `view.version`），不等新取樣；逾時或 `ESTALE` 不重送同一筆。 | 行政回收送優先請求，只在整筆剩餘等待預算內等待。在端點鎖內核對 `write_id + req_id + slot_epoch` 與有效期限：有效回覆先單次收單並轉為結算中（`SETTLING`），遲到／重複／無效只記拒因不採用；隔離與回收完成後再於同把鎖內定案歸檔歷史。 |
+| **④ 回收結果** | `read()` 收 `RESULT`，用同一組交易三元組對回請求；顯示**僅由 daemon 候選實際回收的頁數（`userspace_reclaimed`，不含備援）**與跳過／未回收原因，並檢查累計 `dropped_results` 是否大於 0。 | 重驗、隔離及回收並定案交易歷史後，以非阻塞方式送出 `RESULT(userspace_reclaimed, skipped, dropped_results)`；備援回收另走備援路徑並另行記帳，**不混入 `userspace_reclaimed`**。若結果佇列溢出則累計 `dropped_results` 隨後續訊息帶出，不阻塞回收、也不把缺失當成零。 |
 
-`/dev/upager` 是暫定的**字元裝置**名稱。同一個 session 的訊息帶版本、型別、長度；請求、回覆與結果帶交易 ID。大型清冊分段傳遞，快照完整才替換本地副本；選頁請求有獨立保留容量與優先權，不排在整份清冊後面。候選資料只包含不透明的 `candidate_id + generation` 與取樣所需的最小資訊，**不傳 folio／PFN／kernel 指標**。候選頁世代與交易的 `slot_epoch` 是兩回事。
+`/dev/upager` 是暫定的**字元裝置**名稱（取代現行原型之三個 `debugfs` 檔，但尚未實作）。同一個 session 的訊息帶版本、型別、長度；請求、回覆與結果帶同一組交易三元組 `transaction = {write_id, req_id, slot_epoch}`。大型清冊依 `snapshot_version` 與總分塊數分段傳遞，完整收齊才替換本地副本；選頁請求有獨立保留容量與優先權，不排在整份清冊後面。候選資料只包含不透明的 `candidate_id + generation` 與取樣所需的最小資訊，**不傳 folio／PFN／kernel 指標**。候選頁的 `generation` 與交易的 `slot_epoch` 是兩回事。
 
-### 上半部偽程式碼：userspace 怎麼呼叫介面？
+### 上半部偽程式碼：userspace 怎麼呼叫提案 `/dev/upager` 介面？
 
 ```text
 fd = open("/dev/upager", NONBLOCK)
-ioctl(fd, BIND, cgroup_fd)              # kernel 開始送同版本的 SNAPSHOT
+ioctl(fd, BIND, cgroup_fd)              # kernel 清空舊候選殘塊並開始送同版本 SNAPSHOT_CHUNK
+resync_pending = true
 background:
     if PEBS/IBS is supported:
         samples = mmap(perf_event_open(target, sample_event))
@@ -85,57 +86,86 @@ background:
 
 while poll(fd) says readable:
     msg = read(fd)
-    if msg is SNAPSHOT:
-        replace_table_after_all_chunks(msg)
+    if msg is SNAPSHOT_CHUNK:
+        if chunk_version_mismatch_or_gap(msg):
+            discard_partial_snapshot()
+            if not resync_pending:
+                resync_pending = true; ioctl(fd, RESYNC)
+        else if all_chunks_received(msg.snapshot_version, msg.total_chunks):
+            replace_table_atomically(msg.snapshot_version)
+            resync_pending = false
+    if msg is RESYNC_NEEDED:
+        discard_partial_snapshot()
+        if not resync_pending:
+            resync_pending = true; ioctl(fd, RESYNC)
     if msg is DELTA:
-        if msg.base_version == table.version and no_gap_detected():
-            apply_atomically(msg)
-        else:
-            ioctl(fd, RESYNC)
+        if not resync_pending and msg.base_version == table.version and no_gap_detected():
+            apply_atomically_idempotent(msg)    # 容許 RESULT 已提前移除之候選重複撤銷
+        else if not resync_pending:
+            resync_pending = true; ioctl(fd, RESYNC)
     if msg is PICK_REQ:
+        # msg.transaction = {write_id, req_id, slot_epoch}（與候選頁 generation 分開）
         view = read_published_ranking(msg.cgroup)
         reply = {msg.transaction, view.version, first_N(view, msg.max_pages)}
-        write(fd, PICK_REPLY(reply))   # 遇到逾時／ESTALE 不重送同一筆
+        write(fd, PICK_REPLY(reply))            # 遇到逾時／ESTALE 不重送同一筆
     if msg is RESULT:
-        show(msg.transaction, msg.reclaimed, msg.skipped)
+        if msg.dropped_results > 0:
+            report_result_overflow(msg.dropped_results)   # 不把缺失通知當成零
+        show(msg.transaction, msg.userspace_reclaimed, msg.skipped)   # 不含備援頁數
         remove_only_revoked_or_stale_candidates_from_local_table(msg)
 ```
 
 在 daemon 裡，讀取執行緒可把清冊更新與排序交給背景執行緒；回覆只讀已發布的版本。
 
-### 下半部偽程式碼：kernel 怎麼接住同一套介面？
+### 下半部偽程式碼：kernel 怎麼接住同一套提案 `/dev/upager` 介面？
 
 ```text
 on_ioctl(BIND or RESYNC):
     check_permission_and_bound_cgroup()
-    enqueue_SNAPSHOT(version, bounded_chunks)
+    drop_pending_candidate_chunks_and_deltas()   # 清空舊快照殘塊與過期差異，不影響優先 PICK_REQ
+    enqueue_SNAPSHOT(snapshot_version, total_chunks, bounded_chunks)
 
 periodic_candidate_update:
     update_eligibility_from_folio()
     if any_changes:
-        enqueue_DELTA(old_version, new_version, changes)
+        if not try_enqueue_DELTA(old_version, new_version, changes):
+            mark_candidate_queue_overflow()
+            enqueue_RESYNC_NEEDED(new_version)   # 溢出時主動通知 daemon 觸發 RESYNC
 
 on_write(PICK_REPLY(reply)):
     validate_message_length_type_and_session()
     under endpoint_lock:
+        # 核對 reply.transaction = {write_id, req_id, slot_epoch} 與有效期限；view.version 僅供版本診斷
         if request_not_pending_or_identity_invalid_or_expired(reply):
             count_rejection(); return error
-        accept_once(reply); wake_waiter()
+        mark_consumed_and_settling_once(reply)   # 單次收單，進入 SETTLING（保留至回收歸因完成）
+        wake_waiter()
 
 on_admin_memory_reclaim(cgroup, N):
     if outside_target_leaf_cgroup: return existing_kernel_reclaim()
-    request = new_transaction(cgroup, N)
-    enqueue_PRIORITY_PICK_REQ(request)    # 不持 LRU 鎖或 folio 鎖
+    request = new_transaction(cgroup, N)         # 建立 {write_id, req_id, slot_epoch}
+    enqueue_PRIORITY_PICK_REQ(request)           # 不持 LRU 鎖或 folio 鎖
     reply = wait_with_remaining_whole_write_budget(request)
-    finish_request_once_under_endpoint_lock()
-    reclaimed, skipped = 0, []
+    under endpoint_lock:
+        # 若尚未收單（逾時／訊號／daemon 離線），先單次結清逾時；已收單者維持 SETTLING
+        settle_timeout_or_confirm_settling_once(request)
+    userspace_reclaimed, skipped = 0, []
     for id, generation in valid_reply_or_empty(reply):
-        if reclaimed >= N: break
+        if userspace_reclaimed >= N: break
         if not revalidate_and_isolate(id, generation, cgroup):
-            skipped += reason_for_this_id; continue
-        reclaimed += reclaim_using_existing_kernel_path()
-    enqueue_RESULT_nonblocking(request, reclaimed, skipped)
-    if reclaimed < N: fallback_for_remaining_pages(N - reclaimed)
+            skipped += {id, generation, reason}; continue
+        got = reclaim_using_existing_kernel_path()
+        if got > 0:
+            userspace_reclaimed += got           # 只累計 daemon 候選實際回收數，不含備援
+        else:
+            skipped += {id, generation, TEMP_NOT_RECLAIMED}
+    under endpoint_lock:
+        # 隔離與回收歸因完成後，才將最終結果定案寫入交易歷史
+        finalize_request_history_once(request, userspace_reclaimed)
+    if not try_enqueue_RESULT_nonblocking(request, userspace_reclaimed, skipped, dropped_results_snapshot):
+        inc_dropped_results()                    # 非阻塞旁路溢出時累計，隨後續 RESULT 帶出
+    if userspace_reclaimed < N:
+        fallback_for_remaining_pages(N - userspace_reclaimed)   # 備援另計，絕不混入 RESULT.userspace_reclaimed
 ```
 
 這條回呼只限 guest 中指定 leaf cgroup 的管理者 `memory.reclaim`。 `memory.max`、`memory.high`、配置記憶體及 `kswapd` 不等 daemon。daemon 認為某頁很冷，也不能跳過 kernel 隔離前的資格檢查。
@@ -166,13 +196,13 @@ sequenceDiagram
 flowchart TD
     A["Kernel 收到 daemon 的候選清單"] --> B["取下一個候選頁"]
     B --> C{"Kernel 查 folio：<br/>這頁現在仍可安全回收？"}
-    C -->|是| D["隔離並嘗試回收<br/>成功才計入實際回收數"]
+    C -->|是| D["隔離並嘗試回收<br/>成功計入 userspace_reclaimed；失敗記暫時未回收"]
     C -->|否| E["不換出這頁<br/>記下候選 ID 與跳過原因"]
     D --> F{"還需要頁面<br/>且清單尚未用完？"}
     E --> F
     F -->|是| B
-    F -->|否| G["仍有缺額時走 kernel 原定備援"]
-    G --> H["回報 daemon：跳過原因與實際回收數<br/>管理工具可顯示給使用者"]
+    F -->|否| H["定案交易歷史並旁路送出 RESULT<br/>含 userspace_reclaimed（不含備援）、skipped、dropped_results"]
+    H --> G["若 userspace_reclaimed 未達 N：<br/>剩餘缺額另走 kernel 原定備援（另計，不混入 RESULT）"]
 ```
 
 1. **先給完整候選集合，之後定期送差異。** 候選資格不是回收保證，也不會為了維持清冊把頁永久釘住。
@@ -184,7 +214,7 @@ flowchart TD
 
 - **第一次：送完整快照。** kernel 在 daemon 建立連線時，送出指定 cgroup 的候選頁、識別碼、世代與快照版本。daemon 建立本地副本，再用 PEBS／IBS 資料更新順位。
 - **之後：定期批次送差異。** 兩次更新之間，kernel 合併同一頁的變動；到更新時間，只送新增、撤銷和狀態改變，不重傳整份清冊。沒有變動就不送頁面清單。更新間隔先做成可調參數，不在這裡先定死。
-- **漏一批就重同步。** 差異帶起始與結束版本。daemon 只把差異套到相符的版本，整批套完才發布新排序；版本接不上、佇列溢出或 daemon 重啟，就重取完整快照。撤銷後若識別碼重用，要換世代。
+- **漏一批就重同步。** 差異帶起始與結束版本。daemon 只在未處於重同步狀態、且版本連續時冪等套用差異，整批套完才發布新排序；分塊不齊、版本接不上、收到 `RESYNC_NEEDED` 或 daemon 重啟，就丟棄半套快照並以 `ioctl(RESYNC)` 重取完整快照（kernel 端會先清空舊快照殘塊與過期差異）。撤銷後若識別碼重用，要換世代。
 - **不為了等更新卡住回收。** kernel 查詢時，daemon 用最近完整套用的版本回覆。差異送得晚，只會讓 daemon 推薦過期候選，不應造成誤換出。kernel 在隔離的當下以現行狀態逐頁重驗；沒通過就不換出該頁，繼續試清單上的下一頁。若沒有可用結果，走原定備援。
 
 ### 哪些頁可以交給 daemon？
@@ -262,4 +292,4 @@ flowchart LR
 
 ### 怎麼回報被跳過的頁？
 
-這是正常競態，不是整批失敗。kernel 以同一筆 `write_id`／`req_id` 回報給 userspace daemon：哪個候選 ID 被跳過、原因（例如世代過期、資格已撤銷、目前無法安全隔離），以及本批實際回收多少頁。daemon 可先將被撤銷或過期的候選移除，不必等下一批差異；暫時無法回收的候選不一律永久移除。管理工具可顯示跳過原因與實際回收頁數；不改 `memory.reclaim` 原有的寫入回傳格式，也不回傳 kernel 指標。回報是旁路，不為此多等一次 daemon。
+這是正常競態，不是整批失敗。在隔離與回收歸因定案後，kernel 以同一組交易三元組（`write_id`／`req_id`／`slot_epoch`）旁路回報給 userspace daemon：哪個候選 ID 被跳過或暫時未回收、對應原因（例如世代過期、資格已撤銷、目前無法安全隔離、隔離後暫時未回收），以及本批**僅由 daemon 候選實際回收的頁數（`userspace_reclaimed`，不含備援回收）**；若旁路通知佇列溢出，則累計 `dropped_results` 隨後續 `RESULT` 帶出，不把缺失當成零。daemon 可先將被撤銷或過期的候選移除，後續差異對此採冪等套用；暫時無法回收的候選不一律永久移除。備援回收另走核心備援路徑並獨立記帳；不改 `memory.reclaim` 原有的寫入回傳格式，也不回傳 kernel 指標。回報是旁路，不為此多等一次 daemon。
