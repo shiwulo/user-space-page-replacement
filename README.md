@@ -12,102 +12,133 @@
 
 ```mermaid
 flowchart TB
-    subgraph U["User space｜維護冷熱、決定推薦順序"]
+    subgraph U["User space｜選頁 daemon"]
         direction LR
-        UC["候選清冊副本<br/>Candidate Table"]
-        US["PEBS／IBS 樣本讀取器<br/>依位址與世代歸屬樣本"]
-        UR["冷熱評分器<br/>發布已排序的冷頁清單"]
-        UD["選頁 daemon<br/>只讀已發布的清單"]
-        UM["管理工具<br/>顯示回收數與跳過原因"]
-        UC --> UR
-        US --> UR
-        UR --> UD
+        UC["read：同步候選清冊"]
+        US["mmap：讀 PEBS／IBS 樣本"]
+        UD["read：收選頁請求<br/>write：回傳冷頁 ID"]
+        UM["read：收回收結果"]
+        UC --> UD
+        US --> UD
         UD --> UM
     end
 
-    subgraph K["Kernel space｜決定候選資格、實際隔離和回收"]
+    subgraph I["跨界介面（目標設計；尚未實作）"]
         direction LR
-        KC["候選管理器<br/>folio、候選 ID、世代、版本"]
-        KP["perf_event<br/>PEBS／IBS 取樣出口"]
-        KQ["行政回收入口<br/>memory.reclaim"]
-        KV["依現況重驗並隔離 folio"]
-        KR["原有回收路徑<br/>解除映射／換出"]
-        KF["原定備援路徑"]
-        KQ --> KV
-        KV -->|驗證及隔離成功| KR
-        KV -->|安全候選不足| KF
+        IS["① /dev/upager<br/>ioctl 取快照；read 取差異"]
+        IP["② perf_event_open + mmap<br/>讀取樣環形緩衝區"]
+        IQ["③ /dev/upager<br/>read 請求；write 回覆"]
+        IR["④ /dev/upager<br/>read 結果與跳過原因"]
     end
 
-    UC <-->|首次取快照；之後定期差異| KC
-    US <-->|設定取樣；讀取樣本| KP
-    UD <-->|收請求；回候選清單| KQ
-    UM <-->|讀取回收結果與跳過原因| KV
+    subgraph K["Kernel space｜保留 folio 與回收責任"]
+        direction LR
+        KC["維護候選清冊"]
+        KP["perf_event 取樣"]
+        KQ["memory.reclaim<br/>送請求，限時等待"]
+        KV["重驗並隔離 folio<br/>回收成功才記帳"]
+        KQ --> KV
+    end
+
+    UC <--> IS
+    US <--> IP
+    UD <--> IQ
+    IR --> UM
+    KC --> IS
+    KP --> IP
+    IQ <--> KQ
+    KV --> IR
 
     classDef u fill:#eaf4ff,stroke:#4386bb,color:#102e46
+    classDef i fill:#ecf4ea,stroke:#4d8060,color:#184432
     classDef k fill:#fef1df,stroke:#b17d36,color:#472e10
-    class UC,US,UR,UD,UM u
-    class KC,KP,KQ,KV,KR,KF k
+    class UC,US,UD,UM u
+    class IS,IP,IQ,IR i
+    class KC,KP,KQ,KV k
 ```
 
-藍色的 userspace 不碰 `folio`；橘色的 kernel 不做冷熱策略。跨界箭頭傳的是資料和請求，不是 kernel 指標。圖中的直接回呼只指 guest 內指定 cgroup 的行政回收；`memory.max`、`memory.high`、配置記憶體與 `kswapd` 不等 daemon。
+### 中間這條線：用什麼 Linux 介面、傳什麼？
 
-### 關鍵資料結構（概念，不是已凍結的 ABI）
+**目前原型與上圖不同。** 公開原型在 guest 裡用 [三個 debugfs 檔案](https://github.com/shiwulo/user-space-page-replacement/blob/1407fd20e63955f2522eec738d042a4a1c68ac86/mm/vmscan.c#L5775-L5777)：daemon 讀 `/sys/kernel/debug/upager_request` 拿到文字 `seq nr`（請求序號、候選數），寫入 `upager_reply` 的文字是 `seq slot`（選哪個**當輪**槽位），`upager_stats` 提供彙總計數。daemon 不是讀到長期候選清冊後再回一批頁。以下是**下一版設計提案**，不是已實作或凍結的 ABI，也不代表固定驗收映像採用同一份原型程式。
 
-| 名稱 | 維護者 | 關鍵欄位／用途 |
+| 圖中介面 | Userspace 端 | Kernel 端 |
 |---|---|---|
-| `KernelCandidates` | kernel | 依 cgroup 保存 `candidate_id → {generation, folio 關聯}`，以及清冊版本與待送差異。只由 kernel 依安全的引用與鎖規則查 folio。 |
-| `Snapshot` / `Delta` | kernel → daemon | 快照含 `cgroup, version, entries[]`；差異含 `base_version, new_version, add[], remove[], change[]`。必要的位址關聯只供目標工作集的取樣歸屬，不帶 kernel 指標。 |
-| `DaemonCandidates` | daemon | 候選清冊副本與每頁的 `generation, heat_score, last_observed`；用可驗證的行程／位址／存續期間關聯配對取樣，不能只憑位址。 |
-| `RankedSnapshot` | daemon | 不可變的排序副本：`cgroup, candidate_version, ordered_ids[]`。背景更新後一次切換，請求不必等重排。 |
-| `PickRequest` / `PickReply` | 雙向 | 請求帶 `write_id, req_id, cgroup, max_pages`；回覆綁定交易 ID，帶 `candidate_version` 與有序的 `(candidate_id, generation)`。清冊版本可比 kernel 舊，但不可冒充新的交易。 |
-| `ReclaimResult` | kernel → daemon／管理工具 | `write_id, req_id, actual_reclaimed, skipped[]`；每個跳過項目帶候選 ID 與原因。回報不阻塞回收。 |
+| **① 候選清冊** | `open("/dev/upager")` 後，用 `ioctl(BIND, cgroup_fd)` 選定有權管理的 cgroup；`ioctl(RESYNC)` 要求重送快照。以 `read()` 接收 `SNAPSHOT`、`DELTA`。 | 驗證呼叫者與 cgroup；首次傳完整的同版本快照，後續批次送差異。每筆差異帶 `base_version → new_version`；接不上、分塊未收齊或佇列溢出時重取快照。 |
+| **② 記憶體取樣** | 透過 `perf_event_open()` 設定有權限且硬體支援的 PEBS／IBS 事件，`mmap()` 後讀取樣本；以行程及位址的有效期間對到候選頁。 | Linux perf 將支援的樣本寫入 perf ring buffer；與 `/dev/upager` 選頁請求是不同通道。guest 若不支援，不假造樣本；先以隨機順位驗證選頁。 |
+| **③ 選頁請求與回覆** | `poll()` 等通知、`read()` 收 `PICK_REQ`，從已排好的清單取最多 N 個，`write()` 回一筆 `PICK_REPLY`，不等新取樣。 | 行政回收送請求；只在整筆剩餘等待預算內等待。核對 `write_id + req_id + slot_epoch`；遲到、重複、無效回覆不採用。 |
+| **④ 回收結果** | `read()` 收 `RESULT`，用同一組交易 ID 對回請求；顯示實際回收量和跳過原因。 | 重驗、隔離及回收後非阻塞送出結果。daemon 沒在讀也不阻塞回收；通知若溢出要可偵測，不把缺失當成零。 |
 
-### 演算法一：同步清冊與更新排序
+`/dev/upager` 是暫定的**字元裝置**名稱。同一個 session 的訊息帶版本、型別、長度；請求、回覆與結果帶交易 ID。大型清冊分段傳遞，快照完整才替換本地副本；選頁請求有獨立保留容量與優先權，不排在整份清冊後面。候選資料只包含不透明的 `candidate_id + generation` 與取樣所需的最小資訊，**不傳 folio／PFN／kernel 指標**。候選頁世代與交易的 `slot_epoch` 是兩回事。
 
-```text
-kernel 初次連線：
-    發送同一版本的完整候選快照
-
-kernel 定期更新：
-    合併自上一版本累積的新增、撤銷、狀態變更
-    若有差異，發送 Delta(base_version, new_version, changes)
-    若無法維持連續版本，通知 daemon 重新取快照
-
-daemon 背景工作：
-    收到快照 → 替換本地清冊
-    收到差異 → 版本相接才整批套用；否則重取快照
-    收到取樣 → 核對行程、位址與該頁存續期間
-                 無法對應或來自舊世代就不更新目前頁的分數
-    對目前候選更新分數、排序、一次發布新的 RankedSnapshot
-
-daemon 收到 PickRequest：
-    讀取最近一次完整發布的 RankedSnapshot
-    從該 cgroup 的排序取最多 max_pages 筆
-    回傳請求 ID、清冊版本及候選 ID／世代；不重新掃描或等待取樣
-```
-
-### 演算法二：kernel 驗證候選並回收
+### 上半部偽程式碼：userspace 怎麼呼叫介面？
 
 ```text
-admin_reclaim(cgroup, requested_pages):
-    建立 write_id，初始化整筆純等待預算
-    在不持有 LRU 鎖時，送 PickRequest 並在剩餘預算內等回覆
-    如果無回覆、交易 ID 不符或已超時：
-        記錄原因，走原定備援
+fd = open("/dev/upager", NONBLOCK)
+ioctl(fd, BIND, cgroup_fd)              # kernel 開始送同版本的 SNAPSHOT
+background:
+    if PEBS/IBS is supported:
+        samples = mmap(perf_event_open(target, sample_event))
+        for sample in samples:
+            if its process/address matches a live candidate generation:
+                update_heat(sample)
+    publish_ranked_snapshot()           # 不在回覆的路徑現算；無取樣時可用隨機順位
 
-    對回覆中的唯一候選逐頁處理，直到實際回收量達標：
-        以必需的鎖與引用查 ID、世代與當前 folio
-        若過期、不屬於該 cgroup 或現在不可安全隔離：
-            記錄此候選與原因；不換出，繼續下一頁
-        否則：
-            在重驗保護下隔離，再交給 kernel 既有回收路徑
-            只有實際回收成功才累加；失敗按原路徑處置並記因
-
-    非阻塞發布：實際回收數、跳過原因
-    若仍缺頁，按原定備援處理剩餘量
+while poll(fd) says readable:
+    msg = read(fd)
+    if msg is SNAPSHOT:
+        replace_table_after_all_chunks(msg)
+    if msg is DELTA:
+        if msg.base_version == table.version and no_gap_detected():
+            apply_atomically(msg)
+        else:
+            ioctl(fd, RESYNC)
+    if msg is PICK_REQ:
+        view = read_published_ranking(msg.cgroup)
+        reply = {msg.transaction, view.version, first_N(view, msg.max_pages)}
+        write(fd, PICK_REPLY(reply))   # 遇到逾時／ESTALE 不重送同一筆
+    if msg is RESULT:
+        show(msg.transaction, msg.reclaimed, msg.skipped)
+        remove_only_revoked_or_stale_candidates_from_local_table(msg)
 ```
 
-上面是目標設計的虛擬碼，不代表現有原型已具備背景取樣、批次候選或這套回報介面。
+在 daemon 裡，讀取執行緒可把清冊更新與排序交給背景執行緒；回覆只讀已發布的版本。
+
+### 下半部偽程式碼：kernel 怎麼接住同一套介面？
+
+```text
+on_ioctl(BIND or RESYNC):
+    check_permission_and_bound_cgroup()
+    enqueue_SNAPSHOT(version, bounded_chunks)
+
+periodic_candidate_update:
+    update_eligibility_from_folio()
+    if any_changes:
+        enqueue_DELTA(old_version, new_version, changes)
+
+on_write(PICK_REPLY(reply)):
+    validate_message_length_type_and_session()
+    under endpoint_lock:
+        if request_not_pending_or_identity_invalid_or_expired(reply):
+            count_rejection(); return error
+        accept_once(reply); wake_waiter()
+
+on_admin_memory_reclaim(cgroup, N):
+    if outside_target_leaf_cgroup: return existing_kernel_reclaim()
+    request = new_transaction(cgroup, N)
+    enqueue_PRIORITY_PICK_REQ(request)    # 不持 LRU 鎖或 folio 鎖
+    reply = wait_with_remaining_whole_write_budget(request)
+    finish_request_once_under_endpoint_lock()
+    reclaimed, skipped = 0, []
+    for id, generation in valid_reply_or_empty(reply):
+        if reclaimed >= N: break
+        if not revalidate_and_isolate(id, generation, cgroup):
+            skipped += reason_for_this_id; continue
+        reclaimed += reclaim_using_existing_kernel_path()
+    enqueue_RESULT_nonblocking(request, reclaimed, skipped)
+    if reclaimed < N: fallback_for_remaining_pages(N - reclaimed)
+```
+
+這條回呼只限 guest 中指定 leaf cgroup 的管理者 `memory.reclaim`。 `memory.max`、`memory.high`、配置記憶體及 `kswapd` 不等 daemon。daemon 認為某頁很冷，也不能跳過 kernel 隔離前的資格檢查。
 
 ## 核心設計：先公布候選頁，平時排序，需要時取清單
 
