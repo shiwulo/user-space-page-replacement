@@ -66,7 +66,8 @@ int main(int argc, char **argv)
 
 	check(argc == 2 && p != MAP_FAILED && !pipe2(ready, O_CLOEXEC) &&
 	      !pipe2(resume, O_CLOEXEC), "setup");
-	int hot = !strcmp(argv[1], "swap-hot") || !strcmp(argv[1], "swap-warm");
+	int cascade = !strcmp(argv[1], "swap-cascade");
+	int hot = cascade || !strcmp(argv[1], "swap-hot") || !strcmp(argv[1], "swap-warm");
 	int recycle = !strcmp(argv[1], "swap-recycle");
 	int native = !strcmp(argv[1], "swap-native") || !strcmp(argv[1], "swap-warm");
 	pid_t load = fork();
@@ -149,7 +150,7 @@ int main(int argc, char **argv)
 			check(dup2(log, 1) == 1, "stdout");
 			if (hot) {
 				execl("/bin/upager-policyd", "upager-policyd", "--cgroup", CG,
-				      "--policy", "random", "--age-anon", "--follow-all", NULL);
+				      "--policy", cascade ? "cascade" : "random", "--age-anon", "--follow-all", NULL);
 				_exit(127);
 			}
 			execl("/bin/upager-policyd", "upager-policyd", "--cgroup", CG,

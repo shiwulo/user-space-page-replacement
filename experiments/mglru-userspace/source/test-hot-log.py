@@ -15,13 +15,15 @@ def test(mode, path):
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory) / "serial"
         for i, line in enumerate(lines):
-            if not line.startswith(("ANON_", "SWAP", "PAGEOUT ", "ACCOUNT ", "POINT ", "HOT", "AGED ", "CHAIN ", "STAGED ", "RETIRED ", "STOP ",
+            if not line.startswith(("RESELECT ", "WAITS ", "ANON_", "SWAP", "PAGEOUT ", "ACCOUNT ", "POINT ", "HOT", "AGED ", "CHAIN ", "STAGED ", "RETIRED ", "STOP ",
                                     "DEACTIVATE ", "FOLLOW ", "EXPIRED ")):
                 continue
             changes = ["", line + "\n" + line]
             for m in re.finditer(r"(?<==)\d+", line):
                 field = line[:m.start()]
-                if field.endswith("fallback="):
+                if mode == "swap-cascade" and field.endswith(("fallback=", "events=", "busy=", "retire=", "seq=")):
+                    new = -1
+                elif field.endswith("fallback="):
                     new = -1 if mode == "swap-hot" else int(not int(m[0]))
                 elif field.endswith("odd="):
                     new = 8193

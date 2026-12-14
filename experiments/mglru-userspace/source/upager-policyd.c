@@ -15,7 +15,7 @@
 #include "upager_select_batch.h"
 
 static volatile sig_atomic_t stopping;
-static int anonymous, drain, recycle, aging, chain;
+static int anonymous, drain, recycle, aging, chain, cascade;
 static unsigned notifications, retire_waits, busy_retries;
 
 static void stop(int sig)
@@ -65,6 +65,8 @@ static int stage(int fd, enum up_select_policy policy, uint64_t *seq, unsigned *
 				}
 		} else {
 			selected = q[w].limit;
+			if (cascade)
+				selected = (selected + 3) / 4;
 			if (up_select_batch(q[w].flags, q[w].count, selected, policy,
 					    UINT64_C(927351) + q[w].seq, masks))
 				return EPROTO;
@@ -132,7 +134,7 @@ static int monitor(int fd, int interval, int64_t created)
 		if (now - created >= 1400 || now - start >= interval || b.dropped)
 			break;
 		/* STATS only covers the first queue. POLLPRI covers both. */
-		if (chain && !b.queued) {
+		if (chain && !cascade && !b.queued) {
 			struct pollfd pfd = { .fd = fd, .events = POLLPRI };
 			int rc = poll(&pfd, 1, 0);
 
@@ -146,7 +148,7 @@ static int monitor(int fd, int interval, int64_t created)
 			   (b.taken && b.queued < 384 && now - changed >= 50))) {
 			break;
 		}
-		if (recycle) {
+		if (recycle || cascade) {
 			struct pollfd pfd = { .fd = fd, .events = POLLPRI };
 			int rc = poll(&pfd, 1, 25);
 
@@ -174,11 +176,11 @@ static int retire(int fd, struct up_pre_stats *b)
 	for (unsigned i = 0; i < 5000; i++) {
 		if (!ioctl(fd, UP_PRE_RETIRE, b))
 			return 0;
-		if (recycle && errno == EINTR)
+		if ((recycle || cascade) && errno == EINTR)
 			continue;
 		if (errno != EAGAIN && errno != EINTR)
 			return errno;
-		if (recycle) {
+		if (recycle || cascade) {
 			struct pollfd pfd = { .fd = fd, .events = POLLPRI };
 			int64_t now = now_ms();
 
@@ -233,7 +235,7 @@ static int fill(struct selection *slot, int ctl, int cg, int parent,
 	}
 	slot->fd = fd;
 	slot->gen = ++*rounds;
-	if (recycle)
+	if (recycle || cascade)
 		printf("RESELECT generation=%" PRIu64 " drain=%d selected=%u clean=%u events=%u\n",
 		       slot->gen, drain, slot->count, clean, notifications);
 	printf("STAGED generation=%" PRIu64 " seq=%" PRIu64 " selected=%u\n",
@@ -302,6 +304,12 @@ static int finish(struct selection slot, uint64_t *consumed, uint64_t *reclaimed
 		*consumed += q->taken;
 		*reclaimed += q->reclaimed;
 	}
+	/* Cascade is single-slot. Switch only after the retired ticket
+	 * and both sets of counters have been validated and closed. */
+	if (cascade && chain && pageout && !err) {
+		drain = 1;
+		aging = chain = 0;
+	}
 	*consumed += b.taken;
 	*reclaimed += b.reclaimed;
 	printf("RETIRED generation=%" PRIu64 " taken=%u isolated=%u reclaimed=%u "
@@ -326,6 +334,18 @@ static int run(int ctl, int cg, enum up_select_policy policy, int depth)
 			if (!rc) {
 				n++;
 				continue;
+			}
+			if (cascade && drain && !stopping &&
+			    (rc == EBUSY || rc == EAGAIN || rc == ESTALE)) {
+				if (retries++ < 16) {
+					busy_retries++;
+					if (retries > 3)
+						usleep(100);
+					continue;
+				}
+				drain = 0;
+				aging = 1;
+				chain = 2;
 			}
 			if (recycle && drain && !n && rc == EAGAIN)
 				drain = 0;
@@ -352,7 +372,7 @@ static int run(int ctl, int cg, enum up_select_policy policy, int depth)
 		if (--n)
 			slots[0] = slots[1];
 	}
-	if (recycle)
+	if (recycle || cascade)
 		printf("WAITS retire=%u busy=%u\n", retire_waits, busy_retries);
 	printf("STOP generations=%" PRIu64 " taken=%" PRIu64 " reclaimed=%" PRIu64 " error=%d\n",
 	       rounds, consumed, reclaimed, err);
@@ -382,12 +402,13 @@ int main(int argc, char **argv)
 			break;
 		argc--;
 	}
-	if (argc != 5 || (chain && (!aging || depth != 1)) || (aging && anonymous && !chain) ||
+	cascade = argc == 5 && !strcmp(argv[4], "cascade");
+	if (argc != 5 || (cascade && (!anonymous || chain != 2)) || (chain && (!aging || depth != 1)) || (aging && anonymous && !chain) ||
 	    strcmp(argv[1], "--cgroup") || strcmp(argv[3], "--policy") ||
-	    (strcmp(argv[4], "cold") && strcmp(argv[4], "random") &&
+	    (!cascade && strcmp(argv[4], "cold") && strcmp(argv[4], "random") &&
 	     (!anonymous || aging || (strcmp(argv[4], "drain") &&
 			     (depth != 2 || strcmp(argv[4], "recycle")))))) {
-		fprintf(stderr, "usage: upager-policyd --cgroup PATH --policy cold|random|drain|recycle [--prefetch] [--anon|--age-anon|--age-file [--follow-half|--follow-all]]\n");
+		fprintf(stderr, "usage: upager-policyd --cgroup PATH --policy cold|random|drain|recycle|cascade [--prefetch] [--anon|--age-anon|--age-file [--follow-half|--follow-all]]\n");
 		return 2;
 	}
 	drain = !strcmp(argv[4], "drain");

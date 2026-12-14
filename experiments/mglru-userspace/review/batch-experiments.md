@@ -614,3 +614,42 @@ pgrefill 和 pgdeactivate 各為 4130，另有 34 頁原生降級。
 - swap-warm 序列 `bd1b3f069aa5f2b51eff3bd9b69614575a4323fc8e81ca0be75d451c0e2e6bf4`
 - swap-warm 序列 `bc56dac56a7c9f7feb38fd231794f79a356f6c6fe4de0ecf2142f805238b0038`
 - swap-warm 序列 `800b23e92ec85eec7be578f29f3c61bd7d650cc92b487cc6b86f3059e5a2d6fe`
+
+### P9 匿名降級後由 daemon 同窗再選
+
+--policy cascade --age-anon --follow-all 先每窗選上限的四分之一，再授權全部
+已降級的提名。父票送出換頁後，退役完成再綁定 inactive anon，依新快照
+只選未映射、非 dirty 的 swap cache。短暫忙碌或無候選做有限重試。
+這些旗標僅表示取樣時狀態，兩輪沒有逐頁鍵。驗證分開計算實收、送出與
+直接掃描，並核對無額外換出、資料完整、無 OOM 和無背景掃描。
+
+四個探索窗各送出 1024 頁，策略實收 490–520，另有原生實收 64–96。
+其中一窗直接掃描比換出加實收多 32 頁（序列
+`3ee2592ef30776b0698120b5e4714edc3013665aaba8c14d02922b2e3ab14d16`），
+未達零多餘掃描。此模式將差額獨立列為 excess_scan，負值拒收，
+另列 other_scan 及 other_reclaimed。原先單票和原生對照仍要求零差額。
+
+追加八窗各送出 1024 頁，策略實收 480–557，原生實收 32–96，
+額外掃描 0–64。八份序列的 1152 次變異全數拒絕。下一步評估提前準備後繼。
+同輪共 18 次開機，有一個 stream 檔案頁回歸因 pgrefill=1 被拒絕，
+序列 `95580d897810cfc01885d5ecfd616c8bdcd14b47b2fa54c596d792a886502a0d`。
+下列指紋只列通過的 17 窗。
+
+- 映像 SHA-256 `ecc2b29ec8f8283fe37d2ecfabc4d80fb95a940cb794f66f6800bc6274ce7e76`
+- handoff 序列 `91b549d73af0cd69b5c1e8bda145eed14c99b45d270fb315f553da0cfebe6246`
+- hot-paired 序列 `2fc9f75b3325fadef8298e9f235a7700403aa157b08b69b18bed19a39a843f4f`
+- service 序列 `11c0075b157b67e7e9beb780675944b30ddf029a66345a97b05c498e78d6e997`
+- small 序列 `8634d194a1a3bf51a2ac798139074b33a2dd3a65062f9722187df652fd773339`
+- swap-cascade 序列 `89a272c034b233afdd8713267a61a629265805657df0e1376f97b7707b0d4bf2`
+- swap-cascade 序列 `0c803f2e84d7208a2dc425011b3961f18ec46a648c6797b54b1bf29daac5b834`
+- swap-cascade 序列 `9bed2524937f15551fac6e7b60ec1c09b96fed5f1eb5423f844521093be3c669`
+- swap-cascade 序列 `88907c64422c8bdf4b95a57a2d8c43d24c02b5e9be1b804afc2a28ed576329b5`
+- swap-cascade 序列 `e4d25cd54d398def39f245fe6f4275649df321b4debf87c858ea9d487503ee42`
+- swap-cascade 序列 `0c8933c86c65e2b2fa7aded0285c51d3306e5bdce6c448b8c895417544d25a88`
+- swap-cascade 序列 `e135aa77597ee60417cd458ec63361967dadf5585018089eea8739fc1b6137f3`
+- swap-cascade 序列 `e754ae1765ce6e5065a83c21e62e51cf4834c4cb8932a4eed1854143817b45d3`
+- swap-drain 序列 `6e21d2cd0b7c62b85e4e20fe4ad66d6829e0d4b55a4f8b0ceff40c9a66343473`
+- swap-hot 序列 `4a30989d771edd008f7fa854503cc603349f0af8ad23fc1faec655bc70916fa6`
+- swap-policy 序列 `bc1f7baa57454b9849b3d449e8613f181205ee048ae37ab30e3a272620bd027b`
+- swap-recycle 序列 `fb37a2b7ae4ef5819d0075e158f41ecefa0372ab23931ba418919695c4f8de23`
+- swap-warm 序列 `54d4c8bc8f872e3928a1fba58760a09f1ebe93b01d902872d84d413e6b3019e3`
