@@ -28,9 +28,11 @@ def verify(path, suite):
         cases = [suite]
     if suite == "controls":
         cases = ["bulk-late", "bulk-expire", "bulk-exhaust", "bulk-stale", "bulk-locked"]
+    if suite == "service":
+        cases = ["service"]
     lines = path.read_text(errors="replace").splitlines()
     check(not any(re.search(r"BUG:|WARNING:|Kernel panic|Oops:", s) for s in lines), path)
-    records = iter(s for s in lines if s.startswith(("BATCH", "PRE ", "ZONE", "PRESS ", "START ", "END ", "DAEMON ")))
+    records = iter(s for s in lines if s.startswith(("BATCH", "READY ", "SERVICE", "PRE ", "ZONE", "PRESS ", "START ", "END ", "DAEMON ")))
 
     def take(prefix):
         line = next(records, "")
@@ -54,6 +56,22 @@ def verify(path, suite):
     take("BATCH_BOOT ")
     for mode in cases:
         check(take("START ") == "START " + mode, mode)
+        if suite == "service":
+            last = 0
+            for phase in range(3):
+                check(take("READY ") == f"READY phase={phase} bytes=33554432", phase)
+                line = take("SERVICE ")
+                pairs = [pair.split("=") for pair in line.split()[1:]]
+                b = {k: int(v) for k, v in pairs}
+                check(len(pairs) == len(b) and b["phase"] == phase and b["seq"] >= last + 4, b)
+                last = b["seq"]
+                check(b["selected"] == b["taken"] + b["queued"] == 1024 and b["queued"] >= 0, b)
+                check(512 <= b["pre"] == b["taken"] == b["scan"] == b["steal"] ==
+                      b["absent"] == b["matched"], b)
+                check(b["bg"] == b["fallback"] == 0, b)
+            check(take("SERVICE_COMPLETE ") == "SERVICE_COMPLETE data_ok=1 oom=0", mode)
+            check(take("END ") == "END service 0", mode)
+            continue
         if suite.startswith("kswapd"):
             def zone(prefix):
                 return {k: int(v) for k, v in (pair.split("=") for pair in take(prefix).split()[1:])}
@@ -159,6 +177,6 @@ def verify(path, suite):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk", "charge", "kswapd", "kswapd-native", "kswapd-empty", "kswapd-expire", "controls"):
-        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd[-native|-empty|-expire]|controls serial.raw")
+    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk", "charge", "kswapd", "kswapd-native", "kswapd-empty", "kswapd-expire", "controls", "service"):
+        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd[-native|-empty|-expire]|controls|service serial.raw")
     verify(Path(sys.argv[2]), sys.argv[1])

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/file.h>
+#include <linux/anon_inodes.h>
 
 /* Single-use file-page selection for the guest pressure experiment. */
 struct ub_ticket {
@@ -51,6 +52,8 @@ static int ub_ticket_close(struct inode *inode, struct file *file)
 {
 	struct ub_ticket *t = file->private_data;
 
+	if (!t)
+		return 0;
 	spin_lock(&ub_ticket_lock);
 	if (ub_live == t)
 		WRITE_ONCE(ub_live, NULL);
@@ -61,7 +64,8 @@ static int ub_ticket_close(struct inode *inode, struct file *file)
 	return 0;
 }
 
-static int ub_create(struct file *file, unsigned int windows, bool background)
+static int ub_create(struct file *file, unsigned int windows, bool background,
+		     struct mem_cgroup *target)
 {
 	struct scan_control sc = { .reclaim_idx = MAX_NR_ZONES - 1 };
 	struct ub_ticket *t;
@@ -85,7 +89,15 @@ static int ub_create(struct file *file, unsigned int windows, bool background)
 		rc = -ENOMEM;
 		goto out;
 	}
-	t->memcg = get_mem_cgroup_from_mm(current->mm);
+	if (target) {
+		if (!css_tryget_online(&target->css)) {
+			rc = -ENODEV;
+			goto out;
+		}
+		t->memcg = target;
+	} else {
+		t->memcg = get_mem_cgroup_from_mm(current->mm);
+	}
 	if (!t->memcg || mem_cgroup_is_root(t->memcg)) {
 		rc = -EOPNOTSUPP;
 		goto out;
@@ -112,6 +124,11 @@ static int ub_create(struct file *file, unsigned int windows, bool background)
 		goto out;
 	}
 	spin_lock(&ub_ticket_lock);
+	if (css_is_dying(&t->memcg->css)) {
+		spin_unlock(&ub_ticket_lock);
+		rc = -ENODEV;
+		goto out;
+	}
 	if (ub_live || ub_serial > U64_MAX - windows) {
 		spin_unlock(&ub_ticket_lock);
 		goto out;
@@ -136,17 +153,17 @@ out:
 
 static int ub_ticket_open(struct inode *inode, struct file *file)
 {
-	return ub_create(file, 1, false);
+	return ub_create(file, 1, false, NULL);
 }
 
 static int ub_bulk_open(struct inode *inode, struct file *file)
 {
-	return ub_create(file, UP_PRE_WINDOWS, false);
+	return ub_create(file, UP_PRE_WINDOWS, false, NULL);
 }
 
 static int ub_background_open(struct inode *inode, struct file *file)
 {
-	return ub_create(file, UP_BG_WINDOWS, true);
+	return ub_create(file, UP_BG_WINDOWS, true, NULL);
 }
 
 static ssize_t ub_ticket_read(struct file *file, char __user *buf, size_t n, loff_t *off)
@@ -176,7 +193,8 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 		return -ENOMEM;
 	}
 	spin_lock(&ub_ticket_lock);
-	if (t->committed || t->expired || time_after_eq(jiffies, t->deadline))
+	if (t->committed || t->expired || time_after_eq(jiffies, t->deadline) ||
+	    css_is_dying(&t->memcg->css))
 		goto fail;
 	for (i = 0; i < t->windows; i++)
 		if (r[i].seq != t->offer[i].seq)
@@ -325,6 +343,67 @@ static const struct file_operations ub_background_ops = {
 	.unlocked_ioctl = ub_ticket_ioctl,
 };
 
+static const struct file_operations ub_bound_ops = {
+	.release = ub_ticket_close, .read = ub_ticket_read,
+	.write = ub_ticket_write, .unlocked_ioctl = ub_ticket_ioctl,
+};
+
+/* Resolve an explicit controller, never the controller of an ancestor. */
+static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
+{
+	struct cgroup_subsys_state *css;
+	struct cgroup *cg;
+	struct file *ticket;
+	struct mem_cgroup *memcg;
+	int cgfd, fd, rc;
+
+	if (cmd != UP_PRE_BIND)
+		return -ENOTTY;
+	if (!(ctl->f_mode & FMODE_WRITE) || !capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (get_user(cgfd, (int __user *)arg))
+		return -EFAULT;
+	cg = cgroup_get_from_fd(cgfd);
+	if (IS_ERR(cg))
+		return PTR_ERR(cg);
+	css = cgroup_get_e_css(cg, &memory_cgrp_subsys);
+	rc = -ENODEV;
+	if (!css)
+		goto put_cg;
+	memcg = mem_cgroup_from_css(css);
+	if (css->cgroup != cg || css_is_dying(css) || mem_cgroup_is_root(memcg))
+		goto put_css;
+	fd = get_unused_fd_flags(O_CLOEXEC);
+	if (fd < 0) {
+		rc = fd;
+		goto put_css;
+	}
+	ticket = anon_inode_getfile("[upager-selection]", &ub_bound_ops, NULL, O_RDWR);
+	if (IS_ERR(ticket)) {
+		rc = PTR_ERR(ticket);
+		goto put_fd;
+	}
+	rc = ub_create(ticket, UP_PRE_WINDOWS, false, memcg);
+	if (rc) {
+		fput(ticket);
+		goto put_fd;
+	}
+	fd_install(fd, ticket);
+	rc = fd;
+	goto put_css;
+put_fd:
+	put_unused_fd(fd);
+put_css:
+	css_put(css);
+put_cg:
+	cgroup_put(cg);
+	return rc;
+}
+
+static const struct file_operations ub_bind_ops = {
+	.unlocked_ioctl = ub_bind,
+};
+
 /* Never ask userspace from reclaim. Fall through if unavailable. */
 static noinline bool ub_consume(struct lruvec *lv, struct scan_control *sc,
 			       unsigned long nr_to_scan, unsigned long *reclaimed)
@@ -339,6 +418,7 @@ static noinline bool ub_consume(struct lruvec *lv, struct scan_control *sc,
 		return false;
 	t = ub_live;
 	if (!t || !t->committed || t->memcg != lruvec_memcg(lv) ||
+	    css_is_dying(&t->memcg->css) ||
 	    lru_gen_enabled() || t->background != !!current_is_kswapd())
 		goto skip;
 	if (t->background ? cgroup_reclaim(sc) : sc->target_mem_cgroup != t->memcg)

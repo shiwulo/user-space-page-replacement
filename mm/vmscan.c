@@ -5810,6 +5810,7 @@ static int __init init_lru_gen(void)
 
 #ifdef CONFIG_MEMCG
 	debugfs_create_file("upager_preselect", 0600, NULL, NULL, &ub_ticket_ops);
+	debugfs_create_file("upager_policy", 0600, NULL, NULL, &ub_bind_ops);
 	debugfs_create_file("upager_bulk", 0600, NULL, NULL, &ub_bulk_ops);
 	debugfs_create_file("upager_background", 0600, NULL, NULL, &ub_background_ops);
 #endif

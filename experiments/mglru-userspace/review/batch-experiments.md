@@ -275,7 +275,7 @@ controls 每窗使用單獨 cgroup。加入並行開啟拒絕檢查。首次熱�
 
 ### 依映射與序號分段查詢
 
-UP_PRE_INDICES 改為每次最多 64 個索引，要求序號、批次及起始位置，回傳實際長度。鎖內取得短期引用，解鎖後逐頁嘗試鎖定，再核對可讀檔案映射。錯序號與錯映射分別回 ESTALE、EXDEV。此為實驗 ABI 變更，需重建測試程式。候選與回覆配置依窗數調整，未選引用的暫存空間在寫入後釋放。八次開機共 19 例通過，含逐窗錯序號和錯映射檢查。背景有效窗 3456 頁全部對應到預選偏移。尚未測量最大鎖延遲。
+UP_PRE_INDICES 改為每次最多 64 個索引，要求序號、批次及起始位置，回傳實際長度。鎖內取得短期引用，解鎖後逐頁嘗試鎖定，再核對可讀檔案映射。錯序號與錯映射分別回 ESTALE、EXDEV。此為實驗 ABI 變更，需重建測試程式。候選與回覆配置依窗數調整，未選引用的暫存空間在寫入後釋放。八次開機共 19 例通過，含首窗索引的錯序號與錯映射檢查。背景有效窗 3456 頁全部對應到預選偏移。尚未測量最大鎖延遲。
 
 - 映像 SHA-256 `c7976d1e62600f96c5ae78a088f6d02d57438500a435d1960b79b10e83e6d64c`
 - bulk 序列 `c0e2e4c8f695510ea446fc3435f780226440de68c7d066641fadb2702489565e`
@@ -286,3 +286,34 @@ UP_PRE_INDICES 改為每次最多 64 個索引，要求序號、批次及起始�
 - kswapd-native 序列 `775279a8f0788625879c95f9239954a07c6dc9a7899c9f2fbae7211a9384615d`
 - kswapd 序列 `e0d67b5debfe9ac5196f734870d0d546314ec7cf1870b17450153438cfa8fd85`
 - pressure 序列 `2b3f2c9857111914d03d733fdef0661777bf32e2aa6cb297b5cce610968a0d93`
+
+## 在受壓群組外選頁
+
+service 套件以三個行程分開負載、政策和壓力控制。只有負載加入目標 cgroup。政策行程以 UP_PRE_BIND 交付 cgroup v2 目錄 fd，取得只用於一次預選的 CLOEXEC 描述符。控制端必須可寫並具備 CAP_SYS_ADMIN。核心確認 memory controller 屬於指定目錄且仍在線，持有該實例的引用，拒絕祖先替代與 root。提交與消費也排除正在離線的實例。目錄 fd 保留在政策行程，同一個目錄連續三次建立新清單，下一輪不能接受上一輪的回覆。
+
+新增唯讀控制端、非 cgroup fd、根群組、並行第二次綁定、64 次空群組綁定與 fd 數量不變的檢查。未驗證切換 memory controller 與移除目標同時發生的所有交錯。
+
+首次第二輪在重新讀回後立即量測檔案計費失敗。加入觀測後看到 33525760 位元組，差 7 頁。memory.stat 的統計刷新有門檻，測試改在建立清單前最多輪詢 60 次、每次 50 毫秒，仍要求完整 33554432 位元組。修訂後初測、兩次重跑及加入綁定檢查後兩次開機，每次三輪均通過。最後兩次各輪實收為 975、688、688 和 976、688、688，逐頁一致。這是同步輪次實驗，每次退役到下一輪之間沒有預選保障。
+
+- 初次失敗 `8c9f6b1d7b52cdd1e9bc145f051db2c395fd666e08478404fce61a2feef5350d`
+- 計費觀測 `41b2c8a436f298c73f9346ca5c322b639303391de96dae28f8a4eee19dbe93e7`
+- 修訂後初測 `fce3393f513d3fb633d2184c9df13ba9459851984b1ea3fdfe60154f8bcb7b01`
+
+- 映像 SHA-256 `b6410f04f427af0e2559417d562e8f208ee6773d65dd73b4c694435ed9eab7c5`
+- age-anon 序列 `73efa8f8ad4ce7913769c76c9b6054ca00aa3db634c774021c578dbff863f0d2`
+- age 序列 `723934edfd60c4340d318072746e65a623da6cee93dbed59995ee71ff2e7b20c`
+- bulk 序列 `f73135a2c2a3451c79712d55a44f65b40a648352e885f26e344abc55f4fb1485`
+- charge 序列 `7145044041168a4fc621090a1c60147ff7fee0cc33d650959f325fdbe33b1f86`
+- controls 序列 `495d1343a7cc761dee58ce04116da1300493a61d223b3e9810179d37b90053be`
+- file 序列 `d04f126e1a8c8849f936532c96735b833e174b0fb49d546857182d307bae2efb`
+- follow 序列 `b24c22159f94295b8e26547f0e1841049a1c88edba46a9ebd89a8b81cf583e2e`
+- kswapd-empty 序列 `ff619dbf9142ec716c4673d873c5d1df5e218356f1baa350111bfd9382db88d1`
+- kswapd-expire 序列 `791646d155f1f3e6b36902b7cb7dfb88eefc9874f644833a81577e6a18c660aa`
+- kswapd-native 序列 `4d1d0bb1a277d6b85d53dea0bf18ebc7f6b45a37dccb5adaa898a0327171cd5b`
+- kswapd 序列 `64e5f69c8f502e947010b0394d7618f4c8f29e2bb3babc6578e8d5a7ec21ea43`
+- large 序列 `8ab2fe136e7345c33e7313da03898a43c90155eb630e41434d6c0667ecada954`
+- mixed 序列 `cc0b6be9cca899c821628eb5ad79b9a6b92a113cb951d3d12a874afce8446957`
+- pressure 序列 `54c1bd81ac646f015d1b619f3a9ce7eba7e02f8c274ee75df3717b36a734e752`
+- service 序列 `3b3eea672a8ae5cb1074f5af3a734e6530175c62481cc8577a046371163f513e`
+- service 序列 `81f3ff48507a991dbf605f8fd24f54eb8568344f7721cb77ef539c3a566254c4`
+- small 序列 `22c597952a9d06c96469d9e6ebfa10d41f63736a62c5e206b7b4c8867636e162`
