@@ -7,9 +7,9 @@ struct ub_ticket {
 	struct delayed_work expiry;
 	struct mem_cgroup *memcg;
 	unsigned int windows, head;
-	struct up_batch_offer offer[UP_BG_WINDOWS];
-	struct folio *pages[UP_BG_WINDOWS * UP_BATCH_MAX];
-	struct folio *drop[UP_BG_WINDOWS * UP_BATCH_MAX];
+	struct up_batch_offer *offer;
+	struct folio **pages;
+	unsigned int capacity;
 	struct up_pre_stats stats;
 	unsigned long deadline;
 	bool committed, expired, background;
@@ -24,7 +24,9 @@ static void ub_ticket_put(struct kref *ref)
 	struct ub_ticket *t = container_of(ref, struct ub_ticket, refs);
 
 	mem_cgroup_put(t->memcg);
-	kvfree(t);
+	kvfree(t->offer);
+	kvfree(t->pages);
+	kfree(t);
 }
 
 /* Detach under the lock, then drop references outside it. */
@@ -71,11 +73,18 @@ static int ub_create(struct file *file, unsigned int windows, bool background)
 
 	if (lru_gen_enabled() || num_node_state(N_MEMORY) != 1 || !current->mm)
 		return -EOPNOTSUPP;
-	t = kvzalloc(sizeof(*t), GFP_KERNEL);
+	t = kzalloc(sizeof(*t), GFP_KERNEL);
 	if (!t)
 		return -ENOMEM;
 	kref_init(&t->refs);
 	INIT_DELAYED_WORK(&t->expiry, ub_expire);
+	t->capacity = limit;
+	t->offer = kvcalloc(windows, sizeof(*t->offer), GFP_KERNEL);
+	t->pages = kvcalloc(limit, sizeof(*t->pages), GFP_KERNEL);
+	if (!t->offer || !t->pages) {
+		rc = -ENOMEM;
+		goto out;
+	}
 	t->memcg = get_mem_cgroup_from_mm(current->mm);
 	if (!t->memcg || mem_cgroup_is_root(t->memcg)) {
 		rc = -EOPNOTSUPP;
@@ -151,14 +160,21 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 			       loff_t *off)
 {
 	struct ub_ticket *t = file->private_data;
-	struct up_batch_reply r[UP_BG_WINDOWS];
+	struct up_batch_reply *r;
+	struct folio **drop;
 	unsigned int i, j, d = 0, keep = 0;
 	int rc = -ESTALE;
 
 	if (n != sizeof(r[0]) * t->windows)
 		return -EMSGSIZE;
-	if (copy_from_user(r, buf, n))
-		return -EFAULT;
+	r = memdup_user(buf, n);
+	if (IS_ERR(r))
+		return PTR_ERR(r);
+	drop = kvmalloc_array(t->capacity, sizeof(*drop), GFP_KERNEL);
+	if (!drop) {
+		kfree(r);
+		return -ENOMEM;
+	}
 	spin_lock(&ub_ticket_lock);
 	if (t->committed || t->expired || time_after_eq(jiffies, t->deadline))
 		goto fail;
@@ -178,7 +194,7 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 			if (r[i].mask[j / 64] & BIT_ULL(j % 64))
 				t->pages[keep++] = f;
 			else
-				t->drop[d++] = f;
+				drop[d++] = f;
 		}
 	}
 	t->stats.selected = keep;
@@ -186,10 +202,15 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 	t->committed = true;
 	spin_unlock(&ub_ticket_lock);
 	for (i = 0; i < d; i++)
-		folio_put(t->drop[i]);
-	return n;
+		folio_put(drop[i]);
+	rc = n;
+	goto free;
+
 fail:
 	spin_unlock(&ub_ticket_lock);
+free:
+	kvfree(drop);
+	kfree(r);
 	return rc;
 }
 
@@ -199,43 +220,69 @@ fail:
 static long ub_indices(struct ub_ticket *t, void __user *arg)
 {
 	struct up_pre_indices *out;
+	struct folio *refs[64];
 	struct file *file;
-	unsigned int i;
+	unsigned int i, n, base;
 	long rc = -ESTALE;
 
 	out = kzalloc(sizeof(*out), GFP_KERNEL);
 	if (!out)
 		return -ENOMEM;
-	if (copy_from_user(out, arg, offsetof(struct up_pre_indices, index))) {
+	if (copy_from_user(out, arg, offsetof(struct up_pre_indices, count))) {
 		rc = -EFAULT;
 		goto free;
 	}
-	if (out->window >= t->windows) {
+	if (out->window >= t->windows || out->start >= t->offer[out->window].count) {
 		rc = -EINVAL;
 		goto free;
 	}
+	if (out->seq != t->offer[out->window].seq)
+		goto free;
 	file = fget(out->fd);
 	if (!file) {
 		rc = -EBADF;
 		goto free;
 	}
-	if (!(file->f_mode & FMODE_READ)) {
+	if (!(file->f_mode & FMODE_READ) || !file->f_mapping) {
 		rc = -EACCES;
 		goto put;
 	}
+	n = min_t(unsigned int, ARRAY_SIZE(refs), t->offer[out->window].count - out->start);
+	base = out->window * UP_BATCH_MAX + out->start;
 	spin_lock(&ub_ticket_lock);
-	if (t->committed || t->expired || time_after_eq(jiffies, t->deadline))
-		goto unlock;
-	for (i = 0; i < t->offer[out->window].count; i++) {
-		struct folio *f = t->pages[out->window * UP_BATCH_MAX + i];
-
-		if (folio_mapping(f) != file->f_mapping)
-			goto unlock;
-		out->index[i] = READ_ONCE(f->index);
+	if (t->committed || t->expired || time_after_eq(jiffies, t->deadline)) {
+		spin_unlock(&ub_ticket_lock);
+		goto put;
 	}
-	rc = 0;
-unlock:
+	for (i = 0; i < n; i++) {
+		refs[i] = t->pages[base + i];
+		folio_get(refs[i]);
+	}
 	spin_unlock(&ub_ticket_lock);
+	for (i = 0; i < n; i++) {
+		struct folio *f = refs[i];
+
+		if (!folio_trylock(f)) {
+			rc = -EAGAIN;
+			break;
+		}
+		if (folio_mapping(f) != file->f_mapping) {
+			folio_unlock(f);
+			rc = -EXDEV;
+			break;
+		}
+		out->index[i] = f->index;
+		folio_unlock(f);
+	}
+	if (i == n) {
+		spin_lock(&ub_ticket_lock);
+		if (!t->committed && !t->expired && time_before(jiffies, t->deadline))
+			rc = 0;
+		spin_unlock(&ub_ticket_lock);
+	}
+	for (i = 0; i < n; i++)
+		folio_put(refs[i]);
+	out->count = n;
 	if (!rc && copy_to_user(arg, out, sizeof(*out)))
 		rc = -EFAULT;
 put:

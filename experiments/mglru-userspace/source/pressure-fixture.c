@@ -65,9 +65,15 @@ static int workload(const char *mode, int ready, int resume)
 		for (unsigned w = 0; w < windows; w++) {
 			struct up_batch_offer *q = &offers[w];
 			uint64_t masks[UP_BATCH_WORDS];
-			struct up_pre_indices indices = { .fd = disk, .window = w };
-
-			check(!ioctl(fd, UP_PRE_INDICES, &indices), "indices");
+			struct up_pre_indices indices = { .fd = disk, .window = w, .seq = q->seq };
+			if (!w) {
+				indices.seq--;
+				check(ioctl(fd, UP_PRE_INDICES, &indices) < 0 && errno == ESTALE, "generation");
+				indices.seq++;
+				indices.fd = fd;
+				check(ioctl(fd, UP_PRE_INDICES, &indices) < 0 && errno == EXDEV, "mapping");
+				indices.fd = disk;
+			}
 
 			check(q->seq && q->seq == offers[0].seq + w &&
 			      q->count == (bulk ? 512 : 64) && q->limit == q->count / 2, "bounds");
@@ -79,7 +85,11 @@ static int workload(const char *mode, int ready, int resume)
 					       UP_POLICY_COLD_FIRST, 927351 + w, masks), "select");
 			memcpy(replies[w].mask, masks, sizeof(masks));
 			for (unsigned j = 0; j < q->count; j++) {
-				uint64_t index = indices.index[j];
+				if (!(j % 64)) {
+					indices.start = j;
+					check(!ioctl(fd, UP_PRE_INDICES, &indices) && indices.count == 64, "indices");
+				}
+				uint64_t index = indices.index[j % 64];
 
 				check(index < pages && !seen[index], "unique file offset");
 				seen[index] = 1;

@@ -272,3 +272,17 @@ controls 每窗使用單獨 cgroup。加入並行開啟拒絕檢查。首次熱�
 - 映像 SHA-256 `bd590e59aaaceedeea51a2bf49ebc05d175d4e27d9c3f7fcd08222f8ba62df4a`
 - controls 序列 `266b1ddbbe4a1f4c82b4033d5ebd69a5d503800efafb4a2af6a422a6b8063a63`
 - controls 序列 `827586b1d7b870deb969f0a3f035005dd84d944a07693a1475cc67057e63b42d`
+
+### 依映射與序號分段查詢
+
+UP_PRE_INDICES 改為每次最多 64 個索引，要求序號、批次及起始位置，回傳實際長度。鎖內取得短期引用，解鎖後逐頁嘗試鎖定，再核對可讀檔案映射。錯序號與錯映射分別回 ESTALE、EXDEV。此為實驗 ABI 變更，需重建測試程式。候選與回覆配置依窗數調整，未選引用的暫存空間在寫入後釋放。八次開機共 19 例通過，含逐窗錯序號和錯映射檢查。背景有效窗 3456 頁全部對應到預選偏移。尚未測量最大鎖延遲。
+
+- 映像 SHA-256 `c7976d1e62600f96c5ae78a088f6d02d57438500a435d1960b79b10e83e6d64c`
+- bulk 序列 `c0e2e4c8f695510ea446fc3435f780226440de68c7d066641fadb2702489565e`
+- charge 序列 `c49fee457934bcc45efab0f45b50e0d2ad8e6ba4d399e8b05a4c01c0663a2688`
+- controls 序列 `ad737e6d0dd760d3d612f1e3e0e2b49ad8744a75c3da0c9c406b9affb1ba8f0b`
+- kswapd-empty 序列 `1dce40a41ed37fafae6ebcf5720d6c563b2e0f1f842edc72dbb849dfb8ddbba0`
+- kswapd-expire 序列 `66e925ef22fc0d6da09b745ed34e876a69900aeff3111f7b93962fa7754ed0df`
+- kswapd-native 序列 `775279a8f0788625879c95f9239954a07c6dc9a7899c9f2fbae7211a9384615d`
+- kswapd 序列 `e0d67b5debfe9ac5196f734870d0d546314ec7cf1870b17450153438cfa8fd85`
+- pressure 序列 `2b3f2c9857111914d03d733fdef0661777bf32e2aa6cb297b5cce610968a0d93`

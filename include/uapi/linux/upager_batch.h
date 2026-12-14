@@ -23,7 +23,10 @@
 struct up_pre_indices {
 	__u32 fd;
 	__u32 window;
-	__aligned_u64 index[UP_BATCH_MAX];
+	__aligned_u64 seq;
+	__u32 start;
+	__u32 count;
+	__aligned_u64 index[64];
 };
 #define UP_PRE_INDICES _IOWR(0xb7, 5, struct up_pre_indices)
 struct up_pre_stats {
