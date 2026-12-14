@@ -49,6 +49,15 @@ struct up_pre_stats {
 /* Active file nomination uses UP_BG_WINDOWS offers, for direct pressure only. */
 #define UP_PRE_BIND_AGE_FILE _IOW(0xb7, 11, __s32)
 #define UP_PRE_AGED _IOR(0xb7, 12, __u32)
+/* Write two arrays of UP_BG_WINDOWS replies. The second is a subset of
+ * the first on the same offers. Only fully aged batches are forwarded.
+ */
+#define UP_PRE_BIND_CHAIN _IOW(0xb7, 13, __s32)
+struct up_pre_chain {
+	struct up_pre_stats second;
+	__u32 authorized, cancelled;
+};
+#define UP_PRE_CHAIN _IOR(0xb7, 14, struct up_pre_chain)
 
 struct up_batch_offer {
 	__aligned_u64 seq;

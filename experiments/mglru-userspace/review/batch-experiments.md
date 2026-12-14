@@ -507,3 +507,51 @@ UP_PRE_BIND_AGE_FILE 使用 16 窗，每窗最多 512 頁、選 256 頁。只有
 - swap-native 序列 `bfe57ff9f882ac4e16f43f8dec22d25c3358c087e26a71569500083edc46e4a9`
 - swap-policy 序列 `b883b027e280c5dc147ca76b6e2f7b0c9c7192f29f7d0478a23285b88b5e3a55`
 - swap-recycle 序列 `fb65e8aa9dfa155250e4483eddd4b9c9da8b388c50bf55f083ee21f5a640f594`
+
+### P9 同窗檔案頁降級與回收
+
+在傳統 LRU、單節點 guest 內將 memory.max 從 32 MiB 降到 31.5 MiB。
+UP_PRE_BIND_CHAIN 讓 daemon 在壓力前交兩份遮罩，第二份限於第一份的子集。
+核心只轉交整批成功隔離及降級的候選，依序重用第一份已取出的槽位。
+兩階段共用到期判定，不能另排 UP_PRE_NEXT。短寫、序號過期、越界子集、
+過早讀統計與要求下一票都須失敗。
+
+8192 頁中先選 4096，降級 1536。全選及交錯半選分別轉交 1536、768 頁，
+兩窗均回收 267 頁。mincore 查到的缺頁逐一吻合第二份清單前 267 個位置。
+半選另有 1280 個授權未轉交，尚餘 501 頁。空選由原生路徑收回 267 頁。
+獨立 daemon 使用 --policy random --age-file --follow-half，兩階段共取
+1803 頁，實收 267 頁。位置核對來自另跑的 fixture。
+
+延時退役時兩份清單分別過期 2560、1269 頁。先令退役複製回傳 EFAULT，
+跨過期限重讀仍為未用 2560、1269 頁，過期均零。十份 active 序列的
+366 個變異均被拒絕。此輪共 27 次開機、51 個案例。結果限於預先授權、
+乾淨檔案頁及此壓力窗，未涵蓋一般負載或正式 B。
+
+- 映像 SHA-256 `eebe04df590fc220135050cbd9f04c75f92eb40cf4bd38846631da4af381dc51`
+- age-anon 序列 `afbb11aeb0e16c294544537ccd40db037f1da150d08ed7d42a01883aeb017b7d`
+- age 序列 `796a5619a0f59ef7877d1bd835d068b83ef1b1a178368636e10cd052b429ce26`
+- bulk 序列 `b7b2a4aa14cd714313bd44770b6be019aa746297f2776d30f7ffe178ff3f9263`
+- charge 序列 `a5b7c42665e53bc400638bb44eccbb2d13cb475095a3e319ffaabfded18e49f7`
+- controls 序列 `c97450dd0db31997e8fc016d730ccf5d8496bcd951443298ef9df65f7feff8b6`
+- follow 序列 `d4ab61f1de86b6d1d3185ef89aee2bf5d5e1f3c923a6ee1b87e58b8d4d2f875e`
+- handoff 序列 `357d7ceee9c31ec00963f02698fdc9bb51fc592dcb6760bafbf277f2c8b554a8`
+- hot-chain 序列 `5a4258e9a088986d0a0c424f16768e88512952e03591eb611be4b3af40c9d970`
+- hot-empty 序列 `bec53999eeb784d8626167db9fcd10215fc6a92a8da51c422b82c95988c9799b`
+- hot-even 序列 `3e4e92e2b84f91ee20800aa72eab1a331d362724848be3272d25e131e1625273`
+- hot-expire 序列 `f24c0dfb242688ba70dc65b22ea5b7ddd7f568ce83f12a47684ab0ff96932bfe`
+- hot-fault 序列 `9d2f10aa3662e13b205be27e0924df4f97c311142a2d10404dd770b89d8d477f`
+- hot-half 序列 `7e73392b699a2ee4fb8e283d0251dac936ed4e2672da0f9b7cd5b863f3ee0e2e`
+- hot-native 序列 `157906c138ea700323d2b21e8d2bb0cfc147f2d2f465566721b7969d9c0c3985`
+- hot-odd 序列 `4c10891977d129c63d77825ac93551c35d49fdbefc7e0edc5e3966ba989f7879`
+- hot-paired 序列 `58b1956b6492b9d52595e3949ae7bdfc01f28ac666c69c77960f8ef55785804e`
+- hot-zero 序列 `915cfbf6a7501b4455bed89fb5e14059c5350bc01f43850c2a8accdc3612afaa`
+- kswapd 序列 `f2a5616fdedbf3075eb863a6eff2f66d7468dde9e5e33ea39dd5ac5129fa2032`
+- mixed 序列 `8c4b342aa3760922d790e89020ab9136fff5e9089a6449ef70d3228931d47c8f`
+- pressure 序列 `2c88dc1667c74dc4ae84965636b3b924820aa247bfe34875011e1ae766a5a89a`
+- service 序列 `5e65d90c8a4dd42a632da7665717790ac5f72b8d89402a370a97b3d754581089`
+- small 序列 `63572292e9fd5b7ab2905d36ed23956ad3890efdb63ba8b6ef0078af54365800`
+- stream 序列 `27fcffef16f19c466294d44cf418a51c079822f584071fb7a12ccc381bdf5ab6`
+- swap-drain 序列 `413a7acd8732756a6638b88f00de06112b97d88e09bc81e74568dc4d7a617ce2`
+- swap-native 序列 `524791fb3122daf0a0e9f4efe386e3081d35382a1f518290c3bb7125c28276c2`
+- swap-policy 序列 `bb7b17b913bdf93056c8c0a27f9ff9a233a9580a01c1ecb3517f6d7a6d0a146d`
+- swap-recycle 序列 `470ee708e6e70090c8ec3d10f010678a8dda91dc96829cf2e289fea4c247b0c7`

@@ -62,7 +62,7 @@ if [ -f /swap-native ]; then cases=swap-native; fi
 if [ -f /swap-policy ]; then cases=swap-policy; fi
 if [ -f /swap-drain ]; then cases=swap-drain; fi
 if [ -f /swap-recycle ]; then cases=swap-recycle; fi
-for hot in hot-native hot-daemon hot-empty hot-policy hot-even hot-odd; do if [ -f "/$hot" ]; then cases=$hot; fi; done
+for hot in hot-expire hot-fault hot-paired hot-chain hot-half hot-zero hot-native hot-daemon hot-empty hot-policy hot-even hot-odd; do if [ -f "/$hot" ]; then cases=$hot; fi; done
 failed=0
 for mode in $cases; do
     $b mkdir /sys/fs/cgroup/pagerlab

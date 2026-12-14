@@ -15,7 +15,7 @@
 #include "upager_select_batch.h"
 
 static volatile sig_atomic_t stopping;
-static int anonymous, drain, recycle, age_file;
+static int anonymous, drain, recycle, age_file, chain;
 static unsigned notifications, retire_waits, busy_retries;
 
 static void stop(int sig)
@@ -37,7 +37,7 @@ static int stage(int fd, enum up_select_policy policy, uint64_t *seq, unsigned *
 {
 	unsigned windows = age_file ? UP_BG_WINDOWS : UP_PRE_WINDOWS;
 	struct up_batch_offer q[UP_BG_WINDOWS];
-	struct up_batch_reply r[UP_BG_WINDOWS] = {};
+	struct up_batch_reply r[2 * UP_BG_WINDOWS] = {};
 	uint64_t last = *seq;
 	unsigned total = 0;
 	ssize_t n = read(fd, q, windows * sizeof(*q));
@@ -76,12 +76,29 @@ static int stage(int fd, enum up_select_policy policy, uint64_t *seq, unsigned *
 				(*clean)++;
 		last = r[w].seq = q[w].seq;
 		memcpy(r[w].mask, masks, sizeof(masks));
+		if (chain) {
+			struct up_batch_reply *second = &r[windows + w];
+			unsigned ordinal = total;
+
+			second->seq = last;
+			for (unsigned i = 0; i < q[w].count; i++) {
+				uint64_t bit = UINT64_C(1) << (i % 64);
+
+				if (!(masks[i / 64] & bit))
+					continue;
+				if (chain == 2 || !(ordinal & 1))
+					second->mask[i / 64] |= bit;
+				ordinal++;
+			}
+		}
 		total += selected;
 	}
 	if (!total)
 		return EAGAIN;
 	if (stopping)
 		return EINTR;
+	if (chain)
+		windows *= 2;
 	n = write(fd, r, windows * sizeof(*r));
 	if (n < 0 || (size_t)n != windows * sizeof(*r))
 		return n < 0 ? errno : EPROTO;
@@ -181,7 +198,7 @@ static int fill(struct selection *slot, int ctl, int cg, int parent,
 	slot->created = now_ms();
 	if (slot->created < 0)
 		return errno;
-	unsigned long cmd = age_file ? UP_PRE_BIND_AGE_FILE : anonymous ? UP_PRE_BIND_ANON : UP_PRE_BIND;
+	unsigned long cmd = chain ? UP_PRE_BIND_CHAIN : age_file ? UP_PRE_BIND_AGE_FILE : anonymous ? UP_PRE_BIND_ANON : UP_PRE_BIND;
 	int fd = parent < 0 ? ioctl(ctl, cmd, &cg) : ioctl(parent, UP_PRE_NEXT);
 	int rc;
 
@@ -217,6 +234,15 @@ static int finish(struct selection slot, uint64_t *consumed, uint64_t *reclaimed
 			break;
 		}
 	}
+	struct up_pre_chain result = {};
+
+	if (chain && !rc)
+		while (ioctl(slot.fd, UP_PRE_CHAIN, &result)) {
+			if (errno != EINTR) {
+				rc = errno;
+				break;
+			}
+		}
 	int err = close(slot.fd) ? errno : 0;
 
 	if (rc)
@@ -230,6 +256,21 @@ static int finish(struct selection slot, uint64_t *consumed, uint64_t *reclaimed
 		printf("PAGEOUT generation=%" PRIu64 " submitted=%u\n", slot.gen, extra);
 	if (age_file)
 		printf("DEACTIVATE generation=%" PRIu64 " aged=%u\n", slot.gen, extra);
+	if (chain) {
+		struct up_pre_stats *q = &result.second;
+
+		if (result.authorized != (chain == 2 ? b.selected : (b.selected + 1) / 2) ||
+		    result.authorized != result.cancelled + q->selected || q->selected > extra ||
+		    q->selected != q->taken + q->queued + q->dropped || q->taken != q->direct ||
+		    q->kswapd || q->reclaimed > q->isolated || q->isolated > q->taken)
+			return EPROTO;
+		printf("FOLLOW generation=%" PRIu64 " approved=%u cancelled=%u forwarded=%u "
+		       "taken=%u queued=%u expired=%u isolated=%u reclaimed=%u fallback=%llu\n",
+		       slot.gen, result.authorized, result.cancelled, q->selected, q->taken,
+		       q->queued, q->dropped, q->isolated, q->reclaimed, q->fallback);
+		*consumed += q->taken;
+		*reclaimed += q->reclaimed;
+	}
 	*consumed += b.taken;
 	*reclaimed += b.reclaimed;
 	printf("RETIRED generation=%" PRIu64 " taken=%u isolated=%u reclaimed=%u "
@@ -294,7 +335,11 @@ int main(int argc, char **argv)
 	int depth = 1;
 
 	while (argc > 5) {
-		if (!anonymous && !age_file && !strcmp(argv[argc - 1], "--age-file"))
+		if (!chain && !strcmp(argv[argc - 1], "--follow-all"))
+			chain = 2;
+		else if (!chain && !strcmp(argv[argc - 1], "--follow-half"))
+			chain = 1;
+		else if (!anonymous && !age_file && !strcmp(argv[argc - 1], "--age-file"))
 			age_file = 1;
 		else if (!anonymous && !age_file && !strcmp(argv[argc - 1], "--anon"))
 			anonymous = 1;
@@ -304,12 +349,12 @@ int main(int argc, char **argv)
 			break;
 		argc--;
 	}
-	if (argc != 5 ||
+	if (argc != 5 || (chain && (!age_file || depth != 1)) ||
 	    strcmp(argv[1], "--cgroup") || strcmp(argv[3], "--policy") ||
 	    (strcmp(argv[4], "cold") && strcmp(argv[4], "random") &&
 	     (!anonymous || (strcmp(argv[4], "drain") &&
 			     (depth != 2 || strcmp(argv[4], "recycle")))))) {
-		fprintf(stderr, "usage: upager-policyd --cgroup PATH --policy cold|random|drain|recycle [--prefetch] [--anon|--age-file]\n");
+		fprintf(stderr, "usage: upager-policyd --cgroup PATH --policy cold|random|drain|recycle [--prefetch] [--anon|--age-file [--follow-half|--follow-all]]\n");
 		return 2;
 	}
 	drain = !strcmp(argv[4], "drain");
