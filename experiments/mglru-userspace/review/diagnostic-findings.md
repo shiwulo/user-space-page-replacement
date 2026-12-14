@@ -1,6 +1,6 @@
-# 2026-12-14　兩次獨立診斷的證據
+# 2026-12-14　獨立診斷的證據
 
-兩次擷取各自判讀，不能接成 A1/B/A2。下列摘要保留原始檔的 SHA-256，原始紀錄未隨附。雜湊用來辨認檔案，無法單獨證明開機時載入的內容。
+各次擷取分開判讀，不能接成 A1/B/A2。下列摘要保留原始檔的 SHA-256，原始紀錄未隨附。雜湊用來辨認檔案，無法單獨證明開機時載入的內容。
 
 ## Root fixture 的 ID 1 觀測
 
@@ -38,3 +38,16 @@ python3 check_diagnostic.py root "$ROOT_SERIAL"
 python3 check_diagnostic.py late "$F1_SERIAL"
 python3 -B test_diagnostic.py
 ```
+
+## 另一次 Pack #4 A1 附掛診斷
+
+此節屬獨立開機。序列檔 SHA-256 為 `2f5a2f3acf2972b19a619d72aa4ef080c1cd9e64cb78563b3423709cbda97423`。九項準備清單重算吻合。用 `python3 check_links.py "$PACK4_SERIAL"` 檢查 32 個獨立程式的輸出，另以 `python3 -B test_links.py` 檢查負對照。
+
+| 類別 | 唯一 link | 選定 CPU 呼叫總數 | 選定 CPU 為零的列 |
+|---|---:|---:|---:|
+| tracepoint | 18 | 131332 | 16 |
+| kprobe | 14 | 34472 | 0 |
+
+每列 run_cnt 與兩個 CPU 的 map 呼叫總數一致，非選定 CPU 的呼叫都被跳過。18 列 tracepoint 均記錄非 legacy、卸載後 ENOENT、missed 不適用。只有 native_semantic 的兩列有正增量。14 列 kprobe 都記錄已查 missed 且為零。健康列回報 rb_drops、abi_mismatch、unknown_enum、inst_uninit 都為零。
+
+原始 phase rc=2，eq3_reconciled=false。此檢查限定每條 link 使用獨立程式的輸出格式。它不驗證完整 perf fd 生命期，亦不能以零命中證明 16 列的觀測活性。沒有 B 或 A2。
