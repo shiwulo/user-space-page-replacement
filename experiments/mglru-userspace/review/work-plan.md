@@ -26,7 +26,7 @@
 | I2 | I1 | 整合端 | 凍結 commit、patch、config、vmlinux、映像及工具 SHA，固定 CPU 與開機身分。建置改變要重做受影響項目 |
 | A0 | I2 | 整合端 | [候選映像診斷](a0/README.md)完成 81 欄與 18 次 perf 開啟核對。最終映像待 I2 固定後重取。
 | A1P | C3,A0 | 整合端、agy | [root 診斷](diagnostic-findings.md)兩個 vCPU 各見 58 次 ID 1，仍缺完整對照。清冊與同建置物件、語意邊及寬探逐一對帳，交代未解析項和正式 fixture，不跨窗補證 |
-| R0 | I2 | 整合端 | 對照 ok、bad、off 回歸與逐位元組讀回。補整筆等待的全靜默與先答後停證據，保留失敗試次 |
+| R0 | I2 | 整合端 | 對照 ok、bad、off 回歸與逐位元組讀回。[整筆等待模型](wait-budget.md)已驗合成反例。待補全靜默與先答後停證據，保留失敗試次 |
 | M0 | A1P,R0 | 整合端、獨立審查 | 依 [M0 合約](../docs/M0-v1.1-contract.md) 四項逐項結案。不能從 3/4 猜定所缺項 |
 | O1 | C1,C3,A0 | 整合端 | [獨立 A1 附掛紀錄](diagnostic-findings.md)已核對 32 列。仍須同版 ABI、32 條 link、逐 CPU 陽性與缺掛及早關負對照。保存全窗健康和卸載結果 |
 | E1 | I2,O1 | 整合端、Codex | [單次中止紀錄](diagnostic-findings.md)已核對 LATE，未取得有效 S1。診斷正常 B 的 ESTALE。逐筆比對回覆內容、接收原因與有效期限，排除重送或延長等待混淆。必要修正回 I1 重建 |
