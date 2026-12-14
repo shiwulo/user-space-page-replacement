@@ -33,7 +33,7 @@ flowchart TB
 
     subgraph K["Kernel space｜保留 folio 與回收責任"]
         direction LR
-        KC["維護候選清冊<br/>RESYNC 清殘塊並換 sync_epoch<br/>佇列滿寫入獨立黏著狀態"]
+        KC["維護候選清冊<br/>鎖內核對版本 V 才發布並全塊入列<br/>版本過期或佇列滿寫入獨立黏著狀態"]
         KP["perf_event 取樣"]
         KQ["memory.reclaim<br/>送請求，限時等待，鎖內收單或結清逾時"]
         KV["重驗、隔離與回收<br/>先定案並回報 userspace_reclaimed<br/>溢出遞增累計值喚醒 poll；缺額另走備援"]
@@ -63,12 +63,12 @@ flowchart TB
 
 | 圖中介面 | Userspace 端（提案 `/dev/upager`） | Kernel 端（提案 `/dev/upager`） |
 |---|---|---|
-| **① 候選清冊** | `open("/dev/upager")` 後以 `ioctl(BIND, cgroup_fd)` 選定有權管理的 cgroup 並取得 `sync_epoch`；以 `read()` 接收 `SNAPSHOT_CHUNK`、`DELTA`。忽略舊 `sync_epoch` 遲到分塊；當本輪分塊缺漏、末塊逾時或 `GET_STATUS` 回報 `candidate_overflow` 時，將本輪標為失敗（`NEED_RETRY`）並依限速呼叫 `ioctl(RESYNC)` 換新 `sync_epoch`；套用差異對已提前移除之候選冪等。 | 驗證呼叫者與 cgroup；`BIND`／`RESYNC` 時先清空舊快照殘塊與過期差異（不影響優先 `PICK_REQ`）、清除 `candidate_overflow`、遞增並回傳 `sync_epoch`，再送同版本分段快照。後續送 `DELTA(base_version → new_version)`；**候選佇列滿時不塞回同一滿佇列**，改寫入獨立於資料佇列的黏著 `SessionStatus.candidate_overflow` 並喚醒 `poll(POLLPRI)`。 |
+| **① 候選清冊** | `open("/dev/upager")` 後以 `ioctl(BIND, cgroup_fd)` 選定有權管理的 cgroup 並取得 `sync_epoch`；以 `read()` 接收 `SNAPSHOT_CHUNK`、`DELTA`。只忽略舊 `sync_epoch` 的遲到分塊與殘留差異；**同步期間（`SYNCING`）若收到當前或較新 `sync_epoch` 的提前 `DELTA`，絕不靜默丟棄，立即中止本輪並轉入 `NEED_RETRY`**；當本輪分塊缺漏、末塊逾時或 `GET_STATUS` 回報 `resync_required`（候選佇列滿或快照版本過期）時，將本輪標為失敗（`NEED_RETRY`）並依限速呼叫 `ioctl(RESYNC)` 換新 `sync_epoch`；套用差異對已提前移除之候選冪等。 | 驗證呼叫者與 cgroup；`BIND`／`RESYNC` 先在鎖外對候選表做一致讀取並記錄版本 `V`，進入 `session_lock` 後清空舊快照殘塊與過期差異（不影響優先 `PICK_REQ`）並遞增 `sync_epoch`，**於同把鎖內核對現行候選版本仍為 `V` 才清除 `resync_required` 並將該版所有 `SNAPSHOT_CHUNK` 一次依序排入單一 FIFO 候選佇列**（保證後續同 `sync_epoch` 的 `DELTA` 嚴格排在末塊之後）。若發布前版本已更新為 `V+1`（`SNAPSHOT_STALE`）或候選佇列滿（`CANDIDATE_OVERFLOW`），**不發布過期快照、也不塞回滿佇列**，改寫入獨立於資料佇列的黏著 `SessionStatus.resync_required`（附原因）並喚醒 `poll(POLLPRI)`。 |
 | **② 記憶體取樣** | 透過 `perf_event_open()` 設定有權限且硬體支援的 PEBS／IBS 事件，`mmap()` 後讀取樣本；以行程及位址的有效期間對到候選頁。 | Linux perf 將支援的樣本寫入 perf ring buffer；與 `/dev/upager` 選頁請求是不同通道。guest 若不支援，不假造樣本；先以隨機順位驗證選頁。 |
 | **③ 選頁請求與回覆** | `poll()` 等通知、`read()` 收 `PICK_REQ`，從已發布清單取最多 `N` 個，`write()` 回一筆 `PICK_REPLY`（帶交易三元組 `write_id + req_id + slot_epoch` 與診斷用 `view.version`），不等新取樣；逾時或 `ESTALE` 不重送同一筆。 | 行政回收送優先請求，只在整筆剩餘等待預算內等待。在端點鎖內核對 `write_id + req_id + slot_epoch` 與有效期限：有效回覆先單次收單並轉為結算中（`SETTLING`），遲到／重複／無效只記拒因不採用；隔離與回收完成後再於同把鎖內定案歸檔歷史。 |
 | **④ 回收結果與獨立狀態查詢** | `read()` 收 `RESULT`，用同一組交易三元組對回請求，顯示**僅由 daemon 候選實際回收的頁數（`userspace_reclaimed`，不含備援）**與跳過／未回收原因。另於 `poll(POLLPRI)`（或定時）呼叫 `ioctl(GET_STATUS)` 讀取獨立黏著狀態，以自有讀取游標比對單調累計值 `dropped_results_total`，**即使沒有後續 `RESULT` 也能感知遺失**，不把缺失的交易結果當成零。 | 重驗、隔離及回收並定案交易歷史後，以非阻塞方式送出 `RESULT(userspace_reclaimed, skipped)`；備援回收另走備援路徑並獨立記帳，**不混入 `userspace_reclaimed`**。若結果佇列滿而遺失，改在獨立黏著 `SessionStatus` 遞增單調累計 `dropped_results_total` 與 `status_seq`（讀取不歸零）並喚醒 `poll(POLLPRI)`，不阻塞回收。 |
 
-`/dev/upager` 是暫定的**字元裝置**名稱（取代現行原型之三個 `debugfs` 檔，但尚未實作）。同一個 session 的訊息帶版本、型別、長度；請求、回覆與結果帶同一組交易三元組 `transaction = {write_id, req_id, slot_epoch}`。每次 `BIND`／`RESYNC` 產生新的同步世代 `sync_epoch`，大型清冊依 `(sync_epoch, snapshot_version, chunk_idx, total_chunks)` 分段傳遞，完整收齊才替換本地副本；選頁請求有獨立保留容量與優先權，不排在整份清冊後面。`SessionStatus`（含 `status_seq`、`candidate_overflow`、單調累計 `dropped_results_total`）獨立於所有有界資料佇列之外，可透過 `poll(POLLPRI)` 感知並以 `ioctl(GET_STATUS)` 獨立查詢；核心保存累計值不歸零，userspace 另存讀取游標計算增量。候選資料只包含不透明的 `candidate_id + generation` 與取樣所需的最小資訊，**不傳 folio／PFN／kernel 指標**。候選頁 `generation`、同步世代 `sync_epoch` 與交易 `slot_epoch` 三者各自獨立。
+`/dev/upager` 是暫定的**字元裝置**名稱（取代現行原型之三個 `debugfs` 檔，但尚未實作）。同一個 session 的訊息帶版本、型別、長度；請求、回覆與結果帶同一組交易三元組 `transaction = {write_id, req_id, slot_epoch}`。每次 `BIND`／`RESYNC` 產生新的同步世代 `sync_epoch`，大型清冊依 `(sync_epoch, snapshot_version, chunk_idx, total_chunks)` 分段傳遞，並以 `session_lock` 作為唯一發布交接點（核對現行候選版本仍等於快照版本 `V` 才全塊排入單一 FIFO 候選佇列，確保同 `sync_epoch` 的 `DELTA` 嚴格排在末塊之後），完整收齊才替換本地副本；選頁請求有獨立保留容量與優先權，不排在整份清冊後面。`SessionStatus`（含 `status_seq`、`resync_required`、`resync_reason ∈ {NONE, CANDIDATE_OVERFLOW, SNAPSHOT_STALE}`、單調累計 `dropped_results_total`）獨立於所有有界資料佇列之外，可透過 `poll(POLLPRI)` 感知並以 `ioctl(GET_STATUS)` 獨立查詢；核心保存累計值不歸零，userspace 另存讀取游標計算增量。候選資料只包含不透明的 `candidate_id + generation` 與取樣所需的最小資訊，**不傳 folio／PFN／kernel 指標**。候選頁 `generation`、同步世代 `sync_epoch` 與交易 `slot_epoch` 三者各自獨立。
 
 ### 上半部偽程式碼：userspace 怎麼呼叫提案 `/dev/upager` 介面？
 
@@ -93,13 +93,13 @@ while true:
     # IDLE 不設逾時；SYNCING 等 sync_deadline；NEED_RETRY 等 next_resync_at
     ev = poll(fd, POLLIN | POLLPRI, timeout=next_timer_ms(sync_state, sync_deadline, next_resync_at))
 
-    if ev has POLLPRI:                           # 獨立黏著狀態變更（即使無後續 RESULT 或候選佇列已滿也會醒來）
-        st = ioctl(fd, GET_STATUS)               # 讀 {status_seq, candidate_overflow, dropped_results_total}
+    if ev has POLLPRI:                           # 獨立黏著狀態變更（即使無後續 RESULT、佇列滿或快照過期也會醒來）
+        st = ioctl(fd, GET_STATUS)               # 讀 {status_seq, resync_required, resync_reason, dropped_results_total}
         delta_dropped = st.dropped_results_total - seen_dropped_results_total
         if delta_dropped > 0:
             seen_dropped_results_total = st.dropped_results_total
             report_result_overflow(delta_dropped, st.dropped_results_total)   # 不把缺失交易當成 0
-        if st.candidate_overflow:
+        if st.resync_required:                   # 含 CANDIDATE_OVERFLOW 與 SNAPSHOT_STALE
             discard_partial_snapshot()
             sync_state = NEED_RETRY              # 標記本輪失敗，交由下方限速重試觸發 RESYNC
 
@@ -107,9 +107,9 @@ while true:
         if msg is SNAPSHOT_CHUNK:
             if msg.sync_epoch < active_sync_epoch:
                 continue                         # 忽略舊 sync_epoch 的遲到分塊，不干擾本輪
-            if sync_state != SYNCING or msg.sync_epoch != active_sync_epoch:
+            if sync_state != SYNCING:
                 continue
-            if msg.chunk_idx != expected_idx or version_mismatch(msg):
+            if msg.sync_epoch != active_sync_epoch or msg.chunk_idx != expected_idx or version_mismatch(msg):
                 discard_partial_snapshot()
                 sync_state = NEED_RETRY          # 明確區分「本輪已失敗」，不再被 SYNCING 擋住重試
             else:
@@ -120,11 +120,16 @@ while true:
                     sync_state = IDLE            # 本輪成功
         if msg is DELTA:
             if msg.sync_epoch < active_sync_epoch:
-                continue                         # 忽略舊 sync_epoch 的殘留差異
-            if sync_state == IDLE and msg.base_version == table.version and no_gap_detected():
+                continue                         # 只忽略舊 sync_epoch 的殘留差異
+            if sync_state == SYNCING:
+                # 當前／較新 epoch 的 DELTA 絕不應早於末塊到達；絕不靜默丟棄，立即中止並觸發重同步
+                discard_partial_snapshot()
+                sync_state = NEED_RETRY
+            else if sync_state == IDLE and msg.sync_epoch == active_sync_epoch and msg.base_version == table.version and no_gap_detected():
                 apply_atomically_idempotent(msg) # 容許 RESULT 已提前移除之候選重複撤銷
             else if sync_state == IDLE:
-                sync_state = NEED_RETRY
+                sync_state = NEED_RETRY          # 版本斷鏈或 epoch 異常：觸發重同步
+            # 若 sync_state == NEED_RETRY，本輪已排定 RESYNC，不套用舊清冊差異
         if msg is PICK_REQ:
             # msg.transaction = {write_id, req_id, slot_epoch}（與 candidate generation、sync_epoch 分開）
             view = read_published_ranking(msg.cgroup)
@@ -152,25 +157,35 @@ while true:
 ```text
 on_ioctl(BIND or RESYNC):
     check_permission_and_bound_cgroup()
-    snapshot = collect_bounded_snapshot(cgroup)      # 不持 session_lock 收集同版本分段快照
+    snapshot = collect_bounded_snapshot(cgroup)      # 鎖外以一致讀取（如 seqlock／短讀鎖）收集候選表並記版本 V
     need_wake = false
     under session_lock:
         drop_pending_candidate_chunks_and_deltas()   # 清空舊快照殘塊與過期差異，不影響優先 PICK_REQ
         session.sync_epoch += 1
-        status.candidate_overflow = false
         epoch = session.sync_epoch
-        # 若快照入列途中候選佇列滿，改寫獨立黏著狀態，不塞回同一滿佇列：
-        if not try_enqueue_SNAPSHOT_CHUNKS(epoch, snapshot):
-            status.candidate_overflow = true
+        # 唯一發布交接點：核對現行候選版本仍為 V 才全塊排入單一 FIFO 佇列，確保同 epoch DELTA 嚴格在末塊之後
+        if session.candidate_version != snapshot.version:
+            # 收集快照至發布之間已有更新（例如 V → V+1）：不發布過期快照 V，改設獨立黏著重試
+            status.resync_required = true
+            status.resync_reason = SNAPSHOT_STALE
             status.status_seq += 1
             need_wake = true
+        else if not try_enqueue_SNAPSHOT_CHUNKS_all_or_nothing(epoch, snapshot):
+            # 候選佇列滿：全部回滾不留殘塊、不塞回滿佇列，改寫獨立黏著狀態
+            status.resync_required = true
+            status.resync_reason = CANDIDATE_OVERFLOW
+            status.status_seq += 1
+            need_wake = true
+        else:
+            status.resync_required = false
+            status.resync_reason = NONE
     if need_wake:
         wake_poll(fd)
     return epoch
 
 on_ioctl(GET_STATUS):
     under session_lock:
-        snap = {status.status_seq, status.candidate_overflow, status.dropped_results_total}
+        snap = {status.status_seq, status.resync_required, status.resync_reason, status.dropped_results_total}
         session.last_read_status_seq = status.status_seq   # 僅推進本 fd 喚醒游標；累計值絕不歸零
     return snap
 
@@ -181,15 +196,22 @@ on_poll(fd):
     return mask
 
 periodic_candidate_update:
-    update_eligibility_from_folio()
+    changes = diff_eligibility_from_folio()          # 鎖外掃描 folio，不持 session_lock
     if any_changes:
         need_wake = false
         under session_lock:
-            if not try_enqueue_DELTA(session.sync_epoch, old_version, new_version, changes):
-                # 候選佇列滿：不塞回同一滿佇列，改寫獨立黏著狀態並喚醒 poll(POLLPRI)
-                status.candidate_overflow = true
-                status.status_seq += 1
-                need_wake = true
+            old_version = session.candidate_version
+            apply_changes_to_candidate_table(changes)
+            session.candidate_version += 1
+            new_version = session.candidate_version
+            # 僅於有效快照已發布（not resync_required）時，才把同 epoch DELTA 排入 FIFO 末塊之後
+            if not status.resync_required:
+                if not try_enqueue_DELTA(session.sync_epoch, old_version, new_version, changes):
+                    # 候選佇列滿：不塞回同一滿佇列，改寫獨立黏著狀態並喚醒 poll(POLLPRI)
+                    status.resync_required = true
+                    status.resync_reason = CANDIDATE_OVERFLOW
+                    status.status_seq += 1
+                    need_wake = true
         if need_wake:
             wake_poll(fd)
 
@@ -279,7 +301,7 @@ flowchart TD
 
 - **第一次：送完整快照。** kernel 在 daemon 建立連線時，送出指定 cgroup 的候選頁、識別碼、世代與快照版本。daemon 建立本地副本，再用 PEBS／IBS 資料更新順位。
 - **之後：定期批次送差異。** 兩次更新之間，kernel 合併同一頁的變動；到更新時間，只送新增、撤銷和狀態改變，不重傳整份清冊。沒有變動就不送頁面清單。更新間隔先做成可調參數，不在這裡先定死。
-- **漏一批就重同步。** 差異帶起始與結束版本；每次 `BIND`／`RESYNC` 具獨立同步世代 `sync_epoch`。daemon 只在 `IDLE` 且版本連續時冪等套用差異，並直接忽略舊 `sync_epoch` 的遲到分塊；當本輪分塊缺漏、末塊組裝逾時或透過 `poll(POLLPRI)` + `ioctl(GET_STATUS)` 讀到獨立黏著狀態 `candidate_overflow` 時，即標記本輪失敗（`NEED_RETRY`）並依限速以 `ioctl(RESYNC)` 換新 `sync_epoch` 重取完整快照（kernel 先清空舊殘塊與過期差異，且佇列滿時絕不塞回同一滿佇列）。撤銷後若識別碼重用，要換世代。
+- **漏一批就重同步。** 差異帶同步世代與起始／結束版本；每次 `BIND`／`RESYNC` 具獨立 `sync_epoch`，並以 `session_lock` 為唯一發布交接點：kernel 鎖外讀取候選表快照版本 `V` 後，於 `session_lock` 內核對現行候選版本仍為 `V` 才清除 `resync_required` 並將該版全部分塊一次排入單一 FIFO 候選佇列，確保同 `sync_epoch` 的後續 `DELTA` 嚴格排在末塊之後；若發布前版本已變為 `V+1`（`SNAPSHOT_STALE`）或佇列滿（`CANDIDATE_OVERFLOW`），則不發布過期快照也不塞回滿佇列，改設獨立黏著 `SessionStatus.resync_required` 並喚醒 `poll(POLLPRI)`。daemon 只在 `IDLE` 且 `sync_epoch` 與版本連續時冪等套用差異，僅忽略舊 `sync_epoch` 的遲到分塊與差異；若 `SYNCING` 期間收到當前或較新 `sync_epoch` 的提前 `DELTA`，絕不靜默丟棄，而是與分塊缺漏、末塊逾時或 `GET_STATUS` 回報 `resync_required` 一樣立即中止本輪、轉入 `NEED_RETRY`，並依限速以 `ioctl(RESYNC)` 換新 `sync_epoch` 重取完整快照。撤銷後若識別碼重用，要換世代。
 - **不為了等更新卡住回收。** kernel 查詢時，daemon 用最近完整套用的版本回覆。差異送得晚，只會讓 daemon 推薦過期候選，不應造成誤換出。kernel 在隔離的當下以現行狀態逐頁重驗；沒通過就不換出該頁，繼續試清單上的下一頁。若沒有可用結果，走原定備援。
 
 ### 哪些頁可以交給 daemon？
