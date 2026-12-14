@@ -19,6 +19,13 @@
 /* Slot i is the ith set bit of the preceding active reply, in bit order. */
 #define UP_BATCH_FOLLOWED 32
 #define UP_PRE_WINDOWS 4
+#define UP_BG_WINDOWS 16
+struct up_pre_indices {
+	__u32 fd;
+	__u32 window;
+	__aligned_u64 index[UP_BATCH_MAX];
+};
+#define UP_PRE_INDICES _IOWR(0xb7, 5, struct up_pre_indices)
 struct up_pre_stats {
 	__u32 selected, queued, taken, dropped;
 	__u32 isolated, reclaimed, direct, kswapd;

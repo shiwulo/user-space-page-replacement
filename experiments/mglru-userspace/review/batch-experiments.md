@@ -236,3 +236,21 @@ kswapd-native、kswapd-empty、kswapd-expire、kswapd 每次各啟動全新 gues
 - kswapd-native 序列 `e94051b1755a76ed3877d357e4a0f193ee9689de1bd84abbb4f6efcab88473f0`
 - kswapd 序列 `a6308809f79986f38add96ba49c46caa894913958a97b29ef16ec1d0ec9efcdd`
 - kswapd 序列 `c427ce69fa525ef260e0a429e66ef583d2c4b58850ea67d70538b6cc85a46545`
+
+## 逐頁核對與背景窗擴充
+
+預選改用 FIFO，保留候選串列順序。只在使用者提供可讀 fd 且整批 folio 都屬於該檔案映射時，UP_PRE_INDICES 才回傳該窗的檔案頁索引。快照頁面不得重複。測試先記下遮罩選取的索引，後以 mincore 核實被取用的前綴。當 matched、總實收和全部缺頁數相等時，能核對本窗的缺頁集合，不能還原逐頁釋放時刻。
+
+背景端點擴為 16 窗共 8192 頁，最多預選 4096 頁。每次取用仍最多 32 頁。新增相隔 50 毫秒的兩次穩定檢查，要求到達高水位且 pgscan_kswapd 與目標 pgsteal 同時不再增加。觸發前未見掃描，兩次有效窗分別實收 1878、3456，全部符合預選索引，無其他實收、直接掃描及 OOM。原生、空選與過期各自實收 3456、1972、1878 個非預選頁，過期清理 4096 頁。直接壓力 bulk 三窗各核實 975 個預選頁，charge 三窗分別為 564、616、564。另逐窗測試超額、錯序號及短回覆。
+
+首輪擴充後 guest 實收 1878，外層仍以舊容量檢查而失敗，該輪沒有穩定檢查，未併入上列統計。8192 頁快照需要較長的 LRU 鎖持有時間，未量測最壞延遲。此處沒有長期補充或整機政策接管的結論。
+
+- 映像 SHA-256 `bd590e59aaaceedeea51a2bf49ebc05d175d4e27d9c3f7fcd08222f8ba62df4a`
+- bulk 序列 `478fb661e58340c802522ae507ae1d6d99fa63299270fa3a2b3f4c19d18c85a4`
+- charge 序列 `a603f3f423194415c3a4c25eca3e10ba12e3eea4bd258f525f9980fff09a5ab9`
+- kswapd-empty 序列 `4a8fa6b624a51925f3d06aeff2cad6238f0c381f903b1c45f2485a9cd0986e73`
+- kswapd-expire 序列 `f3a3b2cafe3874ba68b13080568d2c17e6604cf415f69b5d537d2e5a93aa29cc`
+- kswapd-native 序列 `a040583ecec9178e0649c504e4eb99e3891ba648430e0e455ee6227974acad18`
+- kswapd 序列 `9ae406d90bfb93854304685c4b126e663c0bb8fbc5070096a873927b628f840a`
+- kswapd 序列 `6a92047e03e83de77a3c049a4cd1794f5ad94ef8b35123fee59c57ab0fd8a185`
+- pressure 序列 `fa265fb3dce174c4699b1e3bbee77a1330053960f7c2992ae94255343af69d49`

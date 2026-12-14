@@ -42,7 +42,12 @@ def verify(path, suite):
         check(len(values) == len(pairs), line)
         if kind == "DAEMON":
             check(re.fullmatch("[0-9a-f]{16}", values.pop("mask_digest")), line)
-        return {k: int(v) for k, v in values.items()}
+        numbers = {k: int(v) for k, v in values.items()}
+        if kind == "PRESS":
+            check(all(v >= 0 for v in numbers.values()), numbers)
+            check(numbers["matched"] == numbers["taken"] and numbers["anon_steal"] == 0, numbers)
+            check(numbers["file_delta"] == numbers["steal"], numbers)
+        return numbers
 
     take("BATCH_BOOT ")
     for mode in cases:
@@ -53,13 +58,16 @@ def verify(path, suite):
             pre, start, end = zone("PRE "), zone("ZONE "), zone("ZONE_END ")
             check(pre["direct"] == pre["bg"] == 0 and pre["free"] > pre["min"] + 1536, pre)
             check(start["min"] + 1536 < start["start"] < start["low"] < start["high"], start)
-            check(end["free"] >= end["high"] == start["high"], end)
+            check(end["stable"] == 1 and end["free"] >= end["high"] == start["high"], end)
             b = fields("PRESS")
-            check(b["selected"] == (1024 if mode in ("kswapd", "kswapd-expire") else 0), b)
-            check(b["dropped"] == (1024 if mode == "kswapd-expire" else 0), b)
+            check(b["selected"] == (4096 if mode in ("kswapd", "kswapd-expire") else 0), b)
+            check(b["dropped"] == (4096 if mode == "kswapd-expire" else 0), b)
             check(b["selected"] == b["taken"] + b["queued"] + b["dropped"], b)
             check(b["kswapd"] == b["taken"] == b["isolated"] == b["pre"], b)
-            check((b["pre"] > 0) == (mode == "kswapd"), b)
+            if mode == "kswapd":
+                check(b["pre"] == b["steal"] >= 1024 and b["other"] == b["fallback_calls"] == 0, b)
+            else:
+                check(b["pre"] == 0 and (b["fallback_calls"] > 0) == (mode != "kswapd-native"), b)
             check(b["direct"] == b["direct_scan"] == b["oom"] == b["max_events"] == 0, b)
             check(b["bg"] >= b["scan"] >= b["steal"] == b["absent"] == b["other"] + b["pre"] > 0, b)
             check(b["data_ok"] == 1 and take("END ") == "END " + mode + " 0", b)
@@ -70,7 +78,7 @@ def verify(path, suite):
                 check(b["max_events"] > 0, b)
             check(b["selected"] == b["queued"] + b["taken"] == 1024, b)
             check(b["queued"] >= 0 and b["taken"] == b["isolated"] == b["direct"] == b["pre"], b)
-            check(0 < b["pre"] == b["scan"] == b["steal"] == b["absent"], b)
+            check(512 <= b["pre"] == b["scan"] == b["steal"] == b["absent"], b)
             check(all(b[k] == 0 for k in ("dropped", "other", "kswapd", "fallback_calls", "bg", "oom")), b)
             check(b["data_ok"] == 1 and take("END ") == "END " + mode + " 0", b)
             continue

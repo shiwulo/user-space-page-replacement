@@ -83,15 +83,24 @@ static void run_background(int ready, int resume)
 	fflush(stdout);
 	check(start > z.min + 1536 && start < z.low && z.high - start < 8192, "trigger");
 	memset(fill + used, 2, 64 * PAGE);
-	for (int i = 0; i < 100; i++) {
-		usleep(10000);
+	unsigned long last_bg = bg, last_steal = 0;
+	int stable = 0;
+	for (int i = 0; i < 20; i++) {
+		usleep(50000);
 		z = sample_zone();
-		if (z.free >= z.high && counter("/proc/vmstat", "pgscan_kswapd") > bg)
+		unsigned long now = counter("/proc/vmstat", "pgscan_kswapd");
+		unsigned long steal = counter(CG "memory.stat", "pgsteal");
+
+		if (z.free >= z.high && now > bg && steal && now == last_bg && steal == last_steal) {
+			stable = 1;
 			break;
+		}
+		last_bg = now;
+		last_steal = steal;
 	}
-	printf("ZONE_END free=%ld high=%ld\n", z.free, z.high);
+	printf("ZONE_END free=%ld high=%ld stable=%d\n", z.free, z.high, stable);
 	fflush(stdout);
 	set_control("/proc/sys/vm/watermark_scale_factor", "10");
 	munmap(fill, cap);
-	check(z.free >= z.high && direct == counter("/proc/vmstat", "pgscan_direct"), "background");
+	check(stable && z.free >= z.high && direct == counter("/proc/vmstat", "pgscan_direct"), "background");
 }

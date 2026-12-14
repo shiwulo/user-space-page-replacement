@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0
+#include <linux/file.h>
+
 /* Single-use file-page selection for the guest pressure experiment. */
 struct ub_ticket {
 	struct kref refs;
 	struct delayed_work expiry;
 	struct mem_cgroup *memcg;
-	unsigned int windows;
-	struct up_batch_offer offer[UP_PRE_WINDOWS];
-	struct folio *pages[UP_PRE_WINDOWS * UP_BATCH_MAX];
-	struct folio *drop[UP_PRE_WINDOWS * UP_BATCH_MAX];
+	unsigned int windows, head;
+	struct up_batch_offer offer[UP_BG_WINDOWS];
+	struct folio *pages[UP_BG_WINDOWS * UP_BATCH_MAX];
+	struct folio *drop[UP_BG_WINDOWS * UP_BATCH_MAX];
 	struct up_pre_stats stats;
 	unsigned long deadline;
 	bool committed, expired, background;
@@ -29,16 +31,18 @@ static void ub_ticket_put(struct kref *ref)
 static void ub_expire(struct work_struct *work)
 {
 	struct ub_ticket *t = container_of(to_delayed_work(work), struct ub_ticket, expiry);
-	unsigned int i, n;
+	unsigned int i, n, start;
 
 	spin_lock(&ub_ticket_lock);
 	t->expired = true;
+	start = t->head;
 	n = t->stats.queued;
+	t->head += n;
 	t->stats.queued = 0;
 	t->stats.dropped += n;
 	spin_unlock(&ub_ticket_lock);
 	for (i = 0; i < n; i++)
-		folio_put(t->pages[i]);
+		folio_put(t->pages[start + i]);
 }
 
 static int ub_ticket_close(struct inode *inode, struct file *file)
@@ -62,7 +66,7 @@ static int ub_create(struct file *file, unsigned int windows, bool background)
 	struct lruvec *lv;
 	struct folio *f;
 	unsigned int seen = 0, i, count = 0;
-	unsigned int limit = windows == 1 ? 64 : UP_PRE_WINDOWS * UP_BATCH_MAX;
+	unsigned int limit = windows == 1 ? 64 : windows * UP_BATCH_MAX;
 	int rc = -EBUSY;
 
 	if (lru_gen_enabled() || num_node_state(N_MEMORY) != 1 || !current->mm)
@@ -133,7 +137,7 @@ static int ub_bulk_open(struct inode *inode, struct file *file)
 
 static int ub_background_open(struct inode *inode, struct file *file)
 {
-	return ub_create(file, UP_PRE_WINDOWS, true);
+	return ub_create(file, UP_BG_WINDOWS, true);
 }
 
 static ssize_t ub_ticket_read(struct file *file, char __user *buf, size_t n, loff_t *off)
@@ -147,7 +151,7 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 			       loff_t *off)
 {
 	struct ub_ticket *t = file->private_data;
-	struct up_batch_reply r[UP_PRE_WINDOWS];
+	struct up_batch_reply r[UP_BG_WINDOWS];
 	unsigned int i, j, d = 0, keep = 0;
 	int rc = -ESTALE;
 
@@ -189,11 +193,65 @@ fail:
 	return rc;
 }
 
+/* Only resolve offsets against a readable mapping supplied by the caller.
+ * No folio addresses or global page identifiers leave the kernel.
+ */
+static long ub_indices(struct ub_ticket *t, void __user *arg)
+{
+	struct up_pre_indices *out;
+	struct file *file;
+	unsigned int i;
+	long rc = -ESTALE;
+
+	out = kzalloc(sizeof(*out), GFP_KERNEL);
+	if (!out)
+		return -ENOMEM;
+	if (copy_from_user(out, arg, offsetof(struct up_pre_indices, index))) {
+		rc = -EFAULT;
+		goto free;
+	}
+	if (out->window >= t->windows) {
+		rc = -EINVAL;
+		goto free;
+	}
+	file = fget(out->fd);
+	if (!file) {
+		rc = -EBADF;
+		goto free;
+	}
+	if (!(file->f_mode & FMODE_READ)) {
+		rc = -EACCES;
+		goto put;
+	}
+	spin_lock(&ub_ticket_lock);
+	if (t->committed || t->expired || time_after_eq(jiffies, t->deadline))
+		goto unlock;
+	for (i = 0; i < t->offer[out->window].count; i++) {
+		struct folio *f = t->pages[out->window * UP_BATCH_MAX + i];
+
+		if (folio_mapping(f) != file->f_mapping)
+			goto unlock;
+		out->index[i] = READ_ONCE(f->index);
+	}
+	rc = 0;
+unlock:
+	spin_unlock(&ub_ticket_lock);
+	if (!rc && copy_to_user(arg, out, sizeof(*out)))
+		rc = -EFAULT;
+put:
+	fput(file);
+free:
+	kfree(out);
+	return rc;
+}
+
 static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct ub_ticket *t = file->private_data;
 	struct up_pre_stats stats;
 
+	if (cmd == UP_PRE_INDICES)
+		return ub_indices(t, (void __user *)arg);
 	if (cmd != UP_PRE_STATS)
 		return -ENOTTY;
 	spin_lock(&ub_ticket_lock);
@@ -247,7 +305,8 @@ static noinline bool ub_consume(struct lruvec *lv, struct scan_control *sc,
 	n = min(n, t->stats.queued);
 	t->stats.queued -= n;
 	t->stats.taken += n;
-	memcpy(picks, t->pages + t->stats.queued, n * sizeof(*picks));
+	memcpy(picks, t->pages + t->head, n * sizeof(*picks));
+	t->head += n;
 	spin_unlock(&ub_ticket_lock);
 
 	got = shrink_inactive_list(n, lv, sc, LRU_INACTIVE_FILE, picks);

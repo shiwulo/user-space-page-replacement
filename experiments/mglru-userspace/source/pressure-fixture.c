@@ -29,6 +29,8 @@ static int workload(const char *mode, int ready, int resume)
 	unsigned char *extra = NULL;
 	int off = !strcmp(mode, "native") || !strcmp(mode, "kswapd-native");
 	struct up_pre_stats stats = {};
+	unsigned int chosen[8192], selected = 0, matched = 0;
+	unsigned char seen[8192] = {}, vec[8192];
 	int fd = -1;
 
 	set_control(CG "cgroup.procs", "0");
@@ -45,9 +47,9 @@ static int workload(const char *mode, int ready, int resume)
 		await_fd(resume);
 	}
 	if (!off) {
-		struct up_batch_offer offers[UP_PRE_WINDOWS];
-		struct up_batch_reply replies[UP_PRE_WINDOWS] = {};
-		unsigned windows = bulk ? UP_PRE_WINDOWS : 1;
+		struct up_batch_offer offers[UP_BG_WINDOWS];
+		struct up_batch_reply replies[UP_BG_WINDOWS] = {};
+		unsigned windows = background ? UP_BG_WINDOWS : bulk ? UP_PRE_WINDOWS : 1;
 		ssize_t in = windows * sizeof(*offers), out = windows * sizeof(*replies);
 
 		fd = open(background ? "/sys/kernel/debug/upager_background" : bulk ? "/sys/kernel/debug/upager_bulk" :
@@ -56,6 +58,9 @@ static int workload(const char *mode, int ready, int resume)
 		for (unsigned w = 0; w < windows; w++) {
 			struct up_batch_offer *q = &offers[w];
 			uint64_t masks[UP_BATCH_WORDS];
+			struct up_pre_indices indices = { .fd = disk, .window = w };
+
+			check(!ioctl(fd, UP_PRE_INDICES, &indices), "indices");
 
 			check(q->seq && q->seq == offers[0].seq + w &&
 			      q->count == (bulk ? 512 : 64) && q->limit == q->count / 2, "bounds");
@@ -66,13 +71,25 @@ static int workload(const char *mode, int ready, int resume)
 			check(!up_select_batch(q->flags, q->count, empty ? 0 : q->limit,
 					       UP_POLICY_COLD_FIRST, 927351 + w, masks), "select");
 			memcpy(replies[w].mask, masks, sizeof(masks));
+			for (unsigned j = 0; j < q->count; j++) {
+				uint64_t index = indices.index[j];
+
+				check(index < pages && !seen[index], "unique file offset");
+				seen[index] = 1;
+				if (masks[j / 64] & (UINT64_C(1) << (j % 64)))
+					chosen[selected++] = index;
+			}
 		}
-		struct up_batch_reply saved = replies[windows - 1];
-		memset(replies[windows - 1].mask, 0xff, sizeof(saved.mask));
-		check(write(fd, replies, out) == -1 && errno == EINVAL, "over quota");
-		replies[windows - 1].seq--;
-		check(write(fd, replies, out) == -1 && errno == ESTALE, "stale first");
-		replies[windows - 1] = saved;
+		check(write(fd, replies, out - 1) == -1 && errno == EMSGSIZE, "short");
+		for (unsigned w = 0; w < windows; w++) {
+			struct up_batch_reply saved = replies[w];
+
+			memset(replies[w].mask, 0xff, sizeof(saved.mask));
+			check(write(fd, replies, out) == -1 && errno == EINVAL, "over quota");
+			replies[w].seq--;
+			check(write(fd, replies, out) == -1 && errno == ESTALE, "stale first");
+			replies[w] = saved;
+		}
 		check(write(fd, replies, out) == out, "stage");
 		check(write(fd, replies, out) == -1 && errno == ESTALE, "duplicate");
 		if (expire)
@@ -83,6 +100,8 @@ static int workload(const char *mode, int ready, int resume)
 			     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 		check(extra != MAP_FAILED, "allocation");
 	}
+	unsigned long file_before = counter(CG "memory.stat", "file");
+	unsigned long anon_steal = counter("/proc/vmstat", "pgsteal_anon");
 	unsigned long max_events = counter(CG "memory.events", "max");
 	unsigned long before = counter(CG "memory.stat", "pgsteal");
 	unsigned long scan = counter(CG "memory.stat", "pgscan");
@@ -110,6 +129,14 @@ static int workload(const char *mode, int ready, int resume)
 	direct_scan = counter("/proc/vmstat", "pgscan_direct") - direct_scan;
 	unsigned long oom = counter(CG "memory.events", "oom_kill");
 	unsigned absent = pages - resident(data, pages);
+	long file_delta = ((long)file_before - (long)counter(CG "memory.stat", "file")) / PAGE;
+	anon_steal = counter("/proc/vmstat", "pgsteal_anon") - anon_steal;
+	check(stats.selected == selected && stats.taken <= selected, "selection");
+	check(!mincore(data, len, vec), "resident offsets");
+	for (unsigned i = 0; i < stats.taken; i++)
+		matched += !(vec[chosen[i]] & 1);
+	if (charge)
+		check(counter(CG "memory.stat", "anon") >= allocation, "anon charge");
 	for (unsigned i = 0; i < len; i++)
 		if (data[i] != tag(i))
 			return 4;
@@ -117,16 +144,25 @@ static int workload(const char *mode, int ready, int resume)
 		return 5;
 	printf("PRESS mode=%s selected=%u queued=%u taken=%u dropped=%u isolated=%u "
 	       "pre=%u direct=%u kswapd=%u fallback_calls=%llu scan=%lu steal=%lu "
-	       "other=%lu max_events=%lu absent=%u direct_scan=%lu bg=%lu oom=%lu data_ok=1\n", mode,
+	       "other=%lu matched=%u file_delta=%ld anon_steal=%lu max_events=%lu absent=%u direct_scan=%lu bg=%lu oom=%lu data_ok=1\n", mode,
 	       stats.selected, stats.queued, stats.taken, stats.dropped, stats.isolated,
 	       stats.reclaimed, stats.direct, stats.kswapd, stats.fallback, scan, got,
-	       got - stats.reclaimed, max_events, absent, direct_scan, bg, oom);
+	       got - stats.reclaimed, matched, file_delta, anon_steal, max_events, absent, direct_scan, bg, oom);
 	fflush(stdout);
+	if (matched != stats.taken || file_delta != (long)got || anon_steal)
+		return 8;
 	if (background) {
-		unsigned expected = off || empty ? 0 : 1024;
+		unsigned expected = off || empty ? 0 : 4096;
+
+		if (off || empty || expire) {
+			if (!!stats.fallback != !off)
+				return 9;
+		} else if (got != stats.reclaimed || got < 1024 || stats.fallback) {
+			return 9;
+		}
 
 		return !(stats.selected == expected && stats.queued + stats.taken + stats.dropped == expected &&
-			 stats.dropped == (expire ? 1024 : 0) && stats.taken == stats.kswapd && !stats.direct &&
+			 stats.dropped == (expire ? 4096 : 0) && stats.taken == stats.kswapd && !stats.direct &&
 			 stats.kswapd == stats.isolated && stats.isolated == stats.reclaimed &&
 			 !!stats.reclaimed == (!empty && !expire && !off) && got >= stats.reclaimed &&
 			 got && absent == got && bg >= scan && scan >= got && !direct_scan && !oom && !max_events);
@@ -136,7 +172,7 @@ static int workload(const char *mode, int ready, int resume)
 	if (bulk)
 		return !(stats.selected == 1024 && stats.queued + stats.taken == 1024 &&
 			 !stats.dropped && stats.taken == stats.direct && stats.direct == stats.isolated &&
-			 stats.isolated == stats.reclaimed && stats.reclaimed == got && got &&
+			 stats.isolated == stats.reclaimed && stats.reclaimed == got && got >= 512 &&
 			 scan == got && absent == got && !stats.kswapd && !stats.fallback && !bg && !oom);
 	unsigned want = off || empty || expire ? 0 : 32;
 
