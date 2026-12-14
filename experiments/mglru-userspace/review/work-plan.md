@@ -30,7 +30,7 @@
 | M0 | A1P,R0 | 整合端、獨立審查 | 依 [M0 合約](../docs/M0-v1.1-contract.md) 四項逐項結案。不能從 3/4 猜定所缺項 |
 | O1 | C1,C3,A0 | 整合端 | [獨立 A1 附掛紀錄](diagnostic-findings.md)已核對 32 列。仍須同版 ABI、32 條 link、逐 CPU 陽性與缺掛及早關負對照。保存全窗健康和卸載結果 |
 | E1 | I2,O1 | 整合端、Codex | [單次中止紀錄](diagnostic-findings.md)已核對 LATE，未取得有效 S1。診斷正常 B 的 ESTALE。逐筆比對回覆內容、接收原因與有效期限，排除重送或延長等待混淆。必要修正回 I1 重建 |
-| F0 | G2,C3 | Codex、agy | [九組測試窗草案](M1-fixtures.md)已完成。待鎖定 root、leaf、微型選頁、rmap、shadow/refault、debugfs、壓力及背景各窗的觸發與對照規格。待確認實際可觸發 |
+| F0 | G2,C3 | Codex、agy | [九組測試窗草案](M1-fixtures.md)及[摘要檢查器](F0-offline.md)已完成合成測試。待鎖定 root、leaf、微型選頁、rmap、shadow/refault、debugfs、壓力及背景各窗的觸發與對照規格。待確認實際可觸發 |
 | F1 | M0,O1,E1,F0 | 整合端 | 同映像各窗重建等價負載，依 A1 → B → A2 取獨立 S0/S1，逐筆驗 Eq1–3、等待、零判讀、端點靜止與排空 |
 | F1m | M0,O1,E1,F0 | 整合端 | 小目標驗同頁隔離、實收、交換 PTE、讀回及 refault。單頁診斷不能代替正常 B 佔比 |
 | F4 | M0,O1,F0 | 整合端 | memory.max 與 kswapd 分窗，保留混入、未觸發、觸頂窗及所有分母，驗正進展和零 RPC 等待 |
