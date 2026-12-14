@@ -4,8 +4,8 @@
 set -euo pipefail
 umask 077
 case ${1:-} in
-    small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd|kswapd-native|kswapd-empty|kswapd-expire) suite=$1 ;;
-    *) echo "usage: KERNEL=... BUSYBOX=... $0 small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd|kswapd-native|kswapd-empty|kswapd-expire" >&2; exit 2 ;;
+    small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|controls|kswapd|kswapd-native|kswapd-empty|kswapd-expire) suite=$1 ;;
+    *) echo "usage: KERNEL=... BUSYBOX=... $0 small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|controls|kswapd|kswapd-native|kswapd-empty|kswapd-expire" >&2; exit 2 ;;
 esac
 src=$(cd "$(dirname "$0")" && pwd)
 run=$(mktemp -d "$PWD/batch-run.XXXXXXXX")
@@ -27,7 +27,7 @@ if [[ $suite == kswapd* ]]; then
 else
     touch "root/$suite"
 fi
-if [[ $suite == file || $suite == age || $suite == follow || $suite == mixed || $suite == pressure || $suite == bulk || $suite == charge || $suite == kswapd* ]]; then
+if [[ $suite == file || $suite == age || $suite == follow || $suite == mixed || $suite == pressure || $suite == bulk || $suite == charge || $suite == kswapd* || $suite == controls ]]; then
     python3 - <<'PY'
 with open("data.raw", "xb") as disk:
     disk.write(bytes(1 + (i // 4096 * 13 + i // 251) % 251 for i in range(33554432)))

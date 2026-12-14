@@ -26,6 +26,8 @@ def verify(path, suite):
         cases = [suite] * 3
     if suite.startswith("kswapd"):
         cases = [suite]
+    if suite == "controls":
+        cases = ["bulk-late", "bulk-expire", "bulk-exhaust", "bulk-stale", "bulk-locked"]
     lines = path.read_text(errors="replace").splitlines()
     check(not any(re.search(r"BUG:|WARNING:|Kernel panic|Oops:", s) for s in lines), path)
     records = iter(s for s in lines if s.startswith(("BATCH", "PRE ", "ZONE", "PRESS ", "START ", "END ", "DAEMON ")))
@@ -45,7 +47,7 @@ def verify(path, suite):
         numbers = {k: int(v) for k, v in values.items()}
         if kind == "PRESS":
             check(all(v >= 0 for v in numbers.values()), numbers)
-            check(numbers["matched"] == numbers["taken"] and numbers["anon_steal"] == 0, numbers)
+            check((mode in ("bulk-stale", "bulk-locked") or numbers["matched"] == numbers["taken"]) and numbers["anon_steal"] == 0, numbers)
             check(numbers["file_delta"] == numbers["steal"], numbers)
         return numbers
 
@@ -80,6 +82,23 @@ def verify(path, suite):
             check(b["queued"] >= 0 and b["taken"] == b["isolated"] == b["direct"] == b["pre"], b)
             check(512 <= b["pre"] == b["scan"] == b["steal"] == b["absent"], b)
             check(all(b[k] == 0 for k in ("dropped", "other", "kswapd", "fallback_calls", "bg", "oom")), b)
+            check(b["data_ok"] == 1 and take("END ") == "END " + mode + " 0", b)
+            continue
+        if suite == "controls":
+            b = fields("PRESS")
+            check(b["queued"] == b["kswapd"] == b["bg"] == b["oom"] == 0, b)
+            check(b["direct"] == b["taken"] >= b["isolated"] >= b["pre"], b)
+            check(b["scan"] >= b["steal"] == b["absent"] == b["other"] + b["pre"] > b["pre"], b)
+            check(b["selected"] == (0 if mode == "bulk-late" else 1024), b)
+            check(b["dropped"] == {"bulk-late": 2048, "bulk-expire": 1024}.get(mode, 0), b)
+            check(b["taken"] == (0 if b["dropped"] else 1024), b)
+            check(b["fallback_calls"] > 0 or mode == "bulk-late", b)
+            if mode == "bulk-locked":
+                check(b["isolated"] == b["matched"] == 0, b)
+            elif mode == "bulk-stale":
+                check(b["isolated"] < b["taken"] and b["matched"] == b["pre"] == 0, b)
+            elif mode == "bulk-exhaust":
+                check(b["pre"] == 1024, b)
             check(b["data_ok"] == 1 and take("END ") == "END " + mode + " 0", b)
             continue
         if suite == "pressure":
@@ -140,6 +159,6 @@ def verify(path, suite):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk", "charge", "kswapd", "kswapd-native", "kswapd-empty", "kswapd-expire"):
-        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd[-native|-empty|-expire] serial.raw")
+    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk", "charge", "kswapd", "kswapd-native", "kswapd-empty", "kswapd-expire", "controls"):
+        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd[-native|-empty|-expire]|controls serial.raw")
     verify(Path(sys.argv[2]), sys.argv[1])

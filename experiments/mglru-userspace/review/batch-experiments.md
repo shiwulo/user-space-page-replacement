@@ -254,3 +254,21 @@ kswapd-native、kswapd-empty、kswapd-expire、kswapd 每次各啟動全新 gues
 - kswapd 序列 `9ae406d90bfb93854304685c4b126e663c0bb8fbc5070096a873927b628f840a`
 - kswapd 序列 `6a92047e03e83de77a3c049a4cd1794f5ad94ef8b35123fee59c57ab0fd8a185`
 - pressure 序列 `fa265fb3dce174c4699b1e3bbee77a1330053960f7c2992ae94255343af69d49`
+
+## 預選失效與過期對照
+
+controls 每窗使用單獨 cgroup。加入並行開啟拒絕檢查。首次熱頁試驗以 30 MiB 上限只取用 853 筆就達到上限，仍有 171 筆排隊。改為 26 MiB 後兩次均取用 1024 筆，有一頁隔離但沒有實收，未達最初零隔離假設。重讀與鎖定的保護效果不同，因此另加鎖定組，保留嚴格零隔離檢查。
+
+最終兩次開機均通過以下五種條件。
+
+- 提交過晚時拒絕回覆，清理尚未提交的 2048 個引用。
+- 已提交後逾期清理 1024 頁，預選實收零。
+- 清單耗盡時預選實收 1024，其他實收 838。
+- 重讀已選的 1024 頁後，隔離 1、預選實收 0，所有已選頁仍駐留，其他實收 1642。
+- 鎖定已選的 1024 頁後，隔離與預選實收皆為零，其他實收 3023。
+
+失敗序列 SHA-256 為 `00bb08abc58388c7913df78375d8ff1c9e6569de0c91538289fa8c4d83f9f3e8`、`413f55eec40a023bdaa41bc68f96ca42691e1a706880db09c4286c789dc3d13e` 與 `6d35142e147e0ecb107e30fc9bf2b74861a7302a4008171ae12aac71ffe3d9a5`。
+
+- 映像 SHA-256 `bd590e59aaaceedeea51a2bf49ebc05d175d4e27d9c3f7fcd08222f8ba62df4a`
+- controls 序列 `266b1ddbbe4a1f4c82b4033d5ebd69a5d503800efafb4a2af6a422a6b8063a63`
+- controls 序列 `827586b1d7b870deb969f0a3f035005dd84d944a07693a1475cc67057e63b42d`

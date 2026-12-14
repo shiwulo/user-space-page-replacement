@@ -24,7 +24,13 @@ static int workload(const char *mode, int ready, int resume)
 	int background = !strncmp(mode, "kswapd", 6);
 	empty |= !strcmp(mode, "kswapd-empty");
 	expire |= !strcmp(mode, "kswapd-expire");
-	int bulk = background || !strcmp(mode, "bulk") || charge;
+	int locked = !strcmp(mode, "bulk-locked");
+	int stale = locked || !strcmp(mode, "bulk-stale");
+	int exhaust = !strcmp(mode, "bulk-exhaust");
+	int late = !strcmp(mode, "bulk-late");
+	int controls = !strncmp(mode, "bulk-", 5);
+	expire |= !strcmp(mode, "bulk-expire");
+	int bulk = controls || background || !strcmp(mode, "bulk") || charge;
 	const size_t allocation = 4 * 1024 * 1024;
 	unsigned char *extra = NULL;
 	int off = !strcmp(mode, "native") || !strcmp(mode, "kswapd-native");
@@ -55,6 +61,7 @@ static int workload(const char *mode, int ready, int resume)
 		fd = open(background ? "/sys/kernel/debug/upager_background" : bulk ? "/sys/kernel/debug/upager_bulk" :
 			  "/sys/kernel/debug/upager_preselect", O_RDWR);
 		check(fd >= 0 && read(fd, offers, in) == in, "offer");
+		check(open("/sys/kernel/debug/upager_preselect", O_RDWR) < 0 && errno == EBUSY, "busy");
 		for (unsigned w = 0; w < windows; w++) {
 			struct up_batch_offer *q = &offers[w];
 			uint64_t masks[UP_BATCH_WORDS];
@@ -90,10 +97,29 @@ static int workload(const char *mode, int ready, int resume)
 			check(write(fd, replies, out) == -1 && errno == ESTALE, "stale first");
 			replies[w] = saved;
 		}
-		check(write(fd, replies, out) == out, "stage");
+		if (late)
+			sleep(3);
+		else
+			check(write(fd, replies, out) == out, "stage");
 		check(write(fd, replies, out) == -1 && errno == ESTALE, "duplicate");
+		if (late)
+			selected = 0;
 		if (expire)
 			sleep(3);
+		if (stale) {
+			unsigned char c;
+
+			for (unsigned pass = 0; pass < 3; pass++)
+				for (unsigned i = 0; i < selected; i++)
+					check(pread(disk, &c, 1, chosen[i] * PAGE) == 1, "warm selection");
+			check(counter(CG "memory.stat", "active_file") >= 960UL * PAGE, "activation");
+			if (locked) {
+				struct rlimit lim = {len, len};
+				check(!setrlimit(RLIMIT_MEMLOCK, &lim), "lock limit");
+				for (unsigned i = 0; i < selected; i++)
+					check(!mlock(data + chosen[i] * PAGE, PAGE), "protect");
+			}
+		}
 	}
 	if (charge) {
 		extra = mmap(NULL, allocation, PROT_READ | PROT_WRITE,
@@ -149,7 +175,7 @@ static int workload(const char *mode, int ready, int resume)
 	       stats.reclaimed, stats.direct, stats.kswapd, stats.fallback, scan, got,
 	       got - stats.reclaimed, matched, file_delta, anon_steal, max_events, absent, direct_scan, bg, oom);
 	fflush(stdout);
-	if (matched != stats.taken || file_delta != (long)got || anon_steal)
+	if ((!stale && matched != stats.taken) || file_delta != (long)got || anon_steal)
 		return 8;
 	if (background) {
 		unsigned expected = off || empty ? 0 : 4096;
@@ -169,6 +195,21 @@ static int workload(const char *mode, int ready, int resume)
 	}
 	if (charge && !max_events)
 		return 7;
+	if (controls) {
+		if (!got || absent != got || bg || oom || stats.kswapd || stats.queued ||
+		    stats.direct != stats.taken || got <= stats.reclaimed)
+			return 10;
+		if (late)
+			return !(stats.dropped == 2048 && !stats.taken && !stats.reclaimed);
+		if (!stats.fallback)
+			return 11;
+		if (expire)
+			return !(stats.dropped == 1024 && !stats.taken && !stats.reclaimed);
+		if (stale)
+			return !(stats.taken == 1024 && (locked ? !stats.isolated : stats.isolated < stats.taken) && !matched &&
+				 !stats.reclaimed);
+		return !(exhaust && stats.reclaimed == 1024 && stats.isolated == 1024);
+	}
 	if (bulk)
 		return !(stats.selected == 1024 && stats.queued + stats.taken == 1024 &&
 			 !stats.dropped && stats.taken == stats.direct && stats.direct == stats.isolated &&
@@ -213,7 +254,7 @@ int main(int argc, char **argv)
 		signal_fd(resume[1]);
 		await_fd(ready[0]);
 	} else {
-		set_control(CG "memory.max", "31457280");
+		set_control(CG "memory.max", (!strcmp(argv[1], "bulk-exhaust") || !strcmp(argv[1], "bulk-stale") || !strcmp(argv[1], "bulk-locked")) ? "27262976" : "31457280");
 		check(counter(CG "memory.stat", "file") <= 31457280, "limit");
 	}
 	set_control(CG "memory.max", "max");
