@@ -104,3 +104,17 @@ writer 操作期間持有 ub_control。新 daemon 的 open 與變更降級選項
 - large 序列 `23f50dbfbe04b4bcba64f933c6915fc6b38a7b165ce3f00e62b7c63f205dcb80`
 - large 序列 `73773b524a27f332481f8a1641b78a71c81677a13f4ff3baedaa2e56a4a8185b`
 - small 序列 `ee00d0f8e0ba721d952301a1755a7f887104f85eff75df721b741b7d86d027fc`
+
+## 相鄰兩輪的頁面身分
+
+follow 套件由 daemon 要求 UP_BATCH_AGE_FOLLOW。第一輪選中並成功降級的 folio 只保留到第二輪，以第一輪遮罩設定位元的升序編號。這個對應最多 256 頁，靠未中斷的引用維持，沒有公開 PFN。若有任一頁未能降級或交接前失效，釋放引用並結束。隔離前仍逐頁重驗。第二輪不再補入其他候選，短缺回 EAGAIN，已完成的降級與實收保留。一般 age 模式仍是獨立快照。
+
+三個檔案頁案例第一輪均選中並降級 128 頁。第二輪重送上一筆回覆均回 ESTALE，再依序試驗空選、選半數、全選。掃描、隔離、實收、mincore 缺頁與檔案用量下降分別相符，為 0、64、128 頁。前兩例 EAGAIN，末例成功。每例均收到三筆回覆，接受兩筆、拒絕一筆。身分對應來自核心持續持有引用的實作，guest 計數僅支持總量，沒有逐頁外部追蹤。尚未提供任意跨輪或跨 session 的永久識別碼。
+
+- 映像 SHA-256 `ff4e09716f4c619e56685ab3a43b1878cbbcdc272a721a97115c7dec0b868361`
+- age-anon 序列 `f4728a9cb1a0efc9374fe840b1518db26860112aed102e2bd0edb1f995fb44ba`
+- age 序列 `381595c16bfec0a52c29431e19cd2e08256e94056535c0b59a4a28d4016e5756`
+- file 序列 `5c159804a58e31f8a18ff6c1e2f3814c352b2765404a47421f62e7e09434d4a8`
+- follow 序列 `565f025e295bf8834195da0587f1878a9e7f369e142b717f5ba0da5fdcbeb0d6`
+- large 序列 `1ee8ee4f1779676582c993e00b076a8f333670d565fb764f91380a3abd092774`
+- small 序列 `8e40b601ad0883f0ac67e45065bca1a1b0c1e5b856697ba0225a3049e68b7c89`

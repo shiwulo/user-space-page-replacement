@@ -29,6 +29,9 @@ fi
 if [ -f /age-anon ]; then
     cases="age-anon-zero age-anon"
 fi
+if [ -f /follow ]; then
+    cases="follow-zero follow-half follow"
+fi
 failed=0
 for mode in $cases; do
     $b mkdir /sys/fs/cgroup/pagerlab

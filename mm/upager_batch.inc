@@ -3,7 +3,8 @@
 static DEFINE_SPINLOCK(ub_lock);
 static DECLARE_WAIT_QUEUE_HEAD(ub_queue);
 static struct task_struct *ub_writer;
-static bool ub_age_first, ub_online, ub_pending, ub_answered;
+static unsigned int ub_mode;
+static bool ub_online, ub_pending, ub_answered;
 static struct up_batch_offer ub_offer;
 static u64 ub_mask[UP_BATCH_WORDS];
 static ktime_t ub_until;
@@ -35,7 +36,7 @@ static int ub_close(struct inode *inode, struct file *file)
 {
 	spin_lock(&ub_lock);
 	ub_online = false;
-	WRITE_ONCE(ub_age_first, false);
+	WRITE_ONCE(ub_mode, 0);
 	ub_pending = false;
 	spin_unlock(&ub_lock);
 	wake_up_all(&ub_queue);
@@ -117,11 +118,11 @@ reject:
 
 static long ub_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
-	if (cmd != UP_BATCH_AGE_FIRST)
+	if (cmd != UP_BATCH_AGE_FIRST && cmd != UP_BATCH_AGE_FOLLOW)
 		return -ENOTTY;
 	if (!mutex_trylock(&ub_control))
 		return -EBUSY;
-	WRITE_ONCE(ub_age_first, true);
+	WRITE_ONCE(ub_mode, cmd);
 	mutex_unlock(&ub_control);
 	return 0;
 }
@@ -223,9 +224,11 @@ static int ub_ask(struct up_batch_offer *offer, u64 *mask)
 	return rc;
 }
 
-/* Single-node classic fixture. Snapshot references never cross an RPC round. */
+/* In follow mode only, transfer the active snapshot references to one
+ * immediately adjacent RPC. Never reconstruct identity from a freed address.
+ */
 static int ub_round(struct lruvec *lv, struct scan_control *sc, unsigned long left,
-		    struct folio **choices, enum lru_list lru)
+		    struct folio **choices, enum lru_list lru, bool follow)
 {
 	struct up_batch_offer offer = {};
 	bool active = is_active_lru(lru);
@@ -266,6 +269,7 @@ static int ub_round(struct lruvec *lv, struct scan_control *sc, unsigned long le
 	spin_unlock_irq(&lv->lru_lock);
 	if (!offer.count)
 		return -EAGAIN;
+ask:
 	offer.limit = min_t(unsigned long, left, min(offer.count, 256U));
 	rc = ub_ask(&offer, mask);
 	for (i = 0; i < offer.count; i++) {
@@ -297,9 +301,36 @@ static int ub_round(struct lruvec *lv, struct scan_control *sc, unsigned long le
 				ub_stats.aged++;
 			}
 			spin_unlock_irq(&lv->lru_lock);
-			folio_put(f);
+			if (!follow)
+				folio_put(f);
 		}
-		return ub_stats.aged ? 0 : -EAGAIN;
+		if (!follow)
+			return ub_stats.aged ? 0 : -EAGAIN;
+
+		/* Preserve ordinal identity or abandon the whole handoff. */
+		memset(&offer, 0, sizeof(offer));
+		spin_lock_irq(&lv->lru_lock);
+		for (i = 0; i < count && ub_stats.aged == count; i++) {
+			f = choices[i];
+			if (!up_classic_eligible(f, lv, sc, is_file_lru(lru), false))
+				break;
+			offer.flags[i] = UP_BATCH_FOLLOWED |
+					(is_file_lru(lru) ? UP_BATCH_FILE : 0) |
+					(folio_test_dirty(f) ? UP_BATCH_DIRTY : 0) |
+					(folio_test_referenced(f) ? UP_BATCH_REFERENCED : 0);
+		}
+		spin_unlock_irq(&lv->lru_lock);
+		if (i != count) {
+			for (i = 0; i < count; i++)
+				folio_put(choices[i]);
+			return -EAGAIN;
+		}
+		offer.count = count;
+		count = 0;
+		active = false;
+		lru = is_file_lru(lru) ? LRU_INACTIVE_FILE : LRU_INACTIVE_ANON;
+		memset(mask, 0, sizeof(mask));
+		goto ask;
 	}
 
 	ub_stats.picked += count;
@@ -342,7 +373,7 @@ static int ub_reclaim(struct mem_cgroup *memcg, unsigned long target, int swappi
 	};
 	struct lruvec *lv;
 	struct folio **choices;
-	unsigned int flags, stalled = 0;
+	unsigned int flags, mode, stalled = 0;
 	int rc = -EAGAIN;
 
 	mutex_lock(&ub_control);
@@ -370,9 +401,16 @@ static int ub_reclaim(struct mem_cgroup *memcg, unsigned long target, int swappi
 	set_task_reclaim_state(current, &sc.reclaim_state);
 	flags = memalloc_noreclaim_save();
 	trace_mm_vmscan_memcg_reclaim_begin(0, sc.gfp_mask);
-	if (READ_ONCE(ub_age_first)) {
+	mode = READ_ONCE(ub_mode);
+	if (mode) {
 		rc = ub_round(lv, &sc, target, choices,
-			      swappiness ? LRU_ACTIVE_ANON : LRU_ACTIVE_FILE);
+			      swappiness ? LRU_ACTIVE_ANON : LRU_ACTIVE_FILE,
+			      mode == UP_BATCH_AGE_FOLLOW);
+		if (mode == UP_BATCH_AGE_FOLLOW) {
+			if (!rc && ub_stats.reclaimed < target)
+				rc = -EAGAIN;
+			goto finish;
+		}
 		if (rc)
 			goto finish;
 	}
@@ -380,7 +418,7 @@ static int ub_reclaim(struct mem_cgroup *memcg, unsigned long target, int swappi
 		u64 before = ub_stats.reclaimed;
 
 		rc = ub_round(lv, &sc, target - before, choices,
-			      swappiness ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE);
+			      swappiness ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE, false);
 		if (rc)
 			break;
 		if (ub_stats.reclaimed == before) {

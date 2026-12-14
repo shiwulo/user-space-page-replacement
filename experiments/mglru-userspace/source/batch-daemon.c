@@ -32,7 +32,10 @@ int main(int argc, char **argv)
 	int disconnect = !strcmp(mode, "disconnect");
 	int duplicate = !strcmp(mode, "duplicate"), zero = !strcmp(mode, "zero");
 	int random = !strcmp(mode, "random");
-	int age_file = !strcmp(mode, "age") || !strcmp(mode, "age-zero");
+	int decline = !strcmp(mode, "follow-zero");
+	int half = !strcmp(mode, "follow-half");
+	int follow = half || decline || !strcmp(mode, "follow");
+	int age_file = follow || !strcmp(mode, "age") || !strcmp(mode, "age-zero");
 	int age = age_file || !strcmp(mode, "age-anon") || !strcmp(mode, "age-anon-zero");
 	int file = age_file || !strcmp(mode, "file") || !strcmp(mode, "file-zero");
 	zero |= !strcmp(mode, "age-anon-zero") || !strcmp(mode, "file-zero") || !strcmp(mode, "age-zero");
@@ -44,12 +47,13 @@ int main(int argc, char **argv)
 		perror("batch endpoint");
 		return 2;
 	}
-	if (age && ioctl(fd, UP_BATCH_AGE_FIRST))
+	if (age && ioctl(fd, follow ? UP_BATCH_AGE_FOLLOW : UP_BATCH_AGE_FIRST))
 		return 2;
 	struct pollfd p[] = {{fd, POLLIN, 0}, {argc == 4 ? atoi(argv[3]) : -1, POLLIN, 0}};
 	if (argc == 4 && write(atoi(argv[2]), "R", 1) != 1)
 		return 2;
 	uint64_t requests = 0, picks = 0, rejects = 0, digest = 0;
+	struct up_batch_reply previous = {0};
 	unsigned last_limit = 0, repeats = 0;
 	for (;;) {
 		if (poll(p, 2, -1) < 0) {
@@ -72,6 +76,23 @@ int main(int argc, char **argv)
 			if (!!(q.flags[i] & UP_BATCH_FILE) != file ||
 			    ((q.flags[i] & UP_BATCH_ACTIVE) && !age))
 				return 4;
+		if (follow) {
+			if (requests > 1)
+				return 8;
+			for (unsigned i = 0; i < q.count; i++)
+				if (!!(q.flags[i] & UP_BATCH_FOLLOWED) != !!requests ||
+				    !!(q.flags[i] & UP_BATCH_ACTIVE) != !requests)
+					return 8;
+			if (requests) {
+				if (q.seq != previous.seq + 1 || q.count != picks ||
+				    send_reply(fd, &previous) != ESTALE)
+					return 8;
+				rejects++;
+				zero = decline;
+				if (half)
+					q.limit /= 2;
+			}
+		}
 		requests++;
 		if (disconnect) {
 			if (ioctl(fd, UP_BATCH_AGE_FIRST) != -1 || errno != EBUSY)
@@ -109,6 +130,7 @@ int main(int argc, char **argv)
 		memcpy(r.mask, masks, sizeof(masks));
 		if (bad)
 			memset(r.mask, 0xff, sizeof(r.mask));
+		previous = r;
 		int err = send_reply(fd, &r);
 		if (bad && err == EINVAL) {
 			rejects++;

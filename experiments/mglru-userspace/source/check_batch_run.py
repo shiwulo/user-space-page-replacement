@@ -14,8 +14,10 @@ def verify(path, suite):
     large = suite == "large"
     cases = ("cold drain drain cold cold drain drain cold cold drain" if large
              else "off zero bad silent disconnect duplicate random cold drain").split()
-    if suite in ("file", "age", "age-anon"):
+    if suite in ("file", "age", "age-anon", "follow"):
         cases = [suite + "-zero", suite]
+    if suite == "follow":
+        cases.insert(1, "follow-half")
     lines = path.read_text(errors="replace").splitlines()
     check(not any(re.search(r"BUG:|WARNING:|Kernel panic|Oops:", s) for s in lines), path)
     records = iter(s for s in lines if s.startswith(("BATCH", "START ", "END ", "DAEMON ")))
@@ -41,8 +43,8 @@ def verify(path, suite):
         b = fields("BATCH")
         n = b["rounds"]
         got = b["reclaimed"]
-        check(b["age_picks"] == b["aged"] == b["deacts"] == (128 if mode in ("age", "age-anon") else 0), b)
-        if suite in ("file", "age"):
+        check(b["age_picks"] == b["aged"] == b["deacts"] == (128 if mode in ("age", "age-anon", "follow", "follow-zero", "follow-half") else 0), b)
+        if suite in ("file", "age", "follow"):
             check(b["file_steal"] == b["file_delta"] == b["absent"] == got and not b["anon_steal"], b)
             check(b["present"] + got == 8192 and b["swap"] == b["cached"] == 0, b)
         else:
@@ -56,7 +58,14 @@ def verify(path, suite):
         check(b["received"] == b["consumed"] + b["rejected"], b)
         if daemon is not None:
             check(daemon == dict(requests=n, picks=b["picked"] + b["age_picks"], rejected=b["rejected"]), b)
-        if mode in ("off", "zero", "bad", "silent", "disconnect", "file-zero", "age-zero", "age-anon-zero"):
+        if suite == "follow":
+            check(n == b["consumed"] == 2 and b["rejected"] == 1, b)
+            check(b["picked"] == b["isolated"] == got, b)
+            if mode in ("follow-zero", "follow-half"):
+                check(b["err"] == -b["rc"] == 11 and got == (64 if mode == "follow-half" else 0), b)
+            else:
+                check(b["err"] == b["rc"] == 0 and got == 128, b)
+        elif mode in ("off", "zero", "bad", "silent", "disconnect", "file-zero", "age-zero", "age-anon-zero"):
             check(b["err"] == -b["rc"] == 11 and b["swap"] == b["picked"] == 0, b)
             check(n == (mode != "off") and b["consumed"] == (mode in ("zero", "file-zero", "age-zero", "age-anon-zero")), b)
             check(b["rejected"] == (mode == "bad"), b)
@@ -72,6 +81,6 @@ def verify(path, suite):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon"):
-        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon serial.raw")
+    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow"):
+        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow serial.raw")
     verify(Path(sys.argv[2]), sys.argv[1])

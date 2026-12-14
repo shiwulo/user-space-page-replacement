@@ -4,6 +4,7 @@
 #include <linux/types.h>
 #include <linux/ioctl.h>
 
+#define UP_BATCH_AGE_FOLLOW _IO(0xb7, 2)
 #define UP_BATCH_AGE_FIRST _IO(0xb7, 1)
 
 /* Experimental guest ABI. Indices are valid only for the named request. */
@@ -14,6 +15,8 @@
 #define UP_BATCH_DIRTY 4
 #define UP_BATCH_UNMAPPED_SWAP 8
 #define UP_BATCH_FILE 16
+/* Slot i is the ith set bit of the preceding active reply, in bit order. */
+#define UP_BATCH_FOLLOWED 32
 struct up_batch_offer {
 	__aligned_u64 seq;
 	__u32 count;
