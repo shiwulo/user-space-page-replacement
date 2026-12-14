@@ -18,7 +18,10 @@ static int workload(const char *mode, int ready, int resume)
 {
 	const unsigned pages = 8192, len = pages * PAGE;
 	int empty = !strcmp(mode, "empty"), expire = !strcmp(mode, "expire");
-	int bulk = !strcmp(mode, "bulk");
+	int charge = !strcmp(mode, "charge");
+	int bulk = !strcmp(mode, "bulk") || charge;
+	const size_t allocation = 4 * 1024 * 1024;
+	unsigned char *extra = NULL;
 	int off = !strcmp(mode, "native");
 	struct up_pre_stats stats = {};
 	int fd = -1;
@@ -66,11 +69,27 @@ static int workload(const char *mode, int ready, int resume)
 		if (expire)
 			sleep(3);
 	}
+	if (charge) {
+		extra = mmap(NULL, allocation, PROT_READ | PROT_WRITE,
+			     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		check(extra != MAP_FAILED, "allocation");
+	}
+	unsigned long max_events = counter(CG "memory.events", "max");
 	unsigned long before = counter(CG "memory.stat", "pgsteal");
 	unsigned long scan = counter(CG "memory.stat", "pgscan");
 	unsigned long bg = counter("/proc/vmstat", "pgscan_kswapd");
 	signal_fd(ready);
 	await_fd(resume);
+	if (charge) {
+		for (size_t i = 0; i < allocation; i++)
+			extra[i] = tag(i);
+		signal_fd(ready);
+		await_fd(resume);
+		for (size_t i = 0; i < allocation; i++)
+			if (extra[i] != tag(i))
+				return 6;
+	}
+	max_events = counter(CG "memory.events", "max") - max_events;
 	if (!off) {
 		check(!ioctl(fd, UP_PRE_STATS, &stats), "stats");
 		close(fd);
@@ -87,11 +106,13 @@ static int workload(const char *mode, int ready, int resume)
 		return 5;
 	printf("PRESS mode=%s selected=%u queued=%u taken=%u dropped=%u isolated=%u "
 	       "pre=%u direct=%u kswapd=%u fallback_calls=%llu scan=%lu steal=%lu "
-	       "other=%lu absent=%u bg=%lu oom=%lu data_ok=1\n", mode,
+	       "other=%lu max_events=%lu absent=%u bg=%lu oom=%lu data_ok=1\n", mode,
 	       stats.selected, stats.queued, stats.taken, stats.dropped, stats.isolated,
 	       stats.reclaimed, stats.direct, stats.kswapd, stats.fallback, scan, got,
-	       got - stats.reclaimed, absent, bg, oom);
+	       got - stats.reclaimed, max_events, absent, bg, oom);
 	fflush(stdout);
+	if (charge && !max_events)
+		return 7;
 	if (bulk)
 		return !(stats.selected == 1024 && stats.queued + stats.taken == 1024 &&
 			 !stats.dropped && stats.taken == stats.direct && stats.direct == stats.isolated &&
@@ -123,8 +144,17 @@ int main(int argc, char **argv)
 	close(ready[1]);
 	close(resume[0]);
 	await_fd(ready[0]);
-	set_control(CG "memory.max", "31457280");
-	check(counter(CG "memory.stat", "file") <= 31457280, "limit");
+	if (!strcmp(argv[1], "charge")) {
+		set_control(CG "memory.swap.max", "0");
+		unsigned long before = counter(CG "memory.stat", "pgsteal");
+		set_control(CG "memory.max", "35651584");
+		check(counter(CG "memory.stat", "pgsteal") == before, "setup reclaimed");
+		signal_fd(resume[1]);
+		await_fd(ready[0]);
+	} else {
+		set_control(CG "memory.max", "31457280");
+		check(counter(CG "memory.stat", "file") <= 31457280, "limit");
+	}
 	set_control(CG "memory.max", "max");
 	signal_fd(resume[1]);
 	return !join(pid);

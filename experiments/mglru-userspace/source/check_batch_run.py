@@ -22,8 +22,8 @@ def verify(path, suite):
         cases = ["mix32", "mix96"]
     if suite == "pressure":
         cases = ["native", "empty", "expire", "staged"]
-    if suite == "bulk":
-        cases = ["bulk"] * 3
+    if suite in ("bulk", "charge"):
+        cases = [suite] * 3
     lines = path.read_text(errors="replace").splitlines()
     check(not any(re.search(r"BUG:|WARNING:|Kernel panic|Oops:", s) for s in lines), path)
     records = iter(s for s in lines if s.startswith(("BATCH", "PRESS ", "START ", "END ", "DAEMON ")))
@@ -45,13 +45,15 @@ def verify(path, suite):
     take("BATCH_BOOT ")
     for mode in cases:
         check(take("START ") == "START " + mode, mode)
-        if suite == "bulk":
+        if suite in ("bulk", "charge"):
             b = fields("PRESS")
+            if suite == "charge":
+                check(b["max_events"] > 0, b)
             check(b["selected"] == b["queued"] + b["taken"] == 1024, b)
             check(b["queued"] >= 0 and b["taken"] == b["isolated"] == b["direct"] == b["pre"], b)
             check(0 < b["pre"] == b["scan"] == b["steal"] == b["absent"], b)
             check(all(b[k] == 0 for k in ("dropped", "other", "kswapd", "fallback_calls", "bg", "oom")), b)
-            check(b["data_ok"] == 1 and take("END ") == "END bulk 0", b)
+            check(b["data_ok"] == 1 and take("END ") == "END " + mode + " 0", b)
             continue
         if suite == "pressure":
             b = fields("PRESS")
@@ -111,6 +113,6 @@ def verify(path, suite):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk"):
-        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure|bulk serial.raw")
+    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk", "charge"):
+        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge serial.raw")
     verify(Path(sys.argv[2]), sys.argv[1])

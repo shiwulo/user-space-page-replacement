@@ -199,3 +199,14 @@ bulk 使用 upager_bulk，一次讀取四組最多各 512 個候選，每組最�
 - mixed 序列 `c8499156ca9b8eeef8851b8dc5015ded9ab8c893257de3ca2d25a49ad6c311db`
 - pressure 序列 `c228e4a74a3358b350f573600c744c490481c71cdfa24392dfb870082cf56e9f`
 - small 序列 `648664725cf1d90a32c3079cde4dece6044f7d980b61c88b69359d3804f18830`
+
+## 配置時觸頂
+
+charge 套件先在工作集仍低於上限時設定 memory.max 為 34 MiB，禁止該群組交換，核實設限沒有 pgsteal 增量。子行程寫入額外 4 MiB 匿名映射。三窗 memory.events 的 max 增量為 12、11、11，實收 671、616、617 頁，均由該群組預選的乾淨檔案頁供應。其他實收與 kswapd 掃描為零。新配置與原檔案映射讀回正確。
+
+這裡的壓力由匿名寫入造成，犧牲頁皆為乾淨檔案頁。沒有證明匿名犧牲頁或完整系統的行為。
+
+- 映像 SHA-256 `f2bc5483f64471f241b36ba9e8fc4118dc07173635aabf2cb403b0811134e8b1`
+- bulk 序列 `b3591763293b159c2fbfe41f048cca4a78d49d8314fbdc526c8d8f176957bcb5`
+- charge 序列 `44c372db1f9f4424d971145ee10a5ef178c36ff0fac6717f8679b7d4deeba35f`
+- pressure 序列 `4b2155f6b85a0e23e1f3a8dba86a715a1677a898dd6cb786f7d0f8305b00f3b2`
