@@ -1,0 +1,40 @@
+# 2026-12-14　兩次獨立診斷的證據
+
+兩次擷取各自判讀，不能接成 A1/B/A2。下列摘要保留原始檔的 SHA-256，原始紀錄未隨附。雜湊用來辨認檔案，無法單獨證明開機時載入的內容。
+
+## Root fixture 的 ID 1 觀測
+
+序列輸出 SHA-256 為 `f27663092c1c9781ac0a6921d54912dbe5159c522a6f516d7f92e69129ed5501`。清單所列映像、vmlinux 與 initrd 三項重算均相符。映像 SHA-256 為 `2e1f230f86ae265e267b78196c81e476bb69690ec44f3471d9a078c0a9f88e35`，與[原 M0 指紋](M0-v1.1-static-fingerprints.txt)不同。
+
+| 測試段 | 執行 CPU | ID 1 ENTER | 換出頁數 | kswapd 掃描增量 | 資料一致 |
+|---|---:|---:|---:|---:|---|
+| L5–159 | 0 | 58 | 16164 | 0 | 是 |
+| L160–314 | 1 | 58 | 16026 | 0 | 是 |
+
+只取 A1_ADMIN 與 A1_SWAP_REFAULT 標記之間的 native_semantic。兩段事件均標示 ctx_class=5 (DIRECT)、write_id=0、memcg_id=1。保留標記與實際事件分類的差別。每段兩 CPU 的 tracefs overrun、commit overrun 和 dropped events 皆為零。這證明兩個 vCPU 上各有一次以上語意事件，沒有逐 CPU BPF map、完整直接掃描計數、B 或 A2 的證據。
+
+## 單次 F1 中止紀錄中的 ESTALE
+
+另一份序列輸出 SHA-256 為 `a593c5a8b97a9f8729e710d54c77bdf8ddd8aa3bbf5fa4b404d3ef17c3a7be3c`。此次凍結清單的 init、驗證程式、BPF 物件、預測文件及 initrd 五項均相符。啟動參數指向上列映像路徑，但這份清單未獨立固定映像與設定。禁止把另一次 req=9 的 errno 記錄併入。
+
+| 來源行 | 同一交易 write=1、req=7、epoch=7、slot=0 | 單調時間 ns |
+|---|---|---:|
+| L47 | submit 的整筆預算截止，早於本輪截止 458942984 | 437063527 |
+| L29 | daemon 呼叫 write 前取樣 | 437394724 |
+| L58 | 相同接收身分的 drop，reason=1 (LATE) | 437396993 |
+| L29 | write 後取樣，errno=116 | 437399352 |
+| L57 | terminal=7 (WRITE_BUDGET_EXHAUSTED)，reply_consumed=0 | 437693131 |
+
+呼叫前取樣已晚 **331197 ns**。兩次取樣相隔 4628 ns，不能把這段時間當作整筆純等待。驗證程式採 CLOCK_MONOTONIC，BPF 記錄使用 bpf_ktime_get_ns，對照的核心期限採 ktime_get。drop 時間表示事件發出，沒有鎖內裁決時間。歷史環已退休與收件當下發現到期都可產生這組結果。不能單從發布先後推斷搶鎖順序，也未定位 daemon 為何較晚送出。
+
+L37–39 顯示未完成排空、沒有可信 S1、遺失未知且未記到 write_end。L59 明示 non_acceptance=1。可辨認這筆拒因，不能認定 Eq3、全窗完整、正常 B 通過或其他執行的根因。
+
+## 重跑
+
+從本目錄用各自的原始序列檔執行。檢查器只支援上述兩種輸出結構，報告內容不取代清單比對。缺身分、跨開機重複標頭、時序不符或錯 CPU 時拒絕作出這兩種診斷。輸出永遠不授予正式驗收。
+
+```sh
+python3 check_diagnostic.py root "$ROOT_SERIAL"
+python3 check_diagnostic.py late "$F1_SERIAL"
+python3 -B test_diagnostic.py
+```
