@@ -35,6 +35,7 @@ int main(int argc, char **argv)
 	int log = open("/policy.log", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
 	check(log >= 0, "log");
 	unsigned char *p = map_data(open("/dev/vdb", O_RDONLY | O_CLOEXEC));
+	unsigned long anon = counter("/proc/vmstat", "pgsteal_anon");
 	unsigned long bg = counter("/proc/vmstat", "pgscan_kswapd");
 	if (stream) {
 		await_fd(ready[0]);
@@ -65,6 +66,7 @@ int main(int argc, char **argv)
 
 			check(!kill(daemon, SIGSTOP) && waitpid(daemon, &status, WUNTRACED) == daemon &&
 			      WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP, "pause");
+			check(gen == 2 && stages() == 2, "paused generation");
 			puts("PAUSED after=2");
 		}
 		control(CG "memory.max", stream ? "29360128" : "31457280");
@@ -85,8 +87,11 @@ int main(int argc, char **argv)
 		fputs(line, stdout);
 	fclose(f);
 	if (stream)
-		printf("DIRECT scan=%lu steal=%lu\n", counter(CG "memory.stat", "pgscan_direct"),
-		       counter(CG "memory.stat", "pgsteal_direct"));
+		printf("DIRECT scan=%lu steal=%lu anon=%lu out=%lu refill=%lu\n",
+		       counter(CG "memory.stat", "pgscan_direct"),
+		       counter(CG "memory.stat", "pgsteal_direct"),
+		       counter("/proc/vmstat", "pgsteal_anon") - anon,
+		       counter(CG "memory.stat", "pswpout"), counter(CG "memory.stat", "pgrefill"));
 	printf("POLICY scan=%lu steal=%lu bg=%lu data_ok=1 oom=0\n",
 	       counter(CG "memory.stat", "pgscan"), counter(CG "memory.stat", "pgsteal"),
 	       counter("/proc/vmstat", "pgscan_kswapd") - bg);

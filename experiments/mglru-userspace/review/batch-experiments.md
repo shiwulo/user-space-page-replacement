@@ -385,3 +385,18 @@ stream 使用 random 策略加 --prefetch，等前兩批提交，三輪由 32 Mi
 - stream 序列 `6422f0ce72bb690620db05623f7e3fdc809d49f8cdde916efdf3d12d65c0df36`
 - stream 序列 `2ad5c9a40a838a5dbee9e3a296e869cc6cbf1519c945716fb51973297998180b`
 - stream 序列 `6c02fea61840903f235b9045be3975353e24968a4e7cf38940cbfe6e0d4dc8d2`
+
+### P9 預取計時與嚴格分窗
+
+雙槽監看納入建票時間，遇 EBUSY 最多短重試五次。正常 stream 額外要求直接掃描等於 taken、完全由預選實收、無到期與備援。暫停組要求確認已停在第二批、只有第二批記錄備援。兩組均排除匿名實收、swap 寫出和 active 掃描。掃描差額只在各次 taken 都成功隔離的這組負載解讀。
+
+八窗中七窗通過。三次 stream 各收 4,501 頁，原生掃描及實收均零。兩次通過的 stream-stall 各有 2,484 頁原生掃描與實收。第三次暫停窗雖實收數字一致，pgrefill=1 表示有 active 掃描，嚴格分窗拒絕，保留失敗序列 SHA-256 `776de1d97d2fa18a59252340df3a3f5c3d30a74d7c448b915939b47b87c6948c`。另兩次單槽回歸通過。八組模擬通過 ASan／UBSan，三次正常及兩次合格暫停紀錄各拒絕 119、66 項變造。以下列出合格窗。
+
+- 映像 SHA-256 `eca8cdb8c3caa4bd8a48cb5330c648bf22da499543495c1a82ebfc2128c832ca`
+- policyd-random 序列 `5e18e17eb1b3ac3593bf27fb9eb8f305f3be72edfb315f7e2d8164e866cb9238`
+- policyd 序列 `2af79ae99fcad307a049eb6b85a71e95d6eaf35a1dfb8f8d8c22b1120029a06e`
+- stream-stall 序列 `586734764f61eb4071c2eb2643d02c67c18afc4ccb39d12e5a97fbd7178705e6`
+- stream-stall 序列 `ba6d94d8762a5671b3e3dd8c50c2d7bfc2cf5f6a41ba59bd035d45c9f39b6c9f`
+- stream 序列 `d795a63b35de24e1730974e5b08b3676e235ca6699e3faa5b8c4cae2910b70f0`
+- stream 序列 `af00f918849673a21ae00644aef81d305cb38e4e8b2a6b54b102fc0b9a179c87`
+- stream 序列 `c9e5df34498a1bf85d7ea8655df567921e515ba2c3a180b4fc7ee1b2b36926e2`

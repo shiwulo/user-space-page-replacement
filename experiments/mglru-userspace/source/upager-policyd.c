@@ -68,7 +68,7 @@ static int stage(int fd, enum up_select_policy policy, uint64_t *seq, unsigned *
 	return 0;
 }
 
-static int monitor(int fd, int interval)
+static int monitor(int fd, int interval, int64_t created)
 {
 	int64_t start = now_ms(), changed = start;
 	uint32_t prior = 0;
@@ -90,7 +90,7 @@ static int monitor(int fd, int interval)
 			changed = now;
 			prior = b.taken;
 		}
-		if (now - start >= interval || b.dropped || !b.queued ||
+		if (now - created >= 1400 || now - start >= interval || b.dropped || !b.queued ||
 		    (b.taken && b.queued < 384 && now - changed >= 50))
 			break;
 		usleep(25000);
@@ -114,11 +114,15 @@ struct selection {
 	int fd;
 	unsigned count;
 	uint64_t gen;
+	int64_t created;
 };
 
 static int fill(struct selection *slot, int ctl, int cg, int parent,
 		enum up_select_policy policy, uint64_t *seq, uint64_t *rounds)
 {
+	slot->created = now_ms();
+	if (slot->created < 0)
+		return errno;
 	int fd = parent < 0 ? ioctl(ctl, UP_PRE_BIND, &cg) : ioctl(parent, UP_PRE_NEXT);
 	int rc;
 
@@ -162,12 +166,18 @@ static int run(int ctl, int cg, enum up_select_policy policy, int depth)
 	int n = 0, err = 0;
 
 	while ((!stopping && !err) || n) {
+		unsigned retries = 0;
+
 		while (!stopping && !err && n < depth) {
 			int rc = fill(&slots[n], ctl, cg, n ? slots[0].fd : -1,
 				      policy, &seq, &rounds);
 
 			if (!rc) {
 				n++;
+				continue;
+			}
+			if (n && rc == EBUSY && retries++ < 5 && !stopping) {
+				usleep(1000);
 				continue;
 			}
 			if (rc != EAGAIN && rc != EBUSY && rc != EINTR && rc != ESTALE)
@@ -179,7 +189,7 @@ static int run(int ctl, int cg, enum up_select_policy policy, int depth)
 		if (!n)
 			continue;
 		if (!err && !stopping)
-			err = monitor(slots[0].fd, 1400 / depth);
+			err = monitor(slots[0].fd, 1400 / depth, slots[0].created);
 		int rc = finish(slots[0], &consumed, &reclaimed);
 		if (rc)
 			err = rc;

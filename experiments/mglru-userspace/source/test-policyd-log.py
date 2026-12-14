@@ -15,11 +15,13 @@ def test(suite, raw):
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "serial"
         for i, line in enumerate(lines):
-            if not line.startswith(("WAVE ", "STAGED ", "RETIRED ", "STOP ", "POLICY ")):
+            if not line.startswith(("DIRECT ", "PAUSED ", "WAVE ", "STAGED ", "RETIRED ", "STOP ", "POLICY ")):
                 continue
             changes = ["", line + "\n" + line]
             for m in re.finditer(r"(?<==)\d+", line):
-                if line[:m.start()].endswith("seq="):
+                if line[:m.start()].endswith("fallback=") and suite == "stream-stall" and int(m[0]):
+                    value = 0
+                elif line[:m.start()].endswith("seq="):
                     value = 0
                 else:
                     value = int(m[0]) + 1

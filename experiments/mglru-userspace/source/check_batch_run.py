@@ -39,24 +39,26 @@ def verify_stream(take, mode):
                          r"unused=(\d+) expired=(\d+) fallback=(\d+)", line)
         check(m and retired in staged and len(staged) >= 2, line)
         n, isolated, got, unused, expired, calls = map(int, m.groups())
-        check(got <= isolated <= n and n + unused + expired == staged[retired], line)
+        check(got == isolated == n and not expired and n + unused == staged[retired], line)
         check(retired > 2 or (staged[retired] == 1024 and got > 0), line)
+        if stall:
+            check((calls > 0) == (retired == 2), line)
         taken += n
         reclaimed += got
         fallbacks += calls
     check(retired == len(staged) >= 2 and reclaimed <= missing, staged)
     check(line == f"STOP generations={retired} taken={taken} reclaimed={reclaimed} error=0", line)
     line = take("DIRECT ")
-    m = re.fullmatch(r"DIRECT scan=(\d+) steal=(\d+)", line)
-    check(m and int(m[2]) == missing and int(m[1]) >= missing, line)
+    m = re.fullmatch(r"DIRECT scan=(\d+) steal=(\d+) anon=0 out=0 refill=(\d+)", line)
+    check(m and int(m[2]) == missing and int(m[1]) >= max(missing, taken) and int(m[3]) == 0, line)
     line = take("POLICY ")
     check(line == f"POLICY scan={m[1]} steal={missing} bg=0 data_ok=1 oom=0", line)
     if stall:
         check(retired == 2 and taken == reclaimed == 2048 < missing and fallbacks > 0, staged)
     else:
-        check(retired >= 3 and reclaimed > 2048, staged)
+        check(retired >= 3 and reclaimed == missing and int(m[1]) == taken and not fallbacks, staged)
     check(take("END ") == f"END {mode} 0", line)
-    print(f"preselected={reclaimed} other={missing - reclaimed} total={missing} fallback_calls={fallbacks}")
+    print(f"preselected={reclaimed} other={missing - reclaimed} total={missing} native_scan={int(m[1])-taken} refill={m[3]} fallback_calls={fallbacks}")
 
 
 def verify(path, suite):

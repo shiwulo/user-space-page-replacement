@@ -21,12 +21,18 @@ static ssize_t fake_write(int, const void *, size_t);
 #include "upager-policyd.c"
 #undef main
 
-enum scenario { RETRY, TIMEOUT, GONE, CANCEL, STALE, EMPTY, BAD_STATS };
+enum scenario { RETRY, TIMEOUT, GONE, CANCEL, STALE, EMPTY, BAD_STATS, BUSY };
 static enum scenario scenario;
-static int retires, polls, writes, closes, sleeps;
+static int next_attempts, retires, polls, writes, closes, sleeps;
 
 static int fake_ioctl(int fd, unsigned long cmd, ...)
 {
+	if (cmd == UP_PRE_NEXT) {
+		assert(scenario == BUSY && fd == 3);
+		next_attempts++;
+		errno = EBUSY;
+		return -1;
+	}
 	va_list args;
 	va_start(args, cmd);
 	if (cmd == UP_PRE_BIND) {
@@ -59,7 +65,7 @@ static int fake_ioctl(int fd, unsigned long cmd, ...)
 		return -1;
 	}
 	b->direct = b->isolated = b->reclaimed = 1;
-	if (scenario == RETRY)
+	if (scenario == RETRY || scenario == BUSY)
 		stop(SIGTERM);
 	return 0;
 }
@@ -71,7 +77,7 @@ static int fake_sleep(useconds_t us)
 		assert(us == 100000);
 		stop(SIGINT);
 	} else {
-		assert(us == 1000 && retires);
+		assert(us == 1000 && (retires || scenario == BUSY));
 	}
 	return 0;
 }
@@ -108,16 +114,17 @@ static ssize_t fake_write(int fd, const void *buf, size_t len)
 
 int main(void)
 {
-	const int errors[] = { 0, ETIMEDOUT, ENODEV, 0, 0, 0, EIO };
-	const int attempts[] = { 5, 5000, 1, 0, 0, 0, 1 };
-	const int waits[] = { 4, 5000, 0, 0, 1, 1, 0 };
+	const int errors[] = { 0, ETIMEDOUT, ENODEV, 0, 0, 0, EIO, 0 };
+	const int attempts[] = { 5, 5000, 1, 0, 0, 0, 1, 1 };
+	const int waits[] = { 4, 5000, 0, 0, 1, 1, 0, 5 };
 
-	for (scenario = RETRY; scenario <= BAD_STATS; scenario++) {
+	for (scenario = RETRY; scenario <= BUSY; scenario++) {
 		stopping = retires = polls = writes = closes = sleeps = 0;
-		assert(run(1, 2, UP_POLICY_RANDOM, 1) == errors[scenario]);
+		assert(run(1, 2, UP_POLICY_RANDOM, scenario == BUSY ? 2 : 1) == errors[scenario]);
 		assert(retires == attempts[scenario] && sleeps == waits[scenario]);
 		assert(closes == 1 && writes == (scenario != CANCEL && scenario != EMPTY));
 	}
-	puts("7 daemon scenarios passed");
+	assert(next_attempts == 6);
+	puts("8 daemon scenarios passed");
 	return 0;
 }
