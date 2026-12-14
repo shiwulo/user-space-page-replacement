@@ -35,12 +35,19 @@ fi
 if [ -f /mixed ]; then
     cases="mix32 mix96"
 fi
+if [ -f /pressure ]; then
+    cases="native empty expire staged"
+fi
 failed=0
 for mode in $cases; do
     $b mkdir /sys/fs/cgroup/pagerlab
     echo START "$mode"
     rc=0
-    /bin/batch-fixture "$mode" "$target" || rc=$?
+    if [ -f /pressure ]; then
+        /bin/pressure-fixture "$mode" || rc=$?
+    else
+        /bin/batch-fixture "$mode" "$target" || rc=$?
+    fi
     echo END "$mode" "$rc"
     case "$rc" in
         0) ;;

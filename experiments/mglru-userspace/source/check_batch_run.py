@@ -20,9 +20,11 @@ def verify(path, suite):
         cases.insert(1, "follow-half")
     if suite == "mixed":
         cases = ["mix32", "mix96"]
+    if suite == "pressure":
+        cases = ["native", "empty", "expire", "staged"]
     lines = path.read_text(errors="replace").splitlines()
     check(not any(re.search(r"BUG:|WARNING:|Kernel panic|Oops:", s) for s in lines), path)
-    records = iter(s for s in lines if s.startswith(("BATCH", "START ", "END ", "DAEMON ")))
+    records = iter(s for s in lines if s.startswith(("BATCH", "PRESS ", "START ", "END ", "DAEMON ")))
 
     def take(prefix):
         line = next(records, "")
@@ -41,6 +43,17 @@ def verify(path, suite):
     take("BATCH_BOOT ")
     for mode in cases:
         check(take("START ") == "START " + mode, mode)
+        if suite == "pressure":
+            b = fields("PRESS")
+            want = 32 if mode == "staged" else 0
+            check(b["queued"] == b["kswapd"] == b["bg"] == b["oom"] == 0, b)
+            check(b["selected"] == b["taken"] + b["dropped"], b)
+            check(b["dropped"] == (32 if mode == "expire" else 0), b)
+            check(b["taken"] == b["isolated"] == b["pre"] == b["direct"] == want, b)
+            check(b["scan"] >= b["steal"] == b["absent"] == b["other"] + want > want, b)
+            check(b["fallback_calls"] == 0 if mode == "native" else b["fallback_calls"] > 0, b)
+            check(b["data_ok"] == 1 and take("END ") == "END " + mode + " 0", b)
+            continue
         daemon = fields("DAEMON") if mode != "off" else None
         b = fields("BATCH")
         n = b["rounds"]
@@ -88,6 +101,6 @@ def verify(path, suite):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed"):
-        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed serial.raw")
+    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure"):
+        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure serial.raw")
     verify(Path(sys.argv[2]), sys.argv[1])

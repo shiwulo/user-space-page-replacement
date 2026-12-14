@@ -62,7 +62,8 @@ static ssize_t ub_read(struct file *file, char __user *buf, size_t n, loff_t *of
 	return copy_to_user(buf, &offer, sizeof(offer)) ? -EFAULT : sizeof(offer);
 }
 
-static bool ub_valid_mask(const struct up_batch_reply *reply)
+static bool ub_valid_mask(const struct up_batch_reply *reply,
+			  const struct up_batch_offer *offer)
 {
 	unsigned int i, count = 0;
 
@@ -72,11 +73,11 @@ static bool ub_valid_mask(const struct up_batch_reply *reply)
 
 		if (!bits)
 			continue;
-		if (base >= ub_offer.count || fls64(bits) > ub_offer.count - base)
+		if (base >= offer->count || fls64(bits) > offer->count - base)
 			return false;
 		count += hweight64(bits);
 	}
-	return count <= ub_offer.limit;
+	return count <= offer->limit;
 }
 
 static ssize_t ub_write(struct file *file, const char __user *buf, size_t n, loff_t *off)
@@ -95,7 +96,7 @@ static ssize_t ub_write(struct file *file, const char __user *buf, size_t n, lof
 	if (!ub_pending || reply.seq != ub_offer.seq ||
 	    !ktime_before(ktime_get(), ub_until))
 		rc = -ESTALE;
-	else if (!ub_valid_mask(&reply))
+	else if (!ub_valid_mask(&reply, &ub_offer))
 		rc = -EINVAL;
 	else {
 		ub_stats.consumed++;

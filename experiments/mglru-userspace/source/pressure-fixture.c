@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: GPL-2.0
+#define _GNU_SOURCE
+#include "batch-test.h"
+#include <sys/ioctl.h>
+#include <linux/upager_batch.h>
+#include "upager_select_batch.h"
+
+static void set_control(const char *path, const char *value)
+{
+	int fd = open(path, O_WRONLY);
+	ssize_t n = strlen(value);
+
+	check(fd >= 0 && write(fd, value, n) == n, path);
+	close(fd);
+}
+
+static int workload(const char *mode, int ready, int resume)
+{
+	const unsigned pages = 8192, len = pages * PAGE;
+	int empty = !strcmp(mode, "empty"), expire = !strcmp(mode, "expire");
+	int off = !strcmp(mode, "native");
+	struct up_pre_stats stats = {};
+	int fd = -1;
+
+	set_control(CG "cgroup.procs", "0");
+	int disk = open("/dev/vdb", O_RDONLY);
+	unsigned char *data = mmap(NULL, len, PROT_READ, MAP_SHARED, disk, 0);
+	check(data != MAP_FAILED && !madvise(data, len, MADV_RANDOM), "map");
+	for (unsigned i = 0; i < len; i++)
+		if (data[i] != tag(i))
+			return 3;
+	check(!madvise(data, len, MADV_COLD), "cold");
+	check(resident(data, pages) == pages && counter(CG "memory.stat", "file") >= len, "file");
+	if (!off) {
+		struct up_batch_offer q;
+		struct up_batch_reply r = {};
+		uint64_t masks[UP_BATCH_WORDS];
+
+		fd = open("/sys/kernel/debug/upager_preselect", O_RDWR);
+		check(fd >= 0 && read(fd, &q, sizeof(q)) == sizeof(q), "offer");
+		check(q.seq && q.count == 64 && q.limit == 32, "bounds");
+		for (unsigned i = 0; i < q.count; i++)
+			check((q.flags[i] & (UP_BATCH_FILE | UP_BATCH_ACTIVE | UP_BATCH_DIRTY)) ==
+			      UP_BATCH_FILE, "candidate");
+		r.seq = q.seq;
+		check(!up_select_batch(q.flags, q.count, empty ? 0 : q.limit,
+				       UP_POLICY_COLD_FIRST, 927351, masks), "select");
+		memcpy(r.mask, masks, sizeof(masks));
+		check(write(fd, &r, sizeof(r)) == sizeof(r), "stage");
+		check(write(fd, &r, sizeof(r)) == -1 && errno == ESTALE, "duplicate");
+		if (expire)
+			sleep(3);
+	}
+	unsigned long before = counter(CG "memory.stat", "pgsteal");
+	unsigned long scan = counter(CG "memory.stat", "pgscan");
+	unsigned long bg = counter("/proc/vmstat", "pgscan_kswapd");
+	signal_fd(ready);
+	await_fd(resume);
+	if (!off) {
+		check(!ioctl(fd, UP_PRE_STATS, &stats), "stats");
+		close(fd);
+	}
+	unsigned long got = counter(CG "memory.stat", "pgsteal") - before;
+	scan = counter(CG "memory.stat", "pgscan") - scan;
+	bg = counter("/proc/vmstat", "pgscan_kswapd") - bg;
+	unsigned long oom = counter(CG "memory.events", "oom_kill");
+	unsigned absent = pages - resident(data, pages);
+	for (unsigned i = 0; i < len; i++)
+		if (data[i] != tag(i))
+			return 4;
+	if (got < stats.reclaimed)
+		return 5;
+	printf("PRESS mode=%s selected=%u queued=%u taken=%u dropped=%u isolated=%u "
+	       "pre=%u direct=%u kswapd=%u fallback_calls=%llu scan=%lu steal=%lu "
+	       "other=%lu absent=%u bg=%lu oom=%lu data_ok=1\n", mode,
+	       stats.selected, stats.queued, stats.taken, stats.dropped, stats.isolated,
+	       stats.reclaimed, stats.direct, stats.kswapd, stats.fallback, scan, got,
+	       got - stats.reclaimed, absent, bg, oom);
+	fflush(stdout);
+	unsigned want = off || empty || expire ? 0 : 32;
+
+	return !(stats.selected == (off || empty ? 0 : 32) && stats.queued == 0 &&
+		 stats.dropped == (expire ? 32 : 0) && stats.taken == want &&
+		 stats.isolated == want && stats.reclaimed == want && stats.direct == want &&
+		 !stats.kswapd && got > want && scan >= got && !bg && !oom &&
+		 absent == got && (off || stats.fallback));
+}
+
+int main(int argc, char **argv)
+{
+	int ready[2], resume[2];
+
+	if (argc != 2)
+		return 2;
+	check(!pipe(ready) && !pipe(resume), "pipe");
+	pid_t pid = fork();
+	check(pid >= 0, "fork");
+	if (!pid) {
+		close(ready[0]);
+		close(resume[1]);
+		_exit(workload(argv[1], ready[1], resume[0]));
+	}
+	close(ready[1]);
+	close(resume[0]);
+	await_fd(ready[0]);
+	set_control(CG "memory.max", "31457280");
+	check(counter(CG "memory.stat", "file") <= 31457280, "limit");
+	set_control(CG "memory.max", "max");
+	signal_fd(resume[1]);
+	return !join(pid);
+}

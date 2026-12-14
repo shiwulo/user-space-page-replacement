@@ -153,3 +153,30 @@ mixed 在同一 cgroup 內同時建立 32 MiB 匿名與 32 MiB 唯讀磁碟工�
 - large 序列 `57ed5bc49bbcfe5f79e904c99ebee9e4694c20e148a500b3adda7d2db35607da`
 - mixed 序列 `f2b149c70483576589f580e123a60a82b4b3c28a4db35cd97d559b0da1dcc63e`
 - small 序列 `bb9dcdcbde5ab961e4ec46340895cc24cc546eb3afb2d54d14293ca440db469b`
+
+## memory.max 直接回收的預選試驗
+
+以 pressure 套件測四個獨立 cgroup。子行程建立 32 MiB 唯讀檔案映射，並在所屬 cgroup 以 C11 選頁函式預提交。父行程在 cgroup 外將 memory.max 調到 30 MiB，再復原並通知子行程核帳和讀回。這測的是降低上限引起的直接回收，尚未涵蓋分配時超額或 kswapd。使用者空間預選和負載在此測試共用子行程。
+
+upager_preselect 只允許一份使用中的快照。候選最多 64 頁，使用者空間最多選 32 頁。從快照起算兩秒後不得消費，延後工作負責清理剩餘引用。重送已提交回覆須回 ESTALE。沒有可取用的選頁時保留核心進展。消費端嘗試取得短鎖，只接受符合目標 memcg 與 lruvec 的 inactive file 直接回收。這條路徑根據程式控制流不等 daemon 回覆。一般隔離、節流和 I/O 仍可能等待。
+
+| 模式 | 預選 | 到期丟棄 | 預選實收 | 其他實收 | 總實收 |
+|---|---:|---:|---:|---:|---:|
+| 原生 | 0 | 0 | 0 | 975 | 975 |
+| 空選 | 0 | 0 | 0 | 975 | 975 |
+| 過期 | 32 | 32 | 0 | 975 | 975 |
+| 有效 | 32 | 0 | 32 | 920 | 952 |
+
+上表為首次開機。第二次過期窗其他實收與總實收均為 976，其餘相同。預選實收為有效窗總量的 3.36%。其他實收以 memcg pgsteal 減預選實收計算。fallback_calls 僅計已提交端點遇到空槽或過期的呼叫，無法細分所有原生回收原因。四窗 mincore 缺頁均與總實收一致，完整讀回，未見 kswapd 掃描與 OOM。這些計數不能證明全部壓力回收已交由使用者空間。
+
+首輪外層檢查器尚無 pressure 入口，補入後對原始序列與重跑序列均驗證通過。另以 test-pressure-log.py 驗證 14 個單欄變造均被拒絕。首次序列 SHA-256 為 `359c2f6e18d254015d9b8cb1743e8df0c1e2a3292e34be60078a350b1fdc3d34`。
+
+- 映像 SHA-256 `ea7c054361b1b65603f6fc58ca3f2d8d96fee6fe96bb927d47f7093063a0f28d`
+- age-anon 序列 `6f222bfde304718c6e9ac99fd85aec086b29201e4428a0c1808c52a211392c0d`
+- age 序列 `793fe94b27ceb3a5838f462cf607693066521e979cfb28fd13f5d73a1ce9288d`
+- file 序列 `bfc77cb063faae2abcf277dd02f6fbca7dd2262bd782e4feb1c805922e5aecf0`
+- follow 序列 `6f142c21fc4f88877c2576d20079c147303883dfd6fea06598a6bee52edbd3ac`
+- large 序列 `be9511645a79b632d8d72a2aa5e17cc56f955535b124b0f679b0291788c06fe4`
+- mixed 序列 `dc79e9e0439b49f06ac0fdefd1ec586087edc62e72c360dc1f3b0c1b8507260d`
+- pressure 序列 `707416e0170f7a19a37d99e310d388e93fbd39d7209d5afcfd677dece14c1691`
+- small 序列 `6179f4eb22d4b2f5277a6d5a92c46bd1b7b308827e5cea5d01f76a5bd814f3c3`

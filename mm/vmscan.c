@@ -2311,6 +2311,11 @@ unsigned long reclaim_pages(struct list_head *folio_list)
 	return nr_reclaimed;
 }
 
+#if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
+static bool ub_consume(struct lruvec *lv, struct scan_control *sc,
+		       unsigned long nr_to_scan, unsigned long *reclaimed);
+#endif
+
 static unsigned long shrink_list(enum lru_list lru, unsigned long nr_to_scan,
 				 struct lruvec *lruvec, struct scan_control *sc)
 {
@@ -2322,6 +2327,14 @@ static unsigned long shrink_list(enum lru_list lru, unsigned long nr_to_scan,
 		return 0;
 	}
 
+#if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
+	if (lru == LRU_INACTIVE_FILE) {
+		unsigned long reclaimed;
+
+		if (ub_consume(lruvec, sc, nr_to_scan, &reclaimed))
+			return reclaimed;
+	}
+#endif
 	return shrink_inactive_list(nr_to_scan, lruvec, sc, lru, NULL);
 }
 
@@ -4724,6 +4737,9 @@ static int isolate_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 
 #include "upager_lab.inc"
 #include "upager_batch.inc"
+#ifdef CONFIG_MEMCG
+#include "upager_preselect.inc"
+#endif
 
 static int evict_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 			struct scan_control *sc, int swappiness)
@@ -5792,6 +5808,9 @@ static int __init init_lru_gen(void)
 	if (sysfs_create_group(mm_kobj, &lru_gen_attr_group))
 		pr_err("lru_gen: failed to create sysfs group\n");
 
+#ifdef CONFIG_MEMCG
+	debugfs_create_file("upager_preselect", 0600, NULL, NULL, &ub_ticket_ops);
+#endif
 	debugfs_create_file("upager_batch", 0600, NULL, NULL, &ub_daemon_ops);
 	debugfs_create_file("upager_batch_writer", 0400, NULL, NULL, &ub_writer_ops);
 	debugfs_create_file("upager_request", 0400, NULL, NULL, &up_request_fops);
