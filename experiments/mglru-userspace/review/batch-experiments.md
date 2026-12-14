@@ -138,3 +138,18 @@ mixed 在同一 cgroup 內同時建立 32 MiB 匿名與 32 MiB 唯讀磁碟工�
 - mixed 序列 `e291bd35ca562152d8ea9e903e744383c354cca6f0623359f3cafc29400bf51c`
 - mixed 序列 `d9ce5323a69a8e1830eb7cb4ffc9248ff9257a6b7a6f6e2af4685578e2da61b3`
 - small 序列 `dcb0acc716f0639586e8af1e76920f03556268ec1140204484d95e1434ff4dea`
+
+## 模式與降級對帳
+
+設定、關閉和 writer 開始時的模式快照都由 ub_lock 保護。執行中的 writer 禁止重設模式與新連線。一般 daemon 先設定降級再透過 UP_BATCH_INACTIVE 復原，驗證同一連線的切換。降級每 64 頁檢查致命訊號，略過只剩快照引用的候選，並比對 memcg 與 guest 的 pgdeactivate。這個引用數檢查只反映重驗當下。
+
+共用旗標函式最初在降級後仍用 active 類別產生第二輪提示，三個 follow 案例均被 daemon 拒絕。失敗序列 SHA-256 為 `d3f13bebaeccc40f3344828095ff7d383024d9ed6559f0daabb7a4efe0db2882`。修正為先轉換 LRU 類別，再產生第二輪旗標。
+
+- 映像 SHA-256 `1d3bd7d7415abe7e6724c5947f45041da483e4d952d21dde17eda7abd58fa05d`
+- age-anon 序列 `34953c7963d4a47038be2273f4c9aa3ad3abecc2e7e7fc02ff96975deaae57d1`
+- age 序列 `b5546a2e6afa58f3afe40f4a3f36e562003f49915d9620bdbf7e704a38a5fb51`
+- file 序列 `4187e794b39d9ab79be2f728d8390ad541928a8e43d07623a11ae48195b3b695`
+- follow 序列 `ae17198e33d5ddba3b47436a046ae880640872b6945ca5954ab27fac949d7be4`
+- large 序列 `57ed5bc49bbcfe5f79e904c99ebee9e4694c20e148a500b3adda7d2db35607da`
+- mixed 序列 `f2b149c70483576589f580e123a60a82b4b3c28a4db35cd97d559b0da1dcc63e`
+- small 序列 `bb9dcdcbde5ab961e4ec46340895cc24cc546eb3afb2d54d14293ca440db469b`

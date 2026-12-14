@@ -172,6 +172,7 @@ int main(int argc, char **argv)
 	if (file || mixed)
 		check(resident(data, pages) == pages && file_before >= len, "file charge");
 	unsigned long deacts = counter("/proc/vmstat", "pgdeactivate");
+	unsigned long cg_deacts = counter(CG "memory.stat", "pgdeactivate");
 	unsigned long bg = counter("/proc/vmstat", "pgscan_kswapd");
 	unsigned long oom = counter(CG "memory.events", "oom_kill");
 	unsigned long scanned = counter(CG "memory.stat", "pgscan");
@@ -199,6 +200,7 @@ int main(int argc, char **argv)
 	scanned = counter(CG "memory.stat", "pgscan") - scanned;
 	stolen = counter(CG "memory.stat", "pgsteal") - stolen;
 	deacts = counter("/proc/vmstat", "pgdeactivate") - deacts;
+	cg_deacts = counter(CG "memory.stat", "pgdeactivate") - cg_deacts;
 	unsigned swapped = 0;
 	unsigned long cache_after = counter(CG "memory.stat", "swapcached");
 	check(cache_after >= cache, "swapcache decrease");
@@ -219,11 +221,11 @@ int main(int argc, char **argv)
 	oom = counter(CG "memory.events", "oom_kill") - oom;
 	signal_fd(done[1]);
 	int data_ok = join(child);
-	printf("BATCH mode=%s err=%d swap=%u bg=%lu oom=%lu daemon_ok=%d data_ok=%d scan=%lu steal=%lu cached=%lu present=%u deacts=%lu file_steal=%lu anon_steal=%lu file_delta=%ld absent=%u %s",
-	       mode, err, swapped, bg, oom, daemon_ok, data_ok, scanned, stolen, cache, present, deacts, fs, as, file_delta, absent, buf);
+	printf("BATCH mode=%s err=%d swap=%u bg=%lu oom=%lu daemon_ok=%d data_ok=%d scan=%lu steal=%lu cached=%lu present=%u deacts=%lu cg_deacts=%lu file_steal=%lu anon_steal=%lu file_delta=%ld absent=%u %s",
+	       mode, err, swapped, bg, oom, daemon_ok, data_ok, scanned, stolen, cache, present, deacts, cg_deacts, fs, as, file_delta, absent, buf);
 	if (!data_ok || oom)
 		return 20;
-	if (received != consumed + rejects || consumed > rounds || bg || !daemon_ok || goal != target || wait > 30000000 ||
+	if (cg_deacts != deacts || received != consumed + rejects || consumed > rounds || bg || !daemon_ok || goal != target || wait > 30000000 ||
 	    got > isolated || isolated > picks || rc != -err)
 		return 10;
 	if (file && (fs != got || as || absent != got || file_delta != (long)got ||

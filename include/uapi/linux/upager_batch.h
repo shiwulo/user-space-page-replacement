@@ -4,6 +4,7 @@
 #include <linux/types.h>
 #include <linux/ioctl.h>
 
+#define UP_BATCH_INACTIVE _IO(0xb7, 3)
 #define UP_BATCH_AGE_FOLLOW _IO(0xb7, 2)
 #define UP_BATCH_AGE_FIRST _IO(0xb7, 1)
 

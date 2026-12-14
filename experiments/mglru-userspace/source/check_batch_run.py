@@ -45,7 +45,7 @@ def verify(path, suite):
         b = fields("BATCH")
         n = b["rounds"]
         got = b["reclaimed"]
-        check(b["age_picks"] == b["aged"] == b["deacts"] == (128 if mode in ("age", "age-anon", "follow", "follow-zero", "follow-half") else 0), b)
+        check(b["age_picks"] == b["aged"] == b["cg_deacts"] == b["deacts"] == (128 if mode in ("age", "age-anon", "follow", "follow-zero", "follow-half") else 0), b)
         if suite == "mixed":
             quota = 32 if mode == "mix32" else 96
             check(b["file_steal"] == b["file_delta"] == b["absent"] == quota, b)

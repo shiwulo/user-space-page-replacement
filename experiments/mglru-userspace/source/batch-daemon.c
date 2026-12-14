@@ -49,6 +49,8 @@ int main(int argc, char **argv)
 		perror("batch endpoint");
 		return 2;
 	}
+	if (!age && (ioctl(fd, UP_BATCH_AGE_FIRST) || ioctl(fd, UP_BATCH_INACTIVE)))
+		return 2;
 	if (age && ioctl(fd, follow ? UP_BATCH_AGE_FOLLOW : UP_BATCH_AGE_FIRST))
 		return 2;
 	struct pollfd p[] = {{fd, POLLIN, 0}, {argc == 4 ? atoi(argv[3]) : -1, POLLIN, 0}};

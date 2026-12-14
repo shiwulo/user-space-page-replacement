@@ -4,7 +4,7 @@ static DEFINE_SPINLOCK(ub_lock);
 static DECLARE_WAIT_QUEUE_HEAD(ub_queue);
 static struct task_struct *ub_writer;
 static unsigned int ub_mode;
-static bool ub_online, ub_pending, ub_answered;
+static bool ub_reclaiming, ub_online, ub_pending, ub_answered;
 static struct up_batch_offer ub_offer;
 static u64 ub_mask[UP_BATCH_WORDS];
 static ktime_t ub_until;
@@ -20,15 +20,12 @@ static int ub_open(struct inode *inode, struct file *file)
 	int ret = 0;
 
 	/* A replacement daemon cannot inherit an in-flight writer's rounds. */
-	if (!mutex_trylock(&ub_control))
-		return -EBUSY;
 	spin_lock(&ub_lock);
-	if (ub_online)
+	if (ub_online || ub_reclaiming)
 		ret = -EBUSY;
 	else
 		ub_online = true;
 	spin_unlock(&ub_lock);
-	mutex_unlock(&ub_control);
 	return ret;
 }
 
@@ -36,7 +33,7 @@ static int ub_close(struct inode *inode, struct file *file)
 {
 	spin_lock(&ub_lock);
 	ub_online = false;
-	WRITE_ONCE(ub_mode, 0);
+	ub_mode = 0;
 	ub_pending = false;
 	spin_unlock(&ub_lock);
 	wake_up_all(&ub_queue);
@@ -118,13 +115,18 @@ reject:
 
 static long ub_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
-	if (cmd != UP_BATCH_AGE_FIRST && cmd != UP_BATCH_AGE_FOLLOW)
+	int rc = 0;
+
+	if (cmd != UP_BATCH_AGE_FIRST && cmd != UP_BATCH_AGE_FOLLOW &&
+	    cmd != UP_BATCH_INACTIVE)
 		return -ENOTTY;
-	if (!mutex_trylock(&ub_control))
-		return -EBUSY;
-	WRITE_ONCE(ub_mode, cmd);
-	mutex_unlock(&ub_control);
-	return 0;
+	spin_lock(&ub_lock);
+	if (ub_reclaiming)
+		rc = -EBUSY;
+	else
+		ub_mode = cmd == UP_BATCH_INACTIVE ? 0 : cmd;
+	spin_unlock(&ub_lock);
+	return rc;
 }
 
 static const struct file_operations ub_daemon_ops = {
@@ -224,6 +226,17 @@ static int ub_ask(struct up_batch_offer *offer, u64 *mask)
 	return rc;
 }
 
+static u8 ub_folio_flags(struct folio *f, enum lru_list lru)
+{
+	return (is_active_lru(lru) ? UP_BATCH_ACTIVE : 0) |
+	       (is_file_lru(lru) ? UP_BATCH_FILE : 0) |
+	       (folio_test_referenced(f) ? UP_BATCH_REFERENCED : 0) |
+	       (folio_test_dirty(f) ? UP_BATCH_DIRTY : 0) |
+	       (!is_file_lru(lru) && folio_test_swapcache(f) &&
+	        !folio_mapped(f) ?
+	        UP_BATCH_UNMAPPED_SWAP : 0);
+}
+
 static void ub_snapshot(struct lruvec *lv, struct scan_control *sc, enum lru_list lru,
 			struct up_batch_offer *offer, struct folio **choices,
 			unsigned int slots)
@@ -252,13 +265,7 @@ static void ub_snapshot(struct lruvec *lv, struct scan_control *sc, enum lru_lis
 			continue;
 		i = offer->count++;
 		choices[i] = f;
-		offer->flags[i] = (active ? UP_BATCH_ACTIVE : 0) |
-				 (is_file_lru(lru) ? UP_BATCH_FILE : 0) |
-				 (folio_test_referenced(f) ? UP_BATCH_REFERENCED : 0) |
-				 (folio_test_dirty(f) ? UP_BATCH_DIRTY : 0) |
-				 (!is_file_lru(lru) && folio_test_swapcache(f) &&
-				  !folio_mapped(f) ?
-				  UP_BATCH_UNMAPPED_SWAP : 0);
+		offer->flags[i] = ub_folio_flags(f, lru);
 	}
 }
 
@@ -304,14 +311,28 @@ ask:
 		return rc ? rc : -EAGAIN;
 
 	if (active) {
+		unsigned int aged = 0;
+
 		/* Mirror lru_deactivate() under the original lruvec lock.
 		 * A demotion is never a reclaimed page or an isolation.
 		 */
 		ub_stats.age_picks += count;
 		for (i = 0; i < count; i++) {
+			if (!(i % 64)) {
+				cond_resched();
+				if (fatal_signal_pending(current)) {
+					if (follow)
+						i = 0;
+					for (; i < count; i++)
+						folio_put(choices[i]);
+					ub_stats.aged += aged;
+					return -EINTR;
+				}
+			}
 			f = choices[i];
 			spin_lock_irq(&lv->lru_lock);
-			if (up_classic_eligible(f, lv, sc, is_file_lru(lru), true) &&
+			if (folio_ref_count(f) > 1 &&
+			    up_classic_eligible(f, lv, sc, is_file_lru(lru), true) &&
 			    folio_lru_gen(f) < 0 && folio_test_clear_lru(f)) {
 				lruvec_del_folio(lv, f);
 				folio_clear_active(f);
@@ -320,26 +341,26 @@ ask:
 				folio_set_lru(f);
 				__count_vm_event(PGDEACTIVATE);
 				count_memcg_events(lruvec_memcg(lv), PGDEACTIVATE, 1);
-				ub_stats.aged++;
+				aged++;
 			}
 			spin_unlock_irq(&lv->lru_lock);
 			if (!follow)
 				folio_put(f);
 		}
+		ub_stats.aged += aged;
 		if (!follow)
-			return ub_stats.aged ? 0 : -EAGAIN;
+			return aged ? 0 : -EAGAIN;
 
 		/* Preserve ordinal identity or abandon the whole handoff. */
+		lru = is_file_lru(lru) ? LRU_INACTIVE_FILE : LRU_INACTIVE_ANON;
 		memset(&offer, 0, sizeof(offer));
 		spin_lock_irq(&lv->lru_lock);
-		for (i = 0; i < count && ub_stats.aged == count; i++) {
+		for (i = 0; i < count && aged == count; i++) {
 			f = choices[i];
-			if (!up_classic_eligible(f, lv, sc, is_file_lru(lru), false))
+			if (folio_ref_count(f) <= 1 ||
+			    !up_classic_eligible(f, lv, sc, is_file_lru(lru), false))
 				break;
-			offer.flags[i] = UP_BATCH_FOLLOWED |
-					(is_file_lru(lru) ? UP_BATCH_FILE : 0) |
-					(folio_test_dirty(f) ? UP_BATCH_DIRTY : 0) |
-					(folio_test_referenced(f) ? UP_BATCH_REFERENCED : 0);
+			offer.flags[i] = UP_BATCH_FOLLOWED | ub_folio_flags(f, lru);
 		}
 		spin_unlock_irq(&lv->lru_lock);
 		if (i != count) {
@@ -350,7 +371,6 @@ ask:
 		offer.count = count;
 		count = 0;
 		active = false;
-		lru = is_file_lru(lru) ? LRU_INACTIVE_FILE : LRU_INACTIVE_ANON;
 		memset(mask, 0, sizeof(mask));
 		goto ask;
 	}
@@ -407,7 +427,7 @@ static int ub_reclaim(struct mem_cgroup *memcg, unsigned long target, int swappi
 
 	mutex_lock(&ub_control);
 	if (ub_writer != current || mem_cgroup_is_root(memcg) ||
-	    lru_gen_enabled() || (swappiness == 100 && READ_ONCE(ub_mode)) ||
+	    lru_gen_enabled() ||
 	    (swappiness && swappiness != 100 && swappiness != SWAPPINESS_ANON_ONLY) ||
 	    num_node_state(N_MEMORY) != 1 || current->reclaim_state
 #ifdef CONFIG_BLOCK
@@ -423,6 +443,14 @@ static int ub_reclaim(struct mem_cgroup *memcg, unsigned long target, int swappi
 		return -ENOMEM;
 	}
 	spin_lock(&ub_lock);
+	mode = ub_mode;
+	if (swappiness == 100 && mode) {
+		spin_unlock(&ub_lock);
+		kfree(choices);
+		mutex_unlock(&ub_control);
+		return -EOPNOTSUPP;
+	}
+	ub_reclaiming = true;
 	memset(&ub_stats, 0, sizeof(ub_stats));
 	ub_stats.requested = target;
 	spin_unlock(&ub_lock);
@@ -431,7 +459,6 @@ static int ub_reclaim(struct mem_cgroup *memcg, unsigned long target, int swappi
 	set_task_reclaim_state(current, &sc.reclaim_state);
 	flags = memalloc_noreclaim_save();
 	trace_mm_vmscan_memcg_reclaim_begin(0, sc.gfp_mask);
-	mode = READ_ONCE(ub_mode);
 	if (mode) {
 		rc = ub_round(lv, &sc, target, choices,
 			      swappiness ? LRU_ACTIVE_ANON : LRU_ACTIVE_FILE,
@@ -470,6 +497,9 @@ finish:
 	set_task_reclaim_state(current, NULL);
 	kfree(choices);
 	ub_stats.result = rc;
+	spin_lock(&ub_lock);
+	ub_reclaiming = false;
+	spin_unlock(&ub_lock);
 	mutex_unlock(&ub_control);
 	return rc;
 }
