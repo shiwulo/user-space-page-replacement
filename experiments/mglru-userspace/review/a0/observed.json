@@ -1,0 +1,47 @@
+{
+  "capture_sha256": "ed460a7f234ba791f168d41db3a60c88d8083a29200d9e542379f75d71fe3c37",
+  "events": {
+    "241": [
+      "reclaim_write_begin",
+      6
+    ],
+    "240": [
+      "reclaim_write_end",
+      18
+    ],
+    "239": [
+      "victim_req_submit",
+      9
+    ],
+    "238": [
+      "victim_req_complete",
+      10
+    ],
+    "237": [
+      "victim_reply_drop",
+      9
+    ],
+    "236": [
+      "classic_userspace_isolate",
+      8
+    ],
+    "235": [
+      "classic_scan_account",
+      9
+    ],
+    "234": [
+      "native_semantic",
+      6
+    ],
+    "233": [
+      "non_admin_bypass",
+      6
+    ]
+  },
+  "perf_opens": 18,
+  "release": "7.0.14-upager-m1-schema+",
+  "config_sha256": "c9262d7d2cedc3601040bf97eeb08afe583fd6aadb1f7c496b16409883181b53",
+  "boot_id_sha256": "a9d6cbff0ff317e7f464c33feca670bd607b9e32d5c7dbbc7824193ab1304d39",
+  "sysctl": "0",
+  "missing_symbols": []
+}
