@@ -1993,14 +1993,15 @@ static bool up_classic_eligible(struct folio *f, struct lruvec *lv,
 }
 
 /* Each caller holds a snapshot ref from this lruvec. Revalidate under its
- * lock after every userspace wait. Only base pages on the classic inactive LRUs
+ * lock after every userspace wait. Only base pages on the requested classic LRU
  * are eligible. The snapshot ref is released outside the lock.
  */
 static bool up_classic_isolate(struct folio *f, struct lruvec *lv,
-			       struct scan_control *sc, struct list_head *dst, bool file)
+			       struct scan_control *sc, struct list_head *dst, enum lru_list lru)
 {
 	lockdep_assert_held(&lv->lru_lock);
-	if (!up_classic_eligible(f, lv, sc, file, false) ||
+	if (!up_classic_eligible(f, lv, sc, is_file_lru(lru), is_active_lru(lru)) ||
+	    (!sc->may_unmap && folio_mapped(f)) || folio_ref_count(f) <= 1 ||
 #ifdef CONFIG_LRU_GEN
 	    folio_lru_gen(f) >= 0 ||
 #endif
@@ -2052,14 +2053,13 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 		nr_taken = 0;
 		nr_scanned = nr_to_scan;
 		for (slot = 0; slot < nr_to_scan; slot++) {
-			if (up_classic_isolate(picked[slot], lruvec, sc, &folio_list, file)) {
+			if (up_classic_isolate(picked[slot], lruvec, sc, &folio_list, lru)) {
 				isolated_mask |= BIT_ULL(slot);
 				nr_taken++;
 			}
 		}
-		if (nr_taken)
-			trace_mm_vmscan_lru_isolate(sc->reclaim_idx, sc->order,
-						    nr_scanned, nr_scanned, 0, nr_taken, lru);
+		trace_mm_vmscan_lru_isolate(sc->reclaim_idx, sc->order,
+					    nr_scanned, nr_scanned, 0, nr_taken, lru);
 	} else {
 		nr_taken = isolate_lru_folios(nr_to_scan, lruvec, &folio_list,
 					     &nr_scanned, sc, lru);
@@ -2165,8 +2165,11 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 static void shrink_active_list(unsigned long nr_to_scan,
 			       struct lruvec *lruvec,
 			       struct scan_control *sc,
-			       enum lru_list lru)
+			       enum lru_list lru, struct folio **picked,
+			       unsigned int *aged)
 {
+	u64 isolated_mask = 0;
+	unsigned int slot;
 	unsigned long nr_taken;
 	unsigned long nr_scanned;
 	vm_flags_t vm_flags;
@@ -2178,12 +2181,28 @@ static void shrink_active_list(unsigned long nr_to_scan,
 	bool file = is_file_lru(lru);
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
 
+	if (picked && WARN_ON_ONCE(nr_to_scan > 64))
+		return;
+
 	lru_add_drain();
 
 	spin_lock_irq(&lruvec->lru_lock);
 
-	nr_taken = isolate_lru_folios(nr_to_scan, lruvec, &l_hold,
-				     &nr_scanned, sc, lru);
+	if (picked) {
+		nr_taken = 0;
+		nr_scanned = nr_to_scan;
+		for (slot = 0; slot < nr_to_scan; slot++) {
+			if (up_classic_isolate(picked[slot], lruvec, sc, &l_hold, lru)) {
+				isolated_mask |= BIT_ULL(slot);
+				nr_taken++;
+			}
+		}
+		trace_mm_vmscan_lru_isolate(sc->reclaim_idx, sc->order,
+					    nr_scanned, nr_scanned, 0, nr_taken, lru);
+	} else {
+		nr_taken = isolate_lru_folios(nr_to_scan, lruvec, &l_hold,
+					     &nr_scanned, sc, lru);
+	}
 
 	__mod_node_page_state(pgdat, NR_ISOLATED_ANON + file, nr_taken);
 
@@ -2193,6 +2212,14 @@ static void shrink_active_list(unsigned long nr_to_scan,
 
 	spin_unlock_irq(&lruvec->lru_lock);
 
+	if (picked) {
+		for (slot = 0; slot < nr_to_scan; slot++) {
+			if (isolated_mask & BIT_ULL(slot)) {
+				folio_put(picked[slot]);
+				picked[slot] = NULL;
+			}
+		}
+	}
 	while (!list_empty(&l_hold)) {
 		struct folio *folio;
 
@@ -2244,6 +2271,8 @@ static void shrink_active_list(unsigned long nr_to_scan,
 
 	nr_activate = move_folios_to_lru(lruvec, &l_active);
 	nr_deactivate = move_folios_to_lru(lruvec, &l_inactive);
+	if (aged)
+		*aged = nr_deactivate;
 
 	__count_vm_events(PGDEACTIVATE, nr_deactivate);
 	count_memcg_events(lruvec_memcg(lruvec), PGDEACTIVATE, nr_deactivate);
@@ -2322,9 +2351,16 @@ static unsigned long shrink_list(enum lru_list lru, unsigned long nr_to_scan,
 				 struct lruvec *lruvec, struct scan_control *sc)
 {
 	if (is_active_lru(lru)) {
-		if (sc->may_deactivate & (1 << is_file_lru(lru)))
-			shrink_active_list(nr_to_scan, lruvec, sc, lru);
-		else
+		if (sc->may_deactivate & (1 << is_file_lru(lru))) {
+#if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
+			unsigned long reclaimed;
+
+			if (lru == LRU_ACTIVE_FILE &&
+			    ub_consume(lruvec, sc, lru, nr_to_scan, &reclaimed))
+				return 0;
+#endif
+			shrink_active_list(nr_to_scan, lruvec, sc, lru, NULL, NULL);
+		} else
 			sc->skipped_deactivate = 1;
 		return 0;
 	}
@@ -5975,7 +6011,7 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	if (can_age_anon_pages(lruvec, sc) &&
 	    inactive_is_low(lruvec, LRU_INACTIVE_ANON))
 		shrink_active_list(SWAP_CLUSTER_MAX, lruvec,
-				   sc, LRU_ACTIVE_ANON);
+				   sc, LRU_ACTIVE_ANON, NULL, NULL);
 }
 
 /* Use reclaim/compaction for costly allocs or under memory pressure */
@@ -6811,7 +6847,7 @@ static void kswapd_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 	do {
 		lruvec = mem_cgroup_lruvec(memcg, pgdat);
 		shrink_active_list(SWAP_CLUSTER_MAX, lruvec,
-				   sc, LRU_ACTIVE_ANON);
+				   sc, LRU_ACTIVE_ANON, NULL, NULL);
 		memcg = mem_cgroup_iter(NULL, memcg, NULL);
 	} while (memcg);
 }

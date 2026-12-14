@@ -10,6 +10,42 @@ def check(ok, context):
         raise ValueError(context)
 
 
+def verify_hot(take, mode):
+    line = take("HOT ")
+    check(line == "HOT active=33554432 inactive=0 resident=8192", line)
+    if mode == "hot-daemon":
+        check(take("STAGED ") == "STAGED generation=1 seq=16 selected=4096", mode)
+        line = take("DEACTIVATE ")
+        m = re.fullmatch(r"DEACTIVATE generation=1 aged=(\d+)", line)
+        check(m, line)
+        actual = int(m[1])
+        line = take("RETIRED ")
+        check(0 < actual <= 4096 and line == f"RETIRED generation=1 taken={actual} isolated={actual} "
+              f"reclaimed=0 unused={4096-actual} expired=0 fallback=0", line)
+        check(take("STOP ") == f"STOP generations=1 taken={actual} reclaimed=0 error=0", mode)
+    line = take("AGED ")
+    m = re.fullmatch(r"AGED selected=(\d+) taken=(\d+) isolated=(\d+) aged=(\d+) queued=(\d+) "
+                     r"fallback=(\d+) refill=(\d+) deact=(\d+) steal=(\d+) direct=(\d+) "
+                     r"absent=(\d+) matched=(\d+) odd=(\d+) anon=0 bg=0", line)
+    check(m, line)
+    selected, n, isolated, aged, queued, calls, refill, deact, steal, direct, absent, matched, odd = map(int, m.groups())
+    check(0 < absent == steal == direct <= deact == refill and odd <= absent, line)
+    if mode == "hot-daemon":
+        check(refill == actual and not (selected or n or isolated or aged or queued or matched or calls), line)
+    elif mode in ("hot-native", "hot-empty"):
+        check(not (selected or n or isolated or aged or queued or matched), line)
+        check((calls > 0) == (mode == "hot-empty"), line)
+    else:
+        check(2048 < selected == n + queued <= 4096 and not calls, line)
+        check(n == isolated == aged == refill and matched == absent, line)
+        if mode == "hot-policy":
+            check(selected == 4096, line)
+        else:
+            check(odd == (absent if mode == "hot-odd" else 0), line)
+    check(take("HOT_COMPLETE ") == "HOT_COMPLETE data_ok=1 oom=0", mode)
+    check(take("END ") == f"END {mode} 0", mode)
+
+
 def verify_swap(take, mode):
     prior = seq = sent = pre = scans = 0
     recycle = mode == "swap-recycle"
@@ -168,13 +204,13 @@ def verify(path, suite):
         cases = [suite]
     if suite == "controls":
         cases = ["bulk-late", "bulk-expire", "bulk-exhaust", "bulk-stale", "bulk-locked"]
-    if suite.startswith("swap-") or suite in ("service", "handoff", "stream", "stream-stall"):
+    if suite.startswith(("hot-", "swap-")) or suite in ("service", "handoff", "stream", "stream-stall"):
         cases = [suite]
     if suite.startswith("policyd"):
         cases = ["random" if suite == "policyd-random" else "cold"]
     lines = path.read_text(errors="replace").splitlines()
     check(not any(re.search(r"BUG:|WARNING:|Kernel panic|Oops:", s) for s in lines), path)
-    records = iter(s for s in lines if s.startswith(("WAITS ", "RESELECT ", "SWAP", "ACCOUNT ", "PAGEOUT ", "POINT ", "PAUSED ", "DIRECT ", "HANDOFF", "WAVE ", "POLICY ", "STAGED ", "RETIRED ", "STOP ", "BATCH", "READY ", "SERVICE", "PRE ", "ZONE", "PRESS ", "START ", "END ", "DAEMON ")))
+    records = iter(s for s in lines if s.startswith(("DEACTIVATE ", "HOT", "AGED ", "WAITS ", "RESELECT ", "SWAP", "ACCOUNT ", "PAGEOUT ", "POINT ", "PAUSED ", "DIRECT ", "HANDOFF", "WAVE ", "POLICY ", "STAGED ", "RETIRED ", "STOP ", "BATCH", "READY ", "SERVICE", "PRE ", "ZONE", "PRESS ", "START ", "END ", "DAEMON ")))
 
     def take(prefix):
         line = next(records, "")
@@ -198,6 +234,9 @@ def verify(path, suite):
     take("BATCH_BOOT ")
     for mode in cases:
         check(take("START ") == "START " + mode, mode)
+        if suite.startswith("hot-"):
+            verify_hot(take, mode)
+            continue
         if suite.startswith("swap-"):
             verify_swap(take, mode)
             continue
@@ -372,6 +411,6 @@ def verify(path, suite):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk", "charge", "kswapd", "kswapd-native", "kswapd-empty", "kswapd-expire", "controls", "swap-recycle", "swap-native", "swap-policy", "swap-drain", "stream", "stream-stall", "handoff", "service", "policyd", "policyd-random"):
-        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd[-native|-empty|-expire]|controls|swap-{native,policy,drain,recycle}|stream[-stall]|handoff|service|policyd[-random] serial.raw")
+    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk", "charge", "kswapd", "kswapd-native", "kswapd-empty", "kswapd-expire", "controls", "hot-daemon", "hot-policy", "hot-native", "hot-empty", "hot-even", "hot-odd", "swap-recycle", "swap-native", "swap-policy", "swap-drain", "stream", "stream-stall", "handoff", "service", "policyd", "policyd-random"):
+        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd[-native|-empty|-expire]|controls|hot-{daemon,policy,native,empty,even,odd}|swap-{native,policy,drain,recycle}|stream[-stall]|handoff|service|policyd[-random] serial.raw")
     verify(Path(sys.argv[2]), sys.argv[1])

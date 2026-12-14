@@ -46,6 +46,9 @@ struct up_pre_stats {
 #define UP_PRE_BIND_ANON _IOW(0xb7, 9, __s32)
 /* Successful pageout submissions, available after retirement. */
 #define UP_PRE_PAGEOUT _IOR(0xb7, 10, __u32)
+/* Active file nomination uses UP_BG_WINDOWS offers, for direct pressure only. */
+#define UP_PRE_BIND_AGE_FILE _IOW(0xb7, 11, __s32)
+#define UP_PRE_AGED _IOR(0xb7, 12, __u32)
 
 struct up_batch_offer {
 	__aligned_u64 seq;

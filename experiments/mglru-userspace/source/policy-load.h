@@ -23,7 +23,7 @@ static unsigned char *map_data(int fd)
 	return p;
 }
 
-static int workload(int ready, int resume)
+static inline int workload(int ready, int resume)
 {
 	prctl(PR_SET_NAME, "page-load");
 	control(CG "cgroup.procs", "0");

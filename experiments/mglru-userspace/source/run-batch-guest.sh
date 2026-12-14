@@ -4,8 +4,8 @@
 set -euo pipefail
 umask 077
 case ${1:-} in
-    small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|swap-native|swap-recycle|swap-drain|swap-policy|stream|stream-stall|handoff|policyd|policyd-random|service|controls|kswapd|kswapd-native|kswapd-empty|kswapd-expire) suite=$1 ;;
-    *) echo "usage: KERNEL=... BUSYBOX=... $0 small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|swap-native|swap-recycle|swap-drain|swap-policy|stream|stream-stall|handoff|policyd|policyd-random|service|controls|kswapd|kswapd-native|kswapd-empty|kswapd-expire" >&2; exit 2 ;;
+    small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|hot-native|hot-daemon|hot-empty|hot-policy|hot-even|hot-odd|swap-native|swap-recycle|swap-drain|swap-policy|stream|stream-stall|handoff|policyd|policyd-random|service|controls|kswapd|kswapd-native|kswapd-empty|kswapd-expire) suite=$1 ;;
+    *) echo "usage: KERNEL=... BUSYBOX=... $0 small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|hot-native|hot-daemon|hot-empty|hot-policy|hot-even|hot-odd|swap-native|swap-recycle|swap-drain|swap-policy|stream|stream-stall|handoff|policyd|policyd-random|service|controls|kswapd|kswapd-native|kswapd-empty|kswapd-expire" >&2; exit 2 ;;
 esac
 src=$(cd "$(dirname "$0")" && pwd)
 run=$(mktemp -d "$PWD/batch-run.XXXXXXXX")
@@ -16,7 +16,7 @@ cp "${BUSYBOX:?set BUSYBOX to static busybox}" "$run/root/bin/busybox"
 cp "$src/batch-init" "$run/root/init"
 cp "$src/../../../include/uapi/linux/upager_batch.h" "$run/include/linux/"
 cd "$run"
-for name in batch-daemon batch-fixture pressure-fixture service-fixture upager-policyd policyd-fixture handoff-fixture swap-fixture; do
+for name in batch-daemon batch-fixture pressure-fixture service-fixture upager-policyd policyd-fixture handoff-fixture swap-fixture age-pressure; do
     "${CC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror -static -Iinclude \
         "$src/$name.c" -o "root/bin/$name"
 done
@@ -27,7 +27,7 @@ if [[ $suite == kswapd* ]]; then
 else
     touch "root/$suite"
 fi
-if [[ $suite == file || $suite == age || $suite == follow || $suite == mixed || $suite == pressure || $suite == bulk || $suite == charge || $suite == kswapd* || $suite == controls || $suite == service || $suite == policyd* || $suite == handoff || $suite == stream* ]]; then
+if [[ $suite == file || $suite == age || $suite == follow || $suite == mixed || $suite == pressure || $suite == bulk || $suite == charge || $suite == kswapd* || $suite == controls || $suite == service || $suite == policyd* || $suite == handoff || $suite == stream* || $suite == hot* ]]; then
     python3 - <<'PY'
 with open("data.raw", "xb") as disk:
     disk.write(bytes(1 + (i // 4096 * 13 + i // 251) % 251 for i in range(33554432)))

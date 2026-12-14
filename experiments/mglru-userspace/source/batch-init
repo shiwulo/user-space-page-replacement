@@ -62,12 +62,15 @@ if [ -f /swap-native ]; then cases=swap-native; fi
 if [ -f /swap-policy ]; then cases=swap-policy; fi
 if [ -f /swap-drain ]; then cases=swap-drain; fi
 if [ -f /swap-recycle ]; then cases=swap-recycle; fi
+for hot in hot-native hot-daemon hot-empty hot-policy hot-even hot-odd; do if [ -f "/$hot" ]; then cases=$hot; fi; done
 failed=0
 for mode in $cases; do
     $b mkdir /sys/fs/cgroup/pagerlab
     echo START "$mode"
     rc=0
-    if [ -f /swap-recycle ] || [ -f /swap-drain ] || [ -f /swap-native ] || [ -f /swap-policy ]; then
+    if [ -f "/$mode" ] && [ "${mode#hot-}" != "$mode" ]; then
+        /bin/age-pressure "$mode" || rc=$?
+    elif [ -f /swap-recycle ] || [ -f /swap-drain ] || [ -f /swap-native ] || [ -f /swap-policy ]; then
         /bin/swap-fixture "$mode" || rc=$?
     elif [ -f /handoff ]; then
         /bin/handoff-fixture || rc=$?
