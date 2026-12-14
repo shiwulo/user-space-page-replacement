@@ -61,6 +61,8 @@
 #include <linux/random.h>
 #include <linux/mmu_notifier.h>
 #include <linux/parser.h>
+#include <linux/poll.h>
+#include <uapi/linux/upager_batch.h>
 
 #include <asm/tlbflush.h>
 #include <asm/div64.h>
@@ -1986,27 +1988,21 @@ static bool up_classic_eligible(struct folio *f, struct lruvec *lv,
         folio_memcg(f) == lruvec_memcg(lv) && folio_pgdat(f) == lruvec_pgdat(lv);
 }
 
-static bool up_classic_isolate(struct folio *picked, struct lruvec *lv,
-                              struct scan_control *sc, struct list_head *dst)
+/* Each caller holds a snapshot ref from this lruvec. Revalidate under its
+ * lock after every userspace wait. Only base pages on the classic anon LRU
+ * are eligible. The snapshot ref is released outside the lock.
+ */
+static bool up_classic_isolate(struct folio *f, struct lruvec *lv,
+			       struct scan_control *sc, struct list_head *dst)
 {
- struct folio *f;
- unsigned int checked = 0;
- lockdep_assert_held(&lv->lru_lock);
- if (!up_classic_eligible(picked, lv, sc))
-  return false;
- list_for_each_entry_reverse(f, &lv->lists[LRU_INACTIVE_ANON], lru) {
-  if (++checked > 64)
-   return false;
-  if (f != picked)
-   continue;
-  if (!folio_test_clear_lru(f))
-   return false;
-  folio_get(f); /* isolation ref; caller drops its snapshot ref */
-  lruvec_del_folio(lv, f);
-  list_add(&f->lru, dst);
-  return true;
- }
- return false;
+	lockdep_assert_held(&lv->lru_lock);
+	if (!up_classic_eligible(f, lv, sc) || folio_is_file_lru(f) ||
+	    folio_lru_gen(f) >= 0 || !folio_test_clear_lru(f))
+		return false;
+	folio_get(f);
+	lruvec_del_folio(lv, f);
+	list_add(&f->lru, dst);
+	return true;
 }
 
 static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
@@ -2015,7 +2011,8 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 {
 	LIST_HEAD(folio_list);
 	unsigned long nr_scanned;
-	struct folio *snapshot = picked ? *picked : NULL;
+	u64 isolated_mask = 0;
+	unsigned int slot;
 	unsigned int nr_reclaimed = 0;
 	unsigned long nr_taken;
 	struct reclaim_stat stat;
@@ -2023,6 +2020,9 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 	enum vm_event_item item;
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
 	bool stalled = false;
+
+	if (picked && WARN_ON_ONCE(nr_to_scan > UP_BATCH_MAX))
+		return 0;
 
 	while (unlikely(too_many_isolated(pgdat, file, sc))) {
 		if (stalled)
@@ -2041,10 +2041,18 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 
 	spin_lock_irq(&lruvec->lru_lock);
 
-	if (snapshot) {
-		nr_taken = nr_scanned = up_classic_isolate(snapshot, lruvec, sc, &folio_list);
+	if (picked) {
+		nr_taken = 0;
+		nr_scanned = nr_to_scan;
+		for (slot = 0; slot < nr_to_scan; slot++) {
+			if (up_classic_isolate(picked[slot], lruvec, sc, &folio_list)) {
+				isolated_mask |= BIT_ULL(slot);
+				nr_taken++;
+			}
+		}
 		if (nr_taken)
-			trace_mm_vmscan_lru_isolate(sc->reclaim_idx, sc->order, 1, 1, 0, 1, lru);
+			trace_mm_vmscan_lru_isolate(sc->reclaim_idx, sc->order,
+						    nr_scanned, nr_scanned, 0, nr_taken, lru);
 	} else {
 		nr_taken = isolate_lru_folios(nr_to_scan, lruvec, &folio_list,
 					     &nr_scanned, sc, lru);
@@ -2061,9 +2069,13 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 
 	if (nr_taken == 0)
 		return 0;
-	if (snapshot) {
-		*picked = NULL;
-		folio_put(snapshot);
+	if (picked) {
+		for (slot = 0; slot < nr_to_scan; slot++) {
+			if (isolated_mask & BIT_ULL(slot)) {
+				folio_put(picked[slot]);
+				picked[slot] = NULL;
+			}
+		}
 	}
 
 	nr_reclaimed = shrink_folio_list(&folio_list, pgdat, sc, &stat, false,
@@ -4704,6 +4716,7 @@ static int isolate_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 }
 
 #include "upager_lab.inc"
+#include "upager_batch.inc"
 
 static int evict_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 			struct scan_control *sc, int swappiness)
@@ -5772,6 +5785,8 @@ static int __init init_lru_gen(void)
 	if (sysfs_create_group(mm_kobj, &lru_gen_attr_group))
 		pr_err("lru_gen: failed to create sysfs group\n");
 
+	debugfs_create_file("upager_batch", 0600, NULL, NULL, &ub_daemon_ops);
+	debugfs_create_file("upager_batch_writer", 0400, NULL, NULL, &ub_writer_ops);
 	debugfs_create_file("upager_request", 0400, NULL, NULL, &up_request_fops);
 	debugfs_create_file("upager_reply", 0200, NULL, NULL, &up_reply_fops);
 	debugfs_create_file("upager_stats", 0400, NULL, NULL, &up_stats_fops);
@@ -7829,6 +7844,11 @@ int user_proactive_reclaim(char *buf,
 			return -EINVAL;
 		}
 	}
+
+#if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
+	if (memcg && READ_ONCE(ub_writer) == current)
+		return ub_reclaim(memcg, nr_to_reclaim, swappiness);
+#endif
 
 	while (nr_reclaimed < nr_to_reclaim) {
 		/* Will converge on zero, but reclaim enforces a minimum */

@@ -1,0 +1,22 @@
+/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
+#ifndef _UAPI_UPAGER_BATCH_H
+#define _UAPI_UPAGER_BATCH_H
+#include <linux/types.h>
+
+/* Experimental guest ABI. Indices are valid only for the named request. */
+#define UP_BATCH_MAX 64
+#define UP_BATCH_REFERENCED 1
+#define UP_BATCH_ACTIVE 2
+#define UP_BATCH_DIRTY 4
+struct up_batch_offer {
+	__aligned_u64 seq;
+	__u32 count;
+	__u32 limit;
+	__u8 flags[UP_BATCH_MAX];
+};
+
+struct up_batch_reply {
+	__aligned_u64 seq;
+	__aligned_u64 mask;
+};
+#endif

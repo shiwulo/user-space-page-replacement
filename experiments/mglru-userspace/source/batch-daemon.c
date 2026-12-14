@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: GPL-2.0
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <linux/upager_batch.h>
+#include "upager_select.h"
+
+_Static_assert(sizeof(struct up_batch_offer) == 80, "offer layout");
+_Static_assert(sizeof(struct up_batch_reply) == 16, "reply layout");
+_Static_assert(UP_MAX_CANDIDATES == UP_BATCH_MAX, "batch size");
+
+static int send_reply(int fd, const struct up_batch_reply *r)
+{
+	ssize_t n = write(fd, r, sizeof(*r));
+	return n == sizeof(*r) ? 0 : (n < 0 ? errno : EIO);
+}
+
+/* Optional ready and stop pipes are used by the guest fixture. */
+int main(int argc, char **argv)
+{
+	if (argc != 2 && argc != 4)
+		return 2;
+	const char *mode = argv[1];
+	int silent = !strcmp(mode, "silent"), bad = !strcmp(mode, "bad");
+	int duplicate = !strcmp(mode, "duplicate"), zero = !strcmp(mode, "zero");
+	int random = !strcmp(mode, "random");
+	if (!silent && !bad && !duplicate && !zero && !random && strcmp(mode, "cold"))
+		return 2;
+	int fd = open("/sys/kernel/debug/upager_batch", O_RDWR | O_CLOEXEC | O_NONBLOCK);
+	if (fd < 0) {
+		perror("batch endpoint");
+		return 2;
+	}
+	struct pollfd p[] = {{fd, POLLIN, 0}, {argc == 4 ? atoi(argv[3]) : -1, POLLIN, 0}};
+	if (argc == 4 && write(atoi(argv[2]), "R", 1) != 1)
+		return 2;
+	uint64_t requests = 0, picks = 0, rejects = 0, digest = 0;
+	for (;;) {
+		if (poll(p, 2, -1) < 0) {
+			if (errno == EINTR)
+				continue;
+			return 3;
+		}
+		if (p[1].revents)
+			break;
+		if (p[0].revents != POLLIN)
+			return 3;
+		struct up_batch_offer q;
+		ssize_t bytes = read(fd, &q, sizeof(q));
+		if (bytes < 0 && errno == EAGAIN)
+			continue;
+		if (bytes != sizeof(q) || !q.count || q.count > UP_BATCH_MAX ||
+		    !q.limit || q.limit > q.count)
+			return 4;
+		requests++;
+		if (silent) {
+			p[0].fd = -1;
+			continue;
+		}
+		struct up_batch_reply r = { .seq = q.seq };
+		if (!zero)
+			r.mask = up_select_victims(q.flags, q.count, q.limit,
+					random ? UP_POLICY_RANDOM : UP_POLICY_COLD_FIRST,
+					UINT64_C(927351) + requests);
+		if (bad)
+			r.mask = UINT64_MAX;
+		int err = send_reply(fd, &r);
+		if (bad && err == EINVAL) {
+			rejects++;
+			p[0].fd = -1;
+			continue;
+		}
+		if (err) {
+			fprintf(stderr, "batch seq=%llu errno=%d\n", q.seq, err);
+			return 5;
+		}
+		picks += __builtin_popcountll(r.mask);
+		digest ^= r.mask;
+		if (duplicate) {
+			if (send_reply(fd, &r) != ESTALE)
+				return 6;
+			rejects++;
+		}
+	}
+	printf("DAEMON mode=%s requests=%" PRIu64 " picks=%" PRIu64
+	       " rejected=%" PRIu64 " mask_xor=%016" PRIx64 "\n",
+	       mode, requests, picks, rejects, digest);
+	return close(fd) != 0;
+}
