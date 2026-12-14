@@ -16,7 +16,7 @@
 
 static volatile sig_atomic_t stopping;
 static int anonymous, drain, recycle;
-static unsigned notifications;
+static unsigned notifications, retire_waits, busy_retries;
 
 static void stop(int sig)
 {
@@ -135,12 +135,34 @@ static int monitor(int fd, int interval, int64_t created)
 
 static int retire(int fd, struct up_pre_stats *b)
 {
+	int64_t start = now_ms();
+
+	if (start < 0)
+		return errno;
 	for (unsigned i = 0; i < 5000; i++) {
 		if (!ioctl(fd, UP_PRE_RETIRE, b))
 			return 0;
+		if (recycle && errno == EINTR)
+			continue;
 		if (errno != EAGAIN && errno != EINTR)
 			return errno;
-		usleep(1000);
+		if (recycle) {
+			struct pollfd pfd = { .fd = fd, .events = POLLPRI };
+			int64_t now = now_ms();
+
+			if (now < 0)
+				return errno;
+			if (now - start >= 5000)
+				return ETIMEDOUT;
+			retire_waits++;
+			int rc = poll(&pfd, 1, 5000 - (int)(now - start));
+			if (rc < 0 && errno != EINTR)
+				return errno;
+			if (rc > 0 && pfd.revents != POLLPRI)
+				return EIO;
+		} else {
+			usleep(1000);
+		}
 	}
 	return ETIMEDOUT;
 }
@@ -233,7 +255,9 @@ static int run(int ctl, int cg, enum up_select_policy policy, int depth)
 			if (recycle && drain && !n && rc == EAGAIN)
 				drain = 0;
 			if (n && rc == EBUSY && retries++ < 5 && !stopping) {
-				usleep(1000);
+				busy_retries++;
+				if (!recycle || retries > 3)
+					usleep(recycle ? 50 : 1000);
 				continue;
 			}
 			if (rc != EAGAIN && rc != EBUSY && rc != EINTR && rc != ESTALE &&
@@ -253,6 +277,8 @@ static int run(int ctl, int cg, enum up_select_policy policy, int depth)
 		if (--n)
 			slots[0] = slots[1];
 	}
+	if (recycle)
+		printf("WAITS retire=%u busy=%u\n", retire_waits, busy_retries);
 	printf("STOP generations=%" PRIu64 " taken=%" PRIu64 " reclaimed=%" PRIu64 " error=%d\n",
 	       rounds, consumed, reclaimed, err);
 	return err ? err : (ferror(stdout) ? EIO : 0);

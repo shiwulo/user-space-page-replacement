@@ -483,7 +483,10 @@ static const struct file_operations ub_background_ops = {
 	.unlocked_ioctl = ub_ticket_ioctl,
 };
 
-/* POLLPRI is a level-triggered request to refresh a committed batch. */
+/*
+ * Before retirement POLLPRI requests a refresh. After retirement it
+ * reports completion of all in-flight consumers, even past expiry.
+ */
 static __poll_t ub_ticket_poll(struct file *file, poll_table *wait)
 {
 	struct ub_ticket *t = file->private_data;
@@ -491,7 +494,10 @@ static __poll_t ub_ticket_poll(struct file *file, poll_table *wait)
 
 	poll_wait(file, &t->notifications, wait);
 	spin_lock(&ub_ticket_lock);
-	if (t->expired || t->retired || time_after_eq(jiffies, t->deadline) ||
+	if (t->retired) {
+		if (t->stats.taken == t->stats.direct + t->stats.kswapd)
+			mask = EPOLLPRI;
+	} else if (t->expired || time_after_eq(jiffies, t->deadline) ||
 	    (t->committed && (!t->stats.queued ||
 	     (t->lru == LRU_INACTIVE_ANON && t->stats.selected == 1024 &&
 	      t->stats.queued <= 256))))
@@ -649,6 +655,8 @@ static noinline bool ub_consume(struct lruvec *lv, struct scan_control *sc,
 		t->stats.direct += n;
 	if (!got && !pageout)
 		t->stats.fallback++;
+	if (t->retired)
+		notify = t->stats.taken == t->stats.direct + t->stats.kswapd;
 	spin_unlock(&ub_ticket_lock);
 	if (notify)
 		wake_up_interruptible_poll(&t->notifications, EPOLLPRI);

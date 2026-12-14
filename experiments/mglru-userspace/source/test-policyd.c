@@ -2,6 +2,7 @@
 /* Run the actual daemon loop against scripted system calls, without a guest. */
 #define _GNU_SOURCE
 #include <assert.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -12,6 +13,8 @@ static int fake_close(int);
 static ssize_t fake_read(int, void *, size_t);
 static ssize_t fake_write(int, const void *, size_t);
 
+static int fake_poll(struct pollfd *, nfds_t, int);
+#define poll fake_poll
 #define ioctl fake_ioctl
 #define usleep fake_sleep
 #define close fake_close
@@ -24,6 +27,15 @@ static ssize_t fake_write(int, const void *, size_t);
 enum scenario { RETRY, TIMEOUT, GONE, CANCEL, STALE, EMPTY, BAD_STATS, BUSY };
 static enum scenario scenario;
 static int next_attempts, retires, polls, writes, closes, sleeps;
+
+static short readiness;
+static int fake_poll(struct pollfd *pfd, nfds_t n, int timeout)
+{
+	assert(recycle && n == 1 && pfd->fd == 3 && pfd->events == POLLPRI);
+	assert(timeout > 0 && timeout <= 5000);
+	pfd->revents = readiness;
+	return 1;
+}
 
 static int fake_ioctl(int fd, unsigned long cmd, ...)
 {
@@ -125,6 +137,15 @@ int main(void)
 		assert(closes == 1 && writes == (scenario != CANCEL && scenario != EMPTY));
 	}
 	assert(next_attempts == 6);
-	puts("8 daemon scenarios passed");
+	struct up_pre_stats final;
+	scenario = RETRY;
+	recycle = 1;
+	retires = sleeps = 0;
+	readiness = POLLPRI;
+	assert(!retire(3, &final) && retire_waits == 3 && retires == 5 && !sleeps);
+	retires = 0;
+	readiness = POLLHUP;
+	assert(retire(3, &final) == EIO && retires == 2 && !sleeps);
+	puts("10 daemon scenarios passed");
 	return 0;
 }

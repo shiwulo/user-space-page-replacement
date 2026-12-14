@@ -451,3 +451,24 @@ swap-recycle 在單次 30 MiB 降限內使用 --policy recycle --anon --prefetch
 - swap-recycle 序列 `4b3db932790b9472299083ad55123d2b831c2f2d08f28099acc7bd47584997bb`
 - swap-recycle 序列 `563284a1481756511b9f9017f23724ce1541de95e06b94213e7068f661b229ea`
 - swap-recycle 序列 `66ee18fdd4ffaf4b7f0be95f18898978c64ce3371d2d951383729a0600966246`
+
+### P9 退役完成通知
+
+recycle 遇退役 EAGAIN 時以 POLLPRI 等最後一批完成，退役後只以在途歸零判斷就緒，最多等約五秒。顯式註記觀察到的就緒、退役等待及建票重試次數。核心回收不等待 daemon。
+
+八次 swap-recycle 各觀察到 3 次刷新就緒、2 次退役等待、0 次建票忙碌重試。每次實收 576–585 頁，全部符合預選回收量。七次原生掃描差額為零，一次額外掃描 32 頁但沒有原生實收，當次總掃描 2,240 頁、預選消費 2,208 頁、實收 585 頁。票內 fallback=0 仍無法排除原生掃描。僅證明此 guest 單窗匿名負載，未證明其他時序或整機覆蓋。
+
+八份記錄各拒絕 160 項變造。另三次不同匿名模式通過，daemon 十個模擬案例通過 ASan／UBSan，涵蓋等待就緒及掛斷。
+
+- 映像 SHA-256 `8be2b9856aca546df3aa260a5067e292ee9773ff96a4c4510725a450ba4fd49c`
+- swap-drain 序列 `525063f07f7843c125559441d91cb1eae6e282ba3cfc77319240c42243f7b600`
+- swap-native 序列 `1b6b06f167df6ceafba683a0e7917beef2349fd6c103aa9236495e2f5c00fe77`
+- swap-policy 序列 `f27c93de04d6249541aa2c5c7b319c702575995278b73d878e79230b1bea3a57`
+- swap-recycle 序列 `b612707c2575b70c1adc55c9f20c6074bb9ae8dcdd43c824405f7a68b16d364f`
+- swap-recycle 序列 `ddc631a19ab119a4a7ebdf9ecec6125e455cc95d6a8244d1d7e414a5145adac9`
+- swap-recycle 序列 `084a59e6268cb8de83226351c9b5a098ac582359371483b79253ed53397653b7`
+- swap-recycle 序列 `9847b072bf0ec3e0d2e29605de5d13c166aefe832594406dfcba17deb1c58a69`
+- swap-recycle 序列 `e26d16f155c7fb01d5aa869fab37592cdeff3f65beae3d1a0c8a81d8311efec2`
+- swap-recycle 序列 `2a4e65c7b7a7f8930913e97e5aa0f1ca3ec1b550687a6529113e3f12ff16cae5`
+- swap-recycle 序列 `fa53ca550cd7716f92950ef25c6dd14e30c729baa63e7d97b1f54d14eeb6b62e`
+- swap-recycle 序列 `ccb26d65ae1aa2e63f13946ebe4243ce1447afe5571891da8abe5f2c0b45c20e`

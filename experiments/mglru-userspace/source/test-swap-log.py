@@ -15,7 +15,7 @@ def test(mode, path):
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory) / "serial"
         for i, line in enumerate(lines):
-            if not line.startswith(("SWAP", "POINT ", "ACCOUNT ", "PAGEOUT ", "STAGED ", "RETIRED ", "STOP ")):
+            if not line.startswith(("WAITS ", "RESELECT ", "SWAP", "POINT ", "ACCOUNT ", "PAGEOUT ", "STAGED ", "RETIRED ", "STOP ")):
                 continue
             changes = ["", line + "\n" + line]
             for m in re.finditer(r"(?<==)\d+", line):

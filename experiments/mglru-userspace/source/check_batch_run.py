@@ -20,7 +20,11 @@ def verify_swap(take, mode):
         retired = got = taken = submitted = fallbacks = 0
         if mode != "swap-native":
             while True:
-                line = take(("RESELECT " if recycle else "STAGED ", "PAGEOUT ", "STOP "))
+                line = take(("RESELECT " if recycle else "STAGED ", "PAGEOUT ", "WAITS " if recycle else "STOP "))
+                if recycle and line.startswith("WAITS "):
+                    wait = re.fullmatch(r"WAITS retire=(\d+) busy=(\d+)", line)
+                    check(wait and int(wait[1]) <= 5000 * retired and int(wait[2]) <= 5 * retired, line)
+                    line = take("STOP ")
                 if line.startswith("STOP "):
                     break
                 if line.startswith(("RESELECT ", "STAGED ")):
@@ -91,7 +95,7 @@ def verify_swap(take, mode):
     check(take("END ") == f"END {mode} 0", mode)
     if recycle:
         check(second == pre > 0 and sent == written == swapped and scans == pre + sent, mode)
-        print(f"events={observed} native_scan={scan-scans} fallback_calls={fallbacks}")
+        print(f"events={observed} retire_waits={wait[1]} busy_retries={wait[2]} native_scan={scan-scans} fallback_calls={fallbacks}")
     print(f"policy_submitted={sent} policy_reclaimed={pre} other_reclaimed={steal-pre} cached={cached}")
 
 
@@ -170,7 +174,7 @@ def verify(path, suite):
         cases = ["random" if suite == "policyd-random" else "cold"]
     lines = path.read_text(errors="replace").splitlines()
     check(not any(re.search(r"BUG:|WARNING:|Kernel panic|Oops:", s) for s in lines), path)
-    records = iter(s for s in lines if s.startswith(("RESELECT ", "SWAP", "ACCOUNT ", "PAGEOUT ", "POINT ", "PAUSED ", "DIRECT ", "HANDOFF", "WAVE ", "POLICY ", "STAGED ", "RETIRED ", "STOP ", "BATCH", "READY ", "SERVICE", "PRE ", "ZONE", "PRESS ", "START ", "END ", "DAEMON ")))
+    records = iter(s for s in lines if s.startswith(("WAITS ", "RESELECT ", "SWAP", "ACCOUNT ", "PAGEOUT ", "POINT ", "PAUSED ", "DIRECT ", "HANDOFF", "WAVE ", "POLICY ", "STAGED ", "RETIRED ", "STOP ", "BATCH", "READY ", "SERVICE", "PRE ", "ZONE", "PRESS ", "START ", "END ", "DAEMON ")))
 
     def take(prefix):
         line = next(records, "")
