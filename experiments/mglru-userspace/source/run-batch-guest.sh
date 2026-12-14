@@ -4,8 +4,8 @@
 set -euo pipefail
 umask 077
 case ${1:-} in
-    small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge) suite=$1 ;;
-    *) echo "usage: KERNEL=... BUSYBOX=... $0 small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge" >&2; exit 2 ;;
+    small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd|kswapd-native|kswapd-empty|kswapd-expire) suite=$1 ;;
+    *) echo "usage: KERNEL=... BUSYBOX=... $0 small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd|kswapd-native|kswapd-empty|kswapd-expire" >&2; exit 2 ;;
 esac
 src=$(cd "$(dirname "$0")" && pwd)
 run=$(mktemp -d "$PWD/batch-run.XXXXXXXX")
@@ -22,8 +22,12 @@ for name in batch-daemon batch-fixture pressure-fixture; do
 done
 truncate -s 256M swap.raw
 drives=(-drive file=swap.raw,if=virtio,format=raw,cache=none)
-touch "root/$suite"
-if [[ $suite == file || $suite == age || $suite == follow || $suite == mixed || $suite == pressure || $suite == bulk || $suite == charge ]]; then
+if [[ $suite == kswapd* ]]; then
+    echo "$suite" >root/kswapd
+else
+    touch "root/$suite"
+fi
+if [[ $suite == file || $suite == age || $suite == follow || $suite == mixed || $suite == pressure || $suite == bulk || $suite == charge || $suite == kswapd* ]]; then
     python3 - <<'PY'
 with open("data.raw", "xb") as disk:
     disk.write(bytes(1 + (i // 4096 * 13 + i // 251) % 251 for i in range(33554432)))
@@ -36,7 +40,7 @@ timeout -k 5 120 "${QEMU:-qemu-system-x86_64}" \
     -machine q35,accel=kvm -cpu host -smp 2,maxcpus=2 -m 768M \
     -nographic -monitor none -nic none -nodefaults -no-reboot \
     -kernel bzImage -initrd initrd.gz -serial stdio "${drives[@]}" \
-    -append 'console=ttyS0 rdinit=/init loglevel=3 upager_lab_driver=1 transparent_hugepage=never oops=panic panic=1' \
+    -append 'console=ttyS0 rdinit=/init loglevel=3 upager_lab_driver=1 upager_pressure_guest=1 transparent_hugepage=never oops=panic panic=1' \
     </dev/null >serial.raw 2>qemu.err
 sha256sum serial.raw > manifest.after
 python3 "$src/check_batch_run.py" "$suite" serial.raw

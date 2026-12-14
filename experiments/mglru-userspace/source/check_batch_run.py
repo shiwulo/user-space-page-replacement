@@ -24,9 +24,11 @@ def verify(path, suite):
         cases = ["native", "empty", "expire", "staged"]
     if suite in ("bulk", "charge"):
         cases = [suite] * 3
+    if suite.startswith("kswapd"):
+        cases = [suite]
     lines = path.read_text(errors="replace").splitlines()
     check(not any(re.search(r"BUG:|WARNING:|Kernel panic|Oops:", s) for s in lines), path)
-    records = iter(s for s in lines if s.startswith(("BATCH", "PRESS ", "START ", "END ", "DAEMON ")))
+    records = iter(s for s in lines if s.startswith(("BATCH", "PRE ", "ZONE", "PRESS ", "START ", "END ", "DAEMON ")))
 
     def take(prefix):
         line = next(records, "")
@@ -45,6 +47,23 @@ def verify(path, suite):
     take("BATCH_BOOT ")
     for mode in cases:
         check(take("START ") == "START " + mode, mode)
+        if suite.startswith("kswapd"):
+            def zone(prefix):
+                return {k: int(v) for k, v in (pair.split("=") for pair in take(prefix).split()[1:])}
+            pre, start, end = zone("PRE "), zone("ZONE "), zone("ZONE_END ")
+            check(pre["direct"] == pre["bg"] == 0 and pre["free"] > pre["min"] + 1536, pre)
+            check(start["min"] + 1536 < start["start"] < start["low"] < start["high"], start)
+            check(end["free"] >= end["high"] == start["high"], end)
+            b = fields("PRESS")
+            check(b["selected"] == (1024 if mode in ("kswapd", "kswapd-expire") else 0), b)
+            check(b["dropped"] == (1024 if mode == "kswapd-expire" else 0), b)
+            check(b["selected"] == b["taken"] + b["queued"] + b["dropped"], b)
+            check(b["kswapd"] == b["taken"] == b["isolated"] == b["pre"], b)
+            check((b["pre"] > 0) == (mode == "kswapd"), b)
+            check(b["direct"] == b["direct_scan"] == b["oom"] == b["max_events"] == 0, b)
+            check(b["bg"] >= b["scan"] >= b["steal"] == b["absent"] == b["other"] + b["pre"] > 0, b)
+            check(b["data_ok"] == 1 and take("END ") == "END " + mode + " 0", b)
+            continue
         if suite in ("bulk", "charge"):
             b = fields("PRESS")
             if suite == "charge":
@@ -113,6 +132,6 @@ def verify(path, suite):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk", "charge"):
-        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge serial.raw")
+    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk", "charge", "kswapd", "kswapd-native", "kswapd-empty", "kswapd-expire"):
+        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd[-native|-empty|-expire] serial.raw")
     verify(Path(sys.argv[2]), sys.argv[1])

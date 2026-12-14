@@ -10,7 +10,7 @@ struct ub_ticket {
 	struct folio *drop[UP_PRE_WINDOWS * UP_BATCH_MAX];
 	struct up_pre_stats stats;
 	unsigned long deadline;
-	bool committed, expired;
+	bool committed, expired, background;
 };
 
 static DEFINE_SPINLOCK(ub_ticket_lock);
@@ -55,7 +55,7 @@ static int ub_ticket_close(struct inode *inode, struct file *file)
 	return 0;
 }
 
-static int ub_create(struct file *file, unsigned int windows)
+static int ub_create(struct file *file, unsigned int windows, bool background)
 {
 	struct scan_control sc = { .reclaim_idx = MAX_NR_ZONES - 1 };
 	struct ub_ticket *t;
@@ -78,6 +78,7 @@ static int ub_create(struct file *file, unsigned int windows)
 		goto out;
 	}
 	t->windows = windows;
+	t->background = background;
 	lv = mem_cgroup_lruvec(t->memcg, NODE_DATA(first_node(node_states[N_MEMORY])));
 	lru_add_drain();
 	spin_lock_irq(&lv->lru_lock);
@@ -122,12 +123,17 @@ out:
 
 static int ub_ticket_open(struct inode *inode, struct file *file)
 {
-	return ub_create(file, 1);
+	return ub_create(file, 1, false);
 }
 
 static int ub_bulk_open(struct inode *inode, struct file *file)
 {
-	return ub_create(file, UP_PRE_WINDOWS);
+	return ub_create(file, UP_PRE_WINDOWS, false);
+}
+
+static int ub_background_open(struct inode *inode, struct file *file)
+{
+	return ub_create(file, UP_PRE_WINDOWS, true);
 }
 
 static ssize_t ub_ticket_read(struct file *file, char __user *buf, size_t n, loff_t *off)
@@ -208,6 +214,12 @@ static const struct file_operations ub_bulk_ops = {
 	.unlocked_ioctl = ub_ticket_ioctl,
 };
 
+static const struct file_operations ub_background_ops = {
+	.open = ub_background_open, .release = ub_ticket_close,
+	.read = ub_ticket_read, .write = ub_ticket_write,
+	.unlocked_ioctl = ub_ticket_ioctl,
+};
+
 /* Never ask userspace from reclaim. Fall through if unavailable. */
 static noinline bool ub_consume(struct lruvec *lv, struct scan_control *sc,
 			       unsigned long nr_to_scan, unsigned long *reclaimed)
@@ -222,8 +234,9 @@ static noinline bool ub_consume(struct lruvec *lv, struct scan_control *sc,
 		return false;
 	t = ub_live;
 	if (!t || !t->committed || t->memcg != lruvec_memcg(lv) ||
-	    lru_gen_enabled() || !cgroup_reclaim(sc) || current_is_kswapd() ||
-	    sc->target_mem_cgroup != t->memcg)
+	    lru_gen_enabled() || t->background != !!current_is_kswapd())
+		goto skip;
+	if (t->background ? cgroup_reclaim(sc) : sc->target_mem_cgroup != t->memcg)
 		goto skip;
 	if (t->expired || !t->stats.queued || time_after_eq(jiffies, t->deadline)) {
 		t->stats.fallback++;
@@ -249,7 +262,10 @@ static noinline bool ub_consume(struct lruvec *lv, struct scan_control *sc,
 	spin_lock(&ub_ticket_lock);
 	t->stats.isolated += isolated;
 	t->stats.reclaimed += got;
-	t->stats.direct += n;
+	if (t->background)
+		t->stats.kswapd += n;
+	else
+		t->stats.direct += n;
 	if (!got)
 		t->stats.fallback++;
 	spin_unlock(&ub_ticket_lock);

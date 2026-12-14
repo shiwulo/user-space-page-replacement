@@ -210,3 +210,29 @@ charge 套件先在工作集仍低於上限時設定 memory.max 為 34 MiB，禁
 - bulk 序列 `b3591763293b159c2fbfe41f048cca4a78d49d8314fbdc526c8d8f176957bcb5`
 - charge 序列 `44c372db1f9f4424d971145ee10a5ef178c36ff0fac6717f8679b7d4deeba35f`
 - pressure 序列 `4b2155f6b85a0e23e1f3a8dba86a715a1677a898dd6cb786f7d0f8305b00f3b2`
+
+## kswapd 的獨立預選端點
+
+kswapd-native、kswapd-empty、kswapd-expire、kswapd 每次各啟動全新 guest。upager_background 限定由全域 kswapd 在目標 lruvec 取用，直接回收不讀這個清單。僅在帶測試標記的 guest 內調整水位，父行程用鎖定的匿名映射逐步降低 DMA32 可用頁數。觸發前禁止背景與直接掃描。升高低水位後再配置 64 頁，最多輪詢 100 次，每次要求等待 10 毫秒。在回到高水位後解除填充，資料讀回前核對總量。首兩次因準備條件未達而中止。縮小接近目標時的配置步幅後通過。
+
+| 開機窗 | 預選實收 | 其他實收 | 直接掃描 | 到期丟棄 |
+|---|---:|---:|---:|---:|
+| 首次觸發 | 1024 | 838 | 0 | 0 |
+| 原生 | 0 | 1878 | 0 | 0 |
+| 空選 | 0 | 3456 | 0 | 0 |
+| 到期 | 0 | 1878 | 0 | 1024 |
+| 有效 1 | 1024 | 2420 | 0 | 0 |
+| 有效 2 | 1024 | 2420 | 0 | 0 |
+
+首次觸發後補上 kswapd 外層解析再驗原始序列。有效窗的預選清單均耗盡，剩餘頁由原生回收處理。各窗總掃描量不同，不能用未配對總量推論策略優勢。尚無跨所有回收入口的完整追蹤證明。
+
+- 準備中止一 `09306ebc8296417427f4b0fa91098c9a23c06420ed7e4512b98dfcef54bda27b`
+- 準備中止二 `aebc03c9891d031db0ce567f096f4f2269579618a79f66bb495422e8dafa0672`
+- 首次觸發 `14a73b8cbacfd1a4ed090f716eec78d84826452ca71222cc14b710007227f7e5`
+
+- 映像 SHA-256 `7621c1d966223542ba06c197f0de57aa28b3d9d93093ca07da2a28e4fd02531d`
+- kswapd-empty 序列 `b941d31bfaaf78339b1ae4a002270d23b8e78d41c76f644745ea5ca8f1e6bb07`
+- kswapd-expire 序列 `d5ec4f3da8cefc584795c61c9204cafd182f2b0cc67d315b64044f3c493f5464`
+- kswapd-native 序列 `e94051b1755a76ed3877d357e4a0f193ee9689de1bd84abbb4f6efcab88473f0`
+- kswapd 序列 `a6308809f79986f38add96ba49c46caa894913958a97b29ef16ec1d0ec9efcdd`
+- kswapd 序列 `c427ce69fa525ef260e0a429e66ef583d2c4b58850ea67d70538b6cc85a46545`

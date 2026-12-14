@@ -14,15 +14,20 @@ static void set_control(const char *path, const char *value)
 	close(fd);
 }
 
+#include "pressure-zone.h"
+
 static int workload(const char *mode, int ready, int resume)
 {
 	const unsigned pages = 8192, len = pages * PAGE;
 	int empty = !strcmp(mode, "empty"), expire = !strcmp(mode, "expire");
 	int charge = !strcmp(mode, "charge");
-	int bulk = !strcmp(mode, "bulk") || charge;
+	int background = !strncmp(mode, "kswapd", 6);
+	empty |= !strcmp(mode, "kswapd-empty");
+	expire |= !strcmp(mode, "kswapd-expire");
+	int bulk = background || !strcmp(mode, "bulk") || charge;
 	const size_t allocation = 4 * 1024 * 1024;
 	unsigned char *extra = NULL;
-	int off = !strcmp(mode, "native");
+	int off = !strcmp(mode, "native") || !strcmp(mode, "kswapd-native");
 	struct up_pre_stats stats = {};
 	int fd = -1;
 
@@ -35,13 +40,17 @@ static int workload(const char *mode, int ready, int resume)
 			return 3;
 	check(!madvise(data, len, MADV_COLD), "cold");
 	check(resident(data, pages) == pages && counter(CG "memory.stat", "file") >= len, "file");
+	if (background) {
+		signal_fd(ready);
+		await_fd(resume);
+	}
 	if (!off) {
 		struct up_batch_offer offers[UP_PRE_WINDOWS];
 		struct up_batch_reply replies[UP_PRE_WINDOWS] = {};
 		unsigned windows = bulk ? UP_PRE_WINDOWS : 1;
 		ssize_t in = windows * sizeof(*offers), out = windows * sizeof(*replies);
 
-		fd = open(bulk ? "/sys/kernel/debug/upager_bulk" :
+		fd = open(background ? "/sys/kernel/debug/upager_background" : bulk ? "/sys/kernel/debug/upager_bulk" :
 			  "/sys/kernel/debug/upager_preselect", O_RDWR);
 		check(fd >= 0 && read(fd, offers, in) == in, "offer");
 		for (unsigned w = 0; w < windows; w++) {
@@ -77,6 +86,7 @@ static int workload(const char *mode, int ready, int resume)
 	unsigned long max_events = counter(CG "memory.events", "max");
 	unsigned long before = counter(CG "memory.stat", "pgsteal");
 	unsigned long scan = counter(CG "memory.stat", "pgscan");
+	unsigned long direct_scan = counter("/proc/vmstat", "pgscan_direct");
 	unsigned long bg = counter("/proc/vmstat", "pgscan_kswapd");
 	signal_fd(ready);
 	await_fd(resume);
@@ -97,6 +107,7 @@ static int workload(const char *mode, int ready, int resume)
 	unsigned long got = counter(CG "memory.stat", "pgsteal") - before;
 	scan = counter(CG "memory.stat", "pgscan") - scan;
 	bg = counter("/proc/vmstat", "pgscan_kswapd") - bg;
+	direct_scan = counter("/proc/vmstat", "pgscan_direct") - direct_scan;
 	unsigned long oom = counter(CG "memory.events", "oom_kill");
 	unsigned absent = pages - resident(data, pages);
 	for (unsigned i = 0; i < len; i++)
@@ -106,11 +117,20 @@ static int workload(const char *mode, int ready, int resume)
 		return 5;
 	printf("PRESS mode=%s selected=%u queued=%u taken=%u dropped=%u isolated=%u "
 	       "pre=%u direct=%u kswapd=%u fallback_calls=%llu scan=%lu steal=%lu "
-	       "other=%lu max_events=%lu absent=%u bg=%lu oom=%lu data_ok=1\n", mode,
+	       "other=%lu max_events=%lu absent=%u direct_scan=%lu bg=%lu oom=%lu data_ok=1\n", mode,
 	       stats.selected, stats.queued, stats.taken, stats.dropped, stats.isolated,
 	       stats.reclaimed, stats.direct, stats.kswapd, stats.fallback, scan, got,
-	       got - stats.reclaimed, max_events, absent, bg, oom);
+	       got - stats.reclaimed, max_events, absent, direct_scan, bg, oom);
 	fflush(stdout);
+	if (background) {
+		unsigned expected = off || empty ? 0 : 1024;
+
+		return !(stats.selected == expected && stats.queued + stats.taken + stats.dropped == expected &&
+			 stats.dropped == (expire ? 1024 : 0) && stats.taken == stats.kswapd && !stats.direct &&
+			 stats.kswapd == stats.isolated && stats.isolated == stats.reclaimed &&
+			 !!stats.reclaimed == (!empty && !expire && !off) && got >= stats.reclaimed &&
+			 got && absent == got && bg >= scan && scan >= got && !direct_scan && !oom && !max_events);
+	}
 	if (charge && !max_events)
 		return 7;
 	if (bulk)
@@ -144,6 +164,11 @@ int main(int argc, char **argv)
 	close(ready[1]);
 	close(resume[0]);
 	await_fd(ready[0]);
+	if (!strncmp(argv[1], "kswapd", 6)) {
+		run_background(ready[0], resume[1]);
+		signal_fd(resume[1]);
+		return !join(pid);
+	}
 	if (!strcmp(argv[1], "charge")) {
 		set_control(CG "memory.swap.max", "0");
 		unsigned long before = counter(CG "memory.stat", "pgsteal");

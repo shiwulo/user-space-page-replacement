@@ -5811,6 +5811,7 @@ static int __init init_lru_gen(void)
 #ifdef CONFIG_MEMCG
 	debugfs_create_file("upager_preselect", 0600, NULL, NULL, &ub_ticket_ops);
 	debugfs_create_file("upager_bulk", 0600, NULL, NULL, &ub_bulk_ops);
+	debugfs_create_file("upager_background", 0600, NULL, NULL, &ub_background_ops);
 #endif
 	debugfs_create_file("upager_batch", 0600, NULL, NULL, &ub_daemon_ops);
 	debugfs_create_file("upager_batch_writer", 0400, NULL, NULL, &ub_writer_ops);
