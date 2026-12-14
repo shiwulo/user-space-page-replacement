@@ -44,8 +44,8 @@ A1P 是寬探對帳，F1 的 A1 才是正式對照窗。O1、E1 可先做診斷�
 |---|---|---|---|
 | D1 | C2,G1 | Codex、agy | [容量草案](candidate-sync.md)與有限模型已核對。候選 FIFO 同限槽數與位元組，預留 DELTA，單筆也設限。完整快照裝不下即降級。暫態衝突採有限退避。待壓力驗證 |
 | D2 | D1 | Codex、agy | [同步模型](check_sync_model.py)已跑有限案例。BIND／RESYNC 同步回發布結果。READY 核對活躍 session、epoch 和已發布快照版本，單次生效才重置退避。無有效清冊跳過 PICK，零 RPC 等待 |
-| D3 | G1 | Codex、agy | BIND 後先讀狀態。提交前跳過無 RESULT。定案時按 endpoint 分配序號，舊 session 結果不得交新連線。分列已讀、排隊、在途與核心丟失。持久游標與高水位間的缺口不可覆寫，跨 incarnation 連續性未知 |
-| D4 | D2,D3 | Codex、agy | 限制回覆筆數及編碼長度，逐頁核對身分及世代。按實收計剩餘量，防無號下溢。驗證斷線與重連交錯，64 筆請求歷史不保證可重播 RESULT |
+| D3 | G1 | Codex、agy | [結果帳務草案](result-accounting.md)已核對。BIND 後先讀狀態。提交前跳過無 RESULT。定案時按 endpoint 分配序號，舊 session 結果不得交新連線。分列已讀、排隊、在途與核心丟失。持久游標與高水位間的缺口不可覆寫，跨 incarnation 連續性未知 |
+| D4 | D2,D3 | Codex、agy | [有界回覆模型](check_result_model.py)已跑有限案例。限制回覆筆數及編碼長度，逐頁核對身分及世代。按實收計剩餘量，防無號下溢。驗證斷線與重連交錯，64 筆請求歷史不保證可重播 RESULT |
 | D5 | C3 | Codex、agy | [遷移草案](M1-abi-migration.md)已核對。待遷移舊版七項語意、審查欄名與拒因順序後再標記舊版。另審既有 PR 的開檔旗標、階段與文件差異，不自動合併 |
 | M2 | M1,G5 | 整合端、agy | 失效、撤銷、候選重用、逾時、備援、雙壓力與讀回實測。未執行 |
 | M3 | M2,G5 | 整合端、agy | 配對重播比較隨機與冷頁，分報即時取樣能力、未知與遺失。未執行 |
