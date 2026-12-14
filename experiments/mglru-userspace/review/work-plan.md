@@ -2,7 +2,7 @@
 
 **M0 3/4 未結案，M1 與正式 B 未驗收。** 最先要取得的是固定整合映像與同建置來源、設定和工具指紋，以及同一開機的 guest 快照。獨立映像的結果只能用來診斷。M2–M4 可平行設計，執行依 [分期計畫](plan-v1.1.md) 逐階段放行。
 
-前置欄列出本表的直接依賴。無前置的工作可以同時進行。Codex 負責整合及工具，agy 負責獨立核對。實機欄沿用整合端分工，未啟動 guest。完成審查只表示已交付文件或離線檢查。
+前置欄列出本表的直接依賴。無前置的工作可以同時進行。Codex 負責整合及工具，agy 負責獨立核對。正式測量欄沿用整合端分工。獨立 guest 的診斷另列。完成審查只表示已交付文件或離線檢查。
 
 ## 已完成的平行工作
 
@@ -52,3 +52,12 @@ A1P 是寬探對帳，F1 的 A1 才是正式對照窗。O1、E1 可先做診斷�
 | M4 | M3,G5 | 整合端、agy | 試前凍結矩陣、種子、排除、指標、區間及回退。完成配對試驗與重現資料。未執行 |
 
 D1–D4 是後續 /dev/upager 提案，不追加至 M1 門檻。各批次依證據種類送至審查分支，程式檢查、模型結果、設計文件與實機結論分開提交。實測缺件時保留待驗狀態。
+
+
+## 獨立 userspace 策略原型
+
+在 [userspace-policy 的 P1–P10 工作計畫](https://github.com/shiwulo/user-space-page-replacement/blob/80f24490680945fa0667884bac23115f10922c0a/experiments/mglru-userspace/review/work-plan.md) 分別追蹤批次排序、active 降級、相鄰兩輪身分對應、匿名與檔案比例及壓力前預選。每次 guest 測量的適用範圍、失敗窗與摘要指紋收錄於[批次實驗紀錄](https://github.com/shiwulo/user-space-page-replacement/blob/80f24490680945fa0667884bac23115f10922c0a/experiments/mglru-userspace/review/batch-experiments.md)。
+
+截至該版本，非 root cgroup 的指定 writer 可讓 daemon 選匿名與乾淨檔案基頁。單節點、MGLRU 關閉的獨立 guest 另外測了降低 memory.max、配置觸頂及 kswapd 的乾淨檔案頁預選，逐頁對照偏移與駐留。清單用完時仍由核心維持進展。一般系統壓力、長時間運作、多節點、髒頁與大頁的替換政策仍待驗證。
+
+這些結果不修改 M0–M4 門檻。正式 B 仍未驗收，不把獨立映像結果拼入正式測量。
