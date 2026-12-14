@@ -1979,13 +1979,13 @@ static int current_may_throttle(void)
  */
 /* Keep the guest experimental choice on the ordinary LRU under its lock. */
 static bool up_classic_eligible(struct folio *f, struct lruvec *lv,
-				struct scan_control *sc, bool file)
+				struct scan_control *sc, bool file, bool active)
 {
 	if (file != folio_is_file_lru(f))
 		return false;
 	if (file ? (folio_test_dirty(f) || !folio_mapping(f)) : !folio_test_anon(f))
 		return false;
-	return !lru_gen_enabled() && folio_test_lru(f) && !folio_test_active(f) &&
+	return !lru_gen_enabled() && folio_test_lru(f) && folio_test_active(f) == active &&
 	       !folio_test_unevictable(f) && folio_evictable(f) &&
 	       folio_nr_pages(f) == 1 && folio_zonenum(f) <= sc->reclaim_idx &&
 	       !folio_test_writeback(f) && !folio_maybe_dma_pinned(f) &&
@@ -2000,7 +2000,7 @@ static bool up_classic_isolate(struct folio *f, struct lruvec *lv,
 			       struct scan_control *sc, struct list_head *dst, bool file)
 {
 	lockdep_assert_held(&lv->lru_lock);
-	if (!up_classic_eligible(f, lv, sc, file) ||
+	if (!up_classic_eligible(f, lv, sc, file, false) ||
 #ifdef CONFIG_LRU_GEN
 	    folio_lru_gen(f) >= 0 ||
 #endif

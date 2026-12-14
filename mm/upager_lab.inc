@@ -144,7 +144,7 @@ static unsigned long up_classic_reclaim(struct lruvec *lv, struct scan_control *
  list_for_each_entry_reverse(f, &lv->lists[LRU_INACTIVE_ANON], lru) {
   if (++seen > 64)
    break;
-  if (up_classic_eligible(f, lv, sc, false) && folio_try_get(f)) {
+  if (up_classic_eligible(f, lv, sc, false, false) && folio_try_get(f)) {
    choices[n++] = f;
    if (n == UP_N)
     break;

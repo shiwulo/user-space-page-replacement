@@ -2,6 +2,9 @@
 #ifndef _UAPI_UPAGER_BATCH_H
 #define _UAPI_UPAGER_BATCH_H
 #include <linux/types.h>
+#include <linux/ioctl.h>
+
+#define UP_BATCH_AGE_FIRST _IO(0xb7, 1)
 
 /* Experimental guest ABI. Indices are valid only for the named request. */
 #define UP_BATCH_WORDS 8

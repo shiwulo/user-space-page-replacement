@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/ioctl.h>
 #include <linux/upager_batch.h>
 #include "upager_select_batch.h"
 
@@ -30,16 +31,20 @@ int main(int argc, char **argv)
 	int silent = !strcmp(mode, "silent"), bad = !strcmp(mode, "bad");
 	int duplicate = !strcmp(mode, "duplicate"), zero = !strcmp(mode, "zero");
 	int random = !strcmp(mode, "random");
-	int file = !strcmp(mode, "file") || !strcmp(mode, "file-zero");
-	zero |= !strcmp(mode, "file-zero");
-	int drain = !strcmp(mode, "drain");
-	if (!silent && !bad && !duplicate && !zero && !random && !file && !drain && strcmp(mode, "cold"))
+	int age_file = !strcmp(mode, "age") || !strcmp(mode, "age-zero");
+	int age = age_file || !strcmp(mode, "age-anon") || !strcmp(mode, "age-anon-zero");
+	int file = age_file || !strcmp(mode, "file") || !strcmp(mode, "file-zero");
+	zero |= !strcmp(mode, "age-anon-zero") || !strcmp(mode, "file-zero") || !strcmp(mode, "age-zero");
+	int drain = !strcmp(mode, "drain") || (age && !file);
+	if (!silent && !bad && !duplicate && !zero && !random && !age && !file && !drain && strcmp(mode, "cold"))
 		return 2;
 	int fd = open("/sys/kernel/debug/upager_batch", O_RDWR | O_CLOEXEC | O_NONBLOCK);
 	if (fd < 0) {
 		perror("batch endpoint");
 		return 2;
 	}
+	if (age && ioctl(fd, UP_BATCH_AGE_FIRST))
+		return 2;
 	struct pollfd p[] = {{fd, POLLIN, 0}, {argc == 4 ? atoi(argv[3]) : -1, POLLIN, 0}};
 	if (argc == 4 && write(atoi(argv[2]), "R", 1) != 1)
 		return 2;
@@ -62,7 +67,8 @@ int main(int argc, char **argv)
 		    !q.limit || q.limit > q.count)
 			return 4;
 		for (unsigned i = 0; i < q.count; i++)
-			if (!!(q.flags[i] & UP_BATCH_FILE) != file)
+			if (!!(q.flags[i] & UP_BATCH_FILE) != file ||
+			    ((q.flags[i] & UP_BATCH_ACTIVE) && !age))
 				return 4;
 		requests++;
 		if (silent) {
@@ -83,6 +89,9 @@ int main(int argc, char **argv)
 		/* Keep full windows productive while writeback is still in flight. */
 		if (cached && cached < 128 && q.limit == 256)
 			cached = 0;
+		/* Give writes time to complete when the inactive pool is tiny. */
+		if (age && !file && requests > 2 && requests <= 5 && !cached && q.count < 128)
+			usleep(250);
 		if (!cached && !zero && up_select_batch(q.flags, q.count, q.limit,
 					    random ? UP_POLICY_RANDOM : UP_POLICY_COLD_FIRST,
 					    UINT64_C(927351) + requests, masks))

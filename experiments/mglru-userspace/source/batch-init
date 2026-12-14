@@ -23,6 +23,12 @@ fi
 if [ -f /file ]; then
     cases="file-zero file"
 fi
+if [ -f /age ]; then
+    cases="age-zero age"
+fi
+if [ -f /age-anon ]; then
+    cases="age-anon-zero age-anon"
+fi
 failed=0
 for mode in $cases; do
     $b mkdir /sys/fs/cgroup/pagerlab

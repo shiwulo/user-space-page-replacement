@@ -69,3 +69,22 @@ done
 - file `a047b6b6ca292842f16d386134856c72d0b1a8becab61033954627260e3d98bd`
 - small `0f3cdc676518d4a6a15d61e39f74a041e4339438ec086d84c616414315e890e1`
 - large `992cb5bd968740e49543499debf17d0f9eb2d1e55ba264015347053cab0bbbd4`
+
+## 由 daemon 提名 active 頁降級
+
+開啟端點後可用 UP_BATCH_AGE_FIRST 要求每次回收先提供一輪 active 快照，維持同一種 LRU 類別。核心只對遮罩選中的頁面鎖內重驗並降級，後續由 daemon 重新提名 inactive 頁進行回收。兩輪沒有持久頁面識別碼，不能主張同頁。age_picks 與 aged 分別記降級提名及實際降級，均不列入 pgscan 或 pgsteal。全 guest pgdeactivate 只在隔離環境用作交叉檢查。
+
+另以 age 和 age-anon 執行重現腳本。各含空選和陽性。前者用唯讀磁碟重讀，後者由負載重讀自身匿名映射。空選回 EAGAIN，沒有降級、掃描或實收。陽性各降級 128 頁，另實收 128 頁。檔案窗以 mincore、memcg file 用量、pgsteal_file 及 PTE 數交叉核實，另查 pgsteal_anon 為零。每窗先檢查完整駐留與計費。分類回收計數為全 guest 數字。
+
+匿名初版降級 128 後連續 32 輪沒有實收，136 個換出 PTE 全留在交換快取。另一次每遇小批次都等待的試驗在實收 110 時逾時。最終 daemon 在第 3 至 5 次請求且候選不足 128、沒有可優先處理的交換快取頁時才要求暫停 250 微秒。三次獨立開機均通過，但輪數仍有變動，沒有延遲保證。七筆手動變造的計數或完成列均被檢查器拒絕。
+
+- 無進展序列 `448e299c2c3800be47484b13bfd937fb1d2641cdd670886528382fb585338389`
+- 逾時序列 `795ffe9f471c66fece6701fa2e086026cf1f8272edf3ab5c66cf1da412b7362a`
+- 映像 SHA-256 `5970524947d762acdef6544f8d1f07fa754ddc9d815cb7ae6ac3f8c3164c1e51`
+- age-anon 序列 `548676b73229284582b1035a5d404cd4dd623b3ae2fdd725e73085a3cbf9db40`
+- age-anon 序列 `90a7a2b39130696668ca396867fde18e21481c1221529c1366b4864516811b37`
+- age-anon 序列 `f664bc53304e733d253c93e56991e6c6a39d0d08bdab49d62435a22a4247acf1`
+- age 序列 `a34469dd07466e2718e88803b0b1bf57fb404394d39a5d06f1a4b800e9af2c20`
+- file 序列 `4d2bcc5d4ffa13087961536755b11d29fe4f47e30c966161464f39cb007e0d2b`
+- large 序列 `69ecceaccae3311ee1641427d1dbf1101eb2769cee35a00e13f1771e4d71a2ee`
+- small 序列 `fb98a9b9c9eec122a2d05291ef89912558921b77d950c6770e5000ccf6516b01`
