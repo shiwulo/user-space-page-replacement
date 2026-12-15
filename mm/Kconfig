@@ -1398,14 +1398,24 @@ config LRU_GEN_WALKS_MMU
 	depends on LRU_GEN && ARCH_HAS_HW_PTE_YOUNG
 
 config UPAGER_MGLRU
-	bool "Experimental observations for userspace multi-gen LRU"
+	bool "Experimental userspace multi-gen LRU"
 	depends on LRU_GEN_WALKS_MMU && MEMCG && DEBUG_FS && 64BIT
 	select MMU_NOTIFIER
 	help
 	  Let a privileged owner opt in to accessed-bit sampling on two
-	  bounded registered ranges. Unmapping either range revokes access.
-	  Userspace manages aging generations and eviction policy. This
-	  experimental interface is intended for disposable test guests.
+	  bounded registered ranges. A second opt-in allows a privileged
+	  consumer to correlate eligible physical page addresses with
+	  samples through a shared ring. Unmapping either range revokes
+	  access. Userspace manages generations and eviction policy.
+	  The kernel validates choices at reclaim time. This experimental
+	  interface is intended for disposable test guests.
+
+config UPAGER_MGLRU_KUNIT_TEST
+	bool "KUnit tests for the userspace MGLRU ring"
+	depends on UPAGER_MGLRU && KUNIT=y
+	help
+	  Run boot-time tests of shared ring validation, completion and
+	  cancellation in an isolated kernel test configuration.
 # }
 
 config ARCH_SUPPORTS_PER_VMA_LOCK

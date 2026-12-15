@@ -342,3 +342,7 @@ static int ub_ring_open(struct file *owner)
 	}
 	return fd;
 }
+
+#ifdef CONFIG_UPAGER_MGLRU_KUNIT_TEST
+#include "upager_ring_test.inc"
+#endif

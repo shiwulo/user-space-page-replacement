@@ -3917,3 +3917,14 @@ AGY-55 共享環函式庫的 C11 和 ASan/UBSan 各 2,969 項檢查通過。本�
 - mglru-file-cold1 符合序列 `705f049367a018e891159926a7c3b36ca3ad19bdbbdd64cbf9e1b3c39adabf8d`
 - mglru-perf-probe 符合序列 `bbefafbca8ecb4a1c39b15cff49fea44969a5d012332136be6e3a8d57cd98cd2`
 - mglru-ring 符合序列 `9f5e33d3e84d3083fd6741821196fd0186288dded985eda6c9dd44fa4855c358`
+
+### 416–417 · 共享環核心單元測試
+
+獨立啟用 CONFIG_KUNIT、CONFIG_UPAGER_MGLRU_KUNIT_TEST 及 DEBUG_VM，保留 LRU_GEN 並關閉預設啟用，以 `kunit.filter_glob=upager-ring* kunit_shutdown=poweroff` 在開機期驗證。第 416 組初次跑過六項。第 417 組將正常 ARM 與撤權後取消改走 ioctl 分派，兩次開機皆 6 項通過、零失敗、零跳過。涵蓋無效提名、索引越界與溢位、32 位元索引回繞、逾時、取消和執行中拒絕取消。取消後再強制執行已排程的逾時工作，沒有第二筆完成事件。執行中錯誤的完成事件沒有殘留成功遮罩。這些是核心內部測試，使用模擬描述符，不測十秒實際延遲或競爭發生機率。
+
+
+- 416 映像 SHA-256 `2ec6aa4fd75d3e40fe308194271eeb8266ba257df843efbdf442be64c1d6cdf5`，符合序列 `37d9d43a5047b9b1d6330376f33f9cf287566dca574129badaeaa7c2e3a33e33`
+
+- 417 映像 SHA-256 `b1585376d2189ac1b3ee99b4920bd4d010ac31b8f88a59c352c8675ff322eeab`，符合序列 `cbdaa3c3020bb303654757b8ce6a2ba4eb21b81bf1ccaa46cd3d1b58a8ec5ba3`
+
+- 417 映像 SHA-256 `b1585376d2189ac1b3ee99b4920bd4d010ac31b8f88a59c352c8675ff322eeab`，符合序列 `b021ff786320858cd1a7db51b3538c091b8512949dd63e0cbc8325257b74ba16`
