@@ -107,7 +107,7 @@ static int verify(const volatile unsigned char *file)
 	return 1;
 }
 
-static pid_t launch(int ring, const char *seed, int renew)
+static pid_t launch(int ring, const char *seed, int renew, int replace)
 {
 	pid_t owner = getpid(), pid = fork();
 
@@ -129,6 +129,13 @@ static pid_t launch(int ring, const char *seed, int renew)
 		      "--tie-seed", seed, (char *)NULL);
 		_exit(127);
 	}
+	if (replace) {
+		execl("/bin/upager-ringd", "upager-ringd", "--ring-fd", "3",
+		      "--interval-ms", "250", "--hold-ms", "3000", "--swappiness", "0",
+		      "--batch", "32", "--max-dones", "1", "--tie-seed", seed,
+		      "--replace-ms", "500", (char *)NULL);
+		_exit(127);
+	}
 	execl("/bin/upager-ringd", "upager-ringd", "--ring-fd", "3",
 	      "--interval-ms", "250", "--hold-ms", "3000", "--swappiness", "0",
 	      "--batch", "32", "--max-dones", "1", "--tie-seed", seed, (char *)NULL);
@@ -140,8 +147,10 @@ static int worker(int rx, int tx, const char *mode, int cold, const char *seed)
 	int live = strcmp(mode, "off") != 0;
 	unsigned offset = cold ? PAGES / 2 : 0;
 	int renew = !strcmp(mode, "renew") || !strcmp(mode, "empty");
-	unsigned extra = (!strcmp(mode, "late") || !strcmp(mode, "renew")) ? PAGES / 4 :
-			 (!strcmp(mode, "flip") || !strcmp(mode, "empty")) ? PAGES / 2 : 0;
+	int replace = !strcmp(mode, "replace") || !strcmp(mode, "race") || !strcmp(mode, "hot");
+	int all_hot = !strcmp(mode, "flip") || !strcmp(mode, "empty") || !strcmp(mode, "hot");
+	unsigned extra = all_hot ? PAGES / 2 :
+			 (!strcmp(mode, "late") || renew || replace) ? PAGES / 4 : 0;
 	unsigned extra_touches = 0;
 	uint64_t cgid = 0, extra_start = 0;
 	char marker[96];
@@ -185,7 +194,7 @@ static int worker(int rx, int tx, const char *mode, int cold, const char *seed)
 
 	/* No readiness handshake. The first touch is at t=0. */
 	uint64_t start = now();
-	pid_t daemon = live ? launch(ring, seed, renew) : -1;
+	pid_t daemon = live ? launch(ring, seed, renew, replace) : -1;
 	unsigned touches = 0;
 	for (unsigned ms = 0; ms < DELAY_MS; ms += STEP_MS) {
 		until(start + ms * MS);
@@ -221,7 +230,9 @@ static int worker(int rx, int tx, const char *mode, int cold, const char *seed)
 		after = resident(file, mask);
 	}
 	uint64_t elapsed = now() - t;
+	unsigned missing = PAGES - after;
 	tell(tx, 'D');
+	CHECK(write(tx, &missing, sizeof(missing)) == sizeof(missing));
 	expect(rx, 'U');
 
 	int data_ok = verify(file), pressure_ok = 1;
@@ -271,8 +282,27 @@ static void snapshot(unsigned long *values)
 		"max", "oom", "oom_kill", "pgscan", "pgsteal", "pgscan_direct", "pgsteal_direct",
 	};
 
-	for (unsigned i = 0; i < NCOUNTERS; i++)
-		values[i] = metric(i < SCAN ? CG "memory.events" : CG "memory.stat", keys[i]);
+	for (unsigned i = 0; i < SCAN; i++)
+		values[i] = metric(CG "memory.events", keys[i]);
+	/* Read all reclaim counters from the same memory.stat rendering. */
+	FILE *f = fopen(CG "memory.stat", "r");
+	char line[256], name[80];
+	unsigned long value;
+	unsigned seen = 0;
+
+	CHECK(f);
+	while (fgets(line, sizeof(line), f)) {
+		CHECK(sscanf(line, "%79s %lu", name, &value) == 2);
+		for (unsigned i = SCAN; i < NCOUNTERS; i++) {
+			if (!strcmp(name, keys[i])) {
+				CHECK(!(seen & (1U << i)));
+				seen |= 1U << i;
+				values[i] = value;
+			}
+		}
+	}
+	CHECK(!ferror(f) && seen == (1U << NCOUNTERS) - (1U << SCAN));
+	fclose(f);
 }
 
 static int limited;
@@ -301,9 +331,26 @@ static int supervise(int rx, int tx, pid_t owner)
 	snapshot(setup);
 	tell(tx, 'G');
 	expect(rx, 'D');
+	unsigned missing;
+	CHECK(read(rx, &missing, sizeof(missing)) == sizeof(missing) && missing <= PAGES);
 	CHECK(!control(CG "memory.max", "max") && !control(CG "memory.swap.max", "max"));
 	limited = 0;
 	snapshot(delta);
+	/* A partial charge may leave the native tail below the memcg rstat
+	 * flush threshold. Wait only after timing has stopped and before
+	 * touching the mapping again. Preserve the original observation.
+	 */
+	CHECK(delta[DIRECT_STEAL] >= first[DIRECT_STEAL]);
+	unsigned long first_direct = delta[DIRECT_STEAL] - first[DIRECT_STEAL];
+	unsigned reads = 1;
+	uint64_t start = now();
+	while (delta[DIRECT_STEAL] - first[DIRECT_STEAL] < missing && reads < 301 &&
+	       now() < start + 3000 * MS) {
+		until(start + reads * 10 * MS);
+		snapshot(delta);
+		CHECK(delta[DIRECT_STEAL] >= first[DIRECT_STEAL]);
+		reads++;
+	}
 	tell(tx, 'U');
 
 	int rc = wait_child(owner);
@@ -314,11 +361,12 @@ static int supervise(int rx, int tx, pid_t owner)
 	}
 	printf("REGULAR_LIVE_MEMCG current=%lu limit=%lu setup_max=%lu setup_steal=%lu"
 	       " max=%lu oom=%lu oom_kill=%lu pgscan=%lu pgsteal=%lu"
-	       " pgscan_direct=%lu pgsteal_direct=%lu\n",
+	       " pgscan_direct=%lu pgsteal_direct=%lu first_direct=%lu reads=%u\n",
 	       cur, limit, setup[MAX], setup[STEAL], delta[MAX], delta[OOM], delta[KILL],
-	       delta[SCAN], delta[STEAL], delta[DIRECT_SCAN], delta[DIRECT_STEAL]);
+	       delta[SCAN], delta[STEAL], delta[DIRECT_SCAN], delta[DIRECT_STEAL],
+	       first_direct, reads);
 	return rc || setup[MAX] || setup[STEAL] || !delta[MAX] || delta[OOM] ||
-	       delta[KILL] || !delta[DIRECT_STEAL];
+	       delta[KILL] || !delta[DIRECT_STEAL] || delta[DIRECT_STEAL] < missing;
 }
 
 int main(int argc, char **argv)
@@ -328,11 +376,13 @@ int main(int argc, char **argv)
 
 	if (argc != 4 || (strcmp(argv[1], "live") && strcmp(argv[1], "off") &&
 			  strcmp(argv[1], "late") && strcmp(argv[1], "flip") &&
-			  strcmp(argv[1], "renew") && strcmp(argv[1], "empty")) ||
+			  strcmp(argv[1], "renew") && strcmp(argv[1], "empty") &&
+			  strcmp(argv[1], "replace") && strcmp(argv[1], "race") &&
+			  strcmp(argv[1], "hot")) ||
 	    (strcmp(argv[2], "0") && strcmp(argv[2], "1")) ||
 	    argv[3][0] < '0' || argv[3][0] > '9' ||
 	    strtoull(argv[3], &end, 10) > UINT32_MAX || *end) {
-		fprintf(stderr, "usage: regular-live live|off|late|flip|renew|empty 0|1 SEED\n");
+		fprintf(stderr, "usage: regular-live live|off|late|flip|renew|empty|replace|race|hot 0|1 SEED\n");
 		return 2;
 	}
 	CHECK(!control(ROOT "cgroup.procs", "0"));

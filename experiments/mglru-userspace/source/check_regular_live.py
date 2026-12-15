@@ -110,21 +110,45 @@ def nominations(lines, mode, cold, seed):
 def late_access(lines, dump, mode, cold, seed, scan, steal, mask, delay):
     from check_charge_decision import verify_charge
 
-    width = 128 if mode in ("flip", "empty") else 64
+    width = 128 if mode in ("flip", "empty", "hot") else 64
     touch = re.fullmatch(rf"REGULAR_LIVE_TOUCH mode={mode} cold={cold} offset={128*cold} "
                          rf"pages={width} touches=30 start_ns=(\d+) cgid=([1-9]\d*)", lines[2])
     require(touch and 900_000_000 <= int(touch[1]) < min(delay, 1_000_000_000) and
             1 < int(touch[2]) < 1 << 64, "late access timing or cgroup")
-    recent, freed, user = nominations(lines[4:-1], mode, cold, seed)
-    detail = verify_charge(dump, mode, cold, int(touch[2]), recent, freed, scan, steal)
-    require(user & mask == user and user.bit_count() == freed.bit_count()
+    if mode in ("replace", "race", "hot"):
+        from check_charge_handoff import verify_case
+        detail, user = verify_case(lines[4:-1], dump, mode, cold, seed, int(touch[2]), scan, steal)
+    else:
+        recent, freed, user = nominations(lines[4:-1], mode, cold, seed)
+        detail = verify_charge(dump, mode, cold, int(touch[2]), recent, freed, scan, steal)
+    require(user & mask == user and user.bit_count() == steal - detail["native_steal"]
             and (mask ^ user).bit_count() == detail["native_steal"], "victim identities or ledger")
     hot = ((1 << width) - 1) << (128 * cold)
     hot |= ((1 << 128) - 1) << (128 * (1 - cold))
     require(not user & hot, "user reclaimed late access")
-    if mode == "renew":
+    if mode in ("renew", "replace"):
         require(mask == user and not detail["native_scan"], "renew failed to cover pressure")
     return detail, (hot & mask).bit_count()
+
+
+def pressure_ledger(line, missing, *, require_readback=False):
+    """The first observation may precede a memcg rstat flush. Always verify final totals."""
+    ledger = re.fullmatch(r"REGULAR_LIVE_MEMCG current=(\d+) limit=(\d+) setup_max=0 setup_steal=0 "
+        r"max=(\d+) oom=0 oom_kill=0 pgscan=(\d+) pgsteal=(\d+) pgscan_direct=(\d+) "
+        r"pgsteal_direct=(\d+)"
+        r"(?: first_direct=(0|[1-9]\d*) reads=([1-9]\d*))?", line)
+    require(ledger, "missing memory controller record")
+    current, limit, events, scan, steal, direct, reclaimed = map(int, ledger.groups()[:7])
+    require(limit == current + 16 * 4096 and current and events > 0 and scan == direct
+            and scan >= steal == reclaimed >= missing, "inconsistent pressure totals")
+    readback = ""
+    require(not require_readback or ledger[8] is not None, "missing initial direct read")
+    if ledger[8] is not None:
+        first, reads = int(ledger[8]), int(ledger[9])
+        require((reads == 1 and first == reclaimed) or (2 <= reads <= 301 and first < missing),
+                "inconsistent direct reclaim observations")
+        readback = f" first_direct={first} reads={reads}"
+    return events, scan, steal, readback
 
 
 def check(run):
@@ -132,7 +156,7 @@ def check(run):
         digest(run, name)
     common = tuple(digest(run, name) for name in ("root/init", "bzImage", "root/bin/busybox",
                    "root/bin/regular-live", "root/bin/upager-ringd", "volume/pages.bin"))
-    case = re.fullmatch(r"regular-(live|off|late|flip|renew|empty)([01]) (0|[1-9][0-9]{0,9})\n",
+    case = re.fullmatch(r"regular-(live|off|late|flip|renew|empty|replace|race|hot)([01]) (0|[1-9][0-9]{0,9})\n",
                         (run / "root/run-case").read_text("ascii"))
     require(case and int(case[3]) < 2**32, "invalid case")
     mode, cold, seed = case[1], int(case[2]), int(case[3])
@@ -157,13 +181,8 @@ def check(run):
     require(1_200_000_000 <= delay <= begin < 1_400_000_000 and 0 < pressure < 3_000_000_000
             and 0 < written <= 128 and 0 < missing == mask.bit_count() == 256 - int(result[7]),
             "timing or residency mismatch")
-    ledger = re.fullmatch(r"REGULAR_LIVE_MEMCG current=(\d+) limit=(\d+) setup_max=0 setup_steal=0 "
-        r"max=(\d+) oom=0 oom_kill=0 pgscan=(\d+) pgsteal=(\d+) pgscan_direct=(\d+) "
-        r"pgsteal_direct=(\d+)", lines[3 if change else 2])
-    require(ledger, "missing memory controller record")
-    current, limit, events, scan, steal, direct, reclaimed = map(int, ledger.groups())
-    require(limit == current + 16 * 4096 and current and events > 0 and scan == direct
-            and scan >= steal == reclaimed >= missing, "inconsistent pressure totals")
+    events, scan, steal, readback = pressure_ledger(
+        lines[3 if change else 2], missing, require_readback=mode in ("replace", "race", "hot"))
     hot = (mask & (((1 << 128) - 1) << (128 * (1 - cold)))).bit_count()
     extra = ""
     if change:
@@ -173,6 +192,8 @@ def check(run):
         extra = (f" user={steal-detail['native_steal']} native={detail['native_steal']} "
                  f"native_scan={detail['native_scan']} margin={detail['margin']} "
                  f"retry={detail['outcome']}")
+        if "handoff_rc" in detail:
+            extra += f" handoff_rc={detail['handoff_rc']}"
     elif mode == "live":
         require(result[8] == "0" and missing == steal == 32, "user batch incomplete")
         _, _, expected = nominations(lines[3:-1], mode, cold, seed)
@@ -185,7 +206,7 @@ def check(run):
         attempts, returned = fallback(dump)
         require(returned >= steal, "native progress does not cover observed steals")
     print(f"{name} seed={seed} begin_ns={begin} missing={missing} hot={hot}{extra} empty_checks={attempts} "
-          f"charge_returned={returned} direct_steals={steal} pressure_ns={pressure} sha256={serial_hash}")
+          f"charge_returned={returned} direct_steals={steal} pressure_ns={pressure}{readback} sha256={serial_hash}")
     return name, common, boot, seed, mask
 
 
@@ -214,11 +235,15 @@ def decision_matrix(cases):
 
 if __name__ == "__main__":
     try:
-        require(len(sys.argv) in (2, 7, 11), "expected one run, six live or ten decision runs")
+        require(len(sys.argv) in (2, 7, 9, 11),
+                "expected one run, six live, six/eight handoff, or ten decision runs")
         cases = [check(Path(d)) for d in sys.argv[1:]]
-        if len(cases) == 6:
+        if len(cases) == 8 or (len(cases) == 6 and cases[0][0] == "regular-replace0"):
+            from check_charge_handoff import handoff_matrix
+            handoff_matrix(cases)
+        elif len(cases) == 6:
             matrix(cases)
-        if len(cases) == 10:
+        elif len(cases) == 10:
             decision_matrix(cases)
     except (ValueError, OSError) as exc:
         sys.exit(f"live verification failed: {exc}")

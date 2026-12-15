@@ -11,7 +11,8 @@ seed=${UPAGER_TIE_SEED:-12345}
     $mode == regular-rejoin-close || $mode == regular-rejoin-quiet ||
     $mode == regular-live[01] || $mode == regular-off[01] ||
     $mode == regular-late[01] || $mode == regular-flip[01] ||
-    $mode == regular-renew[01] || $mode == regular-empty[01] ) ]] || exit 2
+    $mode == regular-renew[01] || $mode == regular-empty[01] ||
+    $mode == regular-replace[01] || $mode == regular-race[01] || $mode == regular-hot[01] ) ]] || exit 2
 [[ $seed =~ ^(0|[1-9][0-9]{0,9})$ && $seed -le 4294967295 ]] || exit 2
 run=$(mktemp -d "$PWD/regular-run.XXXXXXXX")
 echo "$run"
@@ -35,17 +36,22 @@ if [[ $mode == regular-rejoin* ]]; then
 elif [[ $mode == regular-scope ]]; then
     "${cc[@]}" "$src/regular-scope.c" "$src/upager_ring.c" -o root/bin/regular-scope
 else
+    race=()
     if [[ $mode == regular-cold[01] ]]; then
         "${cc[@]}" "$src/mglru-ringd-fixture.c" -o root/bin/mglru-ringd-fixture
     else
         "${cc[@]}" "$src/regular-live.c" -o root/bin/regular-live
         if [[ $mode == regular-late* || $mode == regular-flip* ||
-              $mode == regular-renew* || $mode == regular-empty* ]]; then
+              $mode == regular-renew* || $mode == regular-empty* ||
+              $mode == regular-replace* || $mode == regular-race* || $mode == regular-hot* ]]; then
             extra=" upager_charge_trace=1"
+        fi
+        if [[ $mode == regular-race[01] ]]; then
+            race=("$src/regular-race.c" -Wl,--wrap=up_ring_peek)
         fi
     fi
     "${cc[@]}" "$src/upager-ringd.c" "$src/upager_ring.c" "$src/upager_mglru.c" \
-        -o root/bin/upager-ringd
+        "${race[@]}" -o root/bin/upager-ringd
 fi
 python3 - <<'PY'
 with open("volume/pages.bin", "xb") as f:
@@ -68,7 +74,8 @@ timeout -k 5 90 "${QEMU:-qemu-system-x86_64}" \
 sha256sum serial.raw kernel.dump >manifest.after
 case "$mode" in
     regular-rejoin*) exec python3 -B "$src/check_regular_rejoin.py" . ;;
-    regular-live*|regular-off*|regular-late*|regular-flip*|regular-renew*|regular-empty*)
+    regular-live*|regular-off*|regular-late*|regular-flip*|regular-renew*|regular-empty*|\
+    regular-replace*|regular-race*|regular-hot*)
         exec python3 -B "$src/check_regular_live.py" . ;;
     *) exec python3 -B "$src/check_regular.py" . ;;
 esac
