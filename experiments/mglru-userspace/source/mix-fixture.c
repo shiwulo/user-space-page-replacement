@@ -211,10 +211,11 @@ int main(int argc, char **argv)
 	unsigned char *file = map_data(disk);
 	int tail_guard = argc == 2 && !strcmp(argv[1], "qd-tail-guard");
 	int quad_guard = tail_guard || (argc == 2 && !strcmp(argv[1], "qd-quad-guard"));
-	int quad = argc == 2 && (!strcmp(argv[1], "qd-burst-tail-full") ||
+	int long_tail = argc == 2 && !strcmp(argv[1], "qd-long-tail-half");
+	int quad = long_tail || (argc == 2 && (!strcmp(argv[1], "qd-burst-tail-full") ||
 				 !strcmp(argv[1], "qd-burst-tail-half") ||
 				 !strcmp(argv[1], "qd-burst-quad-full") ||
-				 !strcmp(argv[1], "qd-burst-quad-half"));
+				 !strcmp(argv[1], "qd-burst-quad-half")));
 
 	if (quad || quad_guard)
 		anon_pages = PAGES;
@@ -235,7 +236,8 @@ int main(int argc, char **argv)
 	int tri_guard = budget_guard || early_guard || (argc == 2 && !strcmp(argv[1], "qd-tri-guard"));
 	int wide_guard = argc == 2 && !strcmp(argv[1], "qd-wide-guard");
 	int blocked = wide_guard || (argc == 2 && !strcmp(argv[1], "qd-blocked"));
-	int burst = argc == 2 && (quad || !strcmp(argv[1], "qd-burst-tri-trim") ||
+	int paced = long_tail || (argc == 2 && !strcmp(argv[1], "qd-long-tri-light"));
+	int burst = argc == 2 && (paced || quad || !strcmp(argv[1], "qd-burst-tri-trim") ||
 				  !strcmp(argv[1], "qd-burst-tri-slim") ||
 				  !strcmp(argv[1], "qd-burst-tri-early") ||
 				  !strcmp(argv[1], "qd-burst-tri-light") ||
@@ -256,6 +258,8 @@ int main(int argc, char **argv)
 		policy = budget_guard ? "tri-slim" : early_guard ? "tri-light" : "tri-half";
 	else if (blocked)
 		policy = wide_guard ? "wide-file" : "plan-file";
+	else if (paced)
+		policy = long_tail ? "tail-half" : "tri-light";
 	else if (series || burst)
 		policy = argv[1] + (series ? 10 : 9);
 	else if (argc == 2 && (!strcmp(argv[1], "qd-file") || !strcmp(argv[1], "qd-anon") ||
@@ -307,14 +311,14 @@ int main(int argc, char **argv)
 	int fd = policy ? -1 : table ? nominate_quota(ctl, cg, table, 1) : nominate(ctl, cg, quota);
 	if (noswap)
 		control(CG "memory.swap.max", "0");
-	unsigned long target = (a.bytes - DROP) / PAGE * PAGE;
+	unsigned long target = (a.bytes - (paced ? 32 * PAGE : DROP)) / PAGE * PAGE;
 	snprintf(limit, sizeof(limit), "%lu", target);
 	printf("MIX_LIMIT bytes=%lu noswap=%d swappiness=%lu\n", target, noswap,
 	       value("/proc/sys/vm/swappiness"));
 	unsigned long current;
 
 	if (burst)
-		current = quota_burst(a.bytes);
+		current = quota_burst(a.bytes, paced);
 	else if (series)
 		current = quota_series(pm, anon, file, a.bytes);
 	else {

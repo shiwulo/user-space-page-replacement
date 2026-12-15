@@ -99,29 +99,44 @@ static uint64_t stamp_ns(void)
 	return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
 
-/* No policy synchronization, idle wait, serial output or restoration of
- * memory.max between writes. Record the four writes as one interval.
+/* Keep memory.max set across all writes. In long mode use fixed
+ * monotonic deadlines. Neither mode consults the daemon between writes.
  */
-static unsigned long quota_burst(unsigned long bytes)
+static unsigned long quota_burst(unsigned long bytes, int paced)
 {
 	struct {
 		unsigned long target, current;
 		uint64_t start, end;
-	} steps[4];
+	} steps[24];
+	const unsigned count = paced ? 24 : 4;
+	const unsigned drop = paced ? 32 * PAGE : DROP;
+	uint64_t origin = 0;
 	char limit[32];
 
-	for (unsigned i = 0; i < 4; i++) {
-		check(bytes > DROP, "burst headroom");
-		steps[i].target = (bytes - DROP) / PAGE * PAGE;
+	for (unsigned i = 0; i < count; i++) {
+		check(bytes > drop, "burst headroom");
+		steps[i].target = (bytes - drop) / PAGE * PAGE;
 		snprintf(limit, sizeof(limit), "%lu", steps[i].target);
+		if (paced && i) {
+			uint64_t ns = origin + UINT64_C(220000000) * i;
+			struct timespec when = { ns / 1000000000, ns % 1000000000 };
+			int rc;
+
+			do {
+				rc = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &when, NULL);
+			} while (rc == EINTR);
+			check(!rc, "fixed pressure schedule");
+		}
 		steps[i].start = stamp_ns();
+		if (!i)
+			origin = steps[i].start;
 		control(CG "memory.max", limit);
 		steps[i].end = stamp_ns();
 		bytes = steps[i].current = value(CG "memory.current");
 		check(bytes && bytes <= steps[i].target, "burst limit");
 	}
 	control(CG "memory.max", "max");
-	for (unsigned i = 0; i < 4; i++)
+	for (unsigned i = 0; i < count; i++)
 		printf("MIX_STEP idx=%u bytes=%lu current=%lu start=%llu end=%llu\n",
 		       i, steps[i].target, steps[i].current,
 		       (unsigned long long)steps[i].start, (unsigned long long)steps[i].end);

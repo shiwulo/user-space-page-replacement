@@ -4,14 +4,29 @@ from check_quota_daemon import verify_daemon, EARLY, BUDGET
 from check_repeat import check, fields
 
 
+def long_coverage(gens):
+    active = []
+    for g in gens:
+        n = sum(r["taken_anon"] + r["taken_file"] > 0 for r in g["rows"])
+        check(n <= g["count"] <= 64 and not g["overflow"], g["gen"])
+        active.append(n)
+    print(f"long inactive_rounds={active} total={sum(active)} "
+          f"events={[g['reason'] for g in gens]} waits={[g['waits'] for g in gens]}")
+    check(sum(active) > 64 and sum(n > 0 for n in active) >= 2, active)
+    check(any(n and g["reason"] == "timer" for g, n in zip(gens[1:-1], active[1:-1])), active)
+    check(active[-1] > 0 and gens[-1]["reason"] == "stop", active)
+
+
 def verify_guest(take, suite):
+    paced = suite.startswith("qd-long-")
+    drop = 32 if paced else 128
     budget_guard = suite == "qd-budget-guard"
     tri_guard = budget_guard or suite in ("qd-tri-guard", "qd-early-guard")
     wide_guard = suite == "qd-wide-guard"
     blocked = wide_guard or suite == "qd-blocked"
     tail_guard = suite == "qd-tail-guard"
     quad_guard = tail_guard or suite == "qd-quad-guard"
-    quad = quad_guard or suite.startswith(("qd-burst-quad-", "qd-burst-tail-"))
+    quad = quad_guard or suite.startswith(("qd-burst-quad-", "qd-burst-tail-", "qd-long-tail-"))
     a, v0 = baseline(take, quad)
     if quad_guard:
         check(take("MIX_QUAD ") == f"MIX_QUAD guards={7 if tail_guard else 6} dropped=6144", suite)
@@ -20,19 +35,25 @@ def verify_guest(take, suite):
     if wide_guard:
         check(take("MIX_WIDE ") == "MIX_WIDE guards=26 unused=3072", suite)
     limit = fields(take("MIX_LIMIT "), "bytes noswap swappiness")
-    check(limit == dict(bytes=(a["bytes"] // PAGE - 128) * PAGE,
+    check(limit == dict(bytes=(a["bytes"] // PAGE - drop) * PAGE,
                         noswap=int(quad_guard or tri_guard), swappiness=200 if blocked else 100), limit)
-    burst = suite.startswith("qd-burst-")
+    burst = paced or suite.startswith("qd-burst-")
     if burst:
         last, end = a["bytes"], 0
-        for i in range(4):
+        for i in range(24 if paced else 4):
             step = fields(take("MIX_STEP "), "idx bytes current start end")
             check(step["idx"] == i and end <= step["start"] < step["end"] < 2**64, step)
-            check(0 < step["current"] <= step["bytes"] == (last // PAGE - 128) * PAGE, step)
+            check(0 < step["current"] <= step["bytes"] == (last // PAGE - drop) * PAGE, step)
             if not i:
                 start = step["start"]
+            if paced:
+                due = start + i * 220_000_000
+                check(due <= step["start"] < due + 220_000_000, step)
             last, end = step["current"], step["end"]
-        print(f"{suite} four_limits_ns={end - start}")
+        if paced:
+            print(f"{suite} long_limits_ns={end - start}")
+        else:
+            print(f"{suite} four_limits_ns={end - start}")
     waves = []
     series = suite.startswith("qd-series-")
     for i in range(3 if series else 0):
@@ -47,7 +68,7 @@ def verify_guest(take, suite):
         waves.append((w, z, v))
     policy = "wide-file" if wide_guard else "plan-file" if blocked else suite[10:] if series else suite[3:]
     if burst:
-        policy = suite[9:]
+        policy = suite[8:] if paced else suite[9:]
     if tri_guard:
         policy = "tri-slim" if budget_guard else "tri-light" if suite == "qd-early-guard" else "tri-half"
     if quad_guard:
@@ -70,6 +91,8 @@ def verify_guest(take, suite):
     check(0 < current <= limit["bytes"], current)
     if burst:
         check(current == last, current)
+        if paced:
+            long_coverage(gens)
     if tri_guard or quad_guard:
         if tail_guard:
             check(all(not g["tail"]["calls"] for g in gens), suite)
