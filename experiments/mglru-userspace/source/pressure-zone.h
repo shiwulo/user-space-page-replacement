@@ -33,7 +33,7 @@ static struct zone_sample sample_zone(void)
 	return z;
 }
 
-static void run_background(int ready, int resume)
+static void run_background(int ready, int resume, unsigned scale)
 {
 	const size_t cap = 736UL << 20;
 	struct rlimit lim = {cap, cap};
@@ -74,12 +74,16 @@ static void run_background(int ready, int resume)
 	      && direct == counter("/proc/vmstat", "pgscan_direct"), "setup reclaim");
 	signal_fd(resume);
 	await_fd(ready);
+	check(bg == counter("/proc/vmstat", "pgscan_kswapd") &&
+	      direct == counter("/proc/vmstat", "pgscan_direct"), "pre-trigger reclaim");
 	z = sample_zone();
 	long start = z.free;
-	set_control("/proc/sys/vm/watermark_scale_factor", "130");
+	/* The external daemon series uses a separately recorded, larger
+	 * watermark gap. Keep the filler target and original controls fixed. */
+	set_control("/proc/sys/vm/watermark_scale_factor", scale == 145 ? "145" : "130");
 	z = sample_zone();
-	printf("ZONE start=%ld min=%ld low=%ld high=%ld managed=%ld\n",
-	       start, z.min, z.low, z.high, z.managed);
+	printf("ZONE start=%ld min=%ld low=%ld high=%ld managed=%ld scale=%u\n",
+	       start, z.min, z.low, z.high, z.managed, scale);
 	fflush(stdout);
 	check(start > z.min + 1536 && start < z.low && z.high - start < 8192, "trigger");
 	memset(fill + used, 2, 64 * PAGE);
@@ -103,4 +107,119 @@ static void run_background(int ready, int resume)
 	set_control("/proc/sys/vm/watermark_scale_factor", "10");
 	munmap(fill, cap);
 	check(stable && z.free >= z.high && direct == counter("/proc/vmstat", "pgscan_direct"), "background");
+}
+
+/* Launch outside the target cgroup, before the DMA32 filler is allocated.
+ * Neither the workload nor the daemon drives the pressure loop. */
+static unsigned bg_staged(void)
+{
+	FILE *f = fopen("/bg.log", "r");
+	char line[256];
+	unsigned n = 0;
+
+	check(f != NULL, "bg log");
+	while (fgets(line, sizeof(line), f))
+		if (!strncmp(line, "STAGED ", 7) && strchr(line, '\n'))
+			n++;
+	check(!ferror(f), "bg stages");
+	fclose(f);
+	return n;
+}
+
+static void run_bg_policy(int ready, int resume, int stall)
+{
+	unsigned long bg = counter("/proc/vmstat", "pgscan_kswapd");
+	unsigned long direct = counter("/proc/vmstat", "pgscan_direct");
+	unsigned long direct_steal = counter("/proc/vmstat", "pgsteal_direct");
+	int log = open("/bg.log", O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
+
+	check(log >= 0, "bg log");
+	pid_t daemon = fork();
+	check(daemon >= 0, "bg fork");
+	if (!daemon) {
+		check(dup2(log, 1) == 1, "bg stdout");
+		execl("/bin/upager-policyd", "upager-policyd", "--cgroup", CG,
+		      "--policy", "random", "--background", NULL);
+		_exit(127);
+	}
+	close(log);
+	for (int i = 0; i < 400 && bg_staged() < 2; i++)
+		usleep(10000);
+	check(bg_staged() == 2, "bg idle refresh");
+	if (stall) {
+		int status;
+
+		check(!kill(daemon, SIGSTOP) && waitpid(daemon, &status, WUNTRACED) == daemon &&
+		      WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP, "bg pause");
+		sleep(3);
+		check(bg_staged() == 2, "bg paused generation");
+		puts("PAUSED after=2");
+	}
+	check(bg == counter("/proc/vmstat", "pgscan_kswapd") &&
+	      direct == counter("/proc/vmstat", "pgscan_direct") &&
+	      !counter(CG "memory.stat", "pgscan") &&
+	      !counter(CG "memory.stat", "pgsteal"), "bg initial counters");
+	run_background(ready, resume, 145);
+	check(!kill(daemon, SIGTERM) && (!stall || !kill(daemon, SIGCONT)) &&
+	      join(daemon), "stop bg policy");
+	FILE *f = fopen("/bg.log", "r");
+	char line[256];
+
+	check(f != NULL, "bg report");
+	while (fgets(line, sizeof(line), f))
+		fputs(line, stdout);
+	check(!ferror(f), "bg report read");
+	fclose(f);
+	printf("BG_GLOBAL scan=%lu direct=%lu direct_steal=%lu\n",
+	       counter("/proc/vmstat", "pgscan_kswapd") - bg,
+	       counter("/proc/vmstat", "pgscan_direct") - direct,
+	       counter("/proc/vmstat", "pgsteal_direct") - direct_steal);
+	fflush(stdout);
+}
+
+/* Submit a real selection for the other pressure source. It must remain
+ * eligible and unused through the entire pressure interval. */
+static void cross_pressure(int ready, int resume, int limit)
+{
+	int ctl = open("/sys/kernel/debug/upager_policy", O_RDWR | O_CLOEXEC);
+	int cg = open(CG, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+	int fd = ioctl(ctl, limit ? UP_PRE_BIND_BACKGROUND : UP_PRE_BIND, &cg);
+	unsigned windows = limit ? UP_BG_WINDOWS : UP_PRE_WINDOWS;
+	struct up_batch_offer q[UP_BG_WINDOWS];
+	struct up_batch_reply r[UP_BG_WINDOWS] = {};
+	struct up_pre_stats result;
+	ssize_t bytes = windows * sizeof(*q);
+	unsigned long bg = counter("/proc/vmstat", "pgscan_kswapd");
+	unsigned long direct = counter("/proc/vmstat", "pgscan_direct");
+
+	check(fd >= 0 && read(fd, q, bytes) == bytes, "cross snapshot");
+	for (unsigned i = 0; i < windows; i++) {
+		check(q[i].count == 512 && q[i].limit == 256, "cross count");
+		uint64_t mask[UP_BATCH_WORDS];
+		r[i].seq = q[i].seq;
+		check(!up_select_batch(q[i].flags, 512, 256, UP_POLICY_RANDOM,
+				       927351 + q[i].seq, mask), "cross select");
+		memcpy(r[i].mask, mask, sizeof(mask));
+	}
+	bytes = windows * sizeof(*r);
+	check(write(fd, r, bytes) == bytes, "cross submit");
+	if (limit) {
+		check(ioctl(fd, UP_PRE_NEXT) == -1 && errno == EOPNOTSUPP, "no background next");
+		signal_fd(resume);
+		await_fd(ready);
+		set_control(CG "memory.max", "31457280");
+		set_control(CG "memory.max", "max");
+	} else {
+		run_background(ready, resume, 145);
+	}
+	check(!ioctl(fd, UP_PRE_RETIRE, &result), "cross retire");
+	check(result.selected == windows * 256 && result.selected == result.queued &&
+	      !result.dropped && !result.taken && !result.direct && !result.kswapd &&
+	      !result.isolated && !result.reclaimed && !result.fallback, "cross route");
+	printf("CROSS limit=%d selected=%u unused=%u taken=%u expired=%u global_bg=%lu global_direct=%lu\n",
+	       limit, result.selected, result.queued, result.taken, result.dropped,
+	       counter("/proc/vmstat", "pgscan_kswapd") - bg,
+	       counter("/proc/vmstat", "pgscan_direct") - direct);
+	fflush(stdout);
+	check(!close(fd) && !close(cg) && !close(ctl), "close cross");
 }

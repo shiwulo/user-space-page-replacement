@@ -290,6 +290,72 @@ def verify_stream(take, mode):
     print(f"preselected={reclaimed} other={missing - reclaimed} total={missing} native_scan={int(m[1])-taken} refill={m[3]} fallback_calls={fallbacks}")
 
 
+def verify_cross(take, mode):
+    limit = mode == "kswapd-limit"
+    size = 4096 if limit else 1024
+    line = take("CROSS ")
+    m = re.fullmatch(rf"CROSS limit={int(limit)} selected={size} unused={size} taken=0 expired=0 "
+                     r"global_bg=(\d+) global_direct=0", line)
+    check(m, line)
+    bg = int(m[1])
+    line = take("BG_WORK ")
+    m = re.fullmatch(r"BG_WORK scan=(\d+) steal=(\d+) kscan=(\d+) ksteal=(\d+) dscan=(\d+) dsteal=(\d+) "
+                     r"file_delta=(\d+) absent=(\d+) anon=0 max=(\d+) oom=0 data_ok=1", line)
+    check(m, line)
+    scan, steal, ks, kt, ds, dt, delta, absent, events = map(int, m.groups())
+    check(scan >= steal == delta == absent > 0 and absent <= 8192, line)
+    if limit:
+        check(ks == kt == bg == 0 and ds == scan and dt == steal, line)
+    else:
+        check(ds == dt == events == 0 and bg >= ks == scan and kt == steal, line)
+    check(take("END ") == f"END {mode} 0", mode)
+
+
+def verify_background(take, mode):
+    stall = mode == "kswapd-stall"
+    gen = taken = total = calls = 0
+    while True:
+        line = take(("STAGED ", "STOP "))
+        if line.startswith("STOP "):
+            break
+        gen += 1
+        m = re.fullmatch(rf"STAGED generation={gen} seq={16 * gen} selected=(\d+)", line)
+        check(m and 0 < int(m[1]) <= 4096 and (gen > 2 or int(m[1]) == 4096), line)
+        selected = int(m[1])
+        line = take("BG_ROUTE ")
+        route = re.fullmatch(rf"BG_ROUTE generation={gen} direct=0 kswapd=(\d+)", line)
+        check(route, line)
+        line = take("RETIRED ")
+        m = re.fullmatch(rf"RETIRED generation={gen} taken=(\d+) isolated=(\d+) reclaimed=(\d+) "
+                         r"unused=(\d+) expired=(\d+) fallback=(\d+)", line)
+        check(m, line)
+        n, iso, got, unused, expired, fallback = map(int, m.groups())
+        check(int(route[1]) == n == iso == got and selected == n + unused + expired, line)
+        check(expired == (4096 if stall and gen == 2 else 0), line)
+        check(gen != 1 or (not n and not fallback), line)
+        taken += n
+        total += got
+        calls += fallback
+    check(gen >= 2 and line == f"STOP generations={gen} taken={taken} reclaimed={total} error=0", line)
+    line = take("BG_GLOBAL ")
+    m = re.fullmatch(r"BG_GLOBAL scan=(\d+) direct=0 direct_steal=0", line)
+    check(m, line)
+    global_scan = int(m[1])
+    line = take("BG_WORK ")
+    m = re.fullmatch(r"BG_WORK scan=(\d+) steal=(\d+) kscan=(\d+) ksteal=(\d+) dscan=0 dsteal=0 "
+                     r"file_delta=(\d+) absent=(\d+) anon=0 max=0 oom=0 data_ok=1", line)
+    check(m, line)
+    scan, steal, kscan, ksteal, file_delta, absent = map(int, m.groups())
+    check(global_scan >= scan == kscan >= steal == ksteal == file_delta == absent > 0, line)
+    check(steal <= 8192 and scan >= taken and steal >= total, line)
+    if stall:
+        check(gen == 2 and not total and calls > 0, line)
+    else:
+        check(total >= 1024 and total == steal and scan == taken and not calls, line)
+    check(take("END ") == f"END {mode} 0", mode)
+    print(f"kswapd_preselected={total} other={steal-total} native_scan={scan-taken} fallback_calls={calls}")
+
+
 def verify(path, suite):
     large = suite == "large"
     cases = ("cold drain drain cold cold drain drain cold cold drain" if large
@@ -314,7 +380,7 @@ def verify(path, suite):
         cases = ["random" if suite == "policyd-random" else "cold"]
     lines = path.read_text(errors="replace").splitlines()
     check(not any(re.search(r"BUG:|WARNING:|Kernel panic|Oops:", s) for s in lines), path)
-    records = iter(s for s in lines if s.startswith(("BUSY ", "CONTENTION ", "COLD ", "ANON_", "EXPIRED ", "FOLLOW ", "CHAIN ", "DEACTIVATE ", "HOT", "AGED ", "WAITS ", "RESELECT ", "SWAP", "ACCOUNT ", "PAGEOUT ", "POINT ", "PAUSED ", "DIRECT ", "HANDOFF", "WAVE ", "POLICY ", "STAGED ", "RETIRED ", "STOP ", "BATCH", "READY ", "SERVICE", "PRE ", "ZONE", "PRESS ", "START ", "END ", "DAEMON ")))
+    records = iter(s for s in lines if s.startswith(("CROSS ", "BG_", "BUSY ", "CONTENTION ", "COLD ", "ANON_", "EXPIRED ", "FOLLOW ", "CHAIN ", "DEACTIVATE ", "HOT", "AGED ", "WAITS ", "RESELECT ", "SWAP", "ACCOUNT ", "PAGEOUT ", "POINT ", "PAUSED ", "DIRECT ", "HANDOFF", "WAVE ", "POLICY ", "STAGED ", "RETIRED ", "STOP ", "BATCH", "READY ", "SERVICE", "PRE ", "ZONE", "PRESS ", "START ", "END ", "DAEMON ")))
 
     def take(prefix):
         line = next(records, "")
@@ -435,18 +501,45 @@ def verify(path, suite):
             check(take("END ") == "END service 0", mode)
             continue
         if suite.startswith("kswapd"):
-            def zone(prefix):
-                return {k: int(v) for k, v in (pair.split("=") for pair in take(prefix).split()[1:])}
-            pre, start, end = zone("PRE "), zone("ZONE "), zone("ZONE_END ")
+            if mode == "kswapd-limit":
+                verify_cross(take, mode)
+                continue
+
+            def zone(prefix, keys):
+                line = take(prefix)
+                pairs = line.split()[1:]
+                check([pair.partition("=")[0] for pair in pairs] == keys.split(), line)
+                values = dict(pair.split("=") for pair in pairs)
+                check(all(v.isascii() and v.isdigit() for v in values.values()), line)
+                return {k: int(v) for k, v in values.items()}
+            if mode == "kswapd-stall":
+                check(take("PAUSED ") == "PAUSED after=2", mode)
+            pre = zone("PRE ", "free min low high managed bg direct used")
+            start = zone("ZONE ", "start min low high managed scale")
+            end = zone("ZONE_END ", "free high stable")
+            scale = 145 if mode in ("kswapd-daemon", "kswapd-stall", "kswapd-cross", "kswapd-wide") else 130
+            check(start["scale"] == scale and start["managed"] == pre["managed"] > 0, start)
+            check(start["min"] == pre["min"] > 0 and 0 < pre["used"] < 736 * 1024**2, pre)
+            for sample, factor in ((pre, 10), (start, scale)):
+                gap = max(sample["min"] // 4, sample["managed"] * factor // 10000)
+                check(sample["low"] == sample["min"] + gap and
+                      sample["high"] == sample["low"] + gap, sample)
+            check(start["high"] - start["start"] < 8192, start)
             check(pre["direct"] == pre["bg"] == 0 and pre["free"] > pre["min"] + 1536, pre)
             check(start["min"] + 1536 < start["start"] < start["low"] < start["high"], start)
             check(end["stable"] == 1 and end["free"] >= end["high"] == start["high"], end)
+            if mode == "kswapd-cross":
+                verify_cross(take, mode)
+                continue
+            if mode in ("kswapd-daemon", "kswapd-stall"):
+                verify_background(take, mode)
+                continue
             b = fields("PRESS")
-            check(b["selected"] == (4096 if mode in ("kswapd", "kswapd-expire") else 0), b)
+            check(b["selected"] == (4096 if mode in ("kswapd", "kswapd-wide", "kswapd-expire") else 0), b)
             check(b["dropped"] == (4096 if mode == "kswapd-expire" else 0), b)
             check(b["selected"] == b["taken"] + b["queued"] + b["dropped"], b)
             check(b["kswapd"] == b["taken"] == b["isolated"] == b["pre"], b)
-            if mode == "kswapd":
+            if mode in ("kswapd", "kswapd-wide"):
                 check(b["pre"] == b["steal"] >= 1024 and b["other"] == b["fallback_calls"] == 0, b)
             else:
                 check(b["pre"] == 0 and (b["fallback_calls"] > 0) == (mode != "kswapd-native"), b)
@@ -539,6 +632,6 @@ def verify(path, suite):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk", "charge", "kswapd", "kswapd-native", "kswapd-empty", "kswapd-expire", "controls", "hot-expire", "hot-fault", "hot-paired", "hot-chain", "hot-half", "hot-zero", "hot-daemon", "hot-policy", "hot-native", "hot-empty", "hot-even", "hot-odd", "swap-cascade", "swap-hot", "swap-warm", "swap-recycle", "swap-native", "swap-policy", "swap-drain", "stream", "stream-stall", "hint", "busy", "handoff", "service", "policyd", "policyd-random"):
-        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd[-native|-empty|-expire]|controls|hot-{expire,fault,paired,chain,half,zero,daemon,policy,native,empty,even,odd}|swap-{cascade,hot,warm,native,policy,drain,recycle}|stream[-stall]|hint|busy|handoff|service|policyd[-random] serial.raw")
+    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk", "charge", "kswapd", "kswapd-native", "kswapd-empty", "kswapd-expire", "kswapd-wide", "kswapd-cross", "kswapd-limit", "kswapd-daemon", "kswapd-stall", "controls", "hot-expire", "hot-fault", "hot-paired", "hot-chain", "hot-half", "hot-zero", "hot-daemon", "hot-policy", "hot-native", "hot-empty", "hot-even", "hot-odd", "swap-cascade", "swap-hot", "swap-warm", "swap-recycle", "swap-native", "swap-policy", "swap-drain", "stream", "stream-stall", "hint", "busy", "handoff", "service", "policyd", "policyd-random"):
+        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd[-native|-empty|-expire|-daemon|-stall|-wide|-cross|-limit]|controls|hot-{expire,fault,paired,chain,half,zero,daemon,policy,native,empty,even,odd}|swap-{cascade,hot,warm,native,policy,drain,recycle}|stream[-stall]|hint|busy|handoff|service|policyd[-random] serial.raw")
     verify(Path(sys.argv[2]), sys.argv[1])

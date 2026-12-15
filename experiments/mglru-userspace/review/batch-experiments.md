@@ -768,3 +768,106 @@ hint 改讀剩餘量，三次均無取鎖失敗、額外掃描或原生實收。
 - kswapd 符合序列 `cca664b5f5a961d1b1db193ab9f61a2376bfa31988247e42e46f3073d822828a`
 - kswapd 符合序列 `c340270b9069737af639aef2703c6f568bed93f1bb15e3e193a7e906b93a7fbb`
 - kswapd 符合序列 `78d25c0ad5f9c2a0183c79a09c09a33a7791629f5b43a97f3d8b0a287d2b33ee`
+
+### P9 外部常駐 daemon 的背景清單與反向對照
+
+UP_PRE_BIND_BACKGROUND 由目標群組以外的 daemon 持有。使用
+`--policy random --background`，選自單節點傳統 LRU 的 inactive file，
+16 窗各最多 512 候選、256 頁提名。只接受單票，禁止 UP_PRE_NEXT、
+預取、匿名及降級模式。回收路徑不等待 daemon，第一票須在無壓力下
+完整刷新，之後才啟動水位測試。暫停對照在第二票完成後以 SIGSTOP
+暫停三秒，確認 4096 頁全數到期。退役統計逐代區分 direct、kswapd、
+未用及過期。全域與群組 direct 掃描及實收均須為零，群組 kswapd
+掃描和實收各自對上總數，檔案減量、缺頁及實收一致，並核對所有位元組。
+
+先在原 watermark_scale_factor 130 做四個正常及兩個暫停探索窗。
+正常窗 1878、1878、3456 頁達標，另一次 976 頁低於 1024 頁。
+暫停窗由原生收回 1878 和 3456 頁。舊格式尚未列印 scale，保留序列
+指紋，不當作新版測試重播。
+- kswapd-daemon 探索序列 `6b6332cfc42f05db31d4c0a7521acf45356783fa9175ec8a5fbfc04982749dba`
+- kswapd-daemon 探索序列 `395a34bc8b88ac0b2eea006ab46f7b241dd2d27c89aba4fb440ce49fdaf91b9e`
+- kswapd-daemon 探索序列 `54d5405b5e04db78572532344473e3260e22adfab77b25c9c2305404b24b1f13`
+- kswapd-daemon 探索序列 `9f1794f08077d5df06d054021cf1a0619a4107e1f67d6b6077cdb5fe36dfea77`
+- kswapd-stall 探索序列 `3cbe6c01f08cb4bc074468d2be4f4d71d04aa1c4dc93bf02137afe4db02bfba6`
+- kswapd-stall 探索序列 `007c5b696be6771fb45e4aea68f399a75f1320b07e794e9659016f35540c9f79`
+
+後續採獨立壓力設定。保留填充目標、最低安全水位、上限與進展門檻，
+外部模式提高水位比例至 145，逐窗核對 managed、min、low、high 及穩定。
+八個正常窗中四窗 1878、四窗 3456 頁。群組背景掃描和實收均符合提名，
+另外四個暫停窗各由原生實收 1878 頁。12 份紀錄共拒絕 1044 次變異。
+兩種水位不合併報通過率。本組 daemon 沒有輸出檔案位置，不能從總量
+推定逐頁命中，亦未測多群組、連續補水或所有全域背景工作。
+
+反向對照各三次。kswapd-cross 使用直接票，1024 頁提名全部未用，
+背景各掃 3759 頁、實收 2735 頁。kswapd-limit 使用背景票，
+4096 頁提名全部未用，memory.max 各直接掃 1956 頁、實收 978 頁。
+兩組無過期，排除未因壓力觸發而誤判。六份紀錄另拒絕 207 次變異。
+錯類型清單仍持有引用，不能據此宣稱對原生回收沒有影響。
+
+兩輪完整回歸的舊 kswapd 窗（比例 130）分別只收 976 和 1001 頁，
+保留為失敗。另以 kswapd-wide 在 145 跑原有位置比對。
+四窗皆符合前綴位置核對，三窗 1878 頁、另一窗 3456 頁。
+另兩個外部 daemon 正常窗分別 3456 與 976 頁，後者仍未達門檻。
+故比例 145 的外部 daemon 正常窗共十窗，九窗符合，一窗失敗；
+六個暫停窗均符合預期。提高水位差並未保證進展。
+失敗窗內 DMA32 free 從 3076 升到 6508，該群組實收 976，
+不能將整體 free 變化都歸因於這個群組。保留後續量測其他釋放來源。
+
+新版水位紀錄共 55 次開機，52 次的 89 個案例通過，3 次低於進展門檻，全部保留。
+
+- 映像 SHA-256 `9a29006b513a7065fa2fbad4db94616b6888a233a63b29df72837a6ad43b41e7`
+- busy 符合序列 `e6051f0c0ec039305ab10921680c1874842d8602fed0430a66e0afa99f863bda`
+- handoff 符合序列 `9435b4c75c620dc42dcb01da33dec669de400fed581d22ed9ee1ef3f2d40f606`
+- hint 符合序列 `3bfa6e7635ec2704483707dab59a401970378f51abf74439a79f5f610990b60b`
+- hot-chain 符合序列 `3498bf92a4132a32c0c886553113aad27bf92ba8e6f8c34af1d2d989206c64c7`
+- hot-paired 符合序列 `4b3140f76e667dd82b30ec44c8eefae61a173973fb4bfb15b2b57d71a446d2e2`
+- kswapd-daemon 符合序列 `9db3c7ca284480f7ae7e0ea9a9ea7d9e6aa8602cbe1df10dc7949e36e74025c1`
+- kswapd-daemon 符合序列 `47fad8c856cc50b23fa5d7689df23bba950070a0ff254bed31b850d339ca13b9`
+- kswapd-daemon 符合序列 `2487bc0bafc0e314840a803321db4c93ca7d65f2787e603b55e72e547dfdb69f`
+- kswapd-daemon 符合序列 `1b54b8602110ee763d3fcc4aa56a20f4fb25b995151adac05eaaa3869f162d7a`
+- kswapd-daemon 符合序列 `6f3ade8143e444898a5a567cc6a5b59a8be04f4613183fc12be800591def8bad`
+- kswapd-daemon 符合序列 `7090da2d59f2e71b4c76542959f357370332efb53072379149bf806a315a5777`
+- kswapd-daemon 符合序列 `4e2ba8f6e52933dd7979bc1255fec589bdaa1443519f745d8ca5a68442bf96c0`
+- kswapd-daemon 符合序列 `cd1146a4e9e7dc125f583e0c60acd06ba04c0185dd2be965d99c73e0736ebc37`
+- kswapd-empty 符合序列 `5bbf95fec3312019851893e61fd40c4575085b646e65798e826272765e2bfe4d`
+- kswapd-expire 符合序列 `9cfea521e42049d69a3522043750b906034b2a41b93996d8172b1829ac685d5a`
+- kswapd-native 符合序列 `825bdc3cfa085d2f988892b2051a8d6db9f40bebf45fbeea3a2f7b2aafb528fb`
+- kswapd-stall 符合序列 `09a26a2ec351974b40a64d7d3f6e1c54c74bf16cad41dcc5afd630a87d054155`
+- kswapd-stall 符合序列 `5a97d1ddc53b6b04f802881e1d41c6d769202952aeab83a59d956bb61bc637cf`
+- kswapd-stall 符合序列 `456afd5374055e5536b6ede27459515b1999723431482014888327ce4f7acf9f`
+- kswapd-stall 符合序列 `19c93b2fc7add377e5834309cc1c2cbae1acd474b2956429ddbb0f8bc1e4f880`
+- kswapd 失敗序列 `1d55b25f80fe54ed4304bcc589968da7df81e11cd122e077b335630dd31142c6`
+- pressure 符合序列 `87bba48efda85784d00ef12092fd4e420fe785ae224e3c3e9843360102e1048f`
+- service 符合序列 `69d19ccb07adaf8218bf9025d5a1d97e53921bd886149684ac115b4ee30aa55a`
+- small 符合序列 `202e6e6de768571dc211110036d5d47466eb8b3a4862afc25be1c2166e2105bb`
+- stream-stall 符合序列 `82e1b16d3f402dee21093ec69e9e4d7e1c58bc33f08dbc01f1320a322a74e528`
+- stream 符合序列 `dae2cacd21dab8e283a10988beb0aa5b034bef8259617c5431b6456f89207d57`
+- swap-cascade 符合序列 `1c82ac7459c19e397a026451a75de4841a85544afc8b867210473dc84080d1da`
+- swap-hot 符合序列 `48806b82002e51a597849ff74054d7d1fbfacf04e0e7bc9ee9dbc27348a6d22e`
+- swap-recycle 符合序列 `3409911d36e4aeba95d588ce083239e1c796e1c7567e8db0e287de0f944d2e9f`
+- bulk 符合序列 `41a9bbeac234e15ff52a3a26c94ba76dca62ae0a9ad82d720cff7547579bc026`
+- kswapd-cross 符合序列 `b3ee9e4ea7f4813be84ec668c1019e0ffba2cdb42405aa6b277eacd14102f6da`
+- kswapd-cross 符合序列 `6ed87e25c73b1c1a392ab93ab529b5d32af86a8b83d29129bf07e809b95da52e`
+- kswapd-cross 符合序列 `df484e5407eb143af875bee9910570c722e07eb9ed7f24927c33a1549be2a35a`
+- kswapd-daemon 符合序列 `1a709fb5107e096a00ae523300a3d5925edaa81d8e227481dffc58ecd1604cd3`
+- kswapd-empty 符合序列 `ca8a13000a18d9ecaf67f2f6c35cd92ddcd6610dee2863745830cb875e7cbfe3`
+- kswapd-expire 符合序列 `a9a1c13e5c2cb5f3538870776d3ca89f86ffbb59cd8ad430382763fa7bee31f5`
+- kswapd-limit 符合序列 `1b547ef6dab531dacba98757dfc98f3755ed598bef0e15832f4d6c7018e0795f`
+- kswapd-limit 符合序列 `8bb63c630d5b51cc2cf32293175e6ddee9d6d725ef4c350cb2febf25534dd41d`
+- kswapd-limit 符合序列 `fc72af11df84fc0c5e51b9f52fc453f3d318e5285fd0f3fcf3658706fb9f9d6b`
+- kswapd-native 符合序列 `13f1097637871a4f054dcc1fe37065985ae8dcfd7a5007cda8de52e1a0783b4a`
+- kswapd-stall 符合序列 `c71cb61e1878162de5ec039c520c72a73a573e56f150aa6eb26adc6627a04941`
+- kswapd 失敗序列 `f0ecc11c7604fc73970058ae90ea949a964cffaac8eaecf3cc2f576d7ad6d1ba`
+- pressure 符合序列 `47020e58160efd2eb8c39fc471652ce80292d023f51d4bbe800c3e80c55f0a0f`
+- small 符合序列 `880d8b62be257008152aa47cee214a3d9e201c3cb8d77a7b2a150cd526f31b60`
+- bulk 符合序列 `fdb21d2075d5acb5f7c3f5a844281e499c0a330fc43893e89a3aed98c91227c7`
+- kswapd-cross 符合序列 `ea008cc38e056ebf1108fce025f87c90e8765064350b02d92121616a7ab932f3`
+- kswapd-daemon 失敗序列 `871742910100a12b7bf50808bdf5049dfbd89a2c6d8069faea550f0e1f3843d1`
+- kswapd-limit 符合序列 `85fadb1946e3bf42da15a5110d154366bee84ad1aecb54ae4b51b66566d19fee`
+- kswapd-stall 符合序列 `d11d60d5d222522c415ce9e9243dcff18dbf3779a02102e417c030406a65a240`
+- kswapd-wide 符合序列 `a7a45c1f4748cf818e96bbe1820649c5585a9d175f0f66aec4bd16c630de5579`
+- kswapd-wide 符合序列 `a10d3cfe363ad5cc04e75f5c64ed9c689439f31f96ac427b4b4e204719374c53`
+- kswapd-wide 符合序列 `ee067aa2860fd62c730e953332f170821176d827c94207de9afefd7e38c25544`
+- kswapd-wide 符合序列 `aabac602a34aaf0d691c157000a65072ce919a203e4837a0a7f360333a0c3046`
+- pressure 符合序列 `f8be43241a51b8e4ccd13453cfc6b9e7d809e05eea306e5767b2c193ec52de72`
+- small 符合序列 `fa1062468062f958e4f3283ff62e092a345ef0e4d4a77c4a13fabe653987e86d`

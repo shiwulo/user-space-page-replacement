@@ -15,7 +15,7 @@
 #include "upager_select_batch.h"
 
 static volatile sig_atomic_t stopping;
-static int anonymous, drain, recycle, aging, chain, cascade;
+static int anonymous, drain, recycle, aging, chain, cascade, background;
 static unsigned notifications, retire_waits, busy_retries;
 
 static void stop(int sig)
@@ -35,7 +35,7 @@ static int64_t now_ms(void)
 
 static int stage(int fd, enum up_select_policy policy, uint64_t *seq, unsigned *count, unsigned *clean)
 {
-	unsigned windows = aging ? UP_BG_WINDOWS : UP_PRE_WINDOWS;
+	unsigned windows = (aging || background) ? UP_BG_WINDOWS : UP_PRE_WINDOWS;
 	struct up_batch_offer q[UP_BG_WINDOWS];
 	struct up_batch_reply r[2 * UP_BG_WINDOWS] = {};
 	uint64_t last = *seq;
@@ -222,7 +222,9 @@ static int fill(struct selection *slot, int ctl, int cg, int parent,
 		return errno;
 	unsigned long cmd;
 
-	if (chain)
+	if (background)
+		cmd = UP_PRE_BIND_BACKGROUND;
+	else if (chain)
 		cmd = anonymous ? UP_PRE_BIND_CHAIN_ANON : UP_PRE_BIND_CHAIN;
 	else if (aging)
 		cmd = UP_PRE_BIND_AGE_FILE;
@@ -287,8 +289,12 @@ static int finish(struct selection slot, uint64_t *consumed, uint64_t *reclaimed
 	if (rc)
 		return rc;
 	if ((aging && b.reclaimed) || extra > b.isolated || slot.count != b.selected || b.selected != b.taken + b.queued + b.dropped ||
-	    b.taken != b.direct || b.kswapd || b.reclaimed > b.isolated || b.isolated > b.taken)
+	    (background ? (b.taken != b.kswapd || b.direct) : (b.taken != b.direct || b.kswapd)) ||
+	    b.reclaimed > b.isolated || b.isolated > b.taken)
 		return EPROTO;
+	if (background)
+		printf("BG_ROUTE generation=%" PRIu64 " direct=%u kswapd=%u\n",
+		       slot.gen, b.direct, b.kswapd);
 	if (recycle && extra)
 		drain = 1;
 	if (anonymous)
@@ -392,7 +398,9 @@ int main(int argc, char **argv)
 	int depth = 1;
 
 	while (argc > 5) {
-		if (!chain && !strcmp(argv[argc - 1], "--follow-all"))
+		if (!background && !strcmp(argv[argc - 1], "--background"))
+			background = 1;
+		else if (!chain && !strcmp(argv[argc - 1], "--follow-all"))
 			chain = 2;
 		else if (!chain && !strcmp(argv[argc - 1], "--follow-half"))
 			chain = 1;
@@ -409,12 +417,13 @@ int main(int argc, char **argv)
 		argc--;
 	}
 	cascade = argc == 5 && !strcmp(argv[4], "cascade");
-	if (argc != 5 || (cascade && (!anonymous || chain != 2)) || (chain && (!aging || depth != 1)) || (aging && anonymous && !chain) ||
+	if (argc != 5 || (background && (anonymous || aging || chain || depth != 1)) ||
+	    (cascade && (!anonymous || chain != 2)) || (chain && (!aging || depth != 1)) || (aging && anonymous && !chain) ||
 	    strcmp(argv[1], "--cgroup") || strcmp(argv[3], "--policy") ||
 	    (!cascade && strcmp(argv[4], "cold") && strcmp(argv[4], "random") &&
 	     (!anonymous || aging || (strcmp(argv[4], "drain") &&
 			     (depth != 2 || strcmp(argv[4], "recycle")))))) {
-		fprintf(stderr, "usage: upager-policyd --cgroup PATH --policy cold|random|drain|recycle|cascade [--prefetch] [--anon|--age-anon|--age-file [--follow-half|--follow-all]]\n");
+		fprintf(stderr, "usage: upager-policyd --cgroup PATH --policy cold|random|drain|recycle|cascade [--background] [--prefetch] [--anon|--age-anon|--age-file [--follow-half|--follow-all]]\n");
 		return 2;
 	}
 	drain = !strcmp(argv[4], "drain");

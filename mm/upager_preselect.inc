@@ -479,7 +479,7 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 	bool notify = false, complete;
 
 	if (cmd == UP_PRE_REMAINING) {
-		if (t->chain || t->background || t->lru != LRU_INACTIVE_FILE)
+		if (t->chain || t->lru != LRU_INACTIVE_FILE)
 			return -EOPNOTSUPP;
 		/* The file pins t. Only a refresh hint, including before commit
 		 * and after retirement. Use RETIRE to settle a full snapshot.
@@ -619,7 +619,8 @@ static const struct file_operations ub_bound_ops = {
 	.write = ub_ticket_write, .unlocked_ioctl = ub_ticket_ioctl,
 };
 
-static int ub_install(struct mem_cgroup *memcg, struct ub_ticket *parent, enum lru_list lru, bool chain)
+static int ub_install(struct mem_cgroup *memcg, struct ub_ticket *parent,
+		      enum lru_list lru, bool chain, bool background)
 {
 	struct file *ticket;
 	int fd, rc;
@@ -632,8 +633,8 @@ static int ub_install(struct mem_cgroup *memcg, struct ub_ticket *parent, enum l
 		rc = PTR_ERR(ticket);
 		goto put_fd;
 	}
-	rc = ub_create(ticket, is_active_lru(lru) ? UP_BG_WINDOWS : UP_PRE_WINDOWS,
-		       false, memcg, parent, lru, chain);
+	rc = ub_create(ticket, (background || is_active_lru(lru)) ? UP_BG_WINDOWS : UP_PRE_WINDOWS,
+		       background, memcg, parent, lru, chain);
 	if (rc) {
 		fput(ticket);
 		goto put_fd;
@@ -654,7 +655,9 @@ static long ub_successor(struct file *file)
 	if (!current->mm || mm_match_cgroup(current->mm, t->memcg) ||
 	    css_is_dying(&t->memcg->css))
 		return -ENODEV;
-	return ub_install(t->memcg, t, t->lru, false);
+	if (t->background)
+		return -EOPNOTSUPP;
+	return ub_install(t->memcg, t, t->lru, false, false);
 }
 
 /* Resolve an explicit controller, never the controller of an ancestor. */
@@ -667,7 +670,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 
 	if (cmd != UP_PRE_BIND && cmd != UP_PRE_BIND_ANON && cmd != UP_PRE_BIND_AGE_FILE &&
 	    cmd != UP_PRE_BIND_CHAIN && cmd != UP_PRE_BIND_CHAIN_ANON &&
-	    cmd != UP_PRE_FILE_BUSY)
+	    cmd != UP_PRE_BIND_BACKGROUND && cmd != UP_PRE_FILE_BUSY)
 		return -ENOTTY;
 	if (!(ctl->f_mode & FMODE_WRITE) || !capable(CAP_SYS_ADMIN))
 		return -EPERM;
@@ -688,17 +691,18 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 		goto put_css;
 	switch (cmd) {
 	case UP_PRE_BIND_CHAIN_ANON:
-		rc = ub_install(memcg, NULL, LRU_ACTIVE_ANON, true);
+		rc = ub_install(memcg, NULL, LRU_ACTIVE_ANON, true, false);
 		break;
 	case UP_PRE_BIND_CHAIN:
 	case UP_PRE_BIND_AGE_FILE:
-		rc = ub_install(memcg, NULL, LRU_ACTIVE_FILE, cmd == UP_PRE_BIND_CHAIN);
+		rc = ub_install(memcg, NULL, LRU_ACTIVE_FILE, cmd == UP_PRE_BIND_CHAIN, false);
 		break;
 	case UP_PRE_BIND_ANON:
-		rc = ub_install(memcg, NULL, LRU_INACTIVE_ANON, false);
+		rc = ub_install(memcg, NULL, LRU_INACTIVE_ANON, false, false);
 		break;
 	default:
-		rc = ub_install(memcg, NULL, LRU_INACTIVE_FILE, false);
+		rc = ub_install(memcg, NULL, LRU_INACTIVE_FILE, false,
+				cmd == UP_PRE_BIND_BACKGROUND);
 		break;
 	}
 put_css:

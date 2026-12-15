@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include "batch-test.h"
 #include <sys/ioctl.h>
+#include <signal.h>
 #include <linux/upager_batch.h>
 #include "upager_select_batch.h"
 
@@ -33,7 +34,9 @@ static int workload(const char *mode, int ready, int resume)
 	int bulk = controls || background || !strcmp(mode, "bulk") || charge;
 	const size_t allocation = 4 * 1024 * 1024;
 	unsigned char *extra = NULL;
-	int off = !strcmp(mode, "native") || !strcmp(mode, "kswapd-native");
+	int limit = !strcmp(mode, "kswapd-limit");
+	int external = limit || !strcmp(mode, "kswapd-cross") || !strcmp(mode, "kswapd-daemon") || !strcmp(mode, "kswapd-stall");
+	int off = external || !strcmp(mode, "native") || !strcmp(mode, "kswapd-native");
 	struct up_pre_stats stats = {};
 	unsigned int chosen[8192], selected = 0, matched = 0;
 	unsigned char seen[8192] = {}, vec[8192];
@@ -175,6 +178,28 @@ static int workload(const char *mode, int ready, int resume)
 		matched += !(vec[chosen[i]] & 1);
 	if (charge)
 		check(counter(CG "memory.stat", "anon") >= allocation, "anon charge");
+	if (external) {
+		unsigned long kscan = counter(CG "memory.stat", "pgscan_kswapd");
+		unsigned long ksteal = counter(CG "memory.stat", "pgsteal_kswapd");
+		unsigned long dscan = counter(CG "memory.stat", "pgscan_direct");
+		unsigned long dsteal = counter(CG "memory.stat", "pgsteal_direct");
+
+		for (unsigned i = 0; i < len; i++)
+			if (data[i] != tag(i))
+				return 4;
+		printf("BG_WORK scan=%lu steal=%lu kscan=%lu ksteal=%lu dscan=%lu dsteal=%lu "
+		       "file_delta=%ld absent=%u anon=%lu max=%lu oom=%lu data_ok=1\n",
+		       scan, got, kscan, ksteal, dscan, dsteal, file_delta, absent, anon_steal,
+		       max_events, oom);
+		fflush(stdout);
+		if (limit)
+			return !(scan == dscan && got == dsteal && !kscan && !ksteal && !bg &&
+				 !oom && !anon_steal && got && got == absent &&
+				 file_delta == (long)got && scan >= got);
+		return !(scan == kscan && got == ksteal && !dscan && !dsteal &&
+			 !direct_scan && !oom && !max_events && !anon_steal && got &&
+			 got == absent && file_delta == (long)got && scan >= got && bg >= scan);
+	}
 	for (unsigned i = 0; i < len; i++)
 		if (data[i] != tag(i))
 			return 4;
@@ -242,7 +267,7 @@ int main(int argc, char **argv)
 
 	if (argc != 2)
 		return 2;
-	check(!pipe(ready) && !pipe(resume), "pipe");
+	check(!pipe2(ready, O_CLOEXEC) && !pipe2(resume, O_CLOEXEC), "pipe");
 	pid_t pid = fork();
 	check(pid >= 0, "fork");
 	if (!pid) {
@@ -254,7 +279,12 @@ int main(int argc, char **argv)
 	close(resume[0]);
 	await_fd(ready[0]);
 	if (!strncmp(argv[1], "kswapd", 6)) {
-		run_background(ready[0], resume[1]);
+		if (!strcmp(argv[1], "kswapd-limit") || !strcmp(argv[1], "kswapd-cross"))
+			cross_pressure(ready[0], resume[1], !strcmp(argv[1], "kswapd-limit"));
+		else if (!strcmp(argv[1], "kswapd-daemon") || !strcmp(argv[1], "kswapd-stall"))
+			run_bg_policy(ready[0], resume[1], !strcmp(argv[1], "kswapd-stall"));
+		else
+			run_background(ready[0], resume[1], !strcmp(argv[1], "kswapd-wide") ? 145 : 130);
 		signal_fd(resume[1]);
 		return !join(pid);
 	}
