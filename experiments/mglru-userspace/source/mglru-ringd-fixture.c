@@ -483,6 +483,45 @@ static void touch_hot_file(unsigned char *file, unsigned hot_start)
 	__asm__ volatile("" ::: "memory");
 }
 
+/* Deliberately give the same owner two PTEs for the same file folios.
+ * Warm the alias uniformly, then repeatedly read eight pages at unique
+ * offsets. Drop the whole alias before the next REFRESH, so the kernel
+ * still requires a single mapping for every eligible folio.
+ */
+static void touch_alias(int disk, unsigned char *file, unsigned first, unsigned window)
+{
+	size_t size = (size_t)HALF_PAGES * PAGE;
+	unsigned char *alias = map_file_slice(disk, first * PAGE, size);
+	uint64_t original[HALF_PAGES], second[HALF_PAGES];
+	uint64_t mask = (UINT64_C(1) << 55) - 1;
+	int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+
+	check_owner(fd >= 0, "open pagemap");
+	for (unsigned i = 0; i < HALF_PAGES; i++)
+		check_owner(((volatile unsigned char *)alias)[i * PAGE] == tag((first + i) * PAGE),
+			    "alias data");
+	check_owner(pread(fd, original, sizeof(original),
+			  ((uintptr_t)file / PAGE + first) * 8) == sizeof(original) &&
+		    pread(fd, second, sizeof(second), (uintptr_t)alias / PAGE * 8) == sizeof(second),
+		    "read pagemap");
+	close(fd);
+	for (unsigned i = 0; i < HALF_PAGES; i++)
+		check_owner(original[i] >> 62 == 2 && second[i] >> 62 == 2 &&
+			    (original[i] & mask) && !((original[i] ^ second[i]) & mask),
+			    "alias page identity");
+	uint64_t begin = now_ns();
+
+	for (unsigned pass = 0; pass < 65536; pass++)
+		for (unsigned i = 0; i < 8; i++) {
+			unsigned off = 0xa00 + (window - 1) * 256 + first + i;
+
+			(void)((volatile unsigned char *)alias)[i * PAGE + off];
+		}
+	check_owner(!munmap(alias, size), "close alias");
+	fprintf(stderr, "ACCESS_ALIAS window=%u first=%u mapped=128 repeated=8 loads=524288 "
+		"begin_ns=%" PRIu64 " end_ns=%" PRIu64 "\n", window, first, begin, now_ns());
+}
+
 static bool pid_in_cg2(pid_t pid, const char *expected_path)
 {
 	char path[64], line[256];
@@ -679,9 +718,14 @@ static void spawn_ringd_daemon(int *ring_fd_inout, struct line_reader *lr_out)
 		cpu_set_t all_cpus;
 
 		CPU_ZERO(&all_cpus);
-		CPU_SET(0, &all_cpus);
+		const char *input = getenv("UPAGER_ACCESS_FEED");
+		bool tagged = input && (!strcmp(input, "host-shadow") || !strcmp(input, "host-protect"));
+
+		if (!tagged)
+			CPU_SET(0, &all_cpus);
 		CPU_SET(1, &all_cpus);
-		(void)sched_setaffinity(0, sizeof(all_cpus), &all_cpus);
+		if (sched_setaffinity(0, sizeof(all_cpus), &all_cpus) && tagged)
+			_exit(125);
 
 		close(sync_pipe[1]);
 		close(from_daemon[0]);
@@ -921,7 +965,12 @@ static int run_owner_child(const char *mode, int cold1, int to_parent, int from_
 				/* Immediately re-read the hot half on every SAMPLE tick. */
 				/* Repeat the same 128 hot accesses to cross the hardware
 				 * sampling period. Keep the touched set identical. */
-				unsigned passes = getenv("UPAGER_ACCESS_FEED") ? 512 : 1;
+				const char *input = getenv("UPAGER_ACCESS_FEED");
+				unsigned passes = input ? 512 : 1;
+
+				if (input && sample_idx >= 1 && sample_idx <= 2 &&
+				    (!strcmp(input, "host-shadow") || !strcmp(input, "host-protect")))
+					touch_alias(disk, file, cold_start, sample_idx);
 
 				for (unsigned pass = 0; pass < passes; pass++)
 					touch_hot_file(file, hot_start);

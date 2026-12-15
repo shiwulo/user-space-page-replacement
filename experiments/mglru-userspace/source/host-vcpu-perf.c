@@ -27,7 +27,10 @@
 #define RING_BYTES (256U << 10)
 #define MAP_BYTES (PAGE_BYTES + RING_BYTES)
 #define MAX_PAGES 32
-#ifdef UPAGER_BYTE_AUDIT
+#if defined(UPAGER_TAGGED) && (!defined(UPAGER_TCG_CONTROL) || !defined(UPAGER_BYTE_AUDIT))
+#error "UPAGER_TAGGED requires the TCG byte audit"
+#endif
+#if defined(UPAGER_BYTE_AUDIT) && !defined(UPAGER_TAGGED)
 #define WINDOWS 9
 #else
 #define WINDOWS 2
@@ -214,8 +217,9 @@ struct sample {
 };
 _Static_assert(sizeof(struct sample) == 24, "TID + ADDR layout");
 
-/* Only guest page numbers may cross the private guest port. In audit
- * builds the host controller also checks each HVA privately over a pipe.
+/* Raw HVAs stay on the private helper pipe. Keep the full byte audit
+ * before limiting the ordinary page list so the tagged controller can
+ * independently select and check (guest PFN, offset tag) pairs.
  */
 static void record_ram(struct window *w, const struct target *t, uint64_t hva)
 {

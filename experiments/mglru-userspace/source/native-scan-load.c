@@ -16,7 +16,13 @@
 #include <unistd.h>
 
 #define CG "/sys/fs/cgroup/pagerlab/"
-enum { PAGE = 4096, PAGES = 8192, BYTES = PAGE * PAGES, WAVES = 4, REQUEST = 128 };
+#ifndef NATIVE_PAGES
+#define NATIVE_PAGES 8192
+#endif
+#ifndef FIRST_REQUEST
+#define FIRST_REQUEST 128
+#endif
+enum { PAGE = 4096, PAGES = NATIVE_PAGES, BYTES = PAGE * PAGES, WAVES = 4, REQUEST = 128 };
 
 static void check(int ok, const char *why)
 {
@@ -126,7 +132,8 @@ static uint64_t now_ns(void)
 static void reclaim(unsigned wave)
 {
 	char request[64];
-	int n = snprintf(request, sizeof(request), "%u swappiness=0", REQUEST * PAGE);
+	unsigned pages = wave == 1 ? FIRST_REQUEST : REQUEST;
+	int n = snprintf(request, sizeof(request), "%u swappiness=0", pages * PAGE);
 	int fd = open(CG "memory.reclaim", O_WRONLY | O_CLOEXEC);
 
 	check(fd >= 0, "memory.reclaim");
@@ -137,7 +144,7 @@ static void reclaim(unsigned wave)
 
 	close(fd);
 	printf("NATIVE_SCAN_WAVE wave=%u requested=%u latency_ns=%" PRIu64 " rc=%d\n",
-	       wave, REQUEST, elapsed, rc);
+	       wave, pages, elapsed, rc);
 	require(!rc && elapsed, "timed memory.reclaim");
 }
 
@@ -195,7 +202,7 @@ int main(void)
 	for (int i = 0; i < COUNTERS; i++)
 		require(!events[i], "expected a fresh cgroup without setup reclaim");
 	printf("NATIVE_SCAN_SETUP cgid=%ju pages=%u waves=%u request_pages=%u swappiness=0\n",
-	       (uintmax_t)cg.st_ino, PAGES, WAVES, REQUEST);
+	       (uintmax_t)cg.st_ino, PAGES, WAVES, FIRST_REQUEST);
 	unsigned left = PAGES;
 	for (unsigned i = 1; i <= WAVES; i++) {
 		reclaim(i);

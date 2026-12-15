@@ -91,7 +91,7 @@ struct ap_feed {
 	struct ap_loss losses;
 	uint64_t base[2], start_ns, sequence;
 	uint32_t owner;
-	bool active, host;
+	bool active, host, tagged;
 	uint8_t raw[AP_RING_BYTES];
 };
 
@@ -152,14 +152,17 @@ static inline int ap_feed_open(struct ap_feed *f, const char *mode, pid_t owner,
 		return -EINVAL;
 	if (!strcmp(mode, "disabled"))
 		return 0;
-	if ((strcmp(mode, "auto") && strcmp(mode, "all-loads") && strcmp(mode, "host-linux")) ||
+	bool tagged = ap_host_tagged(mode);
+	bool host = tagged || !strcmp(mode, "host-linux");
+
+	if ((!host && strcmp(mode, "auto") && strcmp(mode, "all-loads")) ||
 	    owner <= 0 || owner == getpid() || !anon_base || !file_base ||
 	    (anon_base | file_base) % AP_PAGE_BYTES ||
 	    anon_base > (UINT64_C(1) << 56) - AP_FEED_SPAN ||
 	    file_base > (UINT64_C(1) << 56) - AP_FEED_SPAN ||
 	    (anon_base < file_base + AP_FEED_SPAN && file_base < anon_base + AP_FEED_SPAN))
 		return -EINVAL;
-	if (!strcmp(mode, "host-linux")) {
+	if (host) {
 		int fd = ap_host_open();
 
 		if (fd < 0) {
@@ -167,6 +170,7 @@ static inline int ap_feed_open(struct ap_feed *f, const char *mode, pid_t owner,
 			f->reason = "host_error";
 		} else {
 			f->host = true;
+			f->tagged = tagged;
 			f->fd = fd;
 			f->reason = "missing_window";
 		}
@@ -214,6 +218,7 @@ static inline int ap_feed_start(struct ap_feed *f)
 
 		if (rc)
 			return ap_feed_failed(f, "host_error", -rc);
+		f->start_ns = ap_host_ns(); /* after the enabled acknowledgement */
 		f->active = true;
 		return 0;
 	}
@@ -284,12 +289,26 @@ static inline void ap_feed_finish(struct ap_feed *f, bool scope_ok, struct ap_re
 	f->active = false;
 	if (f->host) {
 		struct ap_host_pages pages = { 0 };
-		int rc = ap_host_stop(f->fd, f->sequence, &pages);
+		uint64_t start = ap_host_ns();
+		int rc = ap_host_stop_mode(f->fd, f->sequence, &pages, f->tagged);
 
+		pages.elapsed_ns = ap_host_ns() - start;
+		pages.armed_ns = f->start_ns;
+		pages.stop_ns = start;
+		/* The host must keep the serial connection open until the vCPU
+		 * has consumed the complete second response. Never wait for an ACK. */
+		if (!rc && f->tagged && f->sequence == 2 &&
+		    write(f->fd, "ACK 2\n", 6) != 6)
+			rc = -EIO;
+		if (!rc && f->tagged && (!pages.armed_ns || start <= pages.armed_ns ||
+					!pages.elapsed_ns || pages.elapsed_ns > UINT64_C(150000000)))
+			rc = -ETIMEDOUT;
 		if (rc) {
 			ap_feed_failed(f, "host_error", -rc);
 			goto fallback;
 		}
+		if (f->tagged && !scope_ok)
+			pages = (struct ap_host_pages){ 0 };
 		if (f->sequence == 2) {
 			ap_feed_close(f);
 			f->reason = "missing_window";

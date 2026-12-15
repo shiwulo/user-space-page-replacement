@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /* Only aggregate counts and a bounded list of guest pages cross the
- * private link. Never persist page numbers or treat them as heat. */
+ * private link. Neither page numbers nor tags authenticate the owner. */
 #ifndef UPAGER_HOST_PERF_CLIENT_H
 #define UPAGER_HOST_PERF_CLIENT_H
 
@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <poll.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,7 +21,14 @@
 struct ap_host_pages {
 	unsigned n;
 	uint32_t pfn[32];
+	uint8_t tag[32];
+	uint64_t armed_ns, stop_ns, elapsed_ns; /* guest CLOCK_MONOTONIC */
 };
+
+static inline bool ap_host_tagged(const char *mode)
+{
+	return mode && (!strcmp(mode, "host-shadow") || !strcmp(mode, "host-protect"));
+}
 
 static inline uint64_t ap_host_ns(void)
 {
@@ -157,13 +165,23 @@ static inline int ap_host_start(int fd, unsigned window)
 	return strcmp(reply, window == 1 ? "STARTED 1" : "STARTED 2") ? -EPROTO : 0;
 }
 
-static inline int ap_host_stop(int fd, unsigned window, struct ap_host_pages *pages)
+/* The tagged collector already checked byte offset 0xa00 + (window-1)*256
+ * + tag. The daemon must still match the tag to a live file slot. */
+static inline int ap_host_stop_mode(int fd, unsigned window, struct ap_host_pages *pages,
+				    bool tagged)
 {
 	char reply[AP_HOST_CAP];
 	const char *cursor = reply;
+	const unsigned width = tagged ? 7 : 5;
+	struct ap_host_pages decoded = { 0 };
 	uint64_t id, samples, exact, nonzero, ram, lost, overflow, err, cycles, cycles_err, sent;
-	int rc = ap_host_exchange(fd, window == 1 ? "STOP 1\n" : "STOP 2\n", reply, 50);
+	int rc;
 
+	*pages = (struct ap_host_pages){ 0 };
+	if (window != 1 && window != 2)
+		return -EINVAL;
+	rc = ap_host_exchange(fd, window == 1 ? "STOP 1\n" : "STOP 2\n", reply,
+			      tagged ? 150 : 50);
 	if (rc)
 		return rc;
 	if (ap_host_number(&cursor, "RESULT ", &id) || id != window ||
@@ -177,35 +195,50 @@ static inline int ap_host_stop(int fd, unsigned window, struct ap_host_pages *pa
 	    ap_host_number(&cursor, " cycles=", &cycles) ||
 	    ap_host_number(&cursor, " cycles_err=", &cycles_err) ||
 	    ap_host_number(&cursor, " sent=", &sent) || sent > 32 || sent > ram ||
-	    strncmp(cursor, " pages=", 7) || strlen(cursor + 7) != sent * 5 ||
+	    strncmp(cursor, " pages=", 7) || strlen(cursor + 7) != sent * width ||
 	    err > 4095 || cycles_err > 4095 || ram > nonzero || nonzero > samples ||
 	    exact > samples || (sent && (err || cycles_err || lost || overflow || exact != samples)))
 		return -EPROTO;
 	cursor += 7;
-	for (unsigned i = 0; i < sent; i++, cursor += 5) {
-		uint32_t pfn = 0;
+	for (unsigned i = 0; i < sent; i++, cursor += width) {
+		uint32_t value = 0, pfn;
+		uint8_t tag;
 
-		for (unsigned k = 0; k < 5; k++) {
+		for (unsigned k = 0; k < width; k++) {
 			const char *hex = "0123456789abcdef";
 			const char *digit = strchr(hex, cursor[k]);
 
 			if (!digit)
 				return -EPROTO;
-			pfn = (pfn << 4) | (uint32_t)(digit - hex);
+			value = (value << 4) | (uint32_t)(digit - hex);
 		}
+		pfn = tagged ? value >> 8 : value;
+		tag = tagged ? (uint8_t)value : 0;
 		if (pfn < 256 || pfn >= 524288)
 			return -EPROTO;
 		for (unsigned j = 0; j < i; j++)
-			if (pages->pfn[j] == pfn)
+			if (decoded.pfn[j] == pfn && decoded.tag[j] == tag)
 				return -EPROTO;
-		pages->pfn[i] = pfn;
+		decoded.pfn[i] = pfn;
+		decoded.tag[i] = tag;
 	}
-	pages->n = sent;
 	fprintf(stderr, "ACCESS_HOST window=%u samples=%" PRIu64 " exact=%" PRIu64
 		" nonzero=%" PRIu64 " ram=%" PRIu64 " lost=%" PRIu64
 		" overflow=%" PRIu64 " err=%" PRIu64 " cycles=%" PRIu64
 		" cycles_err=%" PRIu64 " sent=%" PRIu64 "\n",
 		window, samples, exact, nonzero, ram, lost, overflow, err, cycles, cycles_err, sent);
+	/* An empty list can be a healthy negative control. A bad window
+	 * must never let the daemon reuse earlier tagged evidence. */
+	if (tagged && (!samples || !cycles || err || cycles_err || lost || overflow ||
+		       exact != samples))
+		return -EPROTO;
+	decoded.n = sent;
+	*pages = decoded;
 	return 0;
+}
+
+static inline int ap_host_stop(int fd, unsigned window, struct ap_host_pages *pages)
+{
+	return ap_host_stop_mode(fd, window, pages, false);
 }
 #endif

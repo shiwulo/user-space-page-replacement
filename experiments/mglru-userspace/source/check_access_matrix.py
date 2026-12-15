@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import sys
 
-from check_access import host_evidence, require, ties, transcript
+from check_access import TAGGED, host_evidence, require, ties, transcript
 
 
 def digest(run, name, manifest="manifest.before"):
@@ -18,7 +18,7 @@ def digest(run, name, manifest="manifest.before"):
     return actual
 
 
-def check_case(run, mode):
+def check_case(run, mode, expected_feed=None):
     common = tuple(digest(run, name) for name in (
         "bzImage", "root/init", "root/bin/mglru-ringd-fixture", "root/bin/upager-ringd",
         "root/bin/busybox", "data.raw"))
@@ -30,14 +30,19 @@ def check_case(run, mode):
     lines = transcript(run / "serial.raw", mode)
     feed = ""
     if (run / "root/access-feed").exists():
-        common += (digest(run, "root/access-feed"),)
+        feed_hash = digest(run, "root/access-feed")
         feed = (run / "root/access-feed").read_text(encoding="ascii").strip()
-        require(feed in ("auto", "disabled", "all-loads", "host-linux"), "feed file")
-    if feed == "host-linux":
+        require(feed in ("auto", "disabled", "all-loads", "host-linux", *TAGGED), "feed file")
+        if expected_feed is None:
+            common += (feed_hash,)
+    if expected_feed is not None:
+        require(feed == expected_feed and feed in TAGGED, "unexpected comparison arm")
+        digest(run, "initrd.gz")
+    if feed == "host-linux" or feed in TAGGED:
         common += (digest(run, "host-vcpu-perf"), digest(run, "qemu-ram.json", "manifest.after"))
         digest(run, "host-perf.log", "manifest.after")
-        host_evidence(run, lines)
-    if (run / "qemu-memory.txt").exists() or feed == "host-linux":
+        host_evidence(run, lines, tagged=feed in TAGGED)
+    if (run / "qemu-memory.txt").exists() or feed == "host-linux" or feed in TAGGED:
         common += (digest(run, "qemu-memory.txt"),)
     waves = ties(lines, mode, int(seed), feed)
     times = [int(line.split("pressure_ns=")[1]) for line in lines
@@ -45,6 +50,39 @@ def check_case(run, mode):
     print(f"{mode} seed={int(seed)} nominations=32,32 isolated=32,32 reclaimed=32,32 "
           f"refault=32,32 pressure_ns={times[0]},{times[1]} sha256={serial}")
     return common, serial, int(seed), waves
+
+
+def check_effect(shadow, protected, first):
+    aliases = set(range(first, first + 8))
+    require(len(shadow) == len(protected) == 2, "missing pair")
+    hits = []
+    for before, after in zip(shadow, protected):
+        require(len(set(before)) == len(set(after)) == 32, "incomplete or duplicate victims")
+        require(set(before) != set(after), "same victim set")
+        require(aliases.isdisjoint(after), "reclaimed a protected hot page")
+        hits.append(len(aliases.intersection(before)))
+    require(hits[0] > 0, "no effect on first-wave hot victims")
+    return hits
+
+
+def compare_protection(runs):
+    """Pair the same load and seed, reverse the regions, then change seed."""
+    require(len(runs) == 6, "expected three shadow/protect pairs")
+    cases = [check_case(run, f"access-tie-cold{int(i in (2, 3))}", TAGGED[i % 2])
+             for i, run in enumerate(runs)]
+    common, serial, seeds, waves = zip(*cases)
+    require(len(set(common)) == 1 and len(set(serial)) == len(runs),
+            "different builds or reused transcript")
+    require(seeds[0] == seeds[1] == seeds[2] == seeds[3] != seeds[4] == seeds[5], "seed controls")
+    for arm in (0, 1):
+        require([[i + 128 for i in w] for w in waves[arm]] == waves[arm + 2], "alias reversal")
+        require(all(set(x) != set(y) for x, y in zip(waves[arm], waves[arm + 4])), "reseed")
+    total = 0
+    for i in range(0, 6, 2):
+        hits = check_effect(waves[i], waves[i + 1], 8192 + 128 * (i == 2))
+        total += sum(hits)
+        print(f"pair={i // 2 + 1} seed={seeds[i]} shadow_hot={hits[0]},{hits[1]} protected_hot=0,0")
+    print(f"host_protection=verified reclaimed_per_arm=192 shadow_hot={total} protected_hot=0")
 
 
 def compare(runs):
@@ -63,8 +101,14 @@ def compare(runs):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("runs", nargs=4, type=Path, help="cold0, repeat, reseed, cold1")
+    parser.add_argument("--protection", action="store_true",
+                        help="three shadow/protect pairs for cold0, cold1, cold0 reseeded")
+    parser.add_argument("runs", nargs="+", type=Path, help="default order is cold0, repeat, reseed, cold1")
     try:
-        compare(parser.parse_args().runs)
+        args = parser.parse_args()
+        if args.protection:
+            compare_protection(args.runs)
+        else:
+            compare(args.runs)
     except (ValueError, OSError) as exc:
         sys.exit(f"matrix verification failed: {exc}")

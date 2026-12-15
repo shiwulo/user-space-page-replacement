@@ -7,7 +7,7 @@
  *                [--hold-ms H] [--max-samples K] [--max-dones K] \
  *                [--mode file|anon|bg|bg-anon] [--drain-ms D] [--file-batches 1..4]
  *
- * With --tie-seed N, --access-feed disabled|auto|all-loads|host-linux accepts a
+ * With --tie-seed N, --access-feed accepts a
  * sealed owner registration on fd 4. Success adds positive evidence only.
  * No stdin prompt.  Attaches to an inherited ring_fd opened by the non-root
  * memcg owner after ENABLE.  Uses timerfd + select() to refresh delta state,
@@ -34,6 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/select.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <time.h>
@@ -96,6 +97,8 @@ struct rd_ctx {
 	uint32_t epochs_since_reset;
 	uint64_t missed_ticks, draws;
 	bool sampling_gap;
+	bool scope_checked;
+	uint64_t scope_generation;
 	uint8_t last_refs[RD_SLOTS];
 
 	/* Outstanding ARMED batch state */
@@ -292,6 +295,7 @@ static int rd_init(struct rd_ctx *c, const struct rd_cfg *cfg,
 
 	memset(c, 0, sizeof(*c));
 	if (!cfg || (cfg->feed_mode && !cfg->random_ties) || cfg->file_batches > UP_RING_FILE_RUN_MAX ||
+	    (ap_host_tagged(cfg->feed_mode) && cfg->mode != RD_MODE_FILE) ||
 	    (cfg->file_batches > 1U && cfg->mode != RD_MODE_FILE) ||
 	    !cfg->batch || cfg->batch > UP_MGLRU_BATCH ||
 	    (sig_read_fd >= 0 && !rd_fd_selectable(sig_read_fd))) {
@@ -702,10 +706,11 @@ static const char *rd_select_picks(struct rd_ctx *c, uint32_t pol_sw)
 		}
 		if (c->cfg.random_ties) {
 			/* stderr keeps the existing supervisor protocol unchanged. */
-			fprintf(stderr, "ACCESS_TIE source=pte epoch=%" PRIu64
+			fprintf(stderr, "ACCESS_TIE source=%s epoch=%" PRIu64
 				" seed=%" PRIu64 " type=%u generation=%" PRIu64
 				" scanned=%" PRIu64 " tie=%u drawn=%u nominated=%u budget=%u\n",
-				c->last_seq, seed, si.type, next->seq, si.scanned,
+				c->cfg.feed_mode && !strcmp(c->cfg.feed_mode, "host-protect") ?
+				"pte_host" : "pte", c->last_seq, seed, si.type, next->seq, si.scanned,
 				si.tie_size, si.tie_drawn, si.picked, c->cfg.batch);
 			c->draws++;
 		}
@@ -787,6 +792,28 @@ static int rd_submit_picks(struct rd_ctx *c, FILE *out)
 	return 0;
 }
 
+/* This experiment uses a single owner on vCPU 0 and an independently
+ * registered inventory. The host has no guest process identifier. Both
+ * the physical page and the window-specific byte offset must agree with
+ * a live file slot. A failed check leaves the PTE policy untouched.
+ */
+static bool rd_scope_continues(struct rd_ctx *c, bool periodic, bool registered)
+{
+	struct up_ring_scope q = {
+		.seq = c->ep->seq, .owner_tgid = c->cfg.scope[0],
+		.anon_start = c->cfg.scope[1], .file_start = c->cfg.scope[2],
+	};
+	bool valid = periodic && registered &&
+		     !ioctl(up_ring_fd(c->ring), UP_RING_CHECK_SCOPE, &q);
+	bool same = valid && c->scope_checked && q.generation == c->scope_generation;
+
+	c->scope_checked = valid;
+	c->scope_generation = q.generation;
+	fprintf(stderr, "ACCESS_SCOPE epoch=%" PRIu64 " checked=%u continuous=%u\n",
+		(uint64_t)c->ep->seq, valid, same);
+	return same;
+}
+
 /* Feed reconstructed epoch into user-space MGLRU, select cold picks and ARM.
  * Returns 0 to continue, 1 on clean revoke, -1 on fatal error. */
 static int rd_process_epoch(struct rd_ctx *c, FILE *out, struct ap_report *report,
@@ -799,6 +826,7 @@ static int rd_process_epoch(struct rd_ctx *c, FILE *out, struct ap_report *repor
 	const char *upm = "ok";
 	uint32_t unknown = 0, fresh = 0, available = 0;
 	unsigned used = 0, extra = 0;
+	bool tagged = ap_host_tagged(c->cfg.feed_mode);
 	bool registered = e->pages[0] == AP_FEED_HALF && e->pages[1] == AP_FEED_HALF &&
 			  c->feed && c->cfg.scope[0] == (uint64_t)getppid();
 	char slots[RD_SLOT_TEXT];
@@ -809,13 +837,15 @@ static int rd_process_epoch(struct rd_ctx *c, FILE *out, struct ap_report *repor
 		if (rd_reset_mglru(c))
 			return -1;
 	}
-	/* Correlate host samples only with live inventory, for diagnostics.
-	 * A QEMU access cannot by itself establish a workload access. */
+	bool same = tagged && rd_scope_continues(c, periodic, registered);
+
 	if (c->feed && report->reason && !strcmp(report->reason, "host_only")) {
 		unsigned matched = 0, anon = 0, hot = 0, lower = 0;
 		const struct ap_host_pages *h = &report->host_pages;
+		uint64_t mask[4] = { 0 };
+		bool protect = tagged && !strcmp(c->cfg.feed_mode, "host-protect");
 
-		if (registered && !gap && c->have_epoch && !full && periodic) {
+		if (registered && !gap && c->have_epoch && !full && periodic && (!tagged || same)) {
 			for (unsigned j = 0; j < h->n; j++) {
 				uint16_t slot;
 				uint64_t since;
@@ -828,10 +858,36 @@ static int rd_process_epoch(struct rd_ctx *c, FILE *out, struct ap_report *repor
 					continue;
 				type = slot / UP_MGLRU_PAGES;
 				page = slot % UP_MGLRU_PAGES;
+				if (tagged) {
+					if (type != UPM_FILE || page != h->tag[j])
+						continue;
+					mask[page / 64] |= UINT64_C(1) << (page % 64);
+					if (protect)
+						report->hits[type][page] = 1;
+				}
 				matched++;
 				anon += type == UPM_ANON;
 				lower += type == UPM_FILE && page < AP_FEED_HALF / 2;
 				hot += !!(e->state[type][page] & UP_MGLRU_YOUNG);
+			}
+		}
+		if (tagged) {
+			fprintf(stderr, "ACCESS_TAG epoch=%" PRIu64 " armed_ns=%" PRIu64
+				" stop_ns=%" PRIu64 " reply_ns=%" PRIu64 " mask=%016" PRIx64
+				"%016" PRIx64 "%016" PRIx64 "%016" PRIx64 "\n",
+				(uint64_t)e->seq, h->armed_ns, h->stop_ns, h->elapsed_ns,
+				mask[3], mask[2], mask[1], mask[0]);
+			/* Count transmitted pairs separately from raw host samples. */
+			report->samples = h->n;
+			report->valid = matched;
+			report->outside = h->n - matched;
+			if (!same || gap || !c->have_epoch || full || !periodic)
+				report->reason = "scope_gap";
+			else if (matched && protect) {
+				report->source = "host_pebs";
+				report->reason = "ok";
+			} else {
+				report->reason = matched ? "shadow" : "no_match";
 			}
 		}
 		fprintf(stderr, "ACCESS_GPA epoch=%" PRIu64 " matched=%u anon=%u file_low=%u"
@@ -1430,7 +1486,7 @@ static int usage_err(FILE *out)
 		"--batch 1..32 --swappiness 0..201 [--hold-ms 5..9000] [--max-samples K] "
 		"[--max-dones K] [--mode file|anon|bg|bg-anon] [--drain-ms 0..9000] "
 		"[--file-batches 1..4] [--tie-seed 0..4294967295] "
-		"[--access-feed disabled|auto|all-loads|host-linux]\n");
+		"[--access-feed disabled|auto|all-loads|host-linux|host-shadow|host-protect]\n");
 	fflush(out);
 	return 2;
 }
@@ -1478,7 +1534,8 @@ static int rd_parse_cli(int argc, const char *const *argv, struct rd_cfg *cfg_ou
 			const char *mode = argv[i + 1];
 
 			if (cfg.feed_mode || (strcmp(mode, "disabled") && strcmp(mode, "auto") &&
-					      strcmp(mode, "all-loads") && strcmp(mode, "host-linux")))
+					      strcmp(mode, "all-loads") && strcmp(mode, "host-linux") &&
+					      !ap_host_tagged(mode)))
 				return usage_err(out);
 			cfg.feed_mode = mode;
 		} else if (!strcmp(argv[i], "--swappiness")) {

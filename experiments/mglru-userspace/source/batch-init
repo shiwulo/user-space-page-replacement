@@ -15,7 +15,7 @@ if [ -f /access-scan ]; then
     mode=
     for arg in $($b cat /proc/cmdline); do
         case "$arg" in
-            upager_scan=off|upager_scan=on|upager_scan=drop) mode=access-scan-${arg#*=} ;;
+            upager_scan=off|upager_scan=on|upager_scan=drop|upager_scan=path) mode=access-scan-${arg#*=} ;;
         esac
     done
     test -n "$mode"
@@ -25,6 +25,9 @@ if [ -f /access-scan ]; then
     echo START "$mode"
     /bin/native-scan-load
     $b cat /sys/kernel/debug/upager_scan
+    if [ "$mode" = access-scan-path ]; then
+        $b dmesg -s 131072 | $b sed -n '/^vmscan: UP_SCAN_PATH/s/^vmscan: //p'
+    fi
     echo END "$mode" 0
     echo BATCH_COMPLETE failed=0
     exit 0
@@ -111,6 +114,7 @@ if [ -f /mglru-file-cold0 ]; then cases=mglru-file-cold0; fi
 if [ -f /mglru-file-cold1 ]; then cases=mglru-file-cold1; fi
 if [ -f /mglru-perf-probe ]; then cases=mglru-perf-probe; fi
 if [ -f /access-observe ]; then cases=access-observe; fi
+if [ -f /access-scope ]; then cases=access-scope; fi
 if [ -f /access-tie-cold0 ]; then cases=access-tie-cold0; fi
 if [ -f /access-tie-cold1 ]; then cases=access-tie-cold1; fi
 if [ -f /mglru-ring ]; then cases=mglru-ring; fi
@@ -135,6 +139,8 @@ for mode in $cases; do
         /bin/mglru-epoch-fixture || rc=$?
     elif [ "$mode" = mglru-file-cold0 ] || [ "$mode" = mglru-file-cold1 ]; then
         /bin/mglru-file-fixture "$mode" || rc=$?
+    elif [ "$mode" = access-scope ]; then
+        /bin/access-scope || rc=$?
     elif [ "$mode" = access-observe ]; then
         $b dmesg | $b sed -n 's/^.*Performance Events:/QEMU_PEBS_CAP/p' || true
         /bin/access-pmu --disabled || rc=$?

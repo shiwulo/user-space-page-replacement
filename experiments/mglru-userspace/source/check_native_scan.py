@@ -21,15 +21,16 @@ def numbers(line, pattern, why):
     return values
 
 
-def workload(lines):
+def workload(lines, pages=PAGES, first=128):
     cgid, = numbers(lines[0],
-                    rf"NATIVE_SCAN_SETUP cgid={UINT} pages={PAGES} waves={WAVES} "
-                    r"request_pages=128 swappiness=0", "setup")
+                    rf"NATIVE_SCAN_SETUP cgid={UINT} pages={pages} waves={WAVES} "
+                    rf"request_pages={first} swappiness=0", "setup")
     require(cgid > 0, "missing cgroup id")
     times = []
     for wave in range(1, WAVES + 1):
         ns, = numbers(lines[wave],
-                      rf"NATIVE_SCAN_WAVE wave={wave} requested=128 latency_ns={UINT} rc=0",
+                      rf"NATIVE_SCAN_WAVE wave={wave} requested={first if wave == 1 else 128} "
+                      rf"latency_ns={UINT} rc=0",
                       f"memory.reclaim write {wave}")
         require(ns > 0, "zero latency")
         times.append(ns)
@@ -37,10 +38,10 @@ def workload(lines):
         lines[WAVES + 1],
         rf"NATIVE_SCAN_RESULT pgscan={UINT} pgsteal={UINT} pgscan_proactive={UINT} "
         rf"pgsteal_proactive={UINT} pgscan_direct=0 pgsteal_direct=0 pgscan_kswapd=0 "
-        rf"pgsteal_kswapd=0 oom=0 oom_kill=0 missing={UINT} checked_bytes={PAGES * 4096} "
-        rf"data_ok=1 post={PAGES}", "native readback and counters")
+        rf"pgsteal_kswapd=0 oom=0 oom_kill=0 missing={UINT} checked_bytes={pages * 4096} "
+        rf"data_ok=1 post={pages}", "native readback and counters")
     require(scan == proactive and steal == freed == missing, "reclaim attribution")
-    require(scan >= steal and WAVES <= missing <= PAGES, "reclaim progress")
+    require(scan >= steal and WAVES <= missing <= pages, "reclaim progress")
     return cgid, scan, steal, times
 
 

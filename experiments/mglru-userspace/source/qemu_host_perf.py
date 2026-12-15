@@ -15,6 +15,8 @@ LOW, SIZE = 1 << 20, 2 << 30
 CHECKS = (LOW, LOW + 4095, LOW + 4096, SIZE // 2, SIZE - 4096, SIZE - 1)
 RESULT = (r"RESULT {i} samples=\d+ exact=\d+ nonzero=\d+ ram=\d+ lost=\d+ "
           r"overflow=\d+ err=\d+ cycles=\d+ cycles_err=\d+ sent=\d+ pages=[0-9a-f]*\n")
+MAX_SAMPLES = (256 << 10) // 24  # host-vcpu-perf.c ring and TID + ADDR layout
+MAX_PAGES = 32
 
 
 def require(ok, reason):
@@ -29,6 +31,14 @@ def hva_to_gpa(base, address, length=1):
             LOW <= offset < SIZE and 0 < length <= SIZE - offset):
         return None
     return offset
+
+
+def mapped_hva(hmp, gpa):
+    raw = hmp(f"gpa2hva 0x{gpa:x}").strip()
+    m = re.fullmatch(r"Host virtual address for (0x[0-9a-f]+) \(upager\.ram\) is "
+                     r"(0x[0-9a-f]+)", raw)
+    require(m and int(m[1], 16) == gpa, "RAM mapping identity")
+    return int(m[2], 16)
 
 
 def check_layout(hmp):
@@ -54,11 +64,7 @@ def check_layout(hmp):
             spans.append((max(LOW, lo), end))
     require(spans == [(LOW, SIZE)], "split RAM or mapping hole")
     for point in CHECKS:
-        raw = hmp(f"gpa2hva 0x{point:x}").strip()
-        m = re.fullmatch(r"Host virtual address for (0x[0-9a-f]+) \(upager\.ram\) is "
-                         r"(0x[0-9a-f]+)", raw)
-        require(m and int(m[1], 16) == point and hva_to_gpa(base, int(m[2], 16)) == point,
-                "RAM offset round trip")
+        require(hva_to_gpa(base, mapped_hva(hmp, point)) == point, "RAM offset round trip")
     return base
 
 
@@ -85,15 +91,82 @@ class Qmp:
     def hmp(self, line):
         return self.call("human-monitor-command", **{"command-line": line})
 
+    def hmp_many(self, lines):
+        """Queue a bounded set of independent reverse lookups in one write."""
+        require(len(lines) <= MAX_PAGES, "too many lookups")
+        if not lines:
+            return {}
+        pending = dict(enumerate(lines))
+        requests = [dict(execute="human-monitor-command", id=i,
+                         arguments={"command-line": line}) for i, line in pending.items()]
+        self.p.stdin.write(b"".join(json.dumps(r).encode() + b"\n" for r in requests))
+        self.p.stdin.flush()
+        replies = {}
+        while pending:
+            message = self.read()
+            if "event" in message:
+                continue
+            i = message.get("id")
+            require(type(i) is int and i in pending and isinstance(message.get("return"), str),
+                    "unexpected reverse lookup reply")
+            replies[pending.pop(i)] = message["return"]
+        return replies
+
 
 def read_guest(peer, expected):
     require(peer.readline(64) == expected.encode() + b"\n", "unexpected guest perf request")
 
 
-def forward(proc, peer, command, pattern, log):
+def tagged_result(stream, hmp, base, window, batch=None):
+    """Turn one helper byte audit into bounded (guest PFN, slot) hints."""
+    require(window in (1, 2), "invalid tag window")
+    times = re.fullmatch(rb"TIMES (\d+) (\d+)\n", stream.readline(64))
+    require(times and 0 < int(times[1]) < int(times[2]) < 1 << 64, "invalid perf timing")
+    audit = stream.readline(6 + 17 * MAX_SAMPLES)
+    require(re.fullmatch(rb"AUDIT(?: [0-9a-f]{16})*\n", audit), "invalid address audit")
+    result = stream.readline(512)
+    require(re.fullmatch(RESULT.format(i=window).encode(), result), "invalid perf result")
+    prefix, suffix = result.split(b" sent=")
+    data = {key: int(value) for key, value in re.findall(r"(\w+)=(\d+)", prefix.decode())}
+    addresses = audit.split()[1:]
+    require(max(data.values()) < 1 << 64 and data["exact"] <= data["samples"] and
+            len(addresses) == data["ram"] <= data["nonzero"] <= data["samples"] <= MAX_SAMPLES,
+            "inconsistent perf accounting")
+    clean = (data["exact"] == data["samples"] and
+             not any(data[k] for k in ("lost", "overflow", "err", "cycles_err")))
+    first = 0xa00 + (window - 1) * 256
+    pages, pairs = {}, {}
+    for raw in addresses:
+        hva = int(raw, 16)
+        gpa = hva_to_gpa(base, hva)
+        require(gpa is not None, "invalid RAM sample")
+        pfn, offset = divmod(gpa, 4096)
+        # The helper limits its unfiltered page list independently. A valid
+        # tagged load can occur after 32 unrelated pages in the same audit.
+        if clean and len(pages) < MAX_PAGES:
+            pages[pfn] = None
+        slot = offset - first
+        if clean and data["cycles"] and 0 <= slot < 256 and len(pairs) < MAX_PAGES:
+            pairs[pfn, slot] = hva
+    expected = b"".join(b"%05x" % page for page in pages)
+    require(suffix == b"%d pages=%s\n" % (len(pages), expected), "helper page mismatch")
+    if batch is not None:
+        lines = [f"gpa2hva {hva - base:#x}" for hva in pairs.values()]
+        replies = batch(lines)
+        require(set(replies) == set(lines), "missing reverse lookup reply")
+        hmp = replies.__getitem__
+    for (pfn, slot), hva in pairs.items():
+        gpa = pfn * 4096 + first + slot
+        require(mapped_hva(hmp, gpa) == hva, "tagged byte round trip")
+    payload = b"".join(b"%05x%02x" % pair for pair in pairs)
+    return prefix + b" sent=%d pages=%s\n" % (len(pairs), payload)
+
+
+def forward(proc, peer, command, pattern, log, *, tagged=None):
     proc.stdin.write(command.encode() + b"\n")
     proc.stdin.flush()
-    reply = proc.stdout.readline(512)
+    reply = tagged_result(proc.stdout, *tagged) if tagged else proc.stdout.readline(512)
+    require(len(reply) <= 512, "oversized host perf response")
     require(re.fullmatch(pattern, reply.decode("ascii")), "invalid host perf response")
     log.write(reply.split(b" pages=", 1)[0].rstrip(b"\n") + b"\n")
     log.flush()
@@ -103,6 +176,7 @@ def forward(proc, peer, command, pattern, log):
 
 
 def session(machine, conn, helper):
+    tagged = os.getenv("UPAGER_ACCESS_FEED") in ("host-shadow", "host-protect")
     tgid, _, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
     conn.settimeout(40)
     with conn.makefile("rwb") as peer, open("host-perf.log", "xb") as log:
@@ -121,8 +195,14 @@ def session(machine, conn, helper):
                         cmd = f"{op} {i}"
                         read_guest(peer, cmd)
                         pattern = f"STARTED {i}\n" if op == "START" else RESULT.format(i=i)
-                        forward(monitor, peer, cmd, pattern, log)
+                        audit = (machine.hmp, base, i, machine.hmp_many) if tagged and op == "STOP" else None
+                        forward(monitor, peer, cmd, pattern, log, tagged=audit)
                 require(monitor.wait(3) == 0, "host perf helper failed")
+                if tagged:
+                    # Closing the socket immediately after the final flush
+                    # can race the guest UART draining the remaining bytes.
+                    read_guest(peer, "ACK 2")
+                    log.write(b"ACK 2\n")
             finally:
                 if monitor.poll() is None:
                     monitor.terminate()
@@ -155,7 +235,7 @@ def main(argv, run_session=session):
                     machine = Qmp(p)
                     with server.accept()[0] as peer:
                         run_session(machine, peer, helper)
-                    require(p.wait(25) == 0, "guest failed")
+                        require(p.wait(25) == 0, "guest failed")
                 finally:
                     if p.poll() is None:
                         p.terminate()

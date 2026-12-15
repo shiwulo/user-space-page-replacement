@@ -18,7 +18,7 @@ def register(disk, cpus, nodes, concurrent, names):
 
 
 # @ expands a pair of mirrored cases.
-register('dual', 2, 1, False, 'access-observe access-tie-cold@ access-scan-off access-scan-on access-scan-drop')
+register('dual', 2, 1, False, 'access-observe access-scope access-tie-cold@ access-scan-off access-scan-on access-scan-drop access-scan-path')
 register('none', 2, 1, False, """
 age-anon large mglru-perf-probe small swap-cascade swap-drain swap-hot swap-native swap-pipe swap-policy
 swap-recycle swap-warm

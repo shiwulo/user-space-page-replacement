@@ -11,6 +11,7 @@ from check_mglru_ringd import verify_mglru_ringd
 
 MASK = (1 << 64) - 1
 SLOT = 8192
+TAGGED = ("host-shadow", "host-protect")
 
 
 def require(condition, why):
@@ -104,7 +105,7 @@ def observe(lines):
     return f"timer_pte=verified disabled={results[0]} pmu={results[1]} all_loads={results[2]}"
 
 
-def host_report(line, window):
+def host_report(line, window, tagged=False):
     fields = "samples exact nonzero ram lost overflow err cycles cycles_err sent".split()
     m = re.fullmatch(rf"ACCESS_HOST window={window}" + "".join(rf" {k}=(\d+)" for k in fields), line)
     require(m, "host record or window")
@@ -113,7 +114,8 @@ def host_report(line, window):
             and data["samples"] == data["exact"] > 0, "host attribution or precision")
     require(data["cycles"] > 0 and not any(data[k] for k in ("lost", "overflow", "err", "cycles_err")),
             "host perf error, loss or missing cycles")
-    require(data["sent"] <= min(data["ram"], 32) and bool(data["sent"]) == bool(data["ram"]),
+    require(data["sent"] <= min(data["ram"], 32) and
+            (tagged or bool(data["sent"]) == bool(data["ram"])),
             "bounded page transfer")
     return data
 
@@ -128,13 +130,15 @@ def gpa_report(line, seq, sent, mode):
     return matched
 
 
-def host_evidence(run, lines):
+def host_evidence(run, lines, tagged=False):
     rows = [line for line in lines if line.startswith("ACCESS_HOST ")]
     require(len(rows) == 2, "two host reports required")
     reply = ["READY errno=0"]
     for i, row in enumerate(rows, 1):
-        host_report(row, i)
+        host_report(row, i, tagged)
         reply += [f"STARTED {i}", row.replace("ACCESS_HOST window=", "RESULT ", 1)]
+    if tagged:
+        reply.append("ACK 2")
     require((run / "host-perf.log").read_text("ascii").splitlines() == reply,
             "host and guest window reports differ")
     layout = json.loads((run / "qemu-ram.json").read_text("ascii"))
@@ -143,6 +147,7 @@ def host_evidence(run, lines):
             "unverified RAM layout")
     memory = (run / "qemu-memory.txt").read_text("ascii")
     accel = "tcg" if memory.startswith("q35,accel=tcg,") else "kvm"
+    require(not tagged or accel == "tcg", "byte tags require TCG")
     require(memory == f"q35,accel={accel},memory-backend=upager.ram,max-ram-below-4g=2G\n"
             "-m\n2G\n-object\nmemory-backend-memfd,id=upager.ram,size=2G,share=off,"
             "seal=on,merge=off,dump=off\n", "RAM configuration")
@@ -195,15 +200,65 @@ def feed_record(line, mode, epoch):
     return reason, f
 
 
+def tagged_window(lines, ordered, seq, feed, first, previous=0):
+    """The independent workload specifies exactly eight repeatedly read pages."""
+    active = seq in (2, 3)
+    if active:
+        require(len(lines) > len(ordered), "missing alias workload")
+        row = lines[len(ordered)]
+        load = re.fullmatch(rf"ACCESS_ALIAS window={seq-1} first={first} mapped=128 repeated=8 "
+                            r"loads=524288 begin_ns=(\d+) end_ns=(\d+)", row)
+        require(load, "alias range or read count")
+        ordered.append(row)
+        require(len(lines) > len(ordered), "missing tagged host record")
+        row = lines[len(ordered)]
+        sent = host_report(row, seq - 1, tagged=True)["sent"]
+        require(sent >= 8, "insufficient tags")
+        ordered.append(row)
+    require(len(lines) > len(ordered), "missing scope record")
+    # The last inventory can follow a CQ wakeup instead of a timer.
+    checked = "[01]" if seq == 4 else "1"
+    row = lines[len(ordered)]
+    require(re.fullmatch(rf"ACCESS_SCOPE epoch={seq} checked={checked} continuous={int(active)}", row),
+            "unverified or discontinuous registration")
+    ordered.append(row)
+    samples = valid = used = 0
+    source, reason = "pte", "missing_window"
+    if active:
+        mask = 255 << first
+        require(len(lines) > len(ordered), "missing tag result")
+        row = lines[len(ordered)]
+        tag = re.fullmatch(rf"ACCESS_TAG epoch={seq} armed_ns=(\d+) stop_ns=(\d+) "
+                           rf"reply_ns=(\d+) mask={mask:064x}", row)
+        require(tag and 0 < int(tag[3]) <= 150_000_000, "incorrect or late byte tags")
+        require(previous < int(tag[1]) <= int(load[1]) < int(load[2]) <= int(tag[2]) <= MASK,
+                "alias work outside the sampling window")
+        previous = int(tag[2]) + int(tag[3])
+        ordered.append(row)
+        ordered.append(f"ACCESS_GPA epoch={seq} matched=8 anon=0 file_low={8 if not first else 0} "
+                       f"file_high={8 if first else 0} young=0")
+        samples, valid, reason = sent, 8, "shadow"
+        if feed == "host-protect":
+            source, reason, used = "host_pebs", "ok", 8
+    ordered.append(f"ACCESS_FEED mode={feed} source={source} reason={reason} epoch={seq} "
+                   f"errno=0 samples={samples} valid={valid} invalid=0 lost=0 overflow=0 "
+                   f"used={used} extra={used} foreign=0 stale=0 outside={samples-valid} "
+                   "throttled=0 malformed=0")
+    return previous
+
+
 def ties(lines, mode, seed, feed=""):
     require(mode in ("access-tie-cold0", "access-tie-cold1"), "invalid tie direction")
     require(0 <= seed < 1 << 32, "seed range")
     start = SLOT + (128 if mode.endswith("1") else 0)
     candidates = set(range(start, start + 128))
+    protect = feed == "host-protect"
+    protected = set(range(start, start + 8)) if protect else set()
     # stderr is archived before stdout. Both streams have strict ordering.
     ordered = []
     waves = []
     setup = []
+    previous = 0
     for seq in range(1, 5):
         if feed == "host-linux" and seq in (2, 3):
             require(len(lines) > len(ordered), "missing host report")
@@ -214,7 +269,9 @@ def ties(lines, mode, seed, feed=""):
             row = lines[len(ordered)]
             gpa_report(row, seq, host["sent"], mode)
             ordered.append(row)
-        if feed:
+        if feed in TAGGED:
+            previous = tagged_window(lines, ordered, seq, feed, start - SLOT, previous)
+        elif feed:
             require(len(lines) > len(ordered), "missing feed")
             row = lines[len(ordered)]
             reason, data = feed_record(row, feed, seq)
@@ -222,21 +279,27 @@ def ties(lines, mode, seed, feed=""):
             ordered.append(row)
         fresh, young = (512, 512) if seq == 1 else (0, 128)
         available = 0 if seq == 1 else len(candidates)
+        if seq in (2, 3):
+            available -= len(protected)
         ordered.append(f"ACCESS_SAMPLE source=pte epoch={seq} young={young} "
                        f"unknown={128-len(candidates)} fresh={fresh} available={available} "
                        "missed=0 gap=0 overflows=0 refaults=0")
         if seq < 3:
             continue
-        n = len(candidates)
-        ordered.append(f"ACCESS_TIE source=pte epoch={seq} seed={seed} type=1 "
+        # A positive access in the two measured epochs moves the folio
+        # out of the oldest generation. The fourth epoch has no PMU window.
+        pool = candidates - protected
+        n = len(pool)
+        policy = "pte_host" if protect else "pte"
+        ordered.append(f"ACCESS_TIE source={policy} epoch={seq} seed={seed} type=1 "
                        f"generation=0 scanned={n} tie={n} drawn=32 nominated=32 budget=32")
-        slots = draw(candidates, seed, 32)
+        slots = draw(pool, seed, 32)
         waves.append(slots)
         candidates.difference_update(slots)
         seed += 1
-    if feed and setup[0][0] != "missing_window":
+    if setup and setup[0][0] != "missing_window":
         require(len(set(setup)) == 1, "feed initialization changed")
-    elif feed and feed != "host-linux":
+    elif setup and feed != "host-linux":
         require(all(r in ("no_samples", "no_valid_addr", "ok") for r, _ in setup[1:3])
                 and setup[3] == setup[0], "feed interval changed")
     require(lines[:len(ordered)] == ordered, "timer coverage or cutoff group")
@@ -277,6 +340,13 @@ def ties(lines, mode, seed, feed=""):
 
 def verify(mode, path, seed, feed=""):
     lines = transcript(path, mode)
+    if mode == "access-scope":
+        require(not seed and not feed and lines == [
+            "ACCESS_SCOPE_RESULT status=verified child=ok self=ESTALE old_seq=ESTALE owner=ESTALE "
+            "anon=ESTALE file=ESTALE generation_in=EINVAL stable=1 invalidated=ESTALE "
+            "same_pfn=1 token_changed=1 remap=ESTALE revoked=1", "END access-scope 0"
+        ], "scope controls or revocation")
+        return "ring_scope=verified token_changed=1 remap=ESTALE"
     if mode == "access-observe":
         require(not feed, "unexpected feed")
         return observe(lines)
@@ -286,8 +356,8 @@ def verify(mode, path, seed, feed=""):
         reasons = [line.split(" reason=")[1].split()[0] for line in lines
                    if line.startswith("ACCESS_FEED ")]
         detail = f" feed={feed} epochs={','.join(reasons)}"
-    if feed == "host-linux":
-        detail += host_evidence(Path(path).parent, lines)
+    if feed == "host-linux" or feed in TAGGED:
+        detail += host_evidence(Path(path).parent, lines, tagged=feed in TAGGED)
     return f"timer_pte=verified random_tie=verified seed={seed} confirmed=64 readback_refault=64{detail}"
 
 

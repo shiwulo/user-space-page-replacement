@@ -34,8 +34,20 @@ fi
 scan_arg=
 if [[ $suite == access-scan-* ]]; then
     scan_arg=" upager_scan=${suite#access-scan-}"
+    pages=8192
+    first=128
+    if [[ $suite == access-scan-path ]]; then
+        pages=${UPAGER_PATH_PAGES:-8192}
+        first=${UPAGER_PATH_FIRST:-128}
+        [[ $pages == 2048 || $pages == 8192 ]] || exit 2
+        [[ $first == 128 || ($pages == 8192 && $first == 768) ]] || exit 2
+    fi
     "${CC:-gcc}" -std=gnu11 -O2 -Wall -Wextra -Werror -static -Iinclude \
+        -DNATIVE_PAGES="$pages" -DFIRST_REQUEST="$first" \
         "$src/native-scan-load.c" -o root/bin/native-scan-load
+elif [[ $suite == access-scope ]]; then
+    "${CC:-gcc}" -std=gnu11 -O2 -Wall -Wextra -Werror -static -Iinclude \
+        "$src/access-scope.c" "$src/upager_ring.c" -o root/bin/access-scope
 elif [[ $suite == access-observe ]]; then
     "${CC:-gcc}" -std=gnu11 -O2 -Wall -Wextra -Werror -static -Iinclude \
         "$src/access-pmu.c" -o root/bin/access-pmu
@@ -48,7 +60,7 @@ elif [[ $suite == access-tie-cold[01] ]]; then
     feed=${UPAGER_ACCESS_FEED:-}
     case "$feed" in
         "") ;;
-        disabled|auto|all-loads|host-linux) echo "$feed" >root/access-feed ;;
+        disabled|auto|all-loads|host-linux|host-shadow|host-protect) echo "$feed" >root/access-feed ;;
         *) echo "invalid UPAGER_ACCESS_FEED" >&2; exit 2 ;;
     esac
     "${CC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror -static -Iinclude \
@@ -117,7 +129,7 @@ fi
 memory=(-m 768M)
 machine=q35,accel=kvm
 launcher=()
-if [[ ${feed:-} == host-linux ]]; then
+if [[ ${feed:-} == host-* ]]; then
     [[ ${UPAGER_RECLAIM_TRACE:-0} == 0 ]] || { echo "ttyS1 already in use" >&2; exit 2; }
     host_flags=()
     case "${UPAGER_HOST_ACCEL:-kvm}" in
@@ -125,11 +137,15 @@ if [[ ${feed:-} == host-linux ]]; then
         tcg) machine=q35,accel=tcg; host_flags=(-DUPAGER_TCG_CONTROL) ;;
         *) exit 2 ;;
     esac
+    if [[ $feed != host-linux ]]; then
+        [[ $machine == q35,accel=tcg ]] || { echo "tagged experiment requires TCG" >&2; exit 2; }
+        host_flags+=(-DUPAGER_BYTE_AUDIT -DUPAGER_TAGGED)
+    fi
     "${HOSTCC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror "${host_flags[@]}" "$src/host-vcpu-perf.c" -o host-vcpu-perf
     sha256sum host-vcpu-perf >>manifest.before
     launcher=(python3 -B "$src/qemu_host_perf.py")
 fi
-if [[ ${feed:-} == host-linux || ${UPAGER_QEMU_RAM:-} == 2G ]]; then
+if [[ ${feed:-} == host-* || ${UPAGER_QEMU_RAM:-} == 2G ]]; then
     [[ $nodes == 1 && $suite == access-* ]] || exit 2
     machine+=,memory-backend=upager.ram,max-ram-below-4g=2G
     memory=(-m 2G -object memory-backend-memfd,id=upager.ram,size=2G,share=off,seal=on,merge=off,dump=off)
@@ -165,13 +181,15 @@ timeout -k 5 120 "${launcher[@]}" "${QEMU:-qemu-system-x86_64}" \
     -append "console=ttyS0 rdinit=/init loglevel=3 upager_lab_driver=1 upager_pressure_guest=1 transparent_hugepage=never oops=panic panic=1$scan_arg" \
     </dev/null >serial.raw 2>qemu.err
 sha256sum serial.raw > manifest.after
-if [[ ${feed:-} == host-linux ]]; then
+if [[ ${feed:-} == host-* ]]; then
     sha256sum qemu-ram.json host-perf.log >>manifest.after
 fi
 if [[ $suite == access-* ]]; then
     sha256sum qemu-cpu.txt >> manifest.after
 fi
-if [[ $suite == access-scan-* ]]; then
+if [[ $suite == access-scan-path ]]; then
+    exec python3 -B "$src/check_native_path.py" "$suite" serial.raw
+elif [[ $suite == access-scan-* ]]; then
     exec python3 -B "$src/check_native_scan.py" "$suite" serial.raw
 elif [[ $suite == access-* ]]; then
     exec python3 -B "$src/check_access.py" "$suite" serial.raw "${seed:-}" "${feed:-}"
