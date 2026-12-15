@@ -688,6 +688,22 @@ struct up_mglru_result {
  * Completion masks have the same meaning as for ARM_SWAP.
  */
 #define UP_RING_ARM_BG_SWAP _IO(0xb7, 124)
+/* ARM_FILE_RUN atomically accepts all 1..4 posted file commands. They
+ * must use the same inventory and disjoint slots. One matching owner
+ * memory.max visit to the target LRU vector can claim one command,
+ * in FIFO order. An allocation may trigger multiple visits.
+ * The entire run shares ARM's 10-second deadline. Reserve and read one
+ * DONE per accepted command, with slot = zero-based command index and
+ * state = total commands. Each mask indexes that command alone.
+ *
+ * An unclaimed suffix gets empty masks on cancellation, expiry, an
+ * unexpected mapping change or a failed claim. A successful claim may
+ * return partial masks. Its exact unmaps do not stale the suffix.
+ * CANCEL during a claim returns -EBUSY. Read completions and retry
+ * CANCEL if needed. REFRESH requires the entire run to have finished.
+ */
+#define UP_RING_ARM_FILE_RUN _IO(0xb7, 125)
+#define UP_RING_FILE_RUN_MAX 4
 /* After ARM_SWAP or ARM_BG_SWAP succeeds and before refreshing, DRAIN
  * accepts one SQ command with the same seq and a nonempty ordered subset
  * of submitted but unreclaimed logical slots. The first valid request

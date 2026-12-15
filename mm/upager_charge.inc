@@ -1,14 +1,24 @@
 // SPDX-License-Identifier: GPL-2.0
-/* One immutable batch per ring. No folio or mm_users reference is held
+/* One immutable submission per ring. No folio or mm_users reference is held
  * between ARM and a matching reclaim. Direct charges use the owner mm,
  * kswapd takes a temporary mm_users reference. Neither waits on the
  * daemon or takes the region mutex in reclaim.
  */
+/* A file run keeps one registry slot across all claims. nr == 0 for
+ * the original single-command operations. Only values survive a claim.
+ */
+struct ub_file_run {
+	struct up_mglru_apply queued[UP_RING_FILE_RUN_MAX - 1];
+	unsigned int nr, index, registry;
+	bool expired;
+};
+
 struct ub_ring_job {
 	unsigned long expires;
-	unsigned int scanned;
 	bool anon, background;
+	struct ub_file_run run;
 	struct up_mglru_apply req;
+	unsigned int scanned;
 	struct up_mglru_result result;
 	struct ub_capture cap;
 	struct ub_unmap target[UP_MGLRU_BATCH];
@@ -40,37 +50,47 @@ static void ub_ring_unpublish(struct ub_ring *b)
 	spin_unlock(&ub_job_lock);
 }
 
-static int ub_ring_arm(struct file *file, u32 free, u32 posted, unsigned int cmd)
+/* Validate the entire submission before touching either shared index.
+ * A racing SQ producer cannot change a request after its private copy.
+ */
+static int ub_ring_snapshot(struct ub_ring *b, u32 head, u32 nr)
 {
-	struct ub_ring *b = file->private_data;
-	struct ub_mglru_scope *s = b->scope;
 	struct ub_ring_job *j = b->job;
-	u32 head = b->cq->sq_head;
-	unsigned long flags;
-	unsigned int i, pos = ARRAY_SIZE(ub_armed);
+	unsigned int i, k, n;
 	int rc;
 
-	if (!posted)
-		return -EAGAIN;
-	if (!free)
-		return ub_ring_overflow(b);
-	if (lru_gen_enabled())
-		return -EOPNOTSUPP;
-	/* A previous completion may have beaten its delayed timeout. */
-	cancel_delayed_work_sync(&b->timeout);
-	memset(j, 0, sizeof(*j));
-	j->anon = cmd == UP_RING_ARM_SWAP || cmd == UP_RING_ARM_BG_SWAP;
-	j->background = cmd == UP_RING_ARM_BG || cmd == UP_RING_ARM_BG_SWAP;
-	memcpy(&j->req, &b->sq->cmd[head & (UP_RING_SQ_SIZE - 1)], sizeof(j->req));
-	barrier();
-	rc = ub_mglru_validate(s, &j->req);
-	if (rc)
-		return rc;
+	for (n = 0; n < nr; n++) {
+		struct up_mglru_apply *req = n ? &j->run.queued[n - 1] : &j->req;
+
+		memcpy(req, &b->sq->cmd[(head + n) & (UP_RING_SQ_SIZE - 1)], sizeof(*req));
+		barrier();
+		rc = ub_mglru_validate(b->scope, req);
+		if (rc)
+			return rc;
+		for (i = 0; i < req->count; i++)
+			if (j->anon != (req->slot[i] < UP_MGLRU_PAGES))
+				return -EOPNOTSUPP;
+		for (k = 0; k < n; k++) {
+			const struct up_mglru_apply *prev = k ? &j->run.queued[k - 1] : &j->req;
+
+			for (i = 0; i < req->count; i++)
+				for (unsigned int p = 0; p < prev->count; p++)
+					if (prev->slot[p] == req->slot[i])
+						return -EINVAL;
+		}
+	}
+	return 0;
+}
+
+static void ub_ring_prepare(struct ub_ring *b)
+{
+	struct ub_mglru_scope *s = b->scope;
+	struct ub_ring_job *j = b->job;
+	unsigned int i;
+
 	for (i = 0; i < j->req.count; i++) {
 		u16 slot = j->req.slot[i];
 
-		if (j->anon != (slot < UP_MGLRU_PAGES))
-			return -EOPNOTSUPP;
 		j->target[i].mm = s->region->mm;
 		j->target[i].stale = &s->stale;
 		j->target[i].addr = (j->anon ? s->region->start : s->region->file_start) +
@@ -81,6 +101,38 @@ static int ub_ring_arm(struct file *file, u32 free, u32 posted, unsigned int cmd
 	j->cap.count = j->req.count;
 	j->cap.exact = j->target;
 	j->cap.userspace_drain = j->anon;
+}
+
+static int ub_ring_arm(struct file *file, u32 free, u32 posted, unsigned int cmd)
+{
+	struct ub_ring *b = file->private_data;
+	struct ub_mglru_scope *s = b->scope;
+	struct ub_ring_job *j = b->job;
+	u32 head = b->cq->sq_head;
+	u32 nr = cmd == UP_RING_ARM_FILE_RUN ? posted : 1;
+	unsigned long flags;
+	unsigned int i, pos = ARRAY_SIZE(ub_armed);
+	int rc;
+
+	if (!posted)
+		return -EAGAIN;
+	if (nr > UP_RING_FILE_RUN_MAX)
+		return -E2BIG;
+	if (free < nr)
+		return ub_ring_overflow(b);
+	if (lru_gen_enabled())
+		return -EOPNOTSUPP;
+	/* A previous completion may have beaten its delayed timeout. */
+	cancel_delayed_work_sync(&b->timeout);
+	memset(j, 0, sizeof(*j));
+	j->anon = cmd == UP_RING_ARM_SWAP || cmd == UP_RING_ARM_BG_SWAP;
+	j->background = cmd == UP_RING_ARM_BG || cmd == UP_RING_ARM_BG_SWAP;
+	if (cmd == UP_RING_ARM_FILE_RUN)
+		j->run.nr = nr;
+	rc = ub_ring_snapshot(b, head, nr);
+	if (rc)
+		return rc;
+	ub_ring_prepare(b);
 	j->expires = jiffies + 10 * HZ;
 
 	spin_lock(&ub_job_lock);
@@ -108,10 +160,12 @@ static int ub_ring_arm(struct file *file, u32 free, u32 posted, unsigned int cmd
 		rc = -ESTALE;
 	} else {
 		s->ready = 0;
+		j->run.registry = pos;
+		b->armed_generation = b->generation;
 		WRITE_ONCE(b->phase, UB_JOB_ARMED);
 		ub_armed[pos] = file;
 		WRITE_ONCE(ub_nr_armed, ub_nr_armed + 1);
-		smp_store_release(&b->cq->sq_head, head + 1);
+		smp_store_release(&b->cq->sq_head, head + nr);
 	}
 	spin_unlock_irqrestore(&s->change_lock, flags);
 out:
@@ -164,8 +218,56 @@ static void ub_drain_record(struct ub_ring *b, int status)
 	s->watch.seq = d->seq;
 }
 
-/* The ARM ioctl reserved this completion slot. A second producer cannot
- * write the CQ until the release store to phase below.
+/* Return true if an unclaimed command remains. Only exact unmaps of
+ * this command can advance the run past its inventory generation. An
+ * unmapped page might still be resident, so count removals, not frees.
+ */
+static bool ub_ring_advance(struct ub_ring *b, int status, u32 *tail)
+{
+	struct ub_mglru_scope *s = b->scope;
+	struct ub_ring_job *j = b->job;
+	struct ub_file_run *run = &j->run;
+	unsigned int i, removed = 0;
+
+	lockdep_assert_held(&ub_job_lock);
+	lockdep_assert_held(&s->change_lock);
+	if (++run->index == run->nr)
+		goto finished;
+	if (!status) {
+		for (i = 0; i < j->req.count; i++)
+			removed += j->target[i].removed;
+		if (run->expired || time_after_eq(jiffies, j->expires))
+			status = -ETIMEDOUT;
+		else if (s->invalidating || READ_ONCE(s->stale) ||
+			 s->generation - b->armed_generation != removed)
+			status = -ESTALE;
+	}
+	if (!status) {
+		b->armed_generation = s->generation;
+		j->req = run->queued[run->index - 1];
+		memset_startat(j, 0, scanned);
+		ub_ring_prepare(b);
+		return true;
+	}
+	/* The current DONE retains its actual result. Retire every
+	 * unclaimed command with no effects, even if the CQ wraps.
+	 */
+	for (; run->index < run->nr; run->index++) {
+		const struct up_mglru_apply *req = &run->queued[run->index - 1];
+		struct up_ring_event *e = ub_ring_event(b, (*tail)++, req->seq, UP_RING_DONE);
+
+		e->slot = run->index;
+		e->state = run->nr;
+		e->done.count = req->count;
+		e->done.status = status;
+	}
+finished:
+	ub_ring_drop(run->registry);
+	return false;
+}
+
+/* ARM reserved all completion slots. A second producer cannot write
+ * the CQ until the release store to phase below.
  */
 static void ub_ring_complete(struct ub_ring *b, int status)
 {
@@ -175,8 +277,13 @@ static void ub_ring_complete(struct ub_ring *b, int status)
 	u32 tail = b->cq->tail;
 	struct up_ring_event *e;
 	unsigned long flags;
+	bool run = j->run.nr, more = false;
 
-	e = ub_ring_event(b, tail, res->seq, UP_RING_DONE);
+	e = ub_ring_event(b, tail++, res->seq, UP_RING_DONE);
+	if (run) {
+		e->slot = j->run.index;
+		e->state = j->run.nr;
+	}
 	e->done.status = status;
 	e->done.count = res->count;
 	if (!status) {
@@ -185,13 +292,19 @@ static void ub_ring_complete(struct ub_ring *b, int status)
 		e->done.reclaimed = res->reclaimed;
 		e->done.recent = res->recent;
 	}
+	if (run)
+		spin_lock(&ub_job_lock);
 	spin_lock_irqsave(&s->change_lock, flags);
 	ub_drain_record(b, status);
-	smp_store_release(&b->cq->tail, tail + 1);
-	smp_store_release(&b->phase, UB_JOB_IDLE);
+	if (run)
+		more = ub_ring_advance(b, status, &tail);
+	smp_store_release(&b->cq->tail, tail);
+	smp_store_release(&b->phase, more ? UB_JOB_ARMED : UB_JOB_IDLE);
 	spin_unlock_irqrestore(&s->change_lock, flags);
+	if (run)
+		spin_unlock(&ub_job_lock);
 	wake_up_interruptible_poll(&s->changed, EPOLLIN | EPOLLRDNORM |
-					       EPOLLOUT | EPOLLWRNORM);
+					       (more ? 0 : EPOLLOUT | EPOLLWRNORM));
 }
 
 /* Readers of the CQ tail can immediately issue a new ioctl. Pair the
@@ -208,6 +321,14 @@ static enum ub_job_phase ub_ring_phase(struct ub_ring *b)
 	return phase;
 }
 
+static void ub_ring_claim(struct ub_ring *b, unsigned int i)
+{
+	lockdep_assert_held(&ub_job_lock);
+	WRITE_ONCE(b->phase, UB_JOB_RUNNING);
+	if (!b->job->run.nr)
+		ub_ring_drop(i);
+}
+
 static int ub_ring_stop(struct ub_ring *b, int status)
 {
 	unsigned int i;
@@ -217,8 +338,15 @@ static int ub_ring_stop(struct ub_ring *b, int status)
 	rc = ub_ring_phase(b) == UB_JOB_RUNNING ? -EBUSY : -ENOENT;
 	for (i = 0; i < ARRAY_SIZE(ub_armed); i++) {
 		if (ub_armed[i] && ub_armed[i]->private_data == b) {
-			ub_ring_drop(i);
-			WRITE_ONCE(b->phase, UB_JOB_RUNNING);
+			if (rc == -EBUSY) {
+				/* The running claimant owns completion. The
+				 * sole timer cannot cancel it or run again.
+				 */
+				if (status == -ETIMEDOUT)
+					b->job->run.expired = true;
+				break;
+			}
+			ub_ring_claim(b, i);
 			rc = 0;
 			break;
 		}
@@ -278,14 +406,13 @@ static struct file *ub_ring_take(struct lruvec *lv, const unsigned long *nr)
 		if (!ub_armed[i])
 			continue;
 		b = ub_armed[i]->private_data;
-		if (!ub_job_matches(b, lruvec_memcg(lv), lruvec_pgdat(lv)->node_id,
+		if (READ_ONCE(b->phase) != UB_JOB_ARMED ||
+		    !ub_job_matches(b, lruvec_memcg(lv), lruvec_pgdat(lv)->node_id,
 				    current->mm, nr))
 			continue;
 		file = get_file_active(&ub_armed[i]);
-		if (file) {
-			WRITE_ONCE(b->phase, UB_JOB_RUNNING);
-			ub_ring_drop(i);
-		}
+		if (file)
+			ub_ring_claim(b, i);
 		break;
 	}
 	spin_unlock(&ub_job_lock);
@@ -360,7 +487,7 @@ static int ub_charge_isolate(struct ub_ring *b, struct scan_control *sc, struct 
 	if (!mmap_read_trylock(mm))
 		return -EAGAIN;
 	if (!ub_mglru_current(s) || !ub_mglru_ranges(s->region, vmas) ||
-	    READ_ONCE(s->generation) != b->generation)
+	    READ_ONCE(s->generation) != b->armed_generation)
 		goto out;
 	for (i = 0; i < j->req.count; i++) {
 		u16 slot = j->req.slot[i];
@@ -371,7 +498,7 @@ static int ub_charge_isolate(struct ub_ring *b, struct scan_control *sc, struct 
 		if (recent)
 			j->result.recent |= BIT(i);
 	}
-	if (!ub_mglru_current(s) || READ_ONCE(s->generation) != b->generation)
+	if (!ub_mglru_current(s) || READ_ONCE(s->generation) != b->armed_generation)
 		goto out;
 	rc = 0;
 	for (i = 0; i < j->req.count; i++) {

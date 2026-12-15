@@ -56,7 +56,7 @@ struct ub_ring {
 	struct ub_drain drain;
 	struct delayed_work timeout;
 	enum ub_job_phase phase;
-	u64 generation;
+	u64 generation, armed_generation;
 	bool sampling;
 };
 
@@ -117,7 +117,7 @@ static __poll_t ub_ring_poll(struct file *file, poll_table *wait)
 	 * Let an interested daemon cancel and resample early. Claim
 	 * can race this hint. A running job may cause its own CLEARs.
 	 */
-	if (phase == UB_JOB_ARMED && s->generation != b->generation)
+	if (phase == UB_JOB_ARMED && s->generation != b->armed_generation)
 		mask |= EPOLLPRI;
 	spin_unlock_irqrestore(&s->change_lock, flags);
 	if (used > UP_RING_CQ_SIZE || posted > UP_RING_SQ_SIZE)
@@ -282,7 +282,8 @@ static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	struct ub_ring *b = file->private_data;
 	struct ub_mglru_scope *s = b->scope;
 	bool arm = cmd == UP_RING_ARM || cmd == UP_RING_ARM_SWAP ||
-		   cmd == UP_RING_ARM_BG || cmd == UP_RING_ARM_BG_SWAP;
+		   cmd == UP_RING_ARM_BG || cmd == UP_RING_ARM_BG_SWAP ||
+		   cmd == UP_RING_ARM_FILE_RUN;
 	u32 used, posted, sq_tail;
 	int rc;
 
