@@ -901,6 +901,8 @@ int main(int argc, char **argv)
 	refresh_bg = argc == 2 && !strcmp(argv[1], "kswapd-bg-refresh");
 	int split = argc == 2 && !strcmp(argv[1], "kswapd-bg-six-split");
 	int follow_bg = argc == 2 && (!strcmp(argv[1], "kswapd-bg-follow") ||
+				      !strcmp(argv[1], "kswapd-bg-follow-native") ||
+				      !strcmp(argv[1], "kswapd-bg-follow-half") ||
 				      !strcmp(argv[1], "kswapd-bg-follow-zero") ||
 				      !strcmp(argv[1], "kswapd-bg-follow-even"));
 	int six = follow_bg || split || (argc == 2 && !strcmp(argv[1], "kswapd-bg-six"));

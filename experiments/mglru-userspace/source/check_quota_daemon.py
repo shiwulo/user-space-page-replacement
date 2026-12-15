@@ -203,7 +203,7 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False, single_try=False, reset_refs=False, renew=False, flush_epoch=False, rearm=False, keep_window=False, pooled=False, dense=False, watch_pool=False, choice=False, normal=False, feedback=False, extend=False, tight=False, late_ref=False, rise=False, actions=False, restart=False, renewed=None, trim_initial=False, inherited=None, start_percent=75, full_map=False):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False, single_try=False, reset_refs=False, renew=False, flush_epoch=False, rearm=False, keep_window=False, pooled=False, dense=False, watch_pool=False, choice=False, normal=False, feedback=False, extend=False, tight=False, late_ref=False, rise=False, actions=False, restart=False, renewed=None, trim_initial=False, inherited=None, start_percent=75, full_map=False, node_pages=32):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     older_file, older_anon = set(), set()
@@ -493,7 +493,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
         if follow:
             allow, saved = read_follow(take("QD_FOLLOW "), gen, policy)
             node = fields(take("QD_NODE_AGE "), "gen pages calls before assigned taken isolated aged")
-            check(node["gen"] == gen and node["pages"] == 32 and node["calls"] * 32 == node["before"] and
+            check(node["gen"] == gen and node["pages"] == node_pages and node["calls"] * 32 == node["before"] and
                   node["calls"] * node["pages"] == node["assigned"] == node["taken"] ==
                   node["isolated"] == node["aged"], node)
         clusters = []

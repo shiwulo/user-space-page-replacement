@@ -321,6 +321,22 @@ class TestQuotaDaemon(unittest.TestCase):
                 with self.subTest(policy=policy, field=old[:10]), self.assertRaises(ValueError):
                     replay(text.replace(old, new, 1), policy)
 
+    def test_follow_node_control(self):
+        from check_bg_quota import verify_follow
+        g = dict(anon=dict(taken=1000, reclaimed=0), file=dict(taken=3000, reclaimed=3000),
+                 active=dict(taken=800), active_anon=dict(taken=128), aging=[dict(aged=800)],
+                 aging_anon=[dict(aged=128)], tail=dict(aged=0), follow=800,
+                 stop=dict(reason=0), reason="stop", node_age=dict(pages=0, calls=0, aged=0))
+        c = dict(pgscan=4000, pgsteal=3000, pgrefill=992, pgdeactivate=992)
+        verify_follow("bg-follow", g, c)
+        for n in (928, 991, 993):
+            with self.assertRaises(ValueError):
+                verify_follow("bg-follow", g, c | dict(pgrefill=n, pgdeactivate=n))
+        g.update(node_age=dict(pages=16, calls=4, aged=64), active_anon=dict(taken=192))
+        verify_follow("bg-follow", g, c)
+        with self.assertRaises(ValueError):
+            verify_follow("bg-follow", g, c | dict(pgdeactivate=1024, pgrefill=1024))
+
     def test_follow_zero(self):
         from check_bg_quota import verify_follow
         from check_quota_daemon import read_follow
@@ -330,11 +346,11 @@ class TestQuotaDaemon(unittest.TestCase):
             read_follow(line[:-1], 1, "bg-follow-zero")
         g = dict(anon=dict(taken=1, reclaimed=0), file=dict(taken=2500, reclaimed=2500),
                  active=dict(taken=1), active_anon=dict(taken=32), aging=[dict(aged=1)],
-                 node_age=dict(calls=1, aged=32),
+                 node_age=dict(pages=32, calls=1, aged=32),
                  aging_anon=[], tail=dict(aged=0), follow=0, stop=dict(reason=11), reason="pri")
         c = dict(pgscan=2502, pgsteal=2501, pgrefill=33, pgdeactivate=33)
         with self.assertRaises(ValueError):
-            verify_follow("bg-follow-zero", g | dict(node_age=dict(calls=0, aged=0)), c)
+            verify_follow("bg-follow-zero", g | dict(node_age=dict(pages=32, calls=0, aged=0)), c)
         verify_follow("bg-follow-zero", g, c)
         with self.assertRaises(ValueError):
             verify_follow("bg-follow-zero", g, c | dict(pgsteal=2500))

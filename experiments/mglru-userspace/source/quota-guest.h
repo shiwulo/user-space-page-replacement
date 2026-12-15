@@ -43,6 +43,11 @@ static pid_t launch_at(const char *policy, int single, int nid, const char *path
 	check(daemon >= 0, "start daemon");
 	if (!daemon) {
 		check(dup2(log, STDOUT_FILENO) == STDOUT_FILENO, "daemon output");
+		if (!strcmp(policy, "bg-follow-native") || !strcmp(policy, "bg-follow-half")) {
+			execl("/bin/upager-quota", "upager-quota", "--cgroup", group, "--policy", "bg-follow",
+			      "--node-pages", !strcmp(policy, "bg-follow-half") ? "16" : "0", NULL);
+			_exit(127);
+		}
 		if (feed[0] >= 0) {
 			char arg[24];
 

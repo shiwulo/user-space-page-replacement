@@ -3727,3 +3727,25 @@ daemon 把 513–1,024 頁預算的檔案比例降為向上取整的三分之二
 - kswapd-bg-follow 符合序列 `2b51e84e549cdf4dee76fbd0b6d563a2b7594cb0ee2e6a329f52ea7e9515e024`
 - kswapd-bg-six-split 符合序列 `a9f4be87a54473858b8bd4318f278e8d509a1769449fcae26ebadda8a7e78953`
 - qd-follow-guard 符合序列 `fbf641a65a9568f053d115af91318e1902f7ba132e3f59187dc7a5042e6d2988`
+
+### 396–397 · 固定檔案再提名，只改節點降級額度
+
+同一核心、相同的四類提名政策和水位設定。daemon 的 --node-pages 參數限於 follow 系列，範圍 0–32。0 保留原生節點老化，掃描結尾的降級仍按使用者額度。共八次獨立開機，第 396 組第一次 16 頁試跑在施壓前空閒頁由 3,047 變為 3,843，高於低水位 3,740，觸發檢查拒絕。保留失敗分母，沒有修改水位或把未觸發視為零差額。
+
+- 0 頁兩次。節點授權呼叫為零，群組補入、降級在票外各有 768 頁，掃描與實收差額為零。
+- 16 頁三次有效。24 次節點降級合計 384 頁，掃描 6,236 頁，實收 3,774 頁，含追加的 1,086 頁。四項差額均為零。
+- 32 頁兩次。24 次節點降級合計 768 頁，掃描 6,357 頁，實收 3,846 頁，含追加的 1,158 頁。四項差額均為零。
+
+七個有效窗各拒絕 28 個單欄變造，共 196 個。另驗五項錯誤參數、122 項離線測試及 C11 ASan/UBSan。以上為單群組首波測量。32 頁模式結束時，非活躍匿名、非活躍檔案、活躍檔案、活躍匿名各有 5,466、1,822、2,524、2,726 頁。後三類已不足以原樣再提供每類 3,072 個候選。
+
+- 396 映像 SHA-256 `2b3aac884a306bf41c22ee1f2efe3213a9f5d8d98053f86664a985ef5c5c485a`
+- kswapd-bg-follow-half 失敗序列 `def453f0e0faffbfdc36437dbcef4beb638da4d069c5ea7f12ce21446876f6ee`
+- kswapd-bg-follow-half 符合序列 `1d6fbe4b6061f23a9bf89910666340348dc7ad567cc2a1606f4c222a5caddd13`
+- kswapd-bg-follow-native 符合序列 `f283713adea4d50efbe0db0a437ee435520111d2c72b70abb52a128d8ca0725c`
+- kswapd-bg-follow 符合序列 `c391c1a5853f5bf482f451803411fff2941ece5a4046696901bf607b094bbaba`
+- kswapd-bg-follow 符合序列 `1b3af696ff58aba3940d6519fb5524e2092249c79ddcab4992603082028657ee`
+
+- 397 映像 SHA-256 `2b3aac884a306bf41c22ee1f2efe3213a9f5d8d98053f86664a985ef5c5c485a`
+- kswapd-bg-follow-half 符合序列 `3b3b7d5f3f416827ff2166e25c9e444d3a2d54193714fa8320bce743382beb6b`
+- kswapd-bg-follow-half 符合序列 `2a9c0c5ae463142d4cb9033a54ba1cad4f50675aa473d01767c18dd17ded5dcd`
+- kswapd-bg-follow-native 符合序列 `6d895a9bb965371ef0a38fe567aaa98c870a2a74440346c780bcdec3595802a5`

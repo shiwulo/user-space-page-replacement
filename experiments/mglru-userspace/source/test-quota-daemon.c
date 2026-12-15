@@ -540,6 +540,7 @@ static void sample(enum policy p, unsigned gen)
 			}
 			if (follow) {
 				_Static_assert(UP_FOLLOW_WORDS == 42, "compacted active-file mask");
+				assert(buf.follow.node_pages == 32 && !buf.follow.reserved);
 				_Static_assert(sizeof(struct up_follow_info) == 360, "follow info");
 				for (unsigned j = 0; j < r.windows * limit; j++) {
 					int allow = p == BG_FOLLOW || (p == BG_FOLLOW_EVEN && !(j & 1));

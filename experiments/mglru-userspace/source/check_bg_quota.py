@@ -55,7 +55,8 @@ def read_probes(take, ids, saved, two=False):
 
 def verify_follow(policy, g, c):
     from check_refresh import ticket_deactivated
-    check(g["node_age"]["calls"] > 0, g["node_age"])
+    native_node = g["node_age"]["pages"] == 0
+    check((g["node_age"]["calls"] == 0) == native_node, g["node_age"])
     a, f = g["anon"], g["file"]
     extra = max(0, f["taken"] - FOLLOW_BASE)
     aged = ticket_deactivated(g)
@@ -71,7 +72,10 @@ def verify_follow(policy, g, c):
         check(not g["follow"] and not extra and refusal and outside[1] > 0, policy)
     else:
         check(0 < extra <= g["follow"] and f["reclaimed"] > FOLLOW_BASE, policy)
-        if policy == "bg-follow":
+        if native_node:
+            check(not refusal and outside[:2] == (0, 0) and
+                  outside[2] == outside[3] > 0 and outside[2] % 32 == 0, outside)
+        elif policy == "bg-follow":
             check(not refusal and not any(outside), (policy, refusal, outside))
 
 
@@ -113,6 +117,9 @@ def verify_bg(take, suite):
     carry = guard or trim or suite == "kswapd-bg-continue"
     compact = carry or suite in ("kswapd-bg-pairguard", "kswapd-bg-reuseguard", "kswapd-bg-orderguard", "kswapd-bg-mapguard", "kswapd-bg-compact", "kswapd-bg-endguard", "kswapd-bg-offsetguard")
     split = suite == "kswapd-bg-six-split"
+    node_pages = {"bg-follow-native": 0, "bg-follow-half": 16}.get(policy, 32)
+    if node_pages != 32:
+        policy = "bg-follow"
     follow = policy in FOLLOW
     six = follow or split or suite == "kswapd-bg-six"
     alt = compact or six or suite == "kswapd-bg-alt"
@@ -121,9 +128,9 @@ def verify_bg(take, suite):
     deep = stop or suite == "kswapd-bg-deep"
     wide = suite == "kswapd-bg-wide"
     reverse = suite == "kswapd-direct-guard"
-    first_policy = ("tail-half" if reverse else suite.removeprefix("kswapd-") if six else "bg-alt" if alt else
+    first_policy = ("tail-half" if reverse else policy if six else "bg-alt" if alt else
                     "bg-reserve" if reserve else "bg-deep" if deep else "bg-wide" if wide else "bg-half")
-    gens = verify_daemon(take, first_policy, stop)
+    gens = verify_daemon(take, first_policy, stop, node_pages=node_pages)
     check(len(gens) == 2, suite)
     idle, g = gens
     check(not idle["count"] and not idle["tail"]["calls"] and idle["reason"] == "timer", suite)
