@@ -16,6 +16,10 @@ The [resident test](review/resident-hot-pages.md) keeps one daemon, owner,
 ring and cgroup for the full three minutes. It replays all 96 victims per
 boot and checks the sampled hot half against independent memory pressure,
 kernel return values and file contents.
+An [optional deferred LRU insertion test](review/deferred-lru-add.md)
+tracks file pages still pending on the faulting CPU after readback.
+Both three-minute runs recognized all 96 refaults and reproduced the
+original victim order. The boot option defaults to off.
 In a separate [paired memory.max test](review/host-pebs-selection.md),
 the daemon uses corroborated host PEBS hits to protect hot file pages
 accessed through a second mapping. Optional [same-boot kernel stacks](review/host-pebs-selection.md#同一次開機的核心回傳與呼叫堆疊)

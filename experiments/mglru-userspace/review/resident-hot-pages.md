@@ -50,14 +50,16 @@
 
 ## 駐留、頁面身分和立即回傳
 
+後續的[延後加入 LRU 測試](deferred-lru-add.md)開啟選用的核心功能，兩組均辨認全部 96 次重新載入，提名順序與上圖相同。以下保留原始對照數據。
+
 `mincore` 與內容比對確認每組 96 頁都已讀回。結束時兩組 daemon 均辨認 73 次 refault。兩組其餘各 23 頁已駐留，最後一次走訪時 `folio_test_lru()` 仍為假。核心逐輪讀回後記到的 `off_lru` 在兩組皆為 18、5、23。最後一次變化都在 epoch 492，此後直到 714，daemon 的未知數量與核心的變化紀錄一致。此處只能核對缺口數量，無法由計數推斷每個缺席頁的身分。客體內建 MGLRU 由 [init](../source/resident-init) 關閉，使用者空間維護世代，核心 classic LRU 負責最後的資格檢查及回收。
 
-[核心記錄](../../../mm/upager_mglru.inc#L310)預設關閉。啟用 `upager_inventory_trace=1` 後，在原有判斷點統計 LRU 失敗數，離開頁表走訪後用 `pr_info` 印出首次及變化，最多 16 筆。首筆另用 `dump_stack()`。[檢查程式](../source/check_resident_path.py)核對同一次開機的兩條序列埠、cgroup、每個 epoch、五個首次堆疊及三波回收結果。這是核心日誌與堆疊傾印。每波的 `UP_PATH` 記錄均已取得，堆疊只涵蓋首次呼叫。
+[核心記錄](../../../mm/upager_mglru.inc#L451)預設關閉。啟用 `upager_inventory_trace=1` 後，在原有判斷點統計 LRU 失敗數，離開頁表走訪後用 `pr_info` 印出首次及變化，最多 16 筆。首筆另用 `dump_stack()`。[檢查程式](../source/check_resident_path.py)核對同一次開機的兩條序列埠、cgroup、每個 epoch、五個首次堆疊及三波回收結果。這是核心日誌與堆疊傾印。每波的 `UP_PATH` 記錄均已取得，堆疊只涵蓋首次呼叫。
 
 | 呼叫點 | 當下需要的結果與後續動作 |
 | --- | --- |
-| [ub_mglru_pte](../../../mm/upager_mglru.inc#L319) | `folio_test_lru` 為假就不能列入可選頁。後續的隔離仍要重驗資格 |
-| [ub_ring_refresh](../../../mm/upager_ring.inc#L182) | `ub_mglru_sample` 成功後才可核對世代及發布差異。錯誤快照不能當冷頁證據 |
+| [ub_mglru_pte](../../../mm/upager_mglru.inc#L337) | `folio_test_lru` 為假就不能列入可選頁。後續的隔離仍要重驗資格 |
+| [ub_ring_refresh](../../../mm/upager_ring.inc#L161) | `ub_mglru_sample` 成功後才可核對世代及發布差異。錯誤快照不能當冷頁證據 |
 | [rd_process_epoch、rd_submit_picks](../source/upager-ringd.c) | 先檢查頁面身分、世代推進、選頁及 ARM 回傳，受理後才進入等待結果的狀態 |
 | [shrink_lruvec](../../../mm/vmscan.c#L6189) | `ub_ring_reclaim` 每次實收 32 頁，當次目標為 32，達標後直接返回。未達標須繼續原生掃描 |
 | [try_charge_memcg](../../../mm/memcontrol.c#L2435) | `try_to_free_mem_cgroup_pages` 每次回傳 32，配置者結合可用餘額和配置條件決定是否重試 |
