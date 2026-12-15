@@ -138,7 +138,8 @@ def verify_concurrent(take, suite):
     retain = suite in ("qd-direct-retain0", "qd-direct-retain1")
     no_extra = suite in ("qd-direct-noextra0", "qd-direct-noextra1")
     miss_probe = no_extra or suite in ("qd-direct-miss0", "qd-direct-miss1")
-    delta_file = miss_probe or suite in ("qd-direct-delta0", "qd-direct-delta1")
+    meter = suite in ("qd-direct-meter0", "qd-direct-meter1")
+    delta_file = meter or miss_probe or suite in ("qd-direct-delta0", "qd-direct-delta1")
     sample_file = delta_file or suite in ("qd-direct-allpte0", "qd-direct-allpte1")
     sample = sample_file or suite in ("qd-direct-sample0", "qd-direct-sample1")
     trace_try = sample or suite in ("qd-direct-tries0", "qd-direct-tries1")
@@ -220,7 +221,7 @@ def verify_concurrent(take, suite):
         if direct:
             policy = "tail-full" if not ratio and side == high else "tail-half"
         gens = verify_daemon(take, policy, timed=timed, audit_file=audit, long_direct=direct_retry or suite[:-1] == "qd-direct-long",
-                             high=high if adaptive else None, shift=shift, auto_volume=auto_scan, auto_age=auto_age, mapped=mapped, region=region, protect=protect, recent=2 if retain else int(recent), observe=observe, reserve=reserve and not no_extra, trace_try=trace_try and not no_extra, sample=sample, sample_file=sample_file, delta_file=delta_file,
+                             high=high if adaptive else None, shift=shift, auto_volume=auto_scan, auto_age=auto_age, mapped=mapped, region=region, protect=protect, recent=2 if retain else int(recent), observe=observe, reserve=reserve and not no_extra, trace_try=trace_try and not no_extra, sample=sample, sample_file=sample_file, delta_file=delta_file, meter=meter,
                              percent=(25 if side == high or volume else 12) if ratio and not adaptive else 0,
                              volume=(100 if side == high else 75) if volume else 0,
                              stride=side if side in absent else None, bitmap="both" if both else bitmap)

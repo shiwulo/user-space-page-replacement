@@ -14,7 +14,7 @@ from check_scope import CG, STATE
 from check_stride import delta_reads, history, read_stride
 
 
-def audit_busy(lines, logs):
+def audit_busy(lines, logs, meter):
     """Keep busy requests, actual scans and file removals separate."""
     records = iter(line for line in lines if line.startswith(
         ("MIX_PAR_GATE ", "MIX_ALLOC ", "MIX_PAR_CHARGE ", "MIX_BUSY ")))
@@ -42,7 +42,17 @@ def audit_busy(lines, logs):
     check(all(writers[0][k] != writers[1][k] for k in ("pid", "cgroup")) and
           max(w["start_ns"] for w in writers) < min(w["end_ns"] for w in writers), writers)
     for side, log in enumerate(logs):
-        skipped = read_busy(take, writers[side])
+        if meter:
+            rows = [fields(line, "gen passes tails anon file active active_anon")
+                    for line in log.splitlines() if line.startswith("QD_EXHAUST ")]
+            check([r.pop("gen") for r in rows] == [1, 2, 3, 4], "meter order")
+            check(not any(any(r.values()) for r in rows[:-1]), "idle misses")
+            r = rows[-1]
+            skipped = [r[k] for k in ("anon", "file", "active", "active_anon")]
+            check(r["passes"] or not any(skipped), "missing pass")
+            skipped[-1] += 32*r["tails"]
+        else:
+            skipped = read_busy(take, writers[side])
         states = [fields(line, "point side " + STATE) for line in lines
                   if line.startswith("MIX_SCOPE_STATE ") and f" side={side} " in line]
         stats = [fields(line, "point side " + CG) for line in lines
@@ -74,14 +84,14 @@ def audit(raw):
     lines = raw.splitlines()
     starts = [line for line in lines if line.startswith("START ")]
     check(len(starts) == 1, "single trial required")
-    match = re.fullmatch(r"START qd-direct-(allpte|delta|miss|noextra)([01])", starts[0])
+    match = re.fullmatch(r"START qd-direct-(allpte|delta|miss|noextra|meter)([01])", starts[0])
     check(match and lines.count("END " + starts[0][6:] + " 0") == 1 and
           lines.count("BATCH_COMPLETE failed=0") == 1, "incomplete guest")
     delta, high = match[1] != "allpte", int(match[2])
     logs = re.split(r"(?m)^MIX_SCOPE_LOG side=([01])$", raw)
     check(len(logs) == 5 and logs[1::2] == ["0", "1"], "scope order")
-    if match[1] in ("miss", "noextra"):
-        audit_busy(lines, logs[2::2])
+    if match[1] in ("miss", "noextra", "meter"):
+        audit_busy(lines, logs[2::2], match[1] == "meter")
     for side, log in enumerate(logs[2::2]):
         picks = re.findall(r"(?m)^QD_PICK gen=4 name=(file|active) window=([0-3]) .* mask=([0-9a-f]{128})$", log)
         check([(name, int(w)) for name, w, _ in picks] ==

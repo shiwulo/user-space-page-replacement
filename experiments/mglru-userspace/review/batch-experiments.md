@@ -3130,3 +3130,17 @@ audit_file_prefix.py 另外列出配置差額，不會放寬完整檢查。六�
 - 320 映像 SHA-256 `399811b595e2c79e5ab22cdd1942f8da7616064d2d8d5d3dcc58f1439849782f`
 - qd-direct-noextra0 符合序列 `9079aa8aa6bbf41c9f027a658e6df9cace159353a4fce73eda00b7a29ed89763`
 - qd-direct-noextra1 失敗序列 `7ccd64c864335b8fe9856ac56861a6ec5653eedf2b7f330c4d3fbe2f8ac2858b`
+
+### P10 第 321–322 組　一般寫入者與按票耗盡計數
+
+命令 92 查詢命令 87 的額外取鎖全部失敗次數和四類請求。只在耗盡時尋找 RCU 仍可見的同 lruvec 記帳物件，跨代可能漏計或歸入新票，撤下前可能包含剛過期或正在關閉的票。零值不保證全程沒有原生回收。退役查詢在鎖外等待讀者排空，兩次讀回會影響補票間隔。普通票拒絕查詢，退役前回 EAGAIN，退役後兩次讀值須相等。
+
+321 方向 1 側 0 觀測到一次耗盡，請求為非活躍匿名 0、檔案 1、活躍檔案 2、活躍匿名 1。掃描差額 1、降級差額 3。檔案取用 710 頁，實際缺 711 頁。位置 1 屬先前讀取且未選中，單驗最後一輪將漏報。該窗失敗。321 另一窗及 322 兩窗過，四窗合計 52 份變體均拒絕。
+
+- 321 映像 SHA-256 `4b5296917ffefdfd7066af85b8a402280f1235e902510d3c5fda481d4a30bef1`
+- qd-direct-meter0 符合序列 `39302ae1f43d264f69a3cdda9db6f3567362beebcde780335c29b82e3b67a4e7`
+- qd-direct-meter1 失敗序列 `10fcf319b0aec885e27bdf6e7c96dcf6482fd9b002e44fcaba2ebdf13dcb0934`
+
+- 322 映像 SHA-256 `4b5296917ffefdfd7066af85b8a402280f1235e902510d3c5fda481d4a30bef1`
+- qd-direct-meter0 符合序列 `bc287598244d722921572e26cc7f7a8ed3115ae90a3ca03bb6a6561bc5b71543`
+- qd-direct-meter1 符合序列 `eea49314c803bdcf772e9f2e4c0505d264d96afb23acfef731c91b0a55c37f5f`

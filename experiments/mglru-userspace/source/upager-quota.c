@@ -1340,6 +1340,14 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			next = start + 50;
 			continue;
 		}
+		if (try_report == 2) {
+			struct up_direct_misses early;
+
+			if (ioctl(fd, UP_PRE_DIRECT_MISSES, &early) != -1 || errno != EAGAIN) {
+				close(fd);
+				return EPROTO;
+			}
+		}
 		if (try_report) {
 			struct up_direct_tries early;
 
@@ -1517,6 +1525,18 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			else if (memcmp(&stop, &repeat, sizeof(stop)))
 				err = EPROTO;
 		}
+		if (!err && try_report == 2) {
+			struct up_direct_misses a, b;
+
+			if (ioctl(fd, UP_PRE_DIRECT_MISSES, &a) || ioctl(fd, UP_PRE_DIRECT_MISSES, &b))
+				err = errno;
+			else if (memcmp(&a, &b, sizeof(a)))
+				err = EPROTO;
+			else
+				printf("QD_EXHAUST gen=%" PRIu64 " passes=%llu tails=%llu anon=%llu file=%llu "
+				       "active=%llu active_anon=%llu\n", gen, a.passes, a.tails, a.anon, a.file,
+				       a.active, a.active_anon);
+		}
 		if (!err && try_report) {
 			struct up_direct_tries a, b;
 
@@ -1660,8 +1680,9 @@ int main(int argc, char **argv)
 			sample_file = 1;
 		} else if (!strcmp(argv[i], "--sample-young") && !sample_young && !strcmp(argv[i+1], "1")) {
 			sample_young = 1;
-		} else if (!strcmp(argv[i], "--try-report") && !try_report && !strcmp(argv[i+1], "1")) {
-			try_report = 1;
+		} else if (!strcmp(argv[i], "--try-report") && !try_report &&
+			   (!strcmp(argv[i+1], "1") || !strcmp(argv[i+1], "both"))) {
+			try_report = !strcmp(argv[i+1], "both") ? 2 : 1;
 		} else if (!strcmp(argv[i], "--lock-tries") && !lock_tries && !strcmp(argv[i+1], "4")) {
 			lock_tries = 4;
 		} else if (!strcmp(argv[i], "--region-fd") && region_fd < 0) {

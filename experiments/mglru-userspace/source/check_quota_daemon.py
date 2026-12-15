@@ -181,7 +181,7 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     previous_file = set()
@@ -372,6 +372,9 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             check(take("QD_RATIO ") == f"QD_RATIO gen={gen} percent={percent}", percent)
         if volume:
             check(take("QD_VOLUME ") == f"QD_VOLUME gen={gen} percent={volume}", volume)
+        if meter:
+            exhausted = fields(take("QD_EXHAUST "), "gen passes tails anon file active active_anon")
+            check(exhausted.pop("gen") == gen and not any(exhausted.values()), exhausted)
         if trace_try:
             acquired = []
             for depth in range(1, 5):

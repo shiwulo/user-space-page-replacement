@@ -492,6 +492,11 @@ struct up_anon_region {
 struct up_direct_tries {
 	__u64 scan[4], tail[4];
 };
+/* Requests sampled at retry exhaustion, before any native fallback. */
+struct up_direct_misses {
+	__u64 passes, tails, anon, file, active, active_anon;
+};
+#define UP_PRE_DIRECT_MISSES _IOR(0xb7, 92, struct up_direct_misses)
 #define UP_PRE_DIRECT_TRIES _IOR(0xb7, 88, struct up_direct_tries)
 #define UP_PRE_BIND_DIRECT_VOLUME _IOW(0xb7, 82, struct up_node_bind)
 #define UP_PRE_BIND_DIRECT_LONG _IOW(0xb7, 76, struct up_node_bind)

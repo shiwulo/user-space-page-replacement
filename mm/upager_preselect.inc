@@ -49,6 +49,12 @@ struct ub_quota {
 /* Bounded selection for the guest pressure experiment. */
 enum ub_scope { UB_UNSCOPED, UB_PROACTIVE_SCOPE, UB_DIRECT_SCOPE };
 
+struct ub_try_meter {
+	struct rcu_head rcu;
+	unsigned long key;
+	atomic64_t passes, tails, anon, file, active, active_anon;
+};
+
 struct ub_ticket {
 	struct kref refs;
 	struct ub_chain *chain;
@@ -63,6 +69,7 @@ struct ub_ticket {
 	int nid;
 	bool explicit_node, direct_try;
 	struct up_direct_tries tries;
+	struct ub_try_meter *meter;
 	enum ub_scope scope;
 	enum lru_list lru;
 	struct up_batch_offer *offer;
@@ -94,6 +101,37 @@ static unsigned int ub_count;
  * All ticket and route checks still run under ub_ticket_lock.
  */
 static unsigned long ub_try_keys[2];
+static struct ub_try_meter __rcu *ub_meters[2];
+
+/* Account against the matching target at exhaustion. The hint at the
+ * start of the attempts may belong to an earlier generation. No ticket
+ * pointer, folio or memcg reference is borrowed from the RCU object.
+ */
+static void ub_try_exhausted(struct lruvec *lv, struct scan_control *sc, const unsigned long *nr)
+{
+	int i;
+
+	rcu_read_lock();
+	for (i = 0; i < ARRAY_SIZE(ub_meters); i++) {
+		struct ub_try_meter *m = rcu_dereference(ub_meters[i]);
+
+		if (!m || m->key != (unsigned long)lv)
+			continue;
+		if (!nr) {
+			atomic64_inc(&m->tails);
+			break;
+		}
+		atomic64_inc(&m->passes);
+		atomic64_add(nr[LRU_INACTIVE_ANON], &m->anon);
+		atomic64_add(nr[LRU_INACTIVE_FILE], &m->file);
+		if (sc->may_deactivate & DEACTIVATE_FILE)
+			atomic64_add(nr[LRU_ACTIVE_FILE], &m->active);
+		if (sc->may_deactivate & DEACTIVATE_ANON)
+			atomic64_add(nr[LRU_ACTIVE_ANON], &m->active_anon);
+		break;
+	}
+	rcu_read_unlock();
+}
 
 static void ub_try_hint(struct ub_ticket *t, bool enable)
 {
@@ -106,6 +144,9 @@ static void ub_try_hint(struct ub_ticket *t, bool enable)
 	key = (unsigned long)mem_cgroup_lruvec(t->memcg, NODE_DATA(t->nid));
 	for (i = 0; i < ARRAY_SIZE(ub_try_keys); i++)
 		if (ub_try_keys[i] == (enable ? 0 : key)) {
+			if (enable)
+				t->meter->key = key;
+			rcu_assign_pointer(ub_meters[i], enable ? t->meter : NULL);
 			WRITE_ONCE(ub_try_keys[i], enable ? key : 0);
 			return;
 		}
@@ -196,6 +237,8 @@ static void ub_ticket_put(struct kref *ref)
 		kvfree(t->quota->table);
 		kfree(t->quota);
 	}
+	if (t->meter)
+		kfree_rcu(t->meter, rcu);
 	kfree(t->chain);
 	kvfree(t->offer);
 	kvfree(t->pages);
@@ -271,8 +314,8 @@ static bool ub_retry_reservation(struct lruvec *lv, struct scan_control *sc, con
 	/* A busy-only writer observes the daemon policy without replacing it. */
 	if ((!ub_writer_owner(p) || !p->retry || !p->direct) && !sc->proactive &&
 	    sc->target_mem_cgroup == lruvec_memcg(lv) &&
-		   (READ_ONCE(ub_try_keys[0]) == (unsigned long)lv ||
-		    READ_ONCE(ub_try_keys[1]) == (unsigned long)lv)) {
+	    (READ_ONCE(ub_try_keys[0]) == (unsigned long)lv ||
+	     READ_ONCE(ub_try_keys[1]) == (unsigned long)lv)) {
 		unsigned int i;
 
 		for (i = 0; i < 4; i++) {
@@ -298,6 +341,7 @@ static bool ub_retry_reservation(struct lruvec *lv, struct scan_control *sc, con
 				return true;
 			}
 		}
+		ub_try_exhausted(lv, sc, nr);
 	}
 	if (ub_writer_owner(p) && p->direct == !sc->proactive) {
 		if (p->retry) {
@@ -1118,6 +1162,27 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 	struct up_pre_stats stats;
 	bool notify = false, complete;
 
+	if (cmd == UP_PRE_DIRECT_MISSES) {
+		struct ub_try_meter *m = t->meter;
+		struct up_direct_misses out;
+
+		if (!m)
+			return -EOPNOTSUPP;
+		spin_lock(&ub_ticket_lock);
+		complete = t->retired && t->quota->released;
+		spin_unlock(&ub_ticket_lock);
+		if (!complete)
+			return -EAGAIN;
+		/* Only this retired-fd query waits for pre-detach samplers. */
+		synchronize_rcu();
+		out.passes = atomic64_read(&m->passes);
+		out.tails = atomic64_read(&m->tails);
+		out.anon = atomic64_read(&m->anon);
+		out.file = atomic64_read(&m->file);
+		out.active = atomic64_read(&m->active);
+		out.active_anon = atomic64_read(&m->active_anon);
+		return copy_to_user((void __user *)arg, &out, sizeof(out)) ? -EFAULT : 0;
+	}
 	if (cmd == UP_PRE_DIRECT_TRIES) {
 		if (!t->direct_try)
 			return -EOPNOTSUPP;
@@ -1504,7 +1569,15 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 				t->offer[i].limit = 448;
 		}
 		t->quota->proactive = proactive;
-		t->direct_try = joint_cmd == UP_PRE_BIND_DIRECT_TRY;
+		if (joint_cmd == UP_PRE_BIND_DIRECT_TRY) {
+			t->meter = kzalloc(sizeof(*t->meter), GFP_KERNEL);
+			if (!t->meter) {
+				fput(ticket);
+				rc = -ENOMEM;
+				goto put_fd;
+			}
+			t->direct_try = true;
+		}
 		t->quota->flexible = volume || joint_cmd == UP_PRE_BIND_BUDGET;
 	}
 	fd_install(fd, ticket);

@@ -60,6 +60,12 @@ static void volume_guards(int ctl, int cg)
 	int fd = scope_bind(ctl, cg, UP_PRE_BIND_DIRECT_VOLUME);
 
 	check(fd >= 0 && read(fd, q, sizeof(q)) == sizeof(q), "volume offer");
+	if (meter_try) {
+		struct up_direct_misses misses;
+
+		check(ioctl(fd, UP_PRE_DIRECT_MISSES, &misses) == -1 && errno == EOPNOTSUPP,
+		      "no meter on ordinary ticket");
+	}
 	for (unsigned w = 0; w < UP_QUAD_WINDOWS; w++) {
 		check(q[w].count == 512 && q[w].limit == 384, "volume size");
 		d.base.masks[w].seq = q[w].seq;

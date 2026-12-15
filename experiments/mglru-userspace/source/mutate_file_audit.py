@@ -10,8 +10,10 @@ from audit_file_prefix import audit
 
 
 def mutations(raw):
-    for prefix, key in (("MIX_BUSY side=0", "pid"), ("MIX_BUSY side=1", "cpu"),
-                        ("MIX_BUSY side=0", "end_ns"), ("MIX_PAR_CHARGE side=1", "errno"),
+    probes = (("QD_EXHAUST gen=1", "tails"), ("QD_EXHAUST gen=4", "file"),
+              ("QD_EXHAUST gen=4", "active")) if "QD_EXHAUST " in raw else (
+              ("MIX_BUSY side=0", "pid"), ("MIX_BUSY side=1", "cpu"), ("MIX_BUSY side=0", "end_ns"))
+    for prefix, key in (*probes, ("MIX_PAR_CHARGE side=1", "errno"),
                         ("MIX_SCOPE_CG point=1 side=1", "pgscan_direct"),
                         ("MIX_SCOPE_CG point=1 side=0", "pgdeactivate"),
                         ("QD_CLASS gen=4 name=file", "taken"),
