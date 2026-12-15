@@ -1,5 +1,5 @@
 """Check an idle-ticket refusal against the final ledger and daemon policy."""
-from check_quota_daemon import amounts
+from check_quota_daemon import amounts, preferred
 from check_repeat import check, fields
 
 NAMES = ("anon", "file", "active", "active_anon")
@@ -27,6 +27,8 @@ def read_stop(take, g, policy="bg-deep"):
     file_age = (af+1)//2 if mask & 1 and af <= 2048 else 0
     anon_age = (aa+1)//2 if mask & 2 and aa <= 2048 else 0
     check([a, f, file_age, anon_age] == [r["want_" + k] for k in NAMES], r)
+    if b <= 2048:
+        a, f = preferred(policy, b, [r["cap_anon"], r["cap_file"]], left)
     # This fixture requires a refusal independently visible in the quota
     # inputs. Route, permissions and available swap need separate evidence.
     tests = ((3, b and min(r["cap_anon"], r["cap_file"]) == 0),

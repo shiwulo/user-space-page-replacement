@@ -1860,3 +1860,23 @@ CPU 0 發出一次 2 MiB memory.reclaim，各節點同屬一個 cgroup，依序�
 - kswapd-bg-reserve 符合序列 `e8758f8d95525a071550b6c384b72532abedfaaac19b1a8fe58d3260a817fb1e`
 - kswapd-bg-wide 符合序列 `8feb793190e26718a748d922a89bf9e9b722cb4eb49e64570d0d172baf0ec3b6`
 - qd-deep-guard 符合序列 `0a97f1b19b9c79df8fbce092f4d68658273ebb7c37f052065a115c6713a847d9`
+
+### 預先指定第二種分配
+
+命令 44 只在主表 IF 超出剩餘量時檢查備案。daemon 對預算 4 至 512 提交向上取整的 2/7 檔案額度，餘數給匿名頁。零值停用，核心不得自行改比例，兩側仍受候選餘量與當輪上限約束。拒絕快照的需求欄保留主表，檢查器另重算第二種分配能否採用。
+
+166、167 三次均在第 18 輪由 IA 55、IF 167 改用 158、64，簽發額度仍為 222 頁。四類共取用 1786、1791、1670、1129 頁。第 19 輪 IA 僅餘 6，IF 餘 1，退回原生路徑。整窗原生實收另有 2918 至 3161 頁。另驗證短寫、保留位、無主表、同額或超額備案、末列合法邊界與重複提交。
+
+- 166 映像 SHA-256 `18c2d4a8d778888515f3da941576ab8c021e11fa5238d9b6ef95ee0c174abf40`
+- kswapd-bg-alt 符合序列 `fdc6ddffcd8f715edd2dcf0713f71a698512a8621efcccd31afdf8177cf3ad5e`
+- kswapd-bg-alt 符合序列 `2854b3e23d592631a4e17dc220dfca3537628222033a24041f00ce790799887b`
+- kswapd-bg-reserve 符合序列 `64f5b4994cd51c03322f0278e4939632256d23ec02ce768d813564b47e8f4b4b`
+
+- 167 映像 SHA-256 `18c2d4a8d778888515f3da941576ab8c021e11fa5238d9b6ef95ee0c174abf40`
+- kswapd-bg-alt 符合序列 `61ba3f7e518ca2be607d9068d02eaf927081850a81c8137ab91fb12ff5b1ee81`
+- kswapd-bg-stop 符合序列 `bc0a259c88a3a868b2dadb427b59d5337a59dc7c799e53b59ba4e15f269ee291`
+- kswapd-bg-wide 符合序列 `e6171a509dd0b9a24cb30a6fda9f42a049333fb5c07348d1601b2f569ed769e9`
+- kswapd-direct-guard 符合序列 `1e738eeeaad7c560156862382b0e3b2d8b8da61c9c93f73aa54843903cb5f89a`
+- qd-deep-guard 符合序列 `5c863b3d39dd2375a447229cad927b52c936ad8d5f6d9ce26db3297007d006ed`
+- qd-long-tail-half 符合序列 `23a5c6d23e3334c20090859c132f2993700e94f8bf7a5cda06fd6d85cf2bfac1`
+- qd-proactive-half 符合序列 `f934220946ee271edc8dc629c9cd50cab13608d03f891a59129277ed3f269f7e`

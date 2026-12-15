@@ -245,7 +245,8 @@ int main(int argc, char **argv)
 	int expired = argc == 2 && !strcmp(argv[1], "qd-expire");
 	int stall = expired || (argc == 2 && !strcmp(argv[1], "qd-stall"));
 	int stop = argc == 2 && !strcmp(argv[1], "kswapd-bg-stop");
-	int reserve = argc == 2 && !strcmp(argv[1], "kswapd-bg-reserve");
+	int alt = argc == 2 && !strcmp(argv[1], "kswapd-bg-alt");
+	int reserve = alt || (argc == 2 && !strcmp(argv[1], "kswapd-bg-reserve"));
 	int deep = reserve || stop || (argc == 2 && !strcmp(argv[1], "kswapd-bg-deep"));
 	int bg_wide = argc == 2 && !strcmp(argv[1], "kswapd-bg-wide");
 	int reverse = argc == 2 && !strcmp(argv[1], "kswapd-direct-guard");
@@ -301,7 +302,7 @@ int main(int argc, char **argv)
 	else if (reverse)
 		policy = "tail-half";
 	else if (deep)
-		policy = reserve ? "bg-reserve" : stop ? "bg-stop" : "bg-deep";
+		policy = alt ? "bg-alt" : reserve ? "bg-reserve" : stop ? "bg-stop" : "bg-deep";
 	else if (background || bg_guard)
 		policy = (bg_guard || bg_wide) ? "bg-wide" : "bg-half";
 	else if (restart || stall)
@@ -361,6 +362,7 @@ int main(int argc, char **argv)
 	}
 	if (deep_guard) {
 		deep_guards(ctl, cg);
+		alt_guards(ctl, cg);
 		signal_fd(resume[1]);
 		check(join(child), "deep guard readback");
 		puts("MIX_DEEP_READ data_ok=1");

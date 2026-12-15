@@ -40,12 +40,13 @@ def verify_bg(take, suite):
         check(1024 <= c[k] == c[k+"_kswapd"] <= w[k+"_kswapd"], c)
     check(c["pgscan"] >= c["pgsteal"] and w["pgscan_kswapd"] >= w["pgsteal_kswapd"] ==
           w["pgsteal_file"] + w["pgsteal_anon"], w)
-    reserve = suite == "kswapd-bg-reserve"
+    alt = suite == "kswapd-bg-alt"
+    reserve = alt or suite == "kswapd-bg-reserve"
     stop = reserve or suite == "kswapd-bg-stop"
     deep = stop or suite == "kswapd-bg-deep"
     wide = suite == "kswapd-bg-wide"
     reverse = suite == "kswapd-direct-guard"
-    gens = verify_daemon(take, "tail-half" if reverse else "bg-reserve" if reserve else "bg-deep" if deep else "bg-wide" if wide else "bg-half", stop)
+    gens = verify_daemon(take, "tail-half" if reverse else "bg-alt" if alt else "bg-reserve" if reserve else "bg-deep" if deep else "bg-wide" if wide else "bg-half", stop)
     check(len(gens) == 2, suite)
     idle, g = gens
     check(not idle["count"] and not idle["tail"]["calls"] and idle["reason"] == "timer", suite)
@@ -85,6 +86,12 @@ def verify_bg(take, suite):
     if stop:
         check(idle["stop"]["reason"] == 0 and g["stop"]["reason"] > 0, suite)
         print("background refusal", g["stop"])
+    if alt:
+        from check_quota_daemon import amounts
+        changed = [r["idx"] for r in g["rows"] if r["assigned_file"] !=
+                   amounts("bg-alt", r["before_anon"] + r["before_file"])[1]]
+        check(changed, suite)
+        print("alternate rows", changed)
     if deep:
         check(g["reason"] == "pri" and all(not g[k]["dropped"] for k in names), suite)
         def deep_row(i, r):

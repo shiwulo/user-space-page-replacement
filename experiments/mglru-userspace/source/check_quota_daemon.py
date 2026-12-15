@@ -12,7 +12,7 @@ PLANS = ("plan-file", "plan-anon", "plan-balanced", "plan-only")
 WIDE = ("wide-anon", "wide-file", "wide-balanced")
 BUDGET = ("tri-trim", "tri-slim")
 EARLY = ("tri-early", "tri-light") + BUDGET
-TAIL = ("tail-full", "tail-half", "bg-half", "bg-wide", "bg-reserve", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75")
+TAIL = ("tail-full", "tail-half", "bg-half", "bg-wide", "bg-reserve", "bg-alt", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75")
 QUAD = ("quad-full", "quad-half") + TAIL
 TRI = ("tri-full", "tri-half") + EARLY + QUAD
 U64 = (1 << 64) - 1
@@ -20,7 +20,7 @@ UINT = r"([0-9]{1,20})"
 
 
 def max_budget(policy):
-    return {"bg-reserve": 2048, "bg-deep": 2048, "bg-wide": 1024}.get(policy, 512)
+    return {"bg-alt": 2048, "bg-reserve": 2048, "bg-deep": 2048, "bg-wide": 1024}.get(policy, 512)
 
 
 def budget(policy, b):
@@ -30,7 +30,7 @@ def budget(policy, b):
 
 
 def amounts(policy, b):
-    if policy == "bg-reserve" and b > 1024:
+    if policy in ("bg-alt", "bg-reserve") and b > 1024:
         return b - 384, 384
     if policy == "bg-deep" and b > 1024:
         return b - 576, 576
@@ -101,10 +101,23 @@ def age_budget(policy, b):
     return b if policy in ("tri-full", "tri-early") else (b + 1) // 2
 
 
-def age_hash(policy):
+def alternate(b):
+    return (2*b + 6)//7 if 4 <= b <= 512 else 0
+
+
+def preferred(policy, b, caps, left):
+    a, f = amounts(policy, b)
+    if policy == "bg-alt" and f > left[1] and a <= min(caps[0], left[0]) and f <= caps[1]:
+        other = alternate(b)
+        if other and other <= left[1] and b-other <= min(caps[0], left[0]):
+            return b-other, other
+    return a, f
+
+
+def age_hash(policy, alt=False):
     h = 0xcbf29ce484222325
     for b in range(max_budget(policy) + 1):
-        for byte in age_budget(policy, b).to_bytes(2, "little"):
+        for byte in (alternate(b) if alt else age_budget(policy, b)).to_bytes(2, "little"):
             h = (h ^ byte) * 0x100000001b3 & U64
     return f"{h:016x}"
 
@@ -120,11 +133,11 @@ def verify_daemon(take, policy, stop=False):
     anon_age = {
         "proactive-aa-75": "aa-75", "proactive-aa-full": "tri-full",
         "quad-full": "tri-full", "tail-full": "tri-full",
-        "bg-wide": "bg-wide", "bg-deep": "bg-deep", "bg-reserve": "bg-deep",
+        "bg-wide": "bg-wide", "bg-deep": "bg-deep", "bg-reserve": "bg-deep", "bg-alt": "bg-deep",
     }.get(policy, "tri-half")
     width = 4 if policy in WIDE + TRI else 1
     maximum = max_budget(policy)
-    limit = 448 if policy in ("bg-deep", "bg-reserve") else 384
+    limit = 448 if policy in ("bg-deep", "bg-reserve", "bg-alt") else 384
     capacity = width * limit
     digest = table_hash(policy)
     while True:
@@ -152,6 +165,8 @@ def verify_daemon(take, policy, stop=False):
         extra = f" seq_active={f+width} active={capacity} age_hash={age_hash(policy)}" if tri else ""
         if policy in QUAD:
             extra += f" seq_active_anon={f+2*width} active_anon={capacity} age_anon_hash={age_hash(anon_age)}"
+        if policy == "bg-alt":
+            extra += f" alt_hash={age_hash(policy, True)}"
         check(line == f"QD_STAGED gen={gen} policy={policy} seq_anon={a} seq_file={f} "
               f"hash={digest} anon={capacity} file={capacity}{extra}", line)
         line = take("QD_RETIRE ")
@@ -169,7 +184,10 @@ def verify_daemon(take, policy, stop=False):
             minimum = 0 if policy in EARLY + QUAD else 2 if policy in POLICIES else 1
             check(minimum <= b <= maximum and 1 <= row["priority"] <= 12, row)
             check(sum(amounts(policy, b)) == budget(policy, b), row)
-            for name, n in zip(NAMES, amounts(policy, b)):
+            caps = [row["cap_" + k] for k in NAMES]
+            left = [capacity - totals[k]["taken"] for k in NAMES]
+            assignment = preferred(policy, b, caps, left)
+            for name, n in zip(NAMES, assignment):
                 t = totals[name]
                 cap = row["cap_" + name]
                 check((not b or cap > 0) and (0 if policy in PLANS + WIDE + TRI else 1) <= row["before_" + name] <= cap

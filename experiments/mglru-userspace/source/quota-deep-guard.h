@@ -7,10 +7,10 @@
 _Static_assert(_IOC_NR(UP_PRE_BIND_BG_DEEP) == 41, "deep command");
 _Static_assert(sizeof(struct up_bg_deep_reply) == 17544, "deep reply size");
 
-static int deep_open(int ctl, int cg, struct up_bg_deep_reply *q)
+static int deep_open(int ctl, int cg, unsigned long cmd, struct up_bg_deep_reply *q)
 {
 	struct up_batch_offer offers[UP_QUAD_WINDOWS];
-	int fd = ioctl(ctl, UP_PRE_BIND_BG_DEEP, &cg);
+	int fd = ioctl(ctl, cmd, &cg);
 
 	check(fd >= 0 && read(fd, offers, sizeof(offers)) == sizeof(offers), "deep offers");
 	memset(q, 0, sizeof(*q));
@@ -34,7 +34,7 @@ static int deep_open(int ctl, int cg, struct up_bg_deep_reply *q)
 	return fd;
 }
 
-static void deep_rejected(int fd, const struct up_bg_deep_reply *q, size_t n,
+static void deep_rejected(int fd, const void *q, size_t n,
 			  int expected, const char *what)
 {
 	check(write(fd, q, n) == -1 && errno == expected, what);
@@ -69,7 +69,7 @@ static void deep_guards(int ctl, int cg)
 	struct up_bg_deep_reply q;
 	struct up_tail_result result;
 	struct up_bg_stop stop;
-	int fd = deep_open(ctl, cg, &q);
+	int fd = deep_open(ctl, cg, UP_PRE_BIND_BG_DEEP, &q);
 	struct pollfd ev = { .fd = fd, .events = POLLPRI };
 
 	check(ioctl(ctl, UP_PRE_BIND_BG_DEEP, &cg) == -1 && errno == EBUSY, "duplicate bind");
@@ -122,10 +122,71 @@ static void deep_guards(int ctl, int cg)
 	deep_rejected(fd, &q, sizeof(q), ESTALE, "second commit");
 	deep_unused(fd);
 
-	fd = deep_open(ctl, cg, &q);
+	fd = deep_open(ctl, cg, UP_PRE_BIND_BG_DEEP, &q);
 	ev.fd = fd;
 	check(write(fd, &q, sizeof(q)) == sizeof(q) && poll(&ev, 1, 0) == 1 &&
 	      ev.revents == POLLPRI, "empty deep reply releases immediately");
 	deep_unused(fd);
 	puts("MIX_DEEP windows=16 limit=448 budget=2048 capacity=1792 unused=7168");
+}
+
+_Static_assert(_IOC_NR(UP_PRE_BIND_BG_ALT) == 44, "alt command");
+_Static_assert(sizeof(struct up_bg_alt_reply) == 21648, "alt reply size");
+
+static void alt_guards(int ctl, int cg)
+{
+	struct up_bg_alt_reply alt = {};
+	struct up_bg_deep_reply *q = &alt.primary;
+	int fd = deep_open(ctl, cg, UP_PRE_BIND_BG_ALT, q);
+	struct pollfd ev = { .fd = fd, .events = POLLPRI };
+	struct up_bg_stop stop;
+
+	check(ioctl(fd, UP_PRE_BG_STOP, &stop) == -1 && errno == EAGAIN, "early alt stop");
+	check(ioctl(ctl, UP_PRE_BIND_BG_DEEP, &cg) == -1 && errno == EBUSY, "alt excludes deep");
+	alt.reserved[2] = 1;
+	q->masks[15].seq--;
+	deep_rejected(fd, &alt, sizeof(*q), EMSGSIZE, "alt requires full table");
+	deep_rejected(fd, &alt, sizeof(alt) - 1, EMSGSIZE, "truncated alt");
+	deep_rejected(fd, &alt, sizeof(alt), ESTALE, "stale before reserved");
+	q->masks[15].seq++;
+	deep_rejected(fd, &alt, sizeof(alt), EINVAL, "alt reserved");
+	alt.reserved[2] = 0;
+	alt.alt_file[0] = 1;
+	deep_rejected(fd, &alt, sizeof(alt), EINVAL, "alt zero index");
+	alt.alt_file[0] = 0;
+	alt.alt_file[1025] = 1;
+	deep_rejected(fd, &alt, sizeof(alt), EINVAL, "alt without primary");
+	alt.alt_file[1025] = 0;
+	q->anon[2048] = 1472;
+	q->file[2048] = 576;
+	alt.alt_file[2048] = 576;
+	deep_rejected(fd, &alt, sizeof(alt), EINVAL, "alt equal to primary");
+	alt.alt_file[2048] = 577;
+	deep_rejected(fd, &alt, sizeof(alt), EINVAL, "alt exceeds primary");
+	alt.alt_file[2048] = UINT16_MAX;
+	deep_rejected(fd, &alt, sizeof(alt), EINVAL, "alt larger than budget");
+	alt.alt_file[2048] = 255;
+	deep_rejected(fd, &alt, sizeof(alt), EINVAL, "alt needs 1793 anon");
+	alt.alt_file[2048] = 256;
+	q->anon[2048]--;
+	deep_rejected(fd, &alt, sizeof(alt), EINVAL, "valid alt cannot fix primary sum");
+	q->anon[2048]++;
+	q->age_anon[2048] = 1793;
+	deep_rejected(fd, &alt, sizeof(alt), EINVAL, "alt still checks active capacity");
+	q->age_anon[2048] = 1024;
+	check(write(fd, &alt, sizeof(alt)) == sizeof(alt) && !poll(&ev, 1, 0),
+	      "alt 1792 anon accepted");
+	deep_rejected(fd, &alt, sizeof(alt), ESTALE, "second alt commit");
+	deep_unused(fd);
+
+	fd = deep_open(ctl, cg, UP_PRE_BIND_BG_DEEP, q);
+	deep_rejected(fd, &alt, sizeof(alt), EMSGSIZE, "deep excludes alt extension");
+	check(!close(fd), "close uncommitted deep");
+	memset(&alt, 0, sizeof(alt));
+	fd = deep_open(ctl, cg, UP_PRE_BIND_BG_ALT, q);
+	q->anon[2048] = 1792;
+	q->file[2048] = 256;
+	check(write(fd, &alt, sizeof(alt)) == sizeof(alt), "all alternatives disabled");
+	deep_unused(fd);
+	puts("MIX_ALT windows=16 limit=448 budget=2048 capacity=1792 alt_file=256");
 }

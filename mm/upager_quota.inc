@@ -201,8 +201,17 @@ static enum up_bg_stop_reason ub_quota_take(struct ub_ticket *t, struct scan_con
 		return UP_BG_STOP_CAP_FILE;
 	if (a > r->anon.queued)
 		return UP_BG_STOP_LEFT_ANON;
-	if (f > r->file.queued)
-		return UP_BG_STOP_LEFT_FILE;
+	if (f > r->file.queued) {
+		const struct up_bg_alt_reply *alt = (const void *)q->table;
+		unsigned int other = q->alternate ? alt->alt_file[b] : 0;
+
+		/* Retain the primary refusal if neither allocation fits. */
+		if (!other || other > r->file.queued ||
+		    b - other > min_t(unsigned long, caps[0], r->anon.queued))
+			return UP_BG_STOP_LEFT_FILE;
+		f = other;
+		a = b - f;
+	}
 	if (r->count == ARRAY_SIZE(r->rows)) {
 		r->overflow = 1;
 		return UP_BG_STOP_ROWS;

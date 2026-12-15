@@ -228,6 +228,15 @@ struct up_bg_deep_reply {
 	struct up_batch_reply masks[UP_QUAD_WINDOWS];
 	__u16 anon[2049], file[2049], age[2049], age_anon[2049];
 };
+/* Optional second distribution for an exhausted file queue. A zero
+ * alternate disables it. Anonymous share is the rest of the same budget.
+ */
+#define UP_PRE_BIND_BG_ALT _IOW(0xb7, 44, __s32)
+struct up_bg_alt_reply {
+	struct up_bg_deep_reply primary;
+	__u16 alt_file[2049];
+	__u16 reserved[3];
+};
 /* Read-only after retirement of a BG_DEEP ticket. Only the main scan
  * refusal which closed an idle, unexpired ticket is recorded. NONE
  * means no such event; it does not imply that every pass used a ticket.

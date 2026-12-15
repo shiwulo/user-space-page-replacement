@@ -33,3 +33,13 @@ class Stop(unittest.TestCase):
             self.read(reason=0)
         self.r = {k: (2 if k == "gen" else 0) for k in self.r}
         self.assertEqual(self.read()["reason"], 0)
+
+    def test_secondary_budget(self):
+        from check_quota_daemon import preferred
+        def split(anon, file, cap=301):
+            return preferred("bg-alt", 222, [cap, 183], [anon, file])
+        self.assertEqual(split(164, 65), (158, 64))
+        self.assertEqual(split(158, 64, 158), (158, 64))
+        for params in ((157, 65), (164, 63), (164, 65, 157), (164, 167)):
+            with self.subTest(params=params):
+                self.assertEqual(split(*params), (55, 167))
