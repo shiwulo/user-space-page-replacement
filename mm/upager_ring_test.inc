@@ -1234,7 +1234,115 @@ static void ub_ring_test_packed(struct kunit *test)
 	}
 }
 
+static void ub_ring_test_rejoin_needed(struct kunit *test)
+{
+	static const unsigned int other[] = {
+		UP_RING_RESYNC, UP_RING_ENTER, UP_RING_ARM, UP_RING_DRAIN, UP_RING_CANCEL,
+	};
+	static const int errors[] = { -EAGAIN, -ESTALE, -ENOSPC, -EBUSY, -EINVAL, 1 };
+
+	KUNIT_EXPECT_TRUE(test, ub_rejoin_needed(true, UP_RING_REFRESH, 0, 1));
+	KUNIT_EXPECT_TRUE(test, ub_rejoin_needed(true, UP_RING_REFRESH, 0, UP_MGLRU_PAGES));
+	KUNIT_EXPECT_FALSE(test, ub_rejoin_needed(false, UP_RING_REFRESH, 0, 1));
+	KUNIT_EXPECT_FALSE(test, ub_rejoin_needed(true, UP_RING_REFRESH, 0, 0));
+	for (unsigned int i = 0; i < ARRAY_SIZE(other); i++)
+		KUNIT_EXPECT_FALSE(test, ub_rejoin_needed(true, other[i], 0, 1));
+	for (unsigned int i = 0; i < ARRAY_SIZE(errors); i++)
+		KUNIT_EXPECT_FALSE(test, ub_rejoin_needed(true, UP_RING_REFRESH, errors[i], 1));
+}
+
+static void ub_ring_test_rejoin_match(struct kunit *test)
+{
+	struct ub_ring_fixture *fixture = test->priv;
+	struct mem_cgroup *cg = fixture->scope.memcg, *other;
+	struct ub_rejoin_filter *f;
+	struct address_space *map;
+	pgoff_t first = 17, last = first + UP_MGLRU_PAGES - 1;
+
+	KUNIT_ASSERT_NOT_NULL(test, cg);
+	other = kunit_kzalloc(test, sizeof(*other), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, other);
+	map = kunit_kcalloc(test, 2, sizeof(*map), GFP_KERNEL);
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, map);
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->mapping = map;
+	f->first = first;
+	f->memcg = cg;
+	f->nid = 1;
+	__set_bit(0, f->missing);
+	__set_bit(UP_MGLRU_PAGES - 1, f->missing);
+	KUNIT_EXPECT_TRUE(test, ub_rejoin_match(f, map, first, cg, 1));
+	KUNIT_EXPECT_TRUE(test, ub_rejoin_match(f, map, last, cg, 1));
+	KUNIT_EXPECT_FALSE(test, ub_rejoin_match(f, map, first + 1, cg, 1));
+	KUNIT_EXPECT_FALSE(test, ub_rejoin_match(f, map, first - 1, cg, 1));
+	KUNIT_EXPECT_FALSE(test, ub_rejoin_match(f, map, last + 1, cg, 1));
+	KUNIT_EXPECT_FALSE(test, ub_rejoin_match(f, map + 1, first, cg, 1));
+	KUNIT_EXPECT_FALSE(test, ub_rejoin_match(f, map, first, other, 1));
+	KUNIT_EXPECT_FALSE(test, ub_rejoin_match(f, map, first, NULL, 1));
+	KUNIT_EXPECT_FALSE(test, ub_rejoin_match(f, map, first, cg, 0));
+
+	/* Truncating the offset to u32 aliases bit zero. Adding the range
+	 * length to a high first index can also wrap a valid upper bound.
+	 */
+	KUNIT_EXPECT_FALSE(test, ub_rejoin_match(f, map, first + BIT_ULL(32), cg, 1));
+	KUNIT_EXPECT_FALSE(test, ub_rejoin_match(f, map, U64_MAX, cg, 1));
+	f->first = U64_MAX - 2;
+	__set_bit(2, f->missing);
+	__set_bit(3, f->missing);
+	KUNIT_EXPECT_TRUE(test, ub_rejoin_match(f, map, U64_MAX, cg, 1));
+	KUNIT_EXPECT_FALSE(test, ub_rejoin_match(f, map, 0, cg, 1));
+}
+
+static void ub_ring_test_rejoin_split(struct kunit *test)
+{
+	static const struct {
+		unsigned int nr;
+		unsigned long selected;
+	} cases[] = {
+		{ 0, 0 }, { 1, BIT(0) }, { 5, 0 }, { 5, BIT(1) | BIT(3) },
+		{ PAGEVEC_SIZE, BIT(0) | BIT(2) | BIT(PAGEVEC_SIZE - 1) },
+		{ PAGEVEC_SIZE, GENMASK(PAGEVEC_SIZE - 1, 0) },
+	};
+	struct folio_batch pending, take;
+	struct folio *tokens;
+
+	/* Opaque identities with a refcount sentinel. Never pass these
+	 * stand-ins to a page allocator, a release helper or the real LRU.
+	 */
+	tokens = kunit_kcalloc(test, PAGEVEC_SIZE, sizeof(*tokens), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, tokens);
+	for (unsigned int c = 0; c < ARRAY_SIZE(cases); c++) {
+		unsigned long mask = cases[c].selected;
+		unsigned int kept = 0, taken = 0;
+
+		folio_batch_init(&pending);
+		folio_batch_init(&take);
+		for (unsigned int i = 0; i < cases[c].nr; i++) {
+			atomic_set(&tokens[i]._refcount, 23);
+			folio_batch_add(&pending, &tokens[i]);
+		}
+		ub_rejoin_split(&pending, &take, mask);
+		KUNIT_ASSERT_EQ(test, folio_batch_count(&take), (unsigned int)hweight_long(mask));
+		KUNIT_ASSERT_EQ(test, folio_batch_count(&pending) + folio_batch_count(&take),
+				cases[c].nr);
+		for (unsigned int i = 0; i < cases[c].nr; i++) {
+			struct folio *p;
+
+			if (mask & BIT(i))
+				p = take.folios[taken++];
+			else
+				p = pending.folios[kept++];
+			KUNIT_EXPECT_PTR_EQ(test, p, &tokens[i]);
+			KUNIT_EXPECT_EQ(test, atomic_read(&tokens[i]._refcount), 23);
+		}
+	}
+}
+
 static struct kunit_case ub_ring_test_cases[] = {
+	KUNIT_CASE(ub_ring_test_rejoin_needed),
+	KUNIT_CASE(ub_ring_test_rejoin_match),
+	KUNIT_CASE(ub_ring_test_rejoin_split),
 	KUNIT_CASE(ub_ring_test_packed),
 	KUNIT_CASE(ub_ring_test_anon),
 	KUNIT_CASE(ub_ring_test_holes),

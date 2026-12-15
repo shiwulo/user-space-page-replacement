@@ -328,6 +328,8 @@ static int ub_ring_check_scope(struct ub_ring *b, void __user *arg)
 	return rc;
 }
 
+#include "upager_rejoin.inc"
+
 static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct ub_ring *b = file->private_data;
@@ -336,6 +338,7 @@ static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		   cmd == UP_RING_ARM_BG || cmd == UP_RING_ARM_BG_SWAP ||
 		   cmd == UP_RING_ARM_FILE_RUN;
 	u32 used, posted, sq_tail;
+	bool rejoin = false;
 	int rc;
 
 	if (!capable(CAP_SYS_ADMIN))
@@ -378,9 +381,14 @@ static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		rc = ub_ring_enter(b, UP_RING_CQ_SIZE - used, posted, cmd == UP_RING_DRAIN);
 	} else {
 		rc = ub_ring_refresh(b, UP_RING_CQ_SIZE - used, false, sq_tail);
+		if (ub_rejoin_needed(static_branch_unlikely(&ub_lru_rejoin),
+				     cmd, rc, s->waiting_count))
+			rejoin = ub_rejoin_prepare(b);
 	}
 out:
 	mutex_unlock(&s->region->lock);
+	if (rejoin)
+		ub_rejoin_submit();
 	wake_up_interruptible_poll(&s->changed, EPOLLIN | EPOLLOUT | EPOLLERR);
 	return rc;
 }

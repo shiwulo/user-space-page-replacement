@@ -13,6 +13,8 @@ struct ub_drain_watch {
 	u8 count;
 };
 
+#include "upager_lru.h"
+
 struct ub_mglru_scope {
 	struct mmu_notifier notifier;
 	struct ub_region *region;
@@ -20,6 +22,8 @@ struct ub_mglru_scope {
 	unsigned int nid;
 	u64 seq, ready;
 	DECLARE_BITMAP(eligible, 2 * UP_MGLRU_PAGES);
+	DECLARE_BITMAP(waiting_file, UP_MGLRU_PAGES);
+	u16 waiting_count;
 	struct up_mglru_result result;
 	wait_queue_head_t changed;
 	spinlock_t change_lock;
@@ -295,6 +299,15 @@ struct ub_mglru_walk {
 };
 
 static DEFINE_STATIC_KEY_FALSE(ub_trace_inventory);
+static DEFINE_STATIC_KEY_FALSE(ub_lru_rejoin);
+
+static int __init ub_lru_rejoin_setup(char *arg)
+{
+	if (!strcmp(arg, "1"))
+		static_branch_enable(&ub_lru_rejoin);
+	return 1;
+}
+__setup("upager_lru_rejoin=", ub_lru_rejoin_setup);
 
 static int __init ub_trace_inventory_setup(char *arg)
 {
@@ -307,12 +320,17 @@ __setup("upager_inventory_trace=", ub_trace_inventory_setup);
 /* Count the actual failed predicate. A second read could see an LRU
  * insertion that raced the PTE walk. Do not log from inside that walk.
  */
-static inline bool ub_mglru_on_lru(struct ub_mglru_walk *w, struct folio *f)
+static inline bool ub_mglru_on_lru(struct ub_mglru_walk *w, struct folio *f,
+				  unsigned long slot)
 {
 	bool on_lru = folio_test_lru(f);
 
-	if (static_branch_unlikely(&ub_trace_inventory) && w->file && !on_lru)
+	if (w->file && !on_lru && (static_branch_unlikely(&ub_trace_inventory) ||
+				   static_branch_unlikely(&ub_lru_rejoin))) {
 		w->off_lru++;
+		if (static_branch_unlikely(&ub_lru_rejoin) && w->phys)
+			__set_bit(slot, w->scope->waiting_file);
+	}
 	return on_lru;
 }
 
@@ -370,7 +388,7 @@ static int ub_mglru_pte(pte_t *ptep, unsigned long addr, unsigned long end,
 	bits |= folio_lru_refs(f) << UP_MGLRU_REFS_SHIFT;
 
 	/* Eligibility is a hint. Isolation must recheck live state. */
-	if (!lru_gen_enabled() && folio_evictable(f) && ub_mglru_on_lru(w, f) &&
+	if (!lru_gen_enabled() && folio_evictable(f) && ub_mglru_on_lru(w, f, i) &&
 	    !folio_test_unevictable(f) &&
 	    !folio_maybe_dma_pinned(f) && !(bits & UP_MGLRU_WRITEBACK) &&
 	    folio_mapcount(f) == 1 &&
@@ -471,6 +489,8 @@ static int ub_mglru_sample(struct ub_mglru_scope *s, struct ub_ring_image *out)
 		goto unlock;
 	s->ready = 0;
 	bitmap_zero(s->eligible, 2 * UP_MGLRU_PAGES);
+	if (static_branch_unlikely(&ub_lru_rejoin))
+		bitmap_zero(s->waiting_file, UP_MGLRU_PAGES);
 	out->seq = ++s->seq;
 	for (unsigned int type = 0; type < ARRAY_SIZE(vmas); type++) {
 		unsigned long end = type ? r->file_end : r->end;
@@ -500,6 +520,8 @@ unlock:
 	mmap_read_unlock(mm);
 put:
 	mmput(mm);
+	if (static_branch_unlikely(&ub_lru_rejoin) && !rc)
+		s->waiting_count = walk.off_lru;
 	if (static_branch_unlikely(&ub_trace_inventory) && !rc)
 		ub_inventory_log(s, out, walk.off_lru);
 	return rc;
