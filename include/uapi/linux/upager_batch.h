@@ -307,6 +307,18 @@ struct up_bg_long_reply {
 	__u16 anon[2049], file[2049], reserved[2];
 };
 
+/* Same offers and reply as BG_LONG. Inactive classes only.
+ * base.quad.tri.base.count includes the extra rows. No aging data
+ * exists beyond the first 64 rounds. Unused rows are zero.
+ */
+#define UP_PRE_BIND_BG_LOG _IOW(0xb7, 51, __s32)
+#define UP_LOG_EXTRA 32
+struct up_bg_log_result {
+	struct up_tail_result base;
+	struct up_quota_round more[UP_LOG_EXTRA];
+};
+#define UP_PRE_LOG_RETIRE _IOR(0xb7, 52, struct up_bg_log_result)
+
 struct up_bg_compact_reply {
 	struct up_batch_reply masks[UP_COMPACT_WINDOWS];
 	__u16 anon[513], file[513], age[513], age_anon[513];

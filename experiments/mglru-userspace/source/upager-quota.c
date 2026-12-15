@@ -18,12 +18,12 @@
 enum policy {
 	ANON, FILE_FIRST, BALANCED, PLAN_ANON, PLAN_FILE, PLAN_BALANCED, PLAN_ONLY,
 	WIDE_ANON, WIDE_FILE, WIDE_BALANCED, TRI_FULL, TRI_HALF, TRI_EARLY, TRI_LIGHT, TRI_TRIM, TRI_SLIM,
-	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, BG_WIDE, PROACTIVE_HALF, BG_DEEP, PROACTIVE_AA_FULL, PROACTIVE_AA_75, BG_RESERVE, BG_ALT, BG_COMPACT, BG_TRIM, BG_FILE, BG_SPAN, BG_SPAN_HALF, BG_SPAN_CAP, BG_SPAN_FIRST, BG_SPAN_LAST, BG_PAIR, BG_LONG, POLICY_COUNT
+	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, BG_WIDE, PROACTIVE_HALF, BG_DEEP, PROACTIVE_AA_FULL, PROACTIVE_AA_75, BG_RESERVE, BG_ALT, BG_COMPACT, BG_TRIM, BG_FILE, BG_SPAN, BG_SPAN_HALF, BG_SPAN_CAP, BG_SPAN_FIRST, BG_SPAN_LAST, BG_PAIR, BG_LONG, BG_LOG, POLICY_COUNT
 };
 static const char *const policies[] = {
 	"anon", "file", "balanced", "plan-anon", "plan-file", "plan-balanced", "plan-only",
 	"wide-anon", "wide-file", "wide-balanced", "tri-full", "tri-half", "tri-early", "tri-light", "tri-trim", "tri-slim",
-	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75", "bg-reserve", "bg-alt", "bg-compact", "bg-trim", "bg-file", "bg-span", "bg-span-half", "bg-span-cap", "bg-span-first", "bg-span-last", "bg-pair", "bg-long"
+	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75", "bg-reserve", "bg-alt", "bg-compact", "bg-trim", "bg-file", "bg-span", "bg-span-half", "bg-span-cap", "bg-span-first", "bg-span-last", "bg-pair", "bg-long", "bg-log"
 };
 static const char *const names[] = {"anon", "file", "active", "active_anon"};
 
@@ -74,7 +74,7 @@ struct reply {
 static struct reply reply_for(union wire_reply *buf, enum policy p)
 {
 	memset(buf, 0, sizeof(*buf));
-	if (p == BG_LONG)
+	if (p >= BG_LONG)
 		return (struct reply){ buf->longer.masks, buf->longer.anon, buf->longer.file,
 				       sizeof(buf->longer), UP_LONG_ANON_WINDOWS, UP_LONG_WINDOWS,
 				       2048, NULL, NULL };
@@ -310,19 +310,28 @@ static void staged(uint64_t gen, const struct up_batch_offer *q, struct reply r,
 
 static int report(uint64_t gen, const char *reason, unsigned waits,
 		  const struct up_tail_result *ledger, unsigned classes, enum policy p,
-		  const __u32 *proactive)
+		  const __u32 *proactive, const struct up_quota_round *more)
 {
 	const struct up_quad_result *result = &ledger->quad;
 	const struct up_quota_result *q = &result->tri.base;
 	const struct up_pre_stats *stats[] = {
 		&q->anon, &q->file, &result->tri.active, &result->active_anon
 	};
-	unsigned out = 0;
+	unsigned out = 0, max = more ? 64 + UP_LOG_EXTRA : 64;
 
+	if (!!more != (p == BG_LOG) || q->count > max)
+		return EPROTO;
+	if (more) {
+		struct up_quota_round zero = {};
+
+		for (unsigned i = q->count > 64 ? q->count : 64; i < max; i++)
+			if (memcmp(&more[i - 64], &zero, sizeof(zero)))
+				return EPROTO;
+	}
 	printf("QD_RETIRE gen=%" PRIu64 " reason=%s waits=%u count=%u overflow=%u\n",
 	       gen, reason, waits, q->count, q->overflow);
-	for (unsigned i = 0; i < q->count && i < 64; i++) {
-		const struct up_quota_round *r = &q->rows[i];
+	for (unsigned i = 0; i < q->count; i++) {
+		const struct up_quota_round *r = i < 64 ? &q->rows[i] : &more[i - 64];
 
 		printf("QD_ROW gen=%" PRIu64 " idx=%u before_anon=%u before_file=%u cap_anon=%u "
 		       "cap_file=%u priority=%u assigned_anon=%u assigned_file=%u taken_anon=%u "
@@ -331,7 +340,7 @@ static int report(uint64_t gen, const char *reason, unsigned waits,
 		       r->cap_anon, r->cap_file, r->priority, r->assigned_anon, r->assigned_file,
 		       r->taken_anon, r->taken_file, r->isolated_anon, r->isolated_file,
 		       r->reclaimed_anon, r->reclaimed_file, r->pageout);
-		for (unsigned k = 2; k < classes; k++) {
+		for (unsigned k = 2; i < 64 && k < classes; k++) {
 			const struct up_age_row *a = k == 2 ? &result->tri.aging[i] : &result->aging_anon[i];
 
 			printf("%s gen=%" PRIu64 " idx=%u before=%u assigned=%u taken=%u "
@@ -368,7 +377,7 @@ static int report(uint64_t gen, const char *reason, unsigned waits,
 			if (stats[k]->direct || stats[k]->kswapd != stats[k]->taken)
 				return EPROTO;
 	}
-	return q->overflow || q->count > 64 ? EOVERFLOW : 0;
+	return q->overflow ? EOVERFLOW : 0;
 }
 
 static int watch(int ep, int fd, unsigned mask)
@@ -551,6 +560,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		struct reply r = reply_for(&buf, p);
 		size_t bytes = r.offers * sizeof(*q);
 		struct up_proactive_result result = {};
+		struct up_bg_log_result log = {};
 		unsigned waits = 0;
 		int rc = wait_event(ep, sig, next, &why);
 
@@ -564,6 +574,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		struct up_node_bind node = { .cgfd = cg, .nid = nid };
 		int fd = nid >= 0 ? ioctl(ctl, scope ? UP_PRE_BIND_SCOPE : UP_PRE_BIND_NODE, &node) :
 			 ioctl(ctl, proactive_mode(p) ? UP_PRE_BIND_PROACTIVE :
+			       p == BG_LOG ? UP_PRE_BIND_BG_LOG :
 			       p == BG_LONG ? UP_PRE_BIND_BG_LONG :
 			       p == BG_PAIR ? UP_PRE_BIND_BG_PAIR :
 			       p >= BG_SPAN ? UP_PRE_BIND_BG_SPAN :
@@ -626,7 +637,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			refresh_log(gen + 1, errors);
 		staged(++gen, q, r, p);
 		rc = wait_event(ep, sig, start + 1400, &why);
-		int err = proactive_mode(p) ? retire_cmd(fd, UP_PRE_PROACTIVE_RETIRE, &result, &waits) :
+		int err = p == BG_LOG ? retire_cmd(fd, UP_PRE_LOG_RETIRE, &log, &waits) :
+			  proactive_mode(p) ? retire_cmd(fd, UP_PRE_PROACTIVE_RETIRE, &result, &waits) :
 			  p >= TAIL_FULL ? retire_cmd(fd, UP_PRE_TAIL_RETIRE, &result.base, &waits) :
 			  r.age_anon ? retire_cmd(fd, UP_PRE_QUAD_RETIRE, &result.base.quad, &waits) :
 			  r.age ? retire_cmd(fd, UP_PRE_TRI_RETIRE, &result.base.quad.tri, &waits) :
@@ -645,7 +657,9 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			return err;
 		if (rc)
 			return rc;
-		rc = report(gen, reasons[why], waits, &result.base, p >= BG_FILE ? 4 : r.offers / r.windows, p, result.proactive);
+		rc = report(gen, reasons[why], waits, p == BG_LOG ? &log.base : &result.base,
+			    p >= BG_FILE ? 4 : r.offers / r.windows, p, result.proactive,
+			    p == BG_LOG ? log.more : NULL);
 		if (rc)
 			return rc;
 		if (show_stop)
@@ -736,7 +750,7 @@ int main(int argc, char **argv)
 	    (refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N (proactive policies only)] [--mapping PATH (first/last only)] [--single-wave]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N (proactive policies only)] [--mapping PATH (first/last only)] [--single-wave]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

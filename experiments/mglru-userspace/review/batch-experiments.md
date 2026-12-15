@@ -2122,3 +2122,23 @@ bg-refresh 沿用命令 44。當上一次回收退役時 IF 剩餘少於 IA，da
 - kswapd-bg-long 符合序列 `0fb3cf199845e4250c1c78ac20f0ab22d3ace38f1446818230937f884fabc589`
 - kswapd-bg-long 符合序列 `2138a09aa946f296b7b5cc53c8b3f658225483726ed344e7a89c09f4ec430009`
 - kswapd-bg-long 符合序列 `25f4c23d9f6d92cb611914527ec1d196afee1dd2f5a9e79d2f621a7db3175701`
+
+### P9 延長紀錄且保持相同清單（199–200）
+
+指令 51 延用七窗匿名與六窗檔案，僅增加 32 列非活躍類別記帳，指令 52 專用於退役。多餘欄位須為零，主表和延伸表合計最多 96 列。第 199 組使用未提交的初版，重查編譯警告發現釋放時對無配額票缺少條件保護，整組保留為前測，不能用於修正後版本。
+
+第 200 組重建無警告。五項 controls 與 mix-anon 回歸符合。第二波的 96 列版三次皆通過對帳，兩次執行 71 輪後餘額 150 小於需求 686，票外實收分別 686、1221 頁。一次 62 輪後工作結束，目標群組沒有票外差額。舊 64 列版另一次達上限，票外實收 1222 頁。各窗均實收 2892 頁檔案、376 頁既有 swapcache。延後退出仍可能有票外實收，不能從單次差異推論改善幅度。
+
+- 199 映像 SHA-256 `f5ee6c50542ca5b7a5cae384500e07b92acfe00983fe185ea9013326b880e151`
+- kswapd-bg-log 符合序列 `4265512a18d06e1f31d512276dfdf766cb7def390bdaebdc44dd883d7a203023`
+- kswapd-bg-log 符合序列 `ca5e5c870ef094da898fae75ba6350d2f0913fe6c61d2c8a936de84cbbaddfef`
+- kswapd-bg-log 符合序列 `600aa1bfee53be6cd819626579843f2812fc9d5c177a4bd88a23aeec30df34d9`
+- kswapd-bg-long 符合序列 `d139bfd1fe15ad988d5db7e49ede126172343e4206be3f0c7c8ae39ab37a54bd`
+
+- 200 映像 SHA-256 `da5b115acd4a3adcc9ca62927a55ea07515b1c9dded5291c7b8c46d9809ae802`
+- controls 符合序列 `905316c25db3266f6a7a8600d3ccb11b1e793320ac689eaea2ee78f4858090ad`
+- kswapd-bg-log 符合序列 `33365c5a508daf376582841361d47f01e33bae154a7f4b637007b17dbda9f645`
+- kswapd-bg-log 符合序列 `579c415dc8a68a208787601e332dbadb0501d96369b50afafadd19e5566c1663`
+- kswapd-bg-log 符合序列 `35ff827701a322184f824bfe556666406705a36d1c3c42ce4796770a515e1df9`
+- kswapd-bg-long 符合序列 `89a0aa131ca5f7628dc9965136445c173d7ec73381550a116f24999336b60daa`
+- mix-anon 符合序列 `68b90996d688362c6fde114559a117e83c6bede9f0180602ade14fc7a73d0f53`

@@ -119,7 +119,7 @@ static long ub_quota_retire(struct ub_ticket *t, unsigned int cmd, unsigned long
 	struct ub_quota *q = t->quota;
 	bool release, ready;
 
-	if (cmd != (q->proactive ? UP_PRE_PROACTIVE_RETIRE :
+	if (cmd != (q->more ? UP_PRE_LOG_RETIRE : q->proactive ? UP_PRE_PROACTIVE_RETIRE :
 		    q->tail ? UP_PRE_TAIL_RETIRE : q->quad ? UP_PRE_QUAD_RETIRE :
 		    t->windows == UP_TRI_WINDOWS ? UP_PRE_TRI_RETIRE : UP_PRE_QUOTA_RETIRE))
 		return -EOPNOTSUPP;
@@ -139,6 +139,14 @@ static long ub_quota_retire(struct ub_ticket *t, unsigned int cmd, unsigned long
 		ub_quota_release(t);
 	else if (!ready)
 		return -EAGAIN;
+	if (q->more) {
+		struct up_bg_log_result __user *out = (void __user *)arg;
+
+		if (copy_to_user(&out->base, &q->result, sizeof(out->base)) ||
+		    copy_to_user(out->more, q->more, sizeof(out->more)))
+			return -EFAULT;
+		return 0;
+	}
 	if (q->proactive)
 		return copy_to_user((void __user *)arg, &q->pro, sizeof(q->pro)) ? -EFAULT : 0;
 	return copy_to_user((void __user *)arg, &q->result,
@@ -221,7 +229,7 @@ static enum up_bg_stop_reason ub_quota_take(struct ub_ticket *t, struct scan_con
 		f = other;
 		a = b - f;
 	}
-	if (r->count == ARRAY_SIZE(r->rows)) {
+	if (r->count >= ARRAY_SIZE(r->rows) + (q->more ? UP_LOG_EXTRA : 0)) {
 		if (!q->paired)
 			r->overflow = 1;
 		return UP_BG_STOP_ROWS;
@@ -366,8 +374,13 @@ static void ub_quota_finish(struct ub_ticket *t, bool tail)
 	bool release;
 
 	spin_lock(&ub_ticket_lock);
-	if (!tail)
-		r->rows[r->count++] = q->row;
+	if (!tail) {
+		if (r->count < ARRAY_SIZE(r->rows))
+			r->rows[r->count] = q->row;
+		else
+			q->more[r->count - ARRAY_SIZE(r->rows)] = q->row;
+		r->count++;
+	}
 	q->running = false;
 	t->stats.queued = r->anon.queued + r->file.queued +
 			  q->result.quad.tri.active.queued + q->result.quad.active_anon.queued;

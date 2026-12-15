@@ -20,7 +20,7 @@ struct ub_quota {
 		struct up_proactive_result pro;
 	};
 	bool proactive;
-	struct up_quota_round row;
+	struct up_quota_round row, *more;
 	struct up_bg_stop stop;
 	bool paired, file_only, trim, alternate, deep, extended, tail, quad, flexible, early, plan, running, closing, releasing, released, late;
 };
@@ -140,9 +140,11 @@ static void ub_ticket_put(struct kref *ref)
 		spin_unlock(&ub_ticket_lock);
 	}
 	mem_cgroup_put(t->memcg);
-	if (t->quota)
+	if (t->quota) {
+		kfree(t->quota->more);
 		kfree(t->quota->table);
-	kfree(t->quota);
+		kfree(t->quota);
+	}
 	kfree(t->chain);
 	kvfree(t->offer);
 	kvfree(t->pages);
@@ -1004,7 +1006,8 @@ static const struct file_operations ub_bound_ops = {
 static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *parent,
 		      enum lru_list lru, bool chain, bool background, unsigned int joint_cmd)
 {
-	bool longer = joint_cmd == UP_PRE_BIND_BG_LONG;
+	bool log = joint_cmd == UP_PRE_BIND_BG_LOG;
+	bool longer = log || joint_cmd == UP_PRE_BIND_BG_LONG;
 	bool paired = longer || joint_cmd == UP_PRE_BIND_BG_PAIR;
 	bool span = joint_cmd == UP_PRE_BIND_BG_SPAN;
 	bool file_only = span || joint_cmd == UP_PRE_BIND_BG_FILE;
@@ -1044,6 +1047,14 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 	if (paired || file_only || joint_cmd == UP_PRE_BIND_PLAN || joint_cmd == UP_PRE_BIND_WIDE || tri) {
 		struct ub_ticket *t = ticket->private_data;
 
+		if (log) {
+			t->quota->more = kcalloc(UP_LOG_EXTRA, sizeof(*t->quota->more), GFP_KERNEL);
+			if (!t->quota->more) {
+				fput(ticket);
+				rc = -ENOMEM;
+				goto put_fd;
+			}
+		}
 		t->quota->plan = true;
 		t->quota->trim = paired || trim || file_only;
 		t->quota->early = early;
@@ -1109,7 +1120,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    cmd != UP_PRE_BIND_EARLY && cmd != UP_PRE_BIND_BUDGET &&
 	    cmd != UP_PRE_BIND_QUAD && cmd != UP_PRE_BIND_TAIL &&
 	    cmd != UP_PRE_BIND_BG_TAIL && cmd != UP_PRE_BIND_BG_WIDE &&
-	    cmd != UP_PRE_BIND_BG_LONG && cmd != UP_PRE_BIND_BG_PAIR && cmd != UP_PRE_BIND_BG_SPAN &&
+	    cmd != UP_PRE_BIND_BG_LOG && cmd != UP_PRE_BIND_BG_LONG && cmd != UP_PRE_BIND_BG_PAIR && cmd != UP_PRE_BIND_BG_SPAN &&
 	    cmd != UP_PRE_BIND_BG_FILE && cmd != UP_PRE_BIND_BG_COMPACT && cmd != UP_PRE_BIND_BG_TRIM &&
 	    cmd != UP_PRE_BIND_BG_ALT && cmd != UP_PRE_BIND_BG_DEEP && cmd != UP_PRE_BIND_PROACTIVE &&
 	    cmd != UP_PRE_BIND_NODE && cmd != UP_PRE_BIND_SCOPE && cmd != UP_PRE_FILE_BUSY)
@@ -1153,6 +1164,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	case UP_PRE_BIND_BG_FILE:
 		rc = ub_install(memcg, NULL, LRU_INACTIVE_FILE, false, true, cmd);
 		break;
+	case UP_PRE_BIND_BG_LOG:
 	case UP_PRE_BIND_BG_LONG:
 	case UP_PRE_BIND_BG_PAIR:
 	case UP_PRE_BIND_BG_TRIM:

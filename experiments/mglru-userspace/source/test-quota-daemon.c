@@ -8,6 +8,8 @@
 static void pair_sample(enum policy policy, unsigned gen)
 {
 	struct up_batch_offer q[UP_LONG_WINDOWS] = {};
+	struct up_quota_round more[UP_LOG_EXTRA] = {};
+	_Static_assert(_IOC_NR(UP_PRE_LOG_RETIRE) == 52, "extended ledger");
 	unsigned count = gen == 1 ? 1 : gen == 2 ? 333 : gen == 3 ? 511 : 512;
 	union wire_reply buf;
 	struct reply r = reply_for(&buf, policy);
@@ -19,8 +21,8 @@ static void pair_sample(enum policy policy, unsigned gen)
 	_Static_assert(_IOC_NR(UP_PRE_BIND_BG_PAIR) == 49, "pair bind");
 	_Static_assert(_IOC_NR(UP_PRE_BIND_BG_LONG) == 50, "long bind");
 	unsigned last = r.offers - 1;
-	assert(r.windows == (policy == BG_LONG ? 7U : 5U) && r.offers == r.windows + 6);
-	assert(r.max_budget == 2048 && r.size == (policy == BG_LONG ? 9136U : 8992U));
+	assert(r.windows == (policy >= BG_LONG ? 7U : 5U) && r.offers == r.windows + 6);
+	assert(r.max_budget == 2048 && r.size == (policy >= BG_LONG ? 9136U : 8992U));
 	assert(r.anon && r.file && !r.age && !r.age_anon);
 	for (unsigned i = 0; i < r.offers; i++) {
 		q[i].seq = r.offers * (gen - 1) + 1 + i;
@@ -57,15 +59,15 @@ static void pair_sample(enum policy policy, unsigned gen)
 	}
 	for (unsigned b = 0; b <= 2048; b++)
 		assert(r.anon[b] == b && r.file[b] == b);
-	const __u16 *padding = policy == BG_LONG ? buf.longer.reserved : buf.pair.reserved;
+	const __u16 *padding = policy >= BG_LONG ? buf.longer.reserved : buf.pair.reserved;
 	assert(!padding[0] && !padding[1]);
 	staged(gen, q, r, policy);
 	z->anon.selected = 512 * r.windows;
 	z->file.selected = 2559 + count;
 	if (gen == 2 || gen == 3) {
-		z->count = gen == 2 ? 64 : 3;
+		z->count = gen == 2 ? (policy == BG_LOG ? 96 : 64) : 3;
 		for (unsigned i = 0; i < z->count; i++) {
-			struct up_quota_round *row = &z->rows[i];
+			struct up_quota_round *row = i < 64 ? &z->rows[i] : &more[i - 64];
 
 			row->priority = 1;
 			if (i & 1) {
@@ -96,7 +98,7 @@ static void pair_sample(enum policy policy, unsigned gen)
 		stop.left[1] = z->file.queued;
 	}
 	assert(!report(gen, gen == 1 ? "timer" : gen == 4 ? "stop" : "pri", gen - 1,
-		       &ledger, 4, policy, proactive));
+		       &ledger, 4, policy, proactive, policy == BG_LOG ? more : NULL));
 	print_bg_stop(gen, &stop);
 }
 
@@ -169,7 +171,7 @@ static void file_sample(enum policy policy, unsigned gen)
 	else
 		z->file.queued = z->file.selected - z->file.taken;
 	assert(!report(gen, gen == 1 ? "timer" : gen == 4 ? "stop" : "pri", gen - 1, &ledger,
-		       4, policy, proactive));
+		       4, policy, proactive, NULL));
 }
 
 static void sample(enum policy p, unsigned gen)
@@ -426,7 +428,7 @@ static void sample(enum policy p, unsigned gen)
 			s->queued = s->selected - s->taken;
 	}
 	assert(!report(gen, gen == 1 ? "timer" : gen == 4 ? "stop" : "pri", gen - 1, &ledger,
-		       n / r.windows, p, proactive));
+		       n / r.windows, p, proactive, NULL));
 }
 
 int main(int argc, char **argv)
