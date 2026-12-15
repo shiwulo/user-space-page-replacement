@@ -6,17 +6,22 @@ from check_repeat import check, fields
 from check_scope import VM, snapshot
 
 
-def overlap(take, writers=None):
+def overlap(take, writers=None, direct=False):
     gate = fields(take("MIX_PAR_GATE "), "ready release_ns")
     check(gate["ready"] == 2 and gate["release_ns"] > 0, gate)
     records = []
     for side in range(2):
-        w = fields(take("MIX_PAR_WRITE "), "side pid cpu cgroup ready_ns start_ns end_ns "
-                   "bytes swappiness written errno")
+        tail = "before limit after" if direct else "bytes swappiness"
+        w = fields(take("MIX_PAR_MAX " if direct else "MIX_PAR_WRITE "),
+                   f"side pid cpu cgroup ready_ns start_ns end_ns {tail} written errno")
         check(w["side"] == w["cpu"] == side and w["pid"] > 1 and w["cgroup"] > 0, w)
         check(0 < w["ready_ns"] <= gate["release_ns"] <= w["start_ns"] < w["end_ns"], w)
-        check(w["bytes"] == REQUEST and w["swappiness"] == 100 and
-              w["written"] == len(f"{REQUEST} swappiness=100") and not w["errno"], w)
+        if direct:
+            check(w["before"] - w["limit"] == REQUEST and 0 < w["after"] <= w["limit"] and
+                  w["written"] == len(str(w["limit"])) and not w["errno"], w)
+        else:
+            check(w["bytes"] == REQUEST and w["swappiness"] == 100 and
+                  w["written"] == len(f"{REQUEST} swappiness=100") and not w["errno"], w)
         records.append(w)
     for key in ("pid", "cgroup"):
         check(records[0][key] != records[1][key], key)
@@ -28,7 +33,7 @@ def overlap(take, writers=None):
     return duration
 
 
-def side_result(before, after, ticket, suite, skipped=(0, 0, 0, 0)):
+def side_result(before, after, ticket, suite, skipped=(0, 0, 0, 0), direct=False):
     a, c0 = before
     z, c1 = after
     c = {k: c1[k] - c0[k] for k in c0}
@@ -47,8 +52,9 @@ def side_result(before, after, ticket, suite, skipped=(0, 0, 0, 0)):
     check(used[0] <= actual[0] <= ia and used[1] <= actual[1] <= fi, actual)
     check(z["inactive_anon"] - a["inactive_anon"] == aa * PAGE and
           z["inactive_file"] - a["inactive_file"] == (af - actual[1]) * PAGE, z)
-    check(c["pgscan"] == c["pgscan_proactive"] == ia + fi and
-          c["pgsteal"] == c["pgsteal_proactive"] == actual[1] >= REQUEST // PAGE and
+    route = "direct" if direct else "proactive"
+    check(c["pgscan"] == c["pgscan_"+route] == ia + fi and
+          c["pgsteal"] == c["pgsteal_"+route] == actual[1] >= REQUEST // PAGE and
           c["pgrefill"] == c["pgdeactivate"] == af + aa, c)
     if any(skipped):
         print(f"outside ticket requested={list(skipped)} swapped={actual[0]-used[0]} "
@@ -107,18 +113,22 @@ def verify_concurrent(take, suite):
     retry = suite in ("qd-proactive-retry0", "qd-proactive-retry1")
     probe = retry or suite in ("qd-proactive-lock0", "qd-proactive-lock1")
     timed = probe or suite in ("qd-proactive-timed0", "qd-proactive-timed1")
-    check(timed or suite in ("qd-proactive-concurrent0", "qd-proactive-concurrent1"), suite)
+    direct = suite in ("qd-direct-concurrent0", "qd-direct-concurrent1")
+    check(direct or timed or suite in ("qd-proactive-concurrent0", "qd-proactive-concurrent1"), suite)
     high = int(suite[-1])
-    check(take("MIX_SCOPE_GUARDS ") ==
-          f"MIX_SCOPE_GUARDS high={high} nid=0 same=1 unrelated=1 mixed=2 busy=2", suite)
-    v0, before = snapshot(take, 0)
+    if direct:
+        check(take("MIX_DIRECT_PAR ") == f"MIX_DIRECT_PAR full={high} rejected=5 nid=0", suite)
+    else:
+        check(take("MIX_SCOPE_GUARDS ") ==
+              f"MIX_SCOPE_GUARDS high={high} nid=0 same=1 unrelated=1 mixed=2 busy=2", suite)
+    v0, before = snapshot(take, 0, direct=direct)
     writers, clusters = [], []
-    ns = overlap(take, writers)
+    ns = overlap(take, writers, direct)
     requested = [[0] * 4 for _ in range(2)]
     if probe:
         requested = [read_busy(take, w, retry) for w in writers]
         print(f"{suite} skipped_requests={requested}")
-    v1, after = snapshot(take, 1)
+    v1, after = snapshot(take, 1, direct=direct)
     for side in range(2):
         d = fields(take("MIX_PAR_DELTA "), "side pages swapped absent")
         a, z = before[side][0], after[side][0]
@@ -129,7 +139,10 @@ def verify_concurrent(take, suite):
     for side in range(2):
         check(take("MIX_SCOPE_LOG ") == f"MIX_SCOPE_LOG side={side}", suite)
         check(take("QD_SCOPE ") == "QD_SCOPE nid=0", suite)
-        gens = verify_daemon(take, "proactive-aa-75" if side == high else "proactive-half", timed=timed)
+        policy = "proactive-aa-75" if side == high else "proactive-half"
+        if direct:
+            policy = "tail-full" if side == high else "tail-half"
+        gens = verify_daemon(take, policy, timed=timed)
         check(len(gens) == 2, suite)
         idle, live = gens
         check(idle["reason"] == "timer" and not idle["count"] and not idle["tail"]["calls"]
@@ -138,7 +151,7 @@ def verify_concurrent(take, suite):
             check(not idle["clusters"], suite)
             clusters.append(cluster_intervals(live, writers[side]))
         seq.extend(g["seq_anon"] for g in gens)
-        used.append(side_result(before[side], after[side], live, suite, requested[side]))
+        used.append(side_result(before[side], after[side], live, suite, requested[side], direct))
         check(fields(take("MIX_EXIT "), "current")["current"] > 0, suite)
     if timed:
         count, joint = intersections(*clusters)
@@ -153,7 +166,8 @@ def verify_concurrent(take, suite):
     check(delta == [anon, file, 0, file_steal, 0, 0], delta)
     for side in range(2):
         check(take("MIX_SCOPE_READ ") == f"MIX_SCOPE_READ side={side} data_ok=1", suite)
-    check(take("MIX_READ ") == "MIX_READ data_ok=1 oom=0 killed=0", suite)
+    if not direct:
+        check(take("MIX_READ ") == "MIX_READ data_ok=1 oom=0 killed=0", suite)
     check(take("END ") == f"END {suite} 0", suite)
     if any(map(any, requested)):
         raise ValueError(f"skipped requests match scan and age deltas {requested}, not full coverage")

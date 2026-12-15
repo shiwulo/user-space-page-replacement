@@ -104,3 +104,24 @@ class BusyWindow(unittest.TestCase):
                         dict(start=26, end=29, misses=1)):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 replay(**options)
+
+
+class DirectOverlap(unittest.TestCase):
+    def replay(self, **edits):
+        lines = ["MIX_PAR_GATE ready=2 release_ns=10"]
+        for side in range(2):
+            r = dict(side=side, pid=20+side, cpu=side, cgroup=31+side,
+                     ready_ns=8+side, start_ns=10+side, end_ns=12+side,
+                     before=67108864, limit=65011712, after=64978944, written=8, errno=0)
+            if side:
+                r.update(edits)
+            lines.append("MIX_PAR_MAX " + " ".join(f"{k}={v}" for k, v in r.items()))
+        return overlap(lambda prefix: lines.pop(0), direct=True)
+
+    def test_limits(self):
+        self.assertEqual(self.replay(), 1)
+        for change in (dict(ready_ns=12), dict(pid=20), dict(cgroup=31), dict(cpu=0),
+                       dict(before=67108863), dict(limit=65011713), dict(after=65011713),
+                       dict(after=0), dict(written=7), dict(errno=11), dict(start_ns=12)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.replay(**change)

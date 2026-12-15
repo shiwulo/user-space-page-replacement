@@ -2696,3 +2696,12 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - qd-direct-split1 符合序列 `99c9ab1c1043f1d9a690370a72bb0838aeefe4c70a0df65f2854a61c94378935`
 - qd-proactive-rolling1 符合序列 `20cda49f96dfc3f8feaa8c8c7e213ae10ee92f6195ce7ff5e7dbfafcc0727e04`
 - qd-proactive-scope0 符合序列 `6d342382aa3690b0bc6c72501be9446e9cbf34e1ecda4cd28af02ad1ddceefa1`
+
+### 260　重疊降限
+
+兩個分別固定在 CPU 0、1 的程序同時等待放行，各降低所屬目標上限 2 MiB。以獨立 PID、群組 inode、前後用量及寫入起訖核對。全額在第二組時寫入計時區間重疊 3337831 ns，四類逐票與逐組差額全符。全額在第一組時，該組降級數 1121，票內兩類合計 411 + 708，差兩頁，拒收。此窗未量測保留鎖忙，原因待驗。主動並行對照通過。寫入區間交疊不證明核心同時執行。
+
+- 260 映像 SHA-256 `e65a646ca03b7c2363692cf6da717762c2d4ad9c0ddfd3bcb020bbf6c52b804e`
+- qd-direct-concurrent0 失敗序列 `66db084034cc4ca865faa60777ac41b4fde62fda719d0f2f9aed30fe472bfaa3`
+- qd-direct-concurrent1 符合序列 `2ea301567666b872ff31ae9385038513e0feb81de545473d10f94a17e21c0466`
+- qd-proactive-concurrent0 符合序列 `0dbabfaacd3eed3d2e47b8fd004efd5c1131709e31017f9e9da64c6a3258afbe`

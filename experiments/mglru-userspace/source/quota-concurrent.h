@@ -3,6 +3,7 @@
 struct concurrent_write {
 	struct up_writer_retry record;
 	int retry;
+	unsigned long before, limit, after;
 	uint64_t ready, start, end;
 	ssize_t n;
 	int error;
@@ -13,6 +14,7 @@ struct concurrent_pair {
 	unsigned long long inode[2];
 	uint64_t release;
 	struct concurrent_write *result;
+	int direct;
 };
 
 static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
@@ -41,7 +43,18 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 			CPU_ZERO(&cpus);
 			CPU_SET(i, &cpus);
 			check(!sched_setaffinity(0, sizeof(cpus), &cpus), "writer pin");
-			int fd = openat(cg[i], "memory.reclaim", O_WRONLY | O_CLOEXEC);
+			const char *usage = i ? SCOPE_B "memory.current" : CG "memory.current";
+			char text[32];
+			const char *payload = request;
+			if (pair->direct) {
+				r->before = value(usage);
+				check(r->before > 512 * PAGE, "concurrent baseline");
+				r->limit = r->before - 512 * PAGE;
+				snprintf(text, sizeof(text), "%lu", r->limit);
+				payload = text;
+			}
+			int fd = openat(cg[i], pair->direct ? "memory.max" : "memory.reclaim",
+					O_WRONLY | O_CLOEXEC);
 
 			check(fd >= 0 && sched_getcpu() == (int)i, "writer ready");
 			if (ctl >= 0)
@@ -51,7 +64,7 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 			close(ready[1]);
 			await_fd(go[0]);
 			uint64_t begin = stamp_ns();
-			ssize_t n = write(fd, request, sizeof(request) - 1);
+			ssize_t n = write(fd, payload, strlen(payload));
 			int error = n < 0 ? errno : 0;
 			uint64_t end = stamp_ns();
 
@@ -67,6 +80,8 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 				      ioctl(ctl, cmd, &empty) == -1 && errno == ESTALE,
 				      "end writer probe");
 			}
+			if (pair->direct)
+				r->after = value(usage);
 			r->start = begin;
 			r->end = end;
 			r->n = n;
@@ -90,6 +105,10 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 	check(write(go[1], "RR", 2) == 2 && !close(go[1]), "release writers");
 	for (unsigned i = 0; i < 2; i++)
 		check(join(pair->pid[i]), "join writer");
+	if (pair->direct) {
+		control(CG "memory.max", "max");
+		control(SCOPE_B "memory.max", "max");
+	}
 	wait_idle();
 	scope_sample(&points[1], w);
 }
@@ -99,14 +118,23 @@ static void concurrent_report(const struct concurrent_pair *pair)
 	const struct concurrent_write *r = pair->result;
 
 	printf("MIX_PAR_GATE ready=2 release_ns=%llu\n", (unsigned long long)pair->release);
-	for (unsigned i = 0; i < 2; i++)
+	for (unsigned i = 0; i < 2; i++) {
+		if (pair->direct) {
+			printf("MIX_PAR_MAX side=%u pid=%d cpu=%u cgroup=%llu ready_ns=%llu "
+			       "start_ns=%llu end_ns=%llu before=%lu limit=%lu after=%lu written=%zd errno=%d\n",
+			       i, pair->pid[i], i, pair->inode[i], (unsigned long long)r[i].ready,
+			       (unsigned long long)r[i].start, (unsigned long long)r[i].end,
+			       r[i].before, r[i].limit, r[i].after, r[i].n, r[i].error);
+			continue;
+		}
 		printf("MIX_PAR_WRITE side=%u pid=%d cpu=%u cgroup=%llu ready_ns=%llu "
 		       "start_ns=%llu end_ns=%llu bytes=2097152 swappiness=100 written=%zd errno=%d\n",
 		       i, pair->pid[i], i, pair->inode[i], (unsigned long long)r[i].ready,
 		       (unsigned long long)r[i].start, (unsigned long long)r[i].end, r[i].n, r[i].error);
+	}
 	for (unsigned i = 0; i < 2; i++)
 		check(r[i].ready <= pair->release && pair->release <= r[i].start &&
-		      r[i].start < r[i].end && r[i].n == (ssize_t)strlen("2097152 swappiness=100") &&
+		      r[i].start < r[i].end && (pair->direct ? r[i].n > 0 : r[i].n == (ssize_t)strlen("2097152 swappiness=100")) &&
 		      !r[i].error, "concurrent write");
 	for (unsigned i = 0; i < 2; i++) {
 		const struct up_writer_retry *t = &r[i].record;

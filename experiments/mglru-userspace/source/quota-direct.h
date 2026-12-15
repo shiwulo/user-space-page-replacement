@@ -15,16 +15,17 @@ static void direct_guards(int ctl, const int cg[2])
 }
 
 static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned first,
-		       struct scope_point p[3], int split)
+		       struct scope_point p[3], enum scope_mode mode)
 {
 	pid_t daemon[2];
 	unsigned full = first;
-
-	if (split)
-		first = 0;
+	int split = mode != SCOPE_DIRECT;
+	struct concurrent_pair pair = { .direct = 1 };
 	unsigned long before[2], after[2], limit[2];
 	uint64_t start;
 
+	if (split)
+		first = 0;
 	direct_guards(ctl, cg);
 	start = stamp_ns();
 	for (unsigned i = 0; i < 2; i++) {
@@ -41,34 +42,46 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 	}
 	check(scope_bind(ctl, cg[first], UP_PRE_BIND_DIRECT_SCOPE) < 0 &&
 	      errno == EBUSY, "direct both occupied");
-	scope_sample(&p[0], w);
-	for (unsigned i = 0; i < 2; i++) {
-		unsigned side = first ^ i;
-		const char *max = side ? SCOPE_B "memory.max" : CG "memory.max";
-		const char *current = side ? SCOPE_B "memory.current" : CG "memory.current";
-		char text[32];
+	if (mode == SCOPE_DIRECT_PARALLEL) {
+		concurrent_run(&pair, cg, p, w, start, -1, 0);
+	} else {
+		scope_sample(&p[0], w);
+		for (unsigned i = 0; i < 2; i++) {
+			unsigned side = first ^ i;
+			const char *max = side ? SCOPE_B "memory.max" : CG "memory.max";
+			const char *current = side ? SCOPE_B "memory.current" : CG "memory.current";
+			char text[32];
 
-		check(ticket_staged(side, 1) == 2, "direct staged");
-		before[i] = value(current);
-		check(before[i] > 2 * LEN / 3, "direct baseline");
-		limit[i] = before[i] - 512 * PAGE;
-		snprintf(text, sizeof(text), "%lu", limit[i]);
-		control(max, text);
-		after[i] = value(current);
-		control(max, "max");
-		wait_idle();
-		scope_sample(&p[i+1], w);
-		scope_unchanged(&p[i].side[1-side], &p[i+1].side[1-side]);
+			check(ticket_staged(side, 1) == 2, "direct staged");
+			before[i] = value(current);
+			check(before[i] > 2 * LEN / 3, "direct baseline");
+			limit[i] = before[i] - 512 * PAGE;
+			snprintf(text, sizeof(text), "%lu", limit[i]);
+			control(max, text);
+			after[i] = value(current);
+			control(max, "max");
+			wait_idle();
+			scope_sample(&p[i+1], w);
+			scope_unchanged(&p[i].side[1-side], &p[i+1].side[1-side]);
+		}
 	}
 	for (unsigned i = 0; i < 2; i++)
 		check(!kill(daemon[i], SIGTERM), "direct stop");
-	printf("MIX_DIRECT first=%u rejected=5 nid=0\n", first);
-	scope_report(0, &p[0]);
-	for (unsigned i = 0; i < 2; i++) {
-		printf("MIX_DIRECT_MAX side=%u before=%lu limit=%lu after=%lu\n",
-		       first ^ i, before[i], limit[i], after[i]);
-		scope_report(i+1, &p[i+1]);
-		scope_changes(&p[i], &p[i+1], first ^ i);
+	if (mode == SCOPE_DIRECT_PARALLEL) {
+		printf("MIX_DIRECT_PAR full=%u rejected=5 nid=0\n", full);
+		scope_report(0, &p[0]);
+		concurrent_report(&pair);
+		scope_report(1, &p[1]);
+		scope_changes(&p[0], &p[1], -1);
+	} else {
+		printf("MIX_DIRECT first=%u rejected=5 nid=0\n", first);
+		scope_report(0, &p[0]);
+		for (unsigned i = 0; i < 2; i++) {
+			printf("MIX_DIRECT_MAX side=%u before=%lu limit=%lu after=%lu\n",
+			       first ^ i, before[i], limit[i], after[i]);
+			scope_report(i+1, &p[i+1]);
+			scope_changes(&p[i], &p[i+1], first ^ i);
+		}
 	}
 	for (unsigned i = 0; i < 2; i++) {
 		printf("MIX_SCOPE_LOG side=%u\n", i);
