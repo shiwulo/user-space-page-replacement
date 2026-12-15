@@ -238,7 +238,8 @@ static int fill(struct selection *slot, int ctl, int cg, int parent,
 		cmd = anonymous ? UP_PRE_BIND_ANON : UP_PRE_BIND;
 	int next_cache = pipeline && chain && parent >= 0;
 	int fd = parent < 0 ? ioctl(ctl, cmd, &cg) :
-		ioctl(parent, next_cache ? UP_PRE_CACHE_NEXT : UP_PRE_NEXT);
+		ioctl(parent, background ? UP_PRE_BG_NEXT :
+			      next_cache ? UP_PRE_CACHE_NEXT : UP_PRE_NEXT);
 	int rc;
 
 	if (fd < 0)
@@ -468,7 +469,7 @@ int main(int argc, char **argv)
 	}
 	pipeline = argc == 5 && !strcmp(argv[4], "pipeline");
 	cascade = pipeline || (argc == 5 && !strcmp(argv[4], "cascade"));
-	if (argc != 5 || (background && (anonymous || aging || chain || depth != 1)) ||
+	if (argc != 5 || (background && (anonymous || aging || chain)) ||
 	    (cascade && (!anonymous || chain != 2)) || (chain && (!aging || depth != 1)) || (aging && anonymous && !chain) ||
 	    strcmp(argv[1], "--cgroup") || strcmp(argv[3], "--policy") ||
 	    (!cascade && strcmp(argv[4], "cold") && strcmp(argv[4], "random") &&

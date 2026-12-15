@@ -20,6 +20,10 @@ static void set_control(const char *path, const char *value)
 
 static int repeat_mode(const char *mode)
 {
+	if (!strcmp(mode, "kswapd-pair-fixed"))
+		return 4;
+	if (!strcmp(mode, "kswapd-pair"))
+		return 3;
 	if (!strcmp(mode, "kswapd-pcp"))
 		return 2;
 	return !strcmp(mode, "kswapd-repeat");

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <sched.h>
 /* Serial observations only. Never feed the first result into the next load. */
-static unsigned bg_staged(void);
+static unsigned bg_counts(unsigned *retired);
+static int paired;
 
 static const char *const vm_names[] = {
 	"nr_free_pages", "pgfree", "pgalloc_dma32", "pgscan_kswapd", "pgsteal_kswapd",
@@ -19,7 +20,7 @@ static const char *const cg_names[] = {
 struct bg_snapshot {
 	unsigned long vm[N_KEYS(vm_names)], cg[N_KEYS(cg_names)];
 	unsigned long free, dma32, pcp, cpu[2], threshold[2], alloc, max, oom;
-	unsigned generation;
+	unsigned generation, retired;
 };
 
 static void snapshot_keys(const char *path, const char *const *keys, size_t n,
@@ -48,7 +49,7 @@ static void snapshot_keys(const char *path, const char *const *keys, size_t n,
 static void bg_sample(struct bg_snapshot *b)
 {
 	*b = (struct bg_snapshot){};
-	b->generation = bg_staged();
+	b->generation = bg_counts(&b->retired);
 	b->max = counter(CG "memory.events", "max");
 	b->oom = counter(CG "memory.events", "oom_kill");
 	snapshot_keys(CG "memory.stat", cg_names, N_KEYS(cg_names), b->cg, NULL);
@@ -90,6 +91,8 @@ static void bg_sample(struct bg_snapshot *b)
 
 static void bg_report(unsigned wave, unsigned point, const struct bg_snapshot *b)
 {
+	if (paired)
+		printf("ZONE_QUEUE wave=%u point=%u retired=%u\n", wave, point, b->retired);
 	printf("ZONE_VM wave=%u point=%u generation=%u free=%lu dma32=%lu pcp=%lu "
 	       "pcp0=%lu pcp1=%lu threshold0=%lu threshold1=%lu alloc=%lu",
 	       wave, point, b->generation, b->free, b->dma32, b->pcp,

@@ -1036,3 +1036,30 @@ UP_PRE_BG_NEXT 允許目標 cgroup 之外的控制端，為已提交且未過期
 - small 符合序列 `9f68489dd2087564e9b4e97e432dc11e9371d51bf71456bd81515c27abc88354`
 - stream 符合序列 `e3a7072544c892366e6c25cca6073a0b2f1a30a999978f1481f1295c077548b7`
 - swap-pipe 符合序列 `4b3452ffe1b9d612dc3bd40bc87c98d2695d91371b06d9488c5037a66178d333`
+
+### P9 常駐背景 daemon 的兩票補充
+
+upager-policyd 可並用 --background 和 --prefetch，首票由背景綁定取得，後繼使用 UP_PRE_BG_NEXT。每窗起點需有兩筆已提交未退役紀錄，第二窗起點前，重新讀回時已提交的票必須全數退役。每次取樣從同一次日誌讀取計算提交及退役筆數，離線核對這對數值是否出現在實際事件順序中。日誌可能略晚於核心操作，不能直接據此決定哪張票在某一瞬間生效。
+
+四對交錯雙窗中，預設組 2/4 通過。其餘兩次各為 976、58 頁，均無原生實收，但低於每窗 1024 頁門檻。固定 PCP 組 3/4 通過。其中一次第二窗由兩票分別取 3456、2368，合計 5824 頁，無原生差額。失敗的第二窗兩票實收 2615、2816，另有原生 367 頁及 12 次備援呼叫。十六窗有五窗取用了起點兩票，十五窗策略實收等於目標群組實收。無法由此判定整窗無原生分支或自動接替發生的精確時間。15 組 daemon 模擬測試經 ASan、UBSan 執行，另有 14 組背景逐窗判讀測試。
+
+同映像另一次 swap-pipe 回歸在父票尚餘 211 頁時提交後繼，記錄到一次消費者自動接替，預選實收 580，無其餘實收或掃描。這一窗不能推論每次都由消費者推進。
+
+- 映像 SHA-256 `2aa1d0a7eb7a36db4fc22862d708717851bd91286576980dc36439ddec3ade4a`
+- handoff 符合序列 `170fe61c58993f8f8a272ea5dccd185248ab3a71dbd13b4a1ea11b065011c228`
+- kswapd-daemon 符合序列 `a59f554a2df4026a42e2b7f90729147a185cfe837982268f79d71ff3240a93e6`
+- kswapd-handoff 符合序列 `a53d4a656b8b497801830ee78d97c53a728c4bf3e12ef8795981a68a31a5715c`
+- kswapd-pair-fixed 符合序列 `8786adc99c76ec021169aba6af6b63030a3d0d87a3f24309f931e8af13c0341b`
+- kswapd-pair-fixed 符合序列 `6aff8590792255e4e055042ca975cead3ccb6b04be0b3618f3388e3545401733`
+- kswapd-pair-fixed 失敗序列 `5bc7d8ee6731c8d0d7007de6049da60f617c210263ec9141dcc25dee08a1eb16`
+- kswapd-pair-fixed 符合序列 `5df375293f5ee8d99fa97a5e88998b9de2847fb37118fb055be694255ac288c7`
+- kswapd-pair 失敗序列 `9154687cac17ddca081157eedae714ff6e878b1860beed5a30074bbeb56ca120`
+- kswapd-pair 符合序列 `7a79817c7f89c1cb6d08c5ce0c691fbe2f7b359c8008900aa9aa4264b2459451`
+- kswapd-pair 符合序列 `332e3af9dbff2d28b008458dbf8a5189894ad56d05be0744d4d932d867f8879c`
+- kswapd-pair 失敗序列 `b62f09b65d21a2fdc8a6a621b985a23e34b0a15fd284e587e7836cf8da18dd6f`
+- kswapd-pcp 符合序列 `0d9c131d70b4c99737099d785c2aa146e841be00ffb846739e8a08149abfb258`
+- kswapd-repeat 符合序列 `bdc859c45f215d60728a883981d96d9477a7a7cdd41b21445d40f241e1ab445a`
+- kswapd-stall 符合序列 `1c55e73ede2b39404b0e62865213c2392737a24a025d825680103ffc5fb4b91d`
+- small 符合序列 `7b3ed0266f6a122b9e9941cab261053856ba26ef209f4fcb9973fd6fc553ef3d`
+- stream 符合序列 `e7a6d804b9579836b9d11e0781e45de010d4ba90f8973f748dc3347f66b57d0e`
+- swap-pipe 符合序列 `5d446d6c7622c36ec9b5a99c1863ccbaf34a83d0839ce0559503f926d42c51ff`

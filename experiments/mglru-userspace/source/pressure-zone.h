@@ -138,19 +138,47 @@ static void run_background(int ready, int resume, unsigned scale)
 
 /* Launch outside the target cgroup, before the DMA32 filler is allocated.
  * Neither the workload nor the daemon drives the pressure loop. */
-static unsigned bg_staged(void)
+static unsigned bg_counts(unsigned *retired)
 {
 	FILE *f = fopen("/bg.log", "r");
 	char line[256];
 	unsigned n = 0;
 
 	check(f != NULL, "bg log");
-	while (fgets(line, sizeof(line), f))
-		if (!strncmp(line, "STAGED ", 7) && strchr(line, '\n'))
+	*retired = 0;
+	while (fgets(line, sizeof(line), f)) {
+		if (!strchr(line, '\n'))
+			continue;
+		if (!strncmp(line, "STAGED ", 7))
 			n++;
+		if (!strncmp(line, "RETIRED ", 8))
+			(*retired)++;
+	}
+	check(*retired <= n && n - *retired <= (paired ? 2U : 1U), "queue depth");
 	check(!ferror(f), "bg stages");
 	fclose(f);
 	return n;
+}
+
+static unsigned bg_staged(void)
+{
+	unsigned retired;
+
+	return bg_counts(&retired);
+}
+
+/* Both selections must be newer than the pre-refault generation. */
+static void wait_for_pair(unsigned previous)
+{
+	for (unsigned i = 0; i < 400; i++) {
+		unsigned retired;
+		unsigned n = bg_counts(&retired);
+
+		if (retired >= previous && n == retired + 2)
+			return;
+		usleep(10000);
+	}
+	check(0, "fresh background pair");
 }
 
 static void run_bg_policy(int ready, int resume, int stall, int repeat)
@@ -160,19 +188,24 @@ static void run_bg_policy(int ready, int resume, int stall, int repeat)
 	unsigned long direct_steal = counter("/proc/vmstat", "pgsteal_direct");
 	int log = open("/bg.log", O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
 
+	paired = repeat >= 3;
 	check(log >= 0, "bg log");
 	pid_t daemon = fork();
 	check(daemon >= 0, "bg fork");
 	if (!daemon) {
 		check(dup2(log, 1) == 1, "bg stdout");
 		execl("/bin/upager-policyd", "upager-policyd", "--cgroup", CG,
-		      "--policy", "random", "--background", NULL);
+		      "--policy", "random", "--background", paired ? "--prefetch" : NULL, NULL);
 		_exit(127);
 	}
 	close(log);
-	for (int i = 0; i < 400 && bg_staged() < 2; i++)
-		usleep(10000);
-	check(bg_staged() == 2, "bg idle refresh");
+	if (paired)
+		wait_for_pair(0);
+	else {
+		for (int i = 0; i < 400 && bg_staged() < 2; i++)
+			usleep(10000);
+		check(bg_staged() == 2, "bg idle refresh");
+	}
 	if (stall) {
 		int status;
 
@@ -187,15 +220,19 @@ static void run_bg_policy(int ready, int resume, int stall, int repeat)
 	      !counter(CG "memory.stat", "pgscan") &&
 	      !counter(CG "memory.stat", "pgsteal"), "bg initial counters");
 	if (repeat) {
-		run_zone(ready, resume, 145, 1, repeat == 2);
+		run_zone(ready, resume, 145, 1, repeat == 2 || repeat == 4);
 		signal_fd(resume);
 		await_fd(ready);
 		/* Leave all earlier tickets behind, even if a refresh raced refault. */
 		unsigned previous = bg_staged();
-		for (int i = 0; i < 400 && bg_staged() == previous; i++)
-			usleep(10000);
-		check(bg_staged() > previous, "repeat refresh");
-		run_zone(ready, resume, 145, 2, repeat == 2);
+		if (paired)
+			wait_for_pair(previous);
+		else {
+			for (int i = 0; i < 400 && bg_staged() == previous; i++)
+				usleep(10000);
+			check(bg_staged() > previous, "repeat refresh");
+		}
+		run_zone(ready, resume, 145, 2, repeat == 2 || repeat == 4);
 	} else {
 		run_background(ready, resume, 145);
 	}
