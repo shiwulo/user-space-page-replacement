@@ -353,7 +353,7 @@ static int retire(int fd, struct up_quota_result *q, unsigned *waits)
 	return retire_cmd(fd, UP_PRE_QUOTA_RETIRE, q, waits);
 }
 
-static int serve(int ctl, int cg, int ep, int sig, enum policy p)
+static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single)
 {
 	static const char *const reasons[] = {"timer", "stop", "pri"};
 	uint64_t gen = 0, last = 0, retries = 0;
@@ -430,7 +430,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p)
 			return rc;
 		if (why == STOP)
 			break;
-		if ((p == BG_HALF || p == BG_WIDE) && gen == 2) {
+		if ((single || p == BG_HALF || p == BG_WIDE) && gen == 2) {
 			rc = wait_stop(sig);
 			if (rc)
 				return rc;
@@ -455,6 +455,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p)
 int main(int argc, char **argv)
 {
 	const char *path = NULL, *name = NULL;
+	int single = argc == 6 && !strcmp(argv[5], "--single-wave");
 	enum policy p;
 
 	for (int i = 1; i + 1 < argc; i += 2) {
@@ -467,9 +468,9 @@ int main(int argc, char **argv)
 	}
 	for (p = ANON; p < POLICY_COUNT && name && strcmp(name, policies[p]); p++)
 		;
-	if (argc != 5 || !path || !name || p >= POLICY_COUNT) {
+	if (argc != 5 + single || !path || !name || p >= POLICY_COUNT) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide [--single-wave]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -487,7 +488,7 @@ int main(int argc, char **argv)
 		goto fail;
 	int rc = watch(ep, sig, EPOLLIN);
 	if (!rc)
-		rc = serve(ctl, cg, ep, sig, p);
+		rc = serve(ctl, cg, ep, sig, p, single);
 	close(ctl);
 	close(cg);
 	close(ep);

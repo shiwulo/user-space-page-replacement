@@ -28,7 +28,7 @@ static unsigned wait_staged(unsigned minimum)
 	return wait_records("QD_STAGED ", minimum);
 }
 
-static pid_t start_quota(const char *policy)
+static pid_t start_quota(const char *policy, int single)
 {
 	int log = open("/quota.log", O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
 
@@ -39,7 +39,7 @@ static pid_t start_quota(const char *policy)
 	if (!daemon) {
 		check(dup2(log, STDOUT_FILENO) == STDOUT_FILENO, "daemon output");
 		execl("/bin/upager-quota", "upager-quota", "--cgroup", CG,
-		      "--policy", policy, NULL);
+		      "--policy", policy, single ? "--single-wave" : NULL, NULL);
 		_exit(127);
 	}
 	close(log);

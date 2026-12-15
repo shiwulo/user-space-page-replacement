@@ -217,7 +217,8 @@ int main(int argc, char **argv)
 	int expired = argc == 2 && !strcmp(argv[1], "qd-expire");
 	int stall = expired || (argc == 2 && !strcmp(argv[1], "qd-stall"));
 	int bg_wide = argc == 2 && !strcmp(argv[1], "kswapd-bg-wide");
-	int background = bg_wide || (argc == 2 && !strcmp(argv[1], "kswapd-tail-half"));
+	int reverse = argc == 2 && !strcmp(argv[1], "kswapd-direct-guard");
+	int background = reverse || bg_wide || (argc == 2 && !strcmp(argv[1], "kswapd-tail-half"));
 	int bg_guard = argc == 2 && !strcmp(argv[1], "qd-bg-guard");
 	int quad = bg_guard || background || stall || restart || long_tail || (argc == 2 && (!strcmp(argv[1], "qd-burst-tail-full") ||
 				 !strcmp(argv[1], "qd-burst-tail-half") ||
@@ -259,7 +260,9 @@ int main(int argc, char **argv)
 				  !strcmp(argv[1], "qd-burst-plan-only"));
 	const char *policy = NULL;
 
-	if (background || bg_guard)
+	if (reverse)
+		policy = "tail-half";
+	else if (background || bg_guard)
 		policy = (bg_guard || bg_wide) ? "bg-wide" : "bg-half";
 	else if (restart || stall)
 		policy = "tail-half";
@@ -324,9 +327,11 @@ int main(int argc, char **argv)
 		wide_guards(ctl, cg);
 	if (table == Q_OFF)
 		quota_guards(ctl, cg);
-	pid_t daemon = policy ? start_quota(policy) : 0;
+	pid_t daemon = policy ? start_quota(policy, reverse) : 0;
 	if (background) {
 		zone_fire();
+		if (reverse)
+			check(wait_records("QD_DONE ", 2) == 2, "direct cancellation");
 		stop_quota(daemon, value(CG "memory.current"), 0);
 		wait_idle();
 		struct state z = snapshot("after", pm, anon, file);

@@ -1158,13 +1158,14 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 	struct ub_ticket *t;
 	struct up_pre_mix *m;
 	bool age_only = !a && !f;
+	bool route = ub_mix_route(sc, memcg);
 	bool eligible;
 
 	if (age_only && (!nr[LRU_ACTIVE_FILE] || !(sc->may_deactivate & DEACTIVATE_FILE)))
 		return NULL;
-	if (!ub_mix_route(sc, memcg))
+	if (!memcg || (!route && age_only))
 		return NULL;
-	eligible = fractional && (age_only || (caps[0] && caps[1])) &&
+	eligible = route && fractional && (age_only || (caps[0] && caps[1])) &&
 		   a <= 1024 && f <= 1024 && a + f <= 1024 &&
 		   sc->may_swap && sc->may_unmap && sc->may_writepage &&
 		   (sc->gfp_mask & __GFP_IO) &&
@@ -1177,13 +1178,18 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 	    t->expired || time_after_eq(jiffies, t->deadline))
 		goto skip;
 
-	/* An exact-target direct scan must not inherit a kswapd policy.
-	 * Its native pass also needs the last folio reference for pageout.
-	 * Cancel idle background nominations before entering that pass.
+	/* Unused references can impede pageout and mapping removal even
+	 * on a route that cannot consume this policy. Only cancel when
+	 * scanning the ticket's own lruvec. An in-flight owner releases
+	 * its references at finish, without blocking the competing pass.
 	 */
-	if (t->background != !!current_is_kswapd()) {
-		if (!t->background || !t->quota || age_only)
+	if (!route || t->background != !!current_is_kswapd()) {
+		if (!t->quota || age_only)
 			goto skip;
+		if (t->quota->running) {
+			ub_quota_detach(t);
+			goto skip;
+		}
 		eligible = false;
 	}
 	if (age_only && (!t->quota || !t->quota->early))

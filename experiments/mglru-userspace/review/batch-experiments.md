@@ -1600,3 +1600,25 @@ UP_PRE_BIND_BUDGET 在 EARLY 的同一格式允許每個非零原始額度 B 提
 - qd-long-tail-half 符合序列 `d9e02d73ea9ff18437346f76c9525cbad4bb9b7decd5252600b8f4e2b93eb6ba`
 - qd-quad-guard 符合序列 `0ecc8c935f8a93fcc4b59b2a4012b50d533f2c6c1fd5a1bf1615a4cec068af74`
 - small 符合序列 `7c0aa312f4f01a716711f0d9443973d8e6c8cfd6fb4cc5f6e4110dee4b6ab9e6`
+
+### 反向取消對照（137–138）
+
+將精確 lruvec 核對與消費路徑判定分開。同目標已有非活躍掃描，而回收路徑與配額票不相容時，不採用其決策。閒置票解除引用，在途票標記 closing，待持有者完成後再釋放。未提交、未取得鎖或已在途的情況仍可能有短暫引用干擾。
+
+反向對照使用 tail-half 加單工作代選項，避免第三代補水。三次背景壓力均見第二代 PRI，無消費、無尾段呼叫，四類各餘 1536。目標原生實收 5828、5853、4327，直接掃描與實收增量均零。正向直接壓力對背景票另三次通過，原生檔案實收均為 642。兩類對照均保留逐位元組讀回，均未強制在途交錯。
+
+- 137 映像 SHA-256 `a54d770df150f5ebaeeb09f8b1e06e44bd679785da91c0d4955d8ed59f55241d`
+- kswapd-bg-wide 符合序列 `6a01c466642b45f938effce82d6645c56087cfbf3ad2b04728a7b94fb0ac934a`
+- kswapd-direct-guard 符合序列 `80af08895592b2c17eeb39128537707825bec3dd99c49aba6ea18b86f24d2989`
+- qd-bg-guard 符合序列 `073b8d27e7869eb7904c8017a1a0986850ca503de91ccf5576e78c712eb4c6f6`
+
+- 138 映像 SHA-256 `a54d770df150f5ebaeeb09f8b1e06e44bd679785da91c0d4955d8ed59f55241d`
+- kswapd-bg-wide 符合序列 `d55c9fe13e6429cfba0c20dd79968c73b3adf22205f6f222ab96653a41febee0`
+- kswapd-direct-guard 符合序列 `f09ee010cfb4bccd00df8a32b8fe06e1a62b7b51f9ad0a1036da0ab06c21725a`
+- kswapd-direct-guard 符合序列 `c27ab64b02de0d5e76cf4677a09f98f58259f5afd3acf3eb8b3a66b9987ed3b2`
+- qd-bg-guard 符合序列 `b2f2a24bafc455036d64b0e6791e6f9190615b7d437e18ceaed6c43e5d66a799`
+- qd-bg-guard 符合序列 `07d570769591c7719b161cf37c2b6b3ee4875f38924c8b9020207843a269ed36`
+- qd-burst-tail-full 符合序列 `9b2fe96dd9491b31003b9a5a537efabc743fbd830016e236700a6ba59ea87855`
+- qd-long-tail-half 符合序列 `f355b7448e135bf67e2db071c3aa73d02b079f77828c0a9164564048fb7643f0`
+- quota-off 符合序列 `b7863bc55a97b3181d5b51045c0a68692cdf03d78eec317b3e9b08af02e325b4`
+- small 符合序列 `a7fdc194223e2bdb16958b716f0f4f0e66ac3ce25291f0295bde2bdc40632ba5`
