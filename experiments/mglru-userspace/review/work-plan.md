@@ -29,7 +29,7 @@
 | R0 | I2 | 整合端 | 對照 ok、bad、off 回歸與逐位元組讀回。[整筆等待模型](wait-budget.md)已驗合成反例。[候選映像三次開機](r0-candidate.md)已核對 18 筆等待及兩種靜默對照，保留兩次前測失敗。另核對待決錯序號及錯世代 182 組。另以衍生映像重算 256 筆等待起訖，仍待 I2 與獨立時鐘證據 |
 | M0 | A1P,R0 | 整合端、獨立審查 | 依 [M0 合約](../docs/M0-v1.1-contract.md) 四項逐項結案。不能從 3/4 猜定所缺項 |
 | O1 | C1,C3,A0 | 整合端 | [獨立 A1 附掛紀錄](diagnostic-findings.md)已核對 32 列。D04 另做三次雙 CPU canary 拆除對照，稽核仍缺四項。仍須同版 ABI、32 條 link、逐 CPU 陽性與缺掛及早關負對照。保存全窗健康和卸載結果 |
-| E1 | I2,O1 | 整合端、Codex | [單次中止紀錄](diagnostic-findings.md)已核對 LATE，未取得有效 S1。診斷正常 B 的 ESTALE。逐筆比對回覆內容、接收原因與有效期限，排除重送或延長等待混淆。必要修正回 I1 重建 |
+| E1 | I2,O1 | 整合端、Codex | [單次中止紀錄](diagnostic-findings.md)已核對 LATE，未取得有效 S1。[單次回覆時間對照](r0-candidate.md)另在三次開機重現單輪與累計逾期，仍待正常 B 的時間證據。逐筆比對回覆內容、接收原因與有效期限，排除重送或延長等待混淆。必要修正回 I1 重建 |
 | F0 | G2,C3 | Codex、agy | [九組測試窗草案](M1-fixtures.md)及[摘要檢查器](F0-offline.md)已完成合成測試。待鎖定 root、leaf、微型選頁、rmap、shadow/refault、debugfs、壓力及背景各窗的觸發與對照規格。待確認實際可觸發 |
 | F1 | M0,O1,E1,F0 | 整合端 | 同映像各窗重建等價負載，依 A1 → B → A2 取獨立 S0/S1，逐筆驗 Eq1–3、等待、零判讀、端點靜止與排空 |
 | F1m | M0,O1,E1,F0 | 整合端 | 小目標驗同頁隔離、實收、交換 PTE、讀回及 refault。單頁診斷不能代替正常 B 佔比 |
@@ -56,7 +56,7 @@ D1–D4 是後續 /dev/upager 提案，不追加至 M1 門檻。各批次依證�
 
 ## 獨立 userspace 策略原型
 
-在 [userspace-policy 的 P1–P10 工作計畫](https://github.com/shiwulo/user-space-page-replacement/blob/053c3c8ea36a571c06bd8bd3e87ad3ec0090a11e/experiments/mglru-userspace/review/work-plan.md) 分別追蹤批次排序、active 降級、相鄰兩輪身分對應、匿名與檔案比例及壓力前預選。每次 guest 測量的適用範圍、失敗窗與摘要指紋收錄於[批次實驗紀錄](https://github.com/shiwulo/user-space-page-replacement/blob/053c3c8ea36a571c06bd8bd3e87ad3ec0090a11e/experiments/mglru-userspace/review/batch-experiments.md)。
+在 [userspace-policy 的 P1–P10 工作計畫](https://github.com/shiwulo/user-space-page-replacement/blob/f169aa35d42a545c92cfe29371cccc2352e5381d/experiments/mglru-userspace/review/work-plan.md) 分別追蹤批次排序、active 降級、相鄰兩輪身分對應、匿名與檔案比例及壓力前預選。每次 guest 測量的適用範圍、失敗窗與摘要指紋收錄於[批次實驗紀錄](https://github.com/shiwulo/user-space-page-replacement/blob/f169aa35d42a545c92cfe29371cccc2352e5381d/experiments/mglru-userspace/review/batch-experiments.md)。
 
 截至該版本，非 root cgroup 的指定 writer 可讓 daemon 選匿名與乾淨檔案基頁。單節點、MGLRU 關閉的獨立 guest 另外測了降低 memory.max、配置觸頂及 kswapd 的乾淨檔案頁預選，逐頁對照偏移與駐留。清單用完時仍由核心維持進展。一般系統壓力、長時間運作、多節點、髒頁與大頁的替換政策仍待驗證。
 
@@ -82,5 +82,7 @@ D1–D4 是後續 /dev/upager 提案，不追加至 M1 門檻。各批次依證�
 
 - 原工作集在第一波後只有 1757 頁 active file，原清單重綁三次失敗。改為每類 1024 頁後可連續兩代閒置退役，另測實際消費。
 - 同一 daemon 在兩波之間讀回並重建負載，依剩餘候選調整備用表。第 175 組三次均由第 2、5 代分別接手 18、17 輪。重新綁定有 16 至 17 次 EAGAIN，第二波仍有 3151 至 3152 頁額外實收。先前重建與觸發前回收失敗已保留。仍待持續施壓與在途干擾驗證。
+
+保留原工作集的第二波只掃描檔案頁時，舊混合票三次皆未消費。專用小票五次各實收 660 頁，整窗通過四次。改為只持有 inactive file 的五窗票後，六次新開機五次整窗通過，符合窗各實收 2151 頁，仍有額外實收。其餘紀錄含 swap-in 或準備時已回收。
 
 這些結果不修改 M0–M4 門檻。正式 B 仍未驗收，不把獨立映像結果拼入正式測量。
