@@ -3,6 +3,7 @@
 #include <signal.h>
 
 static char quota_history[256];
+static int feed[2] = {-1, -1};
 
 static unsigned wait_records(const char *prefix, unsigned minimum)
 {
@@ -41,6 +42,17 @@ static pid_t launch_at(const char *policy, int single, int nid, const char *path
 	check(daemon >= 0, "start daemon");
 	if (!daemon) {
 		check(dup2(log, STDOUT_FILENO) == STDOUT_FILENO, "daemon output");
+		if (feed[0] >= 0) {
+			char arg[24];
+
+			close(feed[1]);
+			check(!fcntl(feed[0], F_SETFD, 0), "inherit events");
+			snprintf(arg, sizeof(arg), "%d", feed[0]);
+			execl("/bin/upager-quota", "upager-quota", "--cgroup", group, "--policy", policy,
+			      "--mapping", "/dev/vdb", "--history", quota_history,
+			      "--history-fd", arg, "--single-wave", NULL);
+			_exit(127);
+		}
 		if (!strcmp(policy, "bg-lfu") || !strcmp(policy, "bg-lru")) {
 			execl("/bin/upager-quota", "upager-quota", "--cgroup", group, "--policy", policy,
 			      "--mapping", "/dev/vdb", "--history", quota_history, "--single-wave", NULL);

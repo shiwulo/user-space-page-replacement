@@ -2386,3 +2386,24 @@ bg-refresh 沿用命令 44。當上一次回收退役時 IF 剩餘少於 IA，da
 - kswapd-bg-lfu-flip 符合序列 `76af0ea80688725a48f895b3be388a7fbe62b3d2299875055df10a7445f2dbfe`
 - kswapd-bg-lru-flip 符合序列 `24aa589a8154c9614c2fa0fe67e40746015ab34bdfd2ab59880a6cb86233f439`
 - kswapd-bg-lru-flip 符合序列 `514343eebcfe08cc0dceca18e73318a2211d54f4f0db96a7d092bb7c125b5caf`
+
+### P9 同一程序跨代改選（224–225）
+
+bg-lfu-live、bg-lru-live 沿用原有映射與初始歷史。新增 --history-fd，限繼承的非阻塞唯讀管線，描述符大於 2。提交第一代後，負載從原映射再讀、核對並回報剩餘頁號。控制程序把新增事件以一行十進位序列一次寫入。第二代取得候選後只讀管線一次，兩代合計最多 32 個事件。缺資料、格式或容量錯誤均放棄第二代。沒有新增核心等待或 ABI。這個介面只收一次增量，要求單一生產者一次寫入。
+
+第一代閒置，第二代才施壓。LFU 初始兩頁各讀一次，同頻取 5120，新增四次讀取後取 4096。LRU 初始只讀 4096，追加五次後取 5120。重播器獨立重算兩代，要求兩頁均在兩代候選中、保留位置反轉、後一代的實際駐留與裝置讀取符合選擇。只觀察第二代的實際命中。
+
+224 四次誤將更新管線接到前置 bg-alt 程序，參數被拒，全部保留為失敗。225 改接後續混合選頁程序。
+四窗全數通過，兩種策略各兩次。每次保留頁無新增裝置讀取，另一頁新增一次 4 KiB 讀取。匿名二取各有一窗實收 550、639 頁，其餘兩窗沒有二取。
+
+- 224 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
+- kswapd-bg-lfu-live 失敗序列 `33903bee13287ae252bf9d02cd21d02dcca9b2a7c8270d7f0438fd3e2707c06f`
+- kswapd-bg-lfu-live 失敗序列 `e5d8cf2a82f4a76b376ea7cd6bb2264420fb83c74683597b4b10f4312e8b9c7b`
+- kswapd-bg-lru-live 失敗序列 `f0cd692ace97c9df663eab76dd8f3029e7ec2d61d593e0b4ee6e7722d95264fe`
+- kswapd-bg-lru-live 失敗序列 `5b354f26c3a61eeb766eada199d8f8b7bc4de2e91cc7095450d89d83f4747a00`
+
+- 225 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
+- kswapd-bg-lfu-live 符合序列 `1b5023ca137cb1e2b749deb4dc3ce952c63bd054846066499342815c799778d4`
+- kswapd-bg-lfu-live 符合序列 `a391a5194f4a6e001da65231aa1b015eb3693b1930ad10a41125a0b0e1746b3c`
+- kswapd-bg-lru-live 符合序列 `d09ee970caa5747e34ec487a0750ff20bd68f36922fa1f087387ee3cc64ca3f6`
+- kswapd-bg-lru-live 符合序列 `4853ca51cc4275b1c4ef8202648c109e10d6a1bcf9de7b910967595243648f6c`

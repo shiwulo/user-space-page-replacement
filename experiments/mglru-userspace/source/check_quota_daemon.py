@@ -7,7 +7,8 @@ from check_mix import CLASS
 from check_quota import ROW, NAMES, split
 from check_repeat import fields, check
 
-HISTORY = ("bg-lfu", "bg-lru")
+LIVE = ("bg-lfu-live", "bg-lru-live")
+HISTORY = ("bg-lfu", "bg-lru") + LIVE
 JOINT = ("bg-keep-low", "bg-keep-high") + HISTORY
 WATCH = ("bg-watch-cache", "bg-watch-write", "bg-watch-split") + JOINT
 ORDER = ("bg-order-cache", "bg-order-write") + WATCH
@@ -150,7 +151,7 @@ def retained(ids, policy, history):
     if policy == "bg-keep-high":
         return max(ids)
     last = {v: i for i, v in enumerate(history)}
-    return max(ids, key=lambda v: (history.count(v) if policy == "bg-lfu" else 0, last.get(v, -1)))
+    return max(ids, key=lambda v: (history.count(v) if policy.startswith("bg-lfu") else 0, last.get(v, -1)))
 
 
 def verify_daemon(take, policy, stop=False, refresh=False, timed=False):
@@ -201,7 +202,13 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False):
             match = re.fullmatch(rf"QD_HISTORY gen={gen} ids=([0-9]{{1,20}}(?:,[0-9]{{1,20}}){{0,31}})", line)
             check(match, line)
             history = list(map(int, match[1].split(",")))
-            check(max(history) <= U64 and (not result or history == result[0]["history"]), history)
+            check(max(history) <= U64, history)
+            if result:
+                prior = result[-1]["history"]
+                if policy in LIVE and gen == 2:
+                    check(len(history) > len(prior) and history[:len(prior)] == prior, history)
+                else:
+                    check(history == prior, history)
             line = take("QD_")
         if policy in KEEP + JOINT:
             while line.startswith("QD_INDEX "):

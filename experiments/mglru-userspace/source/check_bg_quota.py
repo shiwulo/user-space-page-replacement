@@ -1,6 +1,6 @@
 """Attribute one global reclaim wave to the target and its single working ticket."""
 from check_mix import PAGE, STATE, VM, tagged
-from check_quota_daemon import HISTORY, JOINT, KEEP, LOG, LONG, PAIRED, verify_daemon
+from check_quota_daemon import HISTORY, LIVE, JOINT, KEEP, LOG, LONG, PAIRED, verify_daemon
 from check_repeat import check, fields
 
 
@@ -110,12 +110,16 @@ def verify_bg(take, suite):
                   f"MIX_SPAN final={n} index={n-1} queued=1", suite)
         if recorded:
             events = [5120, 4096, 5120, 5120, 5120, 4096] if flip else [4096, 5120, 4096, 4096, 4096, 5120]
-            check(take("MIX_HISTORY ") == "MIX_HISTORY ids=" + ",".join(map(str, events)), suite)
+            trace = "MIX_HISTORY ids=" + ",".join(map(str, events))
+            if policy not in LIVE:
+                check(take("MIX_HISTORY ") == trace, suite)
         if one:
             knob = fields(take("MIX_CLUSTER "), "before active")
             check(knob["before"] > 0 and knob["active"] == 0, knob)
         if keep:
             before = resident(take, 0)
+        if policy in LIVE:
+            check(take("MIX_HISTORY ") == trace, suite)
         check(take("MIX_COMPACT ") == "MIX_COMPACT large_errno=11", suite)
         if expiry:
             start = fields(take("MIX_PAUSE "), "stopped")["stopped"]
@@ -170,9 +174,14 @@ def verify_bg(take, suite):
             if policy in JOINT:
                 saved = fresh[1]["saved"]
                 if recorded:
-                    check(all(t["history"] == events and set(events) <= set(t["offsets"])
-                              for t in fresh), suite)
-                    check(saved == (events[0] if policy == "bg-lfu" else events[-1]), suite)
+                    lfu = policy.startswith("bg-lfu")
+                    initial = events
+                    if policy in LIVE:
+                        initial = events[:2 if lfu else 1]
+                        check(fresh[0]["saved"] != saved, suite)
+                    check([t["history"] for t in fresh] == [initial, events], suite)
+                    check(all(set(events) <= set(t["offsets"]) for t in fresh), suite)
+                    check(saved == (events[0] if lfu else events[-1]), suite)
             else:
                 saved = ids[0 if suite.endswith("-first") else -1]
             check(len(before) == z["resident"] and len(after) == final["resident"], suite)

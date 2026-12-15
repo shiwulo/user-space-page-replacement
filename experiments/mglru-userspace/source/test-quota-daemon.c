@@ -171,7 +171,37 @@ static void pair_sample(enum policy policy, unsigned gen)
 			assert(!parse_history("18446744073709551615") && history[0] == UINT64_MAX);
 			assert(!parse_history("123,1120,123,1120"));
 			assert(history_score(1120, BG_LFU) > history_score(123, BG_LFU));
-			assert(!parse_history("123,1120,123,123,1120"));
+			if (live_mode(policy)) {
+				int f[2];
+				const char *extra = policy == BG_LFU_LIVE ? "123,123,1120\n" : "1120,123,123,1120\n";
+
+				assert(!parse_history(policy == BG_LFU_LIVE ? "123,1120" : "123"));
+				unsigned prior = history_len;
+
+				assert(!pipe2(f, O_NONBLOCK | O_CLOEXEC));
+				assert(valid_pipe(f[0]) && !valid_pipe(f[1]));
+				assert(update_history(f[0]) == EAGAIN);
+				assert(write(f[1], "1,2", 3) == 3 && update_history(f[0]) == EINVAL);
+				assert(write(f[1], "1\0\n", 3) == 3 && update_history(f[0]) == EINVAL);
+				assert(write(f[1], "1\n2\n", 4) == 4 && update_history(f[0]) == EINVAL);
+				char many[64];
+
+				memset(many, '1', sizeof(many));
+				for (unsigned i = 1; i < sizeof(many); i += 2)
+					many[i] = ',';
+				many[63] = '\n';
+				assert(write(f[1], many, 64) == 64 && update_history(f[0]) == EINVAL);
+				assert(history_len == prior && history[0] == 123);
+				if (gen > 1) {
+					assert(write(f[1], extra, strlen(extra)) == (ssize_t)strlen(extra));
+					assert(!update_history(f[0]) && history_len == 5);
+				}
+				close(f[1]);
+				assert(update_history(f[0]) == EINVAL);
+				close(f[0]);
+			} else {
+				assert(!parse_history("123,1120,123,123,1120"));
+			}
 			report_history(gen);
 		}
 		keep_offset(q, &r, ids, policy);

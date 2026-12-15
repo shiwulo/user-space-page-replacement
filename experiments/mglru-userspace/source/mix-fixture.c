@@ -10,6 +10,7 @@ enum { COLD = 3072, COLD_LEN = COLD * PAGE, DROP = 128 * PAGE };
 static int target_node = -1;
 static unsigned anon_pages = COLD;
 static int refresh_bg, remap_reuse, history_run;
+static unsigned prefix;
 static unsigned trace_pages[] = {4096, 5120, 4096, 4096, 4096, 5120};
 
 /* Fault resident swap entries back in without reading from the device.
@@ -80,7 +81,7 @@ reload:
 	for (unsigned i = 0; i < LEN; i++)
 		check(file[i] == tag(offset + i), "initial data");
 	if (history_run) {
-		for (unsigned j = 0; j < sizeof(trace_pages) / sizeof(*trace_pages); j++) {
+		for (unsigned j = 0; j < (prefix ? prefix : 6); j++) {
 			unsigned off = trace_pages[j] * PAGE;
 
 			check(((volatile unsigned char *)file)[off] == tag(offset + off), "history byte");
@@ -110,6 +111,15 @@ reload:
 	check(!madvise(scratch, PAGE, MADV_COLD), "drain");
 	signal_fd(ready);
 	await_fd(resume);
+	if (prefix) {
+		for (unsigned j = prefix; j < 6; j++) {
+			unsigned off = trace_pages[j] * PAGE;
+
+			check(((volatile unsigned char *)file)[off] == tag(offset + off), "live byte");
+			check(write(ready, &trace_pages[j], sizeof(unsigned)) == sizeof(unsigned), "live event");
+		}
+		await_fd(resume);
+	}
 	if (remap_reuse) {
 		check(!mincore(anon, LEN, remap_vec), "resident anon");
 		for (unsigned i = 0; i < PAGES; i++)
@@ -270,6 +280,45 @@ static void wait_idle(void)
 
 #include "quota-test.h"
 #include "quota-guest.h"
+
+static void collect_history(int ready, unsigned begin, unsigned end)
+{
+	size_t used = strlen(quota_history);
+
+	for (unsigned j = begin; j < end; j++) {
+		unsigned id;
+
+		check(read(ready, &id, sizeof(id)) == sizeof(id) && id == trace_pages[j], "history");
+		int n = snprintf(quota_history + used, sizeof(quota_history) - used,
+				 "%s%u", j ? "," : "", id);
+
+		check(n > 0 && (size_t)n < sizeof(quota_history) - used, "history length");
+		used += n;
+	}
+}
+
+static pid_t start_live(const char *policy, int ready, int resume)
+{
+	pid_t daemon;
+	char line[256];
+
+	check(!pipe2(feed, O_NONBLOCK | O_CLOEXEC), "history pipe");
+	daemon = launch_quota(policy, 1, target_node, "/quota.log");
+	close(feed[0]);
+	check(wait_staged(1) == 1, "live first ticket");
+	size_t start = strlen(quota_history) + 1;
+
+	signal_fd(resume);
+	collect_history(ready, prefix, 6);
+	int n = snprintf(line, sizeof(line), "%s\n", quota_history + start);
+
+	check(n > 0 && (size_t)n < sizeof(line) && write(feed[1], line, n) == n, "publish events");
+	close(feed[1]);
+	feed[0] = feed[1] = -1;
+	check(wait_staged(2) == 2, "live second ticket");
+	return daemon;
+}
+
 #include "quota-zone.h"
 #include "quota-node.h"
 #include "quota-proactive.h"
@@ -330,17 +379,20 @@ int main(int argc, char **argv)
 	int stop = argc == 2 && !strcmp(argv[1], "kswapd-bg-stop");
 	int trim = argc == 2 && !strcmp(argv[1], "kswapd-bg-trim");
 	int file_only = argc == 2 && !strcmp(argv[1], "kswapd-bg-file");
+	if (argc == 2)
+		prefix = !strcmp(argv[1], "kswapd-bg-lfu-live") ? 2 :
+			 !strcmp(argv[1], "kswapd-bg-lru-live") ? 1 : 0;
 	int flip = argc == 2 && (!strcmp(argv[1], "kswapd-bg-lfu-flip") ||
 				 !strcmp(argv[1], "kswapd-bg-lru-flip"));
-	int lfu = argc == 2 && (!strcmp(argv[1], "kswapd-bg-lfu") ||
+	int lfu = argc == 2 && (prefix == 2 || !strcmp(argv[1], "kswapd-bg-lfu") ||
 			       !strcmp(argv[1], "kswapd-bg-lfu-flip"));
-	history_run = flip || lfu || (argc == 2 && !strcmp(argv[1], "kswapd-bg-lru"));
+	history_run = prefix || flip || lfu || (argc == 2 && !strcmp(argv[1], "kswapd-bg-lru"));
 	if (flip)
 		for (unsigned j = 0; j < sizeof(trace_pages) / sizeof(*trace_pages); j++)
 			trace_pages[j] = trace_pages[j] == 4096 ? 5120 : 4096;
 	int probe_low = argc == 2 && !strcmp(argv[1], "kswapd-bg-probe-low");
 	int probe_high = argc == 2 && !strcmp(argv[1], "kswapd-bg-probe-high");
-	const char *one = history_run ? (lfu ? "bg-lfu" : "bg-lru") : probe_low || (argc == 2 && !strcmp(argv[1], "kswapd-bg-keep-low-one")) ?
+	const char *one = prefix ? argv[1] + 7 : history_run ? (lfu ? "bg-lfu" : "bg-lru") : probe_low || (argc == 2 && !strcmp(argv[1], "kswapd-bg-keep-low-one")) ?
 			  "bg-keep-low" : probe_high || (argc == 2 && !strcmp(argv[1], "kswapd-bg-keep-high-one")) ?
 			  "bg-keep-high" : NULL;
 	int positions = argc == 2 && (one || !strcmp(argv[1], "kswapd-bg-keep-low") ||
@@ -457,20 +509,8 @@ int main(int argc, char **argv)
 	}
 	close(ready[1]);
 	close(resume[0]);
-	if (history_run) {
-		size_t used = 0;
-
-		for (unsigned j = 0; j < sizeof(trace_pages) / sizeof(*trace_pages); j++) {
-			unsigned id;
-
-			check(read(ready[0], &id, sizeof(id)) == sizeof(id) && id == trace_pages[j], "history");
-			int n = snprintf(quota_history + used, sizeof(quota_history) - used,
-					 "%s%u", j ? "," : "", id);
-
-			check(n > 0 && (size_t)n < sizeof(quota_history) - used, "history length");
-			used += n;
-		}
-	}
+	if (history_run)
+		collect_history(ready[0], 0, prefix ? prefix : 6);
 	await_fd(ready[0]);
 	for (unsigned i = 0; i < 60; i++) {
 		if (counter(CG "memory.stat", "active_file") == LEN - COLD_LEN &&
@@ -593,7 +633,7 @@ int main(int argc, char **argv)
 				saved_cluster = value(cluster);
 				control(cluster, "0");
 				check(saved_cluster && !value(cluster), "disable swap readahead");
-				if (history_run)
+				if (history_run && !prefix)
 					printf("MIX_HISTORY ids=%s\n", quota_history);
 				printf("MIX_CLUSTER before=%lu active=0\n", saved_cluster);
 			}
@@ -608,8 +648,11 @@ int main(int argc, char **argv)
 			if (endguard)
 				span_guards(ctl, cg, z.fi / PAGE, offsetguard ? disk : -1);
 			check(!unlink("/quota.log"), "clear retired log");
-			pid_t follow = start_quota(span ? span : file_only ? "bg-file" : trim ? "bg-trim" : carry ? "bg-compact-stop" : "bg-compact", 1);
+			pid_t follow = prefix ? start_live(span, ready[0], resume[1]) :
+				start_quota(span ? span : file_only ? "bg-file" : trim ? "bg-trim" : carry ? "bg-compact-stop" : "bg-compact", 1);
 
+			if (prefix)
+				printf("MIX_HISTORY ids=%s\n", quota_history);
 			printf("MIX_COMPACT large_errno=%d\n", EAGAIN);
 			uint64_t paused_at = 0;
 			if (expire_reuse) {

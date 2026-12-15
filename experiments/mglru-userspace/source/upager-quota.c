@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include "upager_select_batch.h"
@@ -18,12 +19,12 @@
 enum policy {
 	ANON, FILE_FIRST, BALANCED, PLAN_ANON, PLAN_FILE, PLAN_BALANCED, PLAN_ONLY,
 	WIDE_ANON, WIDE_FILE, WIDE_BALANCED, TRI_FULL, TRI_HALF, TRI_EARLY, TRI_LIGHT, TRI_TRIM, TRI_SLIM,
-	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, BG_WIDE, PROACTIVE_HALF, BG_DEEP, PROACTIVE_AA_FULL, PROACTIVE_AA_75, BG_RESERVE, BG_ALT, BG_COMPACT, BG_TRIM, BG_FILE, BG_SPAN, BG_SPAN_HALF, BG_SPAN_CAP, BG_SPAN_FIRST, BG_SPAN_LAST, BG_PAIR, BG_LONG, BG_LOG, BG_REUSE, BG_REUSE_ZERO, BG_REUSE_NEW, BG_REUSE_AUDIT, BG_ORDER_CACHE, BG_ORDER_WRITE, BG_WATCH_CACHE, BG_WATCH_WRITE, BG_WATCH_SPLIT, BG_KEEP_LOW, BG_KEEP_HIGH, BG_LFU, BG_LRU, POLICY_COUNT
+	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, BG_WIDE, PROACTIVE_HALF, BG_DEEP, PROACTIVE_AA_FULL, PROACTIVE_AA_75, BG_RESERVE, BG_ALT, BG_COMPACT, BG_TRIM, BG_FILE, BG_SPAN, BG_SPAN_HALF, BG_SPAN_CAP, BG_SPAN_FIRST, BG_SPAN_LAST, BG_PAIR, BG_LONG, BG_LOG, BG_REUSE, BG_REUSE_ZERO, BG_REUSE_NEW, BG_REUSE_AUDIT, BG_ORDER_CACHE, BG_ORDER_WRITE, BG_WATCH_CACHE, BG_WATCH_WRITE, BG_WATCH_SPLIT, BG_KEEP_LOW, BG_KEEP_HIGH, BG_LFU, BG_LRU, BG_LFU_LIVE, BG_LRU_LIVE, POLICY_COUNT
 };
 static const char *const policies[] = {
 	"anon", "file", "balanced", "plan-anon", "plan-file", "plan-balanced", "plan-only",
 	"wide-anon", "wide-file", "wide-balanced", "tri-full", "tri-half", "tri-early", "tri-light", "tri-trim", "tri-slim",
-	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75", "bg-reserve", "bg-alt", "bg-compact", "bg-trim", "bg-file", "bg-span", "bg-span-half", "bg-span-cap", "bg-span-first", "bg-span-last", "bg-pair", "bg-long", "bg-log", "bg-reuse", "bg-reuse-zero", "bg-reuse-new", "bg-reuse-audit", "bg-order-cache", "bg-order-write", "bg-watch-cache", "bg-watch-write", "bg-watch-split", "bg-keep-low", "bg-keep-high", "bg-lfu", "bg-lru"
+	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75", "bg-reserve", "bg-alt", "bg-compact", "bg-trim", "bg-file", "bg-span", "bg-span-half", "bg-span-cap", "bg-span-first", "bg-span-last", "bg-pair", "bg-long", "bg-log", "bg-reuse", "bg-reuse-zero", "bg-reuse-new", "bg-reuse-audit", "bg-order-cache", "bg-order-write", "bg-watch-cache", "bg-watch-write", "bg-watch-split", "bg-keep-low", "bg-keep-high", "bg-lfu", "bg-lru", "bg-lfu-live", "bg-lru-live"
 };
 static const char *const names[] = {"anon", "file", "active", "active_anon"};
 
@@ -57,14 +58,14 @@ union wire_reply {
 static uint64_t history[32];
 static unsigned history_len;
 
-static int parse_history(const char *text)
+static int append_history(const char *text, unsigned start)
 {
-	history_len = 0;
+	unsigned used = start;
 	for (;;) {
 		uint64_t value = 0;
 		unsigned digits = 0;
 
-		if (history_len == 32)
+		if (used == 32)
 			return EINVAL;
 		while (*text >= '0' && *text <= '9') {
 			unsigned digit = *text++ - '0';
@@ -75,17 +76,54 @@ static int parse_history(const char *text)
 		}
 		if (!digits)
 			return EINVAL;
-		history[history_len++] = value;
-		if (!*text)
+		history[used++] = value;
+		if (!*text) {
+			history_len = used;
 			return 0;
+		}
 		if (*text++ != ',')
 			return EINVAL;
 	}
 }
 
+static int parse_history(const char *text)
+{
+	return append_history(text, 0);
+}
+
+static int history_fd = -1;
+
+static int live_mode(enum policy p)
+{
+	return p == BG_LFU_LIVE || p == BG_LRU_LIVE;
+}
+
+static int valid_pipe(int fd)
+{
+	struct stat st;
+	int flags = fcntl(fd, F_GETFL);
+
+	return fd > 2 && flags >= 0 && (flags & O_NONBLOCK) &&
+	       (flags & O_ACCMODE) == O_RDONLY && !fstat(fd, &st) && S_ISFIFO(st.st_mode);
+}
+
+/* One atomic line before the second decision. Never wait for a producer. */
+static int update_history(int fd)
+{
+	char line[32 * 21 + 1];
+	ssize_t n = read(fd, line, sizeof(line));
+
+	if (n < 0)
+		return errno;
+	if (!n || n == sizeof(line) || line[n - 1] != '\n' || memchr(line, 0, n))
+		return EINVAL;
+	line[n - 1] = 0;
+	return append_history(line, history_len);
+}
+
 static int history_mode(enum policy p)
 {
-	return p == BG_LFU || p == BG_LRU;
+	return p == BG_LFU || p == BG_LRU || live_mode(p);
 }
 
 static unsigned history_score(uint64_t index, enum policy p)
@@ -97,7 +135,7 @@ static unsigned history_score(uint64_t index, enum policy p)
 			count++;
 			last = i + 1;
 		}
-	return (p == BG_LFU ? count * 33 : 0) + last;
+	return (p == BG_LFU || p == BG_LFU_LIVE ? count * 33 : 0) + last;
 }
 
 static void report_history(uint64_t gen)
@@ -919,6 +957,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			order_anon(&buf.ordered, q, p);
 		if (!rc && (p == BG_REUSE_NEW || p == BG_REUSE_AUDIT))
 			allow_new(&buf.reuse, q);
+		if (!rc && gen == 1 && live_mode(p))
+			rc = update_history(history_fd);
 		if (!rc && disk >= 0)
 			rc = file_offsets(fd, disk, q, &r, gen + 1, p);
 		if (!rc && conserve_file)
@@ -1059,14 +1099,18 @@ static int parse_node(const char *s)
 int main(int argc, char **argv)
 {
 	const char *path = NULL, *name = NULL, *mapping = NULL, *events = NULL;
-	int single = (argc == 6 || argc == 8 || argc == 10) && !strcmp(argv[argc - 1], "--single-wave");
+	int single = (argc == 6 || argc == 8 || argc == 10 || argc == 12) && !strcmp(argv[argc - 1], "--single-wave");
 	int nid = -1, scope = 0, i;
 	enum policy p;
 
 	for (i = 1; i + 1 < argc - single; i += 2) {
 		if (!strcmp(argv[i], "--cgroup") && !path)
 			path = argv[i + 1];
-		else if (!strcmp(argv[i], "--history") && !events)
+		else if (!strcmp(argv[i], "--history-fd") && history_fd < 0) {
+			history_fd = parse_node(argv[i + 1]);
+			if (!valid_pipe(history_fd))
+				break;
+		} else if (!strcmp(argv[i], "--history") && !events)
 			events = argv[i + 1];
 		else if (!strcmp(argv[i], "--mapping") && !mapping)
 			mapping = argv[i + 1];
@@ -1093,12 +1137,12 @@ int main(int argc, char **argv)
 	}
 	for (p = ANON; p < POLICY_COUNT && name && strcmp(name, policies[p]); p++)
 		;
-	if (!!events != history_mode(p) || (events && parse_history(events)) ||
+	if ((history_fd >= 0) != live_mode(p) || !!events != history_mode(p) || (events && parse_history(events)) ||
 	    !!mapping != (joint_mode(p) || p == BG_SPAN_FIRST || p == BG_SPAN_LAST) ||
 	    (refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only)] [--mapping PATH (file retention)] [--history PAGE,... (LFU/LRU only)] [--single-wave]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only)] [--mapping PATH (file retention)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

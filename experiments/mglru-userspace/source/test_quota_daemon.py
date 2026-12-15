@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 import unittest
 
-from check_quota_daemon import HISTORY, JOINT, KEEP, SPAN, POLICIES, PLANS, WIDE, TRI, verify_text
+from check_quota_daemon import HISTORY, LIVE, JOINT, KEEP, SPAN, POLICIES, PLANS, WIDE, TRI, verify_text
 
 
 class TestQuotaDaemon(unittest.TestCase):
@@ -92,7 +92,7 @@ class TestQuotaDaemon(unittest.TestCase):
             log = self.logs[policy]
             for bad in ("", "1,,2", "-1", "18446744073709551616", ",".join(["123"]*33)):
                 with self.subTest(policy=policy, bad=bad), self.assertRaises(ValueError):
-                    verify_text(log.replace("QD_HISTORY gen=1 ids=123,1120,123,123,1120",
+                    verify_text(log.replace(next(x for x in log.splitlines() if x.startswith("QD_HISTORY gen=1 ")),
                                             f"QD_HISTORY gen=1 ids={bad}"), policy)
 
     def test_joint(self):
@@ -102,10 +102,12 @@ class TestQuotaDaemon(unittest.TestCase):
             for r, n in zip(records, (2561, 2893, 3071, 3072)):
                 self.assertEqual(r["offsets"], [(i*997+123) % 8192 for i in range(n)])
                 self.assertEqual(r["file"]["selected"], n - 1)
-            modes = HISTORY if p in HISTORY else JOINT[:2]
+            modes = LIVE if p in LIVE else HISTORY[:2] if p in HISTORY else JOINT[:2]
             other = modes[1] if p == modes[0] else modes[0]
             if p in HISTORY:
-                self.assertTrue(all(r["saved"] == (123 if p == "bg-lfu" else 1120) for r in records))
+                for i, record in enumerate(records):
+                    choose_first = p.startswith("bg-lfu") ^ (p in LIVE and i == 0)
+                    self.assertEqual(record["saved"], 123 if choose_first else 1120)
                 with self.assertRaises(ValueError):
                     verify_text(log.replace("QD_HISTORY gen=2 ids=123", "QD_HISTORY gen=2 ids=124"), p)
             for a, b in ((p, other), ("ids=123,1120,", "ids=123,123,"),
