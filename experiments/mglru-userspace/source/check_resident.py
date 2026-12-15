@@ -208,6 +208,7 @@ def verify_run(kind, run):
                 and not any((run / f).exists() for f in ("host-perf.log", "qemu-ram.json")),
                 "unexpected hardware evidence")
     result.update(feed=feed, boot=boot, seed=seed, drain=drain, common=common,
+                  masks=[phase["mask"] for phase in info["phases"]],
                   elapsed=info["elapsed"], period=period)
     return result
 
