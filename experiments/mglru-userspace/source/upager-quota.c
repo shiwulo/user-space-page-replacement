@@ -1104,8 +1104,8 @@ static void split_direct(struct reply r, unsigned percent, unsigned volume)
 
 static unsigned avoid_every;
 static const char *avoid_bitmap;
-static int anon_bank = -1, recent_bank;
-static unsigned char previous_anon[1024];
+static int anon_bank = -1, recent_bank, observe_bank, retain_bank;
+static unsigned char previous_anon[1024], older_anon[1024];
 static unsigned char exclusions[4096];
 
 static int select_anon(struct reply r)
@@ -1118,8 +1118,8 @@ static int select_anon(struct reply r)
 		for (unsigned j = k == 4 ? 64 : 0; j < 512 && picked < 384; j++) {
 			unsigned page = region_ids[k][j];
 
-			if ((exclusions[2048 + 1024*anon_bank + page/8] |
-			     previous_anon[page/8]) & (1U << (page%8)))
+			if (!observe_bank && ((exclusions[2048 + 1024*anon_bank + page/8] |
+			     previous_anon[page/8] | older_anon[page/8]) & (1U << (page%8))))
 				continue;
 			m->mask[j/64] |= UINT64_C(1) << (j%64);
 			picked++;
@@ -1406,7 +1406,9 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			log_stride(gen, r);
 		if (region_fd >= 0)
 			log_region(gen);
-		/* Advance only after a successful commit. Retain one prior image. */
+		/* Advance only after a successful commit. */
+		if (retain_bank)
+			memcpy(older_anon, previous_anon, sizeof(older_anon));
 		if (recent_bank)
 			memcpy(previous_anon, exclusions + 2048 + 1024*anon_bank, sizeof(previous_anon));
 		if (scope == 5)
@@ -1586,9 +1588,11 @@ int main(int argc, char **argv)
 			mapping = argv[i + 1];
 		else if (!strcmp(argv[i], "--avoid-bitmap") && !avoid_bitmap && !avoid_every)
 			avoid_bitmap = argv[i+1];
-		else if ((!strcmp(argv[i], "--anon-bank") || !strcmp(argv[i], "--recent-bank")) &&
+		else if ((!strcmp(argv[i], "--retain-bank") || !strcmp(argv[i], "--observe-bank") || !strcmp(argv[i], "--anon-bank") || !strcmp(argv[i], "--recent-bank")) &&
 			 anon_bank < 0) {
-			recent_bank = !strcmp(argv[i], "--recent-bank");
+			retain_bank = !strcmp(argv[i], "--retain-bank");
+			observe_bank = !strcmp(argv[i], "--observe-bank");
+			recent_bank = retain_bank || !strcmp(argv[i], "--recent-bank");
 			anon_bank = parse_node(argv[i+1]);
 			if (anon_bank < 0 || anon_bank > 1)
 				return 2;

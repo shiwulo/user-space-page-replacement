@@ -3020,3 +3020,27 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - qd-direct-history1 符合序列 `f4780d5642e3ba8798e3ee139083b7275c197970df880652ad4c79ddc9c2c5ad`
 - qd-direct-protect1 失敗序列 `ae2365180dcdc71991056e1686f79a9e29a3f29193b8df2fe492a9c8befaf9e9`
 - qd-direct-region0 符合序列 `449cfb4d4836a8acd0748a6c6f547e1925c9604d40b1d95fd88244cc20f68e85`
+
+### P10 第 304–307 組　標記退出與應用端降溫
+
+304 兩窗讀取與 302 相同，daemon 仍核對區域並記錄位圖，匿名 FIFO 忽略標記。兩窗均失敗。高側隔離 230 頁，實見換出 215 或 216 頁，低側隔離 107 頁只見 100 頁換出。另有當輪讀取的活躍匿名頁高側 31 頁、低側 21 頁被降級。
+
+305–307 的三輪匿名讀取起點依序為 3、19、11，第二個工作程序各加 5，間隔 32 頁。305 僅保留最近兩輪，兩窗都缺高側 8 頁、低側 4 頁，均屬第一輪。306 保留三輪，兩窗過。延長保留仍有到期問題，候選不足 384 頁時拒絕提交。
+
+307 維持兩輪保護，第三輪由工作程序對第一輪的 96 頁原非活躍匿名頁各執行一次 MADV_COLD。兩窗都通過。高、低側取用前綴中分別有 8、4 頁來自這批頁，均見換出，四類端點與資料讀回核對通過。這項介入需要應用程式合作，提示成功本身不能證明換出。各窗仍使用診斷寫入者的有限重試。
+
+- 304 映像 SHA-256 `4ac67060bb840eccda1d58109b4e48c5790a8f62aacc8ed29852a5acad52ba62`
+- qd-direct-observe0 失敗序列 `4b0b5b62fcfdf7ec02cfe9d4d440133efcdbb57f885988e3fdde6bdde5e9125e`
+- qd-direct-observe1 失敗序列 `d03e0905d98f9ae955dc9e818fca418a0c7571724a7f84ad2befef0847970811`
+
+- 305 映像 SHA-256 `4ac67060bb840eccda1d58109b4e48c5790a8f62aacc8ed29852a5acad52ba62`
+- qd-direct-cycle0 失敗序列 `f406b6c3d59d5d905f60957cd3c10959ece878ea22e0d4852ee7503c0cd79d93`
+- qd-direct-cycle1 失敗序列 `b8e6593a08b02cbe1e9f704d53eff47f6c3fbb7027c85603392cccea36f63a9b`
+
+- 306 映像 SHA-256 `4ac67060bb840eccda1d58109b4e48c5790a8f62aacc8ed29852a5acad52ba62`
+- qd-direct-retain0 符合序列 `74b639421e0b5e3cc205de643a1e65d482199f9bb49b46ea40535f7cbfb8ffd1`
+- qd-direct-retain1 符合序列 `9aa9ecc10f6ba8a834005a20b3cf51f9eb2be97a4929e4b4a1cc9afdbaf1d036`
+
+- 307 映像 SHA-256 `4ac67060bb840eccda1d58109b4e48c5790a8f62aacc8ed29852a5acad52ba62`
+- qd-direct-cool0 符合序列 `9a2db3c4bdc102340a9e8f4033e5dc4d895ae68d38380d678e18e7f7635d7296`
+- qd-direct-cool1 符合序列 `da5f6ef43099de0a39ff2363579cf4da9fe2c46c09b6ed6269052a3fab22f2a0`

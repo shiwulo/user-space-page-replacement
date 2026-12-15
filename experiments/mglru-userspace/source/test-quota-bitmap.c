@@ -95,6 +95,8 @@ int main(void)
 	assert(!select_anon(r));
 	exclusions[3072 + 16] = 1;
 	assert(select_anon(r) == ENOSPC);
+	observe_bank = 1;
+	assert(!select_anon(r) && r.masks[0].mask[0] == UINT64_MAX);
 	assert(!close(fd) && !unlink(name));
 	assert(read_exclusions(name) == ENOENT);
 	return 0;

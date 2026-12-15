@@ -181,7 +181,7 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     result = []
@@ -312,7 +312,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
         capacities = {"anon": anon_capacity, "file": capacity,
                       "active": 0 if files else capacity, "active_anon": 0 if files else capacity}
         if high is not None:
-            phase_high = 1 - high if shift and gen == 2 else high
+            phase_high = 1 - high if shift and gen > 1 and (2+shift-gen) % 2 else high
             percent = 25 if gen > 1 and stride == phase_high else 12
         if auto_volume:
             check(high is not None, "missing application heat")
@@ -355,7 +355,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                 fifo, marked = fifo
         if region:
             from check_stride import read_region
-            anon_queues = read_region(take, gen, region_masks, stride if protect else None, recent)
+            anon_queues = read_region(take, gen, region_masks, stride if protect else None, recent, observe)
         if long_direct:
             check(policy in ("tail-full", "tail-half") and audit_file and bitmap, policy)
             tail_pages = 8 if policy == "tail-full" else 6 if auto_age and percent == 25 else 4

@@ -9,7 +9,7 @@ def history(side, count=192):
 
 
 def anon_history(side, gen):
-    return set() if gen == 1 else set(range((3 if gen == 2 else 19)+5*side, 8192, 32))
+    return set() if gen == 1 else set(range({2: 3, 3: 19, 4: 11}[gen]+5*side, 8192, 32))
 
 
 def read_bitmap(take, gen, side, both=False, high=None, mapped=False, protect=False):
@@ -107,16 +107,16 @@ def read_absent(take, side, bitmap=False, count=192):
     return missing
 
 
-def read_region(take, gen, masks, bank=None, recent=False):
+def read_region(take, gen, masks, bank=None, recent=False, observe=False):
     """Resolve the two anonymous queues without exporting guest frame numbers."""
     seen = set()
     queues = ([], [])
     for w in (*range(4), *range(12, 16)):
         active = int(w >= 12)
         picked = 0
-        avoid = anon_history(bank, gen) if bank is not None else set()
-        if recent and gen > 1:
-            avoid |= anon_history(bank, gen-1)
+        avoid = anon_history(bank, gen) if bank is not None and not observe else set()
+        for prior in range(max(1, gen-recent), gen):
+            avoid |= anon_history(bank, prior)
         for j in range(0, 512, 64):
             prefix = f"QD_REGION gen={gen} window={w} start={j} ids="
             line = take(prefix)

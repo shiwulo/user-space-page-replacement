@@ -129,6 +129,9 @@ static void direct_presence(const struct scope_point *point, unsigned side, enum
 			reads++;
 			lost += !point->side[side].file[i];
 		}
+		if (cool_anon)
+			printf("MIX_COLD side=%u phase=2 first=%u stride=32 pages=%u\n",
+			       side, 3 + 5 * side, COLD / 32);
 		printf("MIX_TOUCH side=%u stride=%u reads=%u lost=%u\n", side,
 		       application_bits ? 0U : 16U, reads, lost);
 	}

@@ -10,7 +10,7 @@ enum { COLD = 3072, COLD_LEN = COLD * PAGE, DROP = 128 * PAGE };
 static int target_node = -1, touch_side = -1;
 static unsigned char *application_bits;
 static int both_readers, ratio_test, adaptive, shift_heat, direct_burst, volume_test, auto_scan, auto_age, active_map, page_flags, anon_map;
-static int recent_anon, protect_anon, use_region, region_fds[2] = {-1, -1}, region_launch = -1;
+static int cool_anon, retain_anon, observe_anon, recent_anon, protect_anon, use_region, region_fds[2] = {-1, -1}, region_launch = -1;
 static unsigned anon_pages = COLD;
 static int refresh_bg, remap_reuse, history_run;
 static unsigned prefix;
@@ -133,7 +133,7 @@ reload:
 	unsigned phases = both_readers || (touch_side >= 0 && offset == (unsigned)touch_side * LEN) ?
 			  1 + shift_heat : 0;
 	for (unsigned phase = 0; phase < phases; phase++) {
-		unsigned hot = shift_heat && !phase ? 1 - touch_side : touch_side;
+		unsigned hot = ((shift_heat - phase) & 1) ? 1 - touch_side : touch_side;
 		unsigned reads = adaptive && offset / LEN != hot ? 48 : COLD / 16;
 
 		for (unsigned i = 0; i < reads; i++) {
@@ -148,8 +148,13 @@ reload:
 				application_bits[page / 8] |= 1U << (page % 8);
 			}
 		}
+		if (cool_anon && phase == 2) {
+			/* Release only the first cohort's initially inactive pages. */
+			for (unsigned j = 3 + 5 * (offset / LEN); j < COLD; j += 32)
+				check(!madvise(anon + j * PAGE, PAGE, MADV_COLD), "release first cohort");
+		}
 		if (protect_anon) {
-			unsigned first = (phase ? 19 : 3) + 5 * (offset / LEN);
+			unsigned first = (phase == 2 ? 11 : phase ? 19 : 3) + 5 * (offset / LEN);
 
 			for (unsigned j = first; j < PAGES; j += 32) {
 				unsigned page = offset / PAGE + j;
@@ -461,9 +466,17 @@ int main(int argc, char **argv)
 	if (argc == 2 && (!strcmp(argv[1], "qd-direct-mid0") || !strcmp(argv[1], "qd-direct-mid1")))
 		allocation_pages = 512;
 	volume_test = argc == 2 && (!strcmp(argv[1], "qd-direct-volume0") || !strcmp(argv[1], "qd-direct-volume1"));
-	recent_anon = argc == 2 && (!strcmp(argv[1], "qd-direct-history0") ||
-				    !strcmp(argv[1], "qd-direct-history1"));
-	protect_anon = recent_anon || (argc == 2 && (!strcmp(argv[1], "qd-direct-protect0") ||
+	retain_anon = argc == 2 && (!strcmp(argv[1], "qd-direct-retain0") ||
+				    !strcmp(argv[1], "qd-direct-retain1"));
+	cool_anon = argc == 2 && (!strcmp(argv[1], "qd-direct-cool0") ||
+				  !strcmp(argv[1], "qd-direct-cool1"));
+	int cycle = cool_anon || retain_anon || (argc == 2 && (!strcmp(argv[1], "qd-direct-cycle0") ||
+				  !strcmp(argv[1], "qd-direct-cycle1")));
+	recent_anon = cycle || (argc == 2 && (!strcmp(argv[1], "qd-direct-history0") ||
+				    !strcmp(argv[1], "qd-direct-history1")));
+	observe_anon = argc == 2 && (!strcmp(argv[1], "qd-direct-observe0") ||
+				     !strcmp(argv[1], "qd-direct-observe1"));
+	protect_anon = observe_anon || recent_anon || (argc == 2 && (!strcmp(argv[1], "qd-direct-protect0") ||
 				     !strcmp(argv[1], "qd-direct-protect1")));
 	use_region = protect_anon || (argc == 2 && (!strcmp(argv[1], "qd-direct-region0") ||
 				   !strcmp(argv[1], "qd-direct-region1")));
@@ -481,6 +494,8 @@ int main(int argc, char **argv)
 						   !strcmp(argv[1], "qd-direct-burst1")));
 	shift_heat = direct_burst || (argc == 2 && (!strcmp(argv[1], "qd-direct-shift0") ||
 					     !strcmp(argv[1], "qd-direct-shift1")));
+	if (cycle)
+		shift_heat = 2;
 	adaptive = shift_heat || (argc == 2 && (!strcmp(argv[1], "qd-direct-adaptive0") ||
 				 !strcmp(argv[1], "qd-direct-adaptive1")));
 	ratio_test = volume_test || adaptive || (argc == 2 && (!strcmp(argv[1], "qd-direct-ratio0") ||
