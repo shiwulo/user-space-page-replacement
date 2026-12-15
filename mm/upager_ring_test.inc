@@ -1524,7 +1524,7 @@ static int ub_suffix_submit(struct ub_ring_fixture *f, struct up_ring_run_replac
 	int rc;
 
 	mutex_lock(&f->region.lock);
-	rc = ub_ring_replace_run(&f->ring, r, false);
+	rc = ub_ring_replace_run(&f->ring, r, false, 0);
 	mutex_unlock(&f->region.lock);
 	return rc;
 }
@@ -1671,7 +1671,7 @@ static int ub_test_trim(struct ub_ring_fixture *f, struct up_ring_run_replace *r
 	int rc;
 
 	mutex_lock(&f->region.lock);
-	rc = ub_ring_replace_run(&f->ring, r, true);
+	rc = ub_ring_replace_run(&f->ring, r, true, 0);
 	mutex_unlock(&f->region.lock);
 	return rc;
 }
@@ -1856,7 +1856,159 @@ static void ub_ring_test_cool_trim(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, f->ring.cq->event[1].done.count, 31U);
 }
 
+static void ub_spare_view(struct kunit *test, struct up_ring_run_spare *q)
+{
+	struct ub_ring_fixture *f = test->priv;
+
+	ub_suffix_view(test, &q->run);
+	f->ring.last->pages[1] = 129;
+	q->slot = UP_MGLRU_PAGES + 128;
+	__set_bit(q->slot, f->scope.eligible);
+}
+
+static int ub_spare_submit(struct ub_ring_fixture *f, const struct up_ring_run_spare *q)
+{
+	int rc;
+
+	mutex_lock(&f->region.lock);
+	rc = ub_ring_replace_spare(&f->ring, q);
+	mutex_unlock(&f->region.lock);
+	return rc;
+}
+
+static void ub_ring_test_spare_invalid(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct up_ring_run_spare q = {};
+	struct up_mglru_apply original;
+	u32 invalid[] = { 0, 1, UP_MGLRU_PAGES, UP_MGLRU_PAGES + 32,
+			  UP_MGLRU_PAGES + 127, UP_MGLRU_PAGES + 129,
+			  2 * UP_MGLRU_PAGES, BIT(16) + UP_MGLRU_PAGES + 128 };
+	unsigned int i;
+
+	ub_full_test_arm(test);
+	ub_suffix_claim(test);
+	original = f->job.req;
+	ub_spare_view(test, &q);
+	for (i = 0; i < ARRAY_SIZE(invalid); i++) {
+		q.slot = invalid[i];
+		KUNIT_EXPECT_EQ(test, ub_spare_submit(f, &q), -EINVAL);
+	}
+	q.slot = UP_MGLRU_PAGES + 128;
+	q.reserved++;
+	KUNIT_EXPECT_EQ(test, ub_spare_submit(f, &q), -EINVAL);
+	q.reserved = 0;
+	f->ring.peek.cold[2] = 0;
+	KUNIT_EXPECT_EQ(test, ub_spare_submit(f, &q), -EINVAL);
+	f->ring.peek.cold[2] = 1;
+	__clear_bit(q.slot, f->scope.eligible);
+	KUNIT_EXPECT_EQ(test, ub_spare_submit(f, &q), -EINVAL);
+	__set_bit(q.slot, f->scope.eligible);
+	q.run.cmd[3].slot[--q.run.cmd[3].count] = 0;
+	KUNIT_EXPECT_EQ(test, ub_spare_submit(f, &q), -EINVAL);
+	KUNIT_EXPECT_EQ(test, f->job.run.spare, 0U);
+	KUNIT_EXPECT_MEMEQ(test, &original, &f->job.req, sizeof(original));
+	ub_spare_view(test, &q);
+	KUNIT_ASSERT_EQ(test, ub_spare_submit(f, &q), 0);
+	KUNIT_EXPECT_EQ(test, ub_spare_submit(f, &q), -EALREADY);
+	KUNIT_EXPECT_FALSE(test, f->ring.coolable);
+	KUNIT_ASSERT_EQ(test, ub_ring_cancel(&f->ring), 0);
+	KUNIT_EXPECT_EQ(test, f->ring.cq->event[1].done.status, -ECANCELED);
+	KUNIT_EXPECT_EQ(test, f->ring.cq->event[1].spare_slot, 0U);
+}
+
+static void ub_ring_test_spare_switch(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct ub_ring_job *j = &f->job;
+	struct up_ring_run_spare q = {};
+	struct up_ring_event *e = &f->ring.cq->event[1];
+	unsigned long expires;
+
+	ub_full_test_arm(test);
+	expires = j->expires;
+	ub_spare_view(test, &q);
+	KUNIT_ASSERT_EQ(test, ub_spare_submit(f, &q), 0);
+	for (int i = 0; i < 3; i++) {
+		ub_run_test_claim(test);
+		KUNIT_EXPECT_FALSE(test, ub_ring_spare_tail(j));
+		ub_ring_complete(&f->ring, 0);
+	}
+	ub_run_test_claim(test);
+	KUNIT_ASSERT_TRUE(test, ub_ring_spare_tail(j));
+	KUNIT_EXPECT_EQ(test, j->expires, expires);
+	ub_ring_switch_spare(&f->ring);
+	KUNIT_EXPECT_EQ(test, j->req.slot[31], q.slot);
+	KUNIT_EXPECT_EQ(test, j->target[31].addr, f->region.file_start + 128 * PAGE_SIZE);
+	KUNIT_EXPECT_MEMEQ(test, &j->run.cmd[3], &q.run.cmd[3], sizeof(j->req));
+	j->result.isolated = j->result.reclaimed = BIT(31);
+	ub_ring_complete(&f->ring, 0);
+	KUNIT_EXPECT_EQ(test, f->ring.cq->tail, 2U);
+	KUNIT_EXPECT_EQ(test, e->done.reclaimed, BIT(31));
+	KUNIT_EXPECT_EQ(test, e->done.recent, 0U);
+	KUNIT_EXPECT_EQ(test, e->spare_slot, q.slot);
+	KUNIT_EXPECT_EQ(test, ub_ring_phase(&f->ring), UB_JOB_IDLE);
+}
+
+static void ub_ring_test_spare_stale(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct up_ring_run_spare q = {};
+	struct up_ring_event *e = &f->ring.cq->event[1];
+
+	ub_full_test_arm(test);
+	for (int i = 0; i < 3; i++) {
+		ub_run_test_claim(test);
+		ub_ring_complete(&f->ring, 0);
+	}
+	ub_spare_view(test, &q);
+	KUNIT_ASSERT_EQ(test, ub_spare_submit(f, &q), 0);
+	ub_run_test_claim(test);
+	ub_ring_switch_spare(&f->ring);
+	/* A generation change before isolation discards the lookup. */
+	ub_ring_complete(&f->ring, -ESTALE);
+	KUNIT_EXPECT_EQ(test, e->done.status, -ESTALE);
+	KUNIT_EXPECT_EQ(test, e->spare_slot, 0U);
+	KUNIT_EXPECT_EQ(test, e->done.isolated | e->done.reclaimed, 0U);
+}
+
+static void ub_ring_test_spare_race(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct up_ring_run_spare q = {};
+
+	ub_full_test_arm(test);
+	ub_spare_view(test, &q);
+	ub_run_test_claim(test);
+	KUNIT_EXPECT_EQ(test, ub_spare_submit(f, &q), -EBUSY);
+	ub_ring_complete(&f->ring, 0);
+	KUNIT_EXPECT_EQ(test, ub_spare_submit(f, &q), -ESTALE);
+	ub_spare_view(test, &q);
+	KUNIT_ASSERT_EQ(test, ub_spare_submit(f, &q), 0);
+	ub_run_test_claim(test);
+	ub_ring_complete(&f->ring, 0);
+	ub_spare_view(test, &q);
+	q.run.cmd[3].seq++;
+	KUNIT_EXPECT_EQ(test, ub_suffix_submit(f, &q.run), -ESTALE);
+	KUNIT_EXPECT_EQ(test, f->job.run.spare, q.slot);
+	q.run.cmd[3].seq--;
+	KUNIT_ASSERT_EQ(test, ub_suffix_submit(f, &q.run), 0);
+	KUNIT_EXPECT_EQ(test, f->job.run.spare, 0U);
+	ub_run_test_claim(test);
+	ub_ring_complete(&f->ring, 0);
+	ub_spare_view(test, &q);
+	f->job.expires = jiffies;
+	KUNIT_EXPECT_EQ(test, ub_spare_submit(f, &q), -ETIMEDOUT);
+	flush_delayed_work(&f->ring.timeout);
+	KUNIT_EXPECT_EQ(test, f->ring.cq->event[1].done.status, -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, f->ring.cq->event[1].spare_slot, 0U);
+}
+
 static struct kunit_case ub_ring_test_cases[] = {
+	KUNIT_CASE(ub_ring_test_spare_invalid),
+	KUNIT_CASE(ub_ring_test_spare_switch),
+	KUNIT_CASE(ub_ring_test_spare_stale),
+	KUNIT_CASE(ub_ring_test_spare_race),
 	KUNIT_CASE(ub_ring_test_cool_set),
 	KUNIT_CASE(ub_ring_test_cool_cursor),
 	KUNIT_CASE(ub_ring_test_cool_trim),

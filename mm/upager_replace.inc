@@ -143,7 +143,7 @@ static int ub_ring_peek(struct ub_ring *b, u64 seq, struct up_ring_peek __user *
  * more than one list finishes before entering the registry critical section.
  */
 static int ub_ring_replace_at(struct ub_ring *b, const struct up_mglru_apply *req,
-			      u32 index, u32 batches, bool trim)
+			      u32 index, u32 batches, bool trim, u32 spare)
 {
 	struct ub_mglru_scope *s = b->scope;
 	struct ub_ring_job *j = b->job;
@@ -158,12 +158,25 @@ static int ub_ring_replace_at(struct ub_ring *b, const struct up_mglru_apply *re
 		return -ESTALE;
 	if (b->replaced)
 		return -EALREADY;
+	if (spare) {
+		u32 idx = spare - UP_MGLRU_PAGES;
+
+		/* PEEK has already removed the entire consumed prefix. Check
+		 * the full-width input before narrowing it to a slot.
+		 */
+		if (!batches || trim || idx >= UP_MGLRU_PAGES || idx >= b->last->pages[1] ||
+		    !test_bit(spare, s->eligible) ||
+		    !(b->peek.cold[idx / 64] & BIT_ULL(idx % 64)))
+			return -EINVAL;
+	}
 	for (n = 0; n < pending; n++) {
 		const struct up_mglru_apply *p = &req[n];
 
 		rc = ub_mglru_validate_seq(s, p, b->peek.seq);
 		if (rc)
 			return rc;
+		if (spare && p->count != UP_MGLRU_BATCH)
+			return -EINVAL;
 		if (trim) {
 			if (j->run.cmd[index + n].count != UP_MGLRU_BATCH ||
 			    (n + 1 < pending && p->count != UP_MGLRU_BATCH))
@@ -174,7 +187,7 @@ static int ub_ring_replace_at(struct ub_ring *b, const struct up_mglru_apply *re
 		for (i = 0; i < p->count; i++) {
 			unsigned int idx = p->slot[i] - UP_MGLRU_PAGES;
 
-			if (idx >= UP_MGLRU_PAGES ||
+			if (idx >= UP_MGLRU_PAGES || p->slot[i] == spare ||
 			    !(b->peek.cold[idx / 64] & BIT_ULL(idx % 64)))
 				return -EINVAL;
 			for (k = 0; k < n; k++)
@@ -195,10 +208,11 @@ static int ub_ring_replace_at(struct ub_ring *b, const struct up_mglru_apply *re
 	if (!rc) {
 		if (batches)
 			memcpy(&j->run.cmd[index], req, pending * sizeof(*req));
+		j->run.spare = spare;
 		j->req = *req;
 		ub_ring_prepare(b);
 		b->replaced = true;
-		b->coolable = batches && !trim;
+		b->coolable = batches && !trim && !spare;
 	}
 	spin_unlock_irqrestore(&s->change_lock, flags);
 	spin_unlock(&ub_job_lock);
@@ -207,17 +221,25 @@ static int ub_ring_replace_at(struct ub_ring *b, const struct up_mglru_apply *re
 
 static int ub_ring_replace(struct ub_ring *b, const struct up_mglru_apply *req)
 {
-	return ub_ring_replace_at(b, req, 0, 0, false);
+	return ub_ring_replace_at(b, req, 0, 0, false, 0);
 }
 
-static int ub_ring_replace_run(struct ub_ring *b, const struct up_ring_run_replace *r, bool trim)
+static int ub_ring_replace_run(struct ub_ring *b, const struct up_ring_run_replace *r,
+			       bool trim, u32 spare)
 {
 	if (r->index >= r->batches || r->batches > UP_RING_FILE_RUN_MAX ||
 	    memchr_inv(r->cmd, 0, r->index * sizeof(r->cmd[0])) ||
 	    memchr_inv(r->cmd + r->batches, 0,
 		       (UP_RING_FILE_RUN_MAX - r->batches) * sizeof(r->cmd[0])))
 		return -EINVAL;
-	return ub_ring_replace_at(b, r->cmd + r->index, r->index, r->batches, trim);
+	return ub_ring_replace_at(b, r->cmd + r->index, r->index, r->batches, trim, spare);
+}
+
+static int ub_ring_replace_spare(struct ub_ring *b, const struct up_ring_run_spare *q)
+{
+	if (!q->slot || q->reserved)
+		return -EINVAL;
+	return ub_ring_replace_run(b, &q->run, false, q->slot);
 }
 
 static int ub_ring_cool_check(struct ub_ring *b, const struct up_ring_run_cool *q)

@@ -11,6 +11,7 @@ struct ub_file_run {
 	/* Retain consumed slots too. A replacement cannot recycle them. */
 	struct up_mglru_apply cmd[UP_RING_FILE_RUN_MAX];
 	unsigned int nr, index, registry;
+	u16 spare;
 	bool expired;
 };
 
@@ -290,6 +291,7 @@ static void ub_ring_complete(struct ub_ring *b, int status)
 	e->done.status = status;
 	e->done.count = res->count;
 	if (!status) {
+		e->spare_slot = res->spare_slot;
 		e->done.isolated = res->isolated;
 		e->done.pageout = res->pageout;
 		e->done.reclaimed = res->reclaimed;
@@ -455,7 +457,7 @@ static pte_t *ub_ring_trylock_pte(struct mm_struct *mm, unsigned long addr, spin
 }
 
 static struct folio *ub_ring_lookup(struct vm_area_struct *vma, unsigned long addr,
-				    u64 phys, bool anon, bool *recent)
+				    u64 phys, bool anon, bool *recent, bool verify_young)
 {
 	struct folio *folio = NULL;
 	struct page *page;
@@ -468,7 +470,10 @@ static struct folio *ub_ring_lookup(struct vm_area_struct *vma, unsigned long ad
 	pte = ptep_get(ptep);
 	if (!pte_present(pte) || (!anon && (pte_dirty(pte) || pte_write(pte))))
 		goto out;
-	if (pte_young(pte)) {
+	/* Original commands report recency of the virtual address. Require
+	 * the registered file page for both sides of a conditional slot.
+	 */
+	if (pte_young(pte) && !verify_young) {
 		*recent = true;
 		goto out;
 	}
@@ -476,12 +481,38 @@ static struct folio *ub_ring_lookup(struct vm_area_struct *vma, unsigned long ad
 	if (!page || page_to_phys(page) != phys)
 		goto out;
 	folio = page_folio(page);
+	if (pte_young(pte)) {
+		*recent = !folio_test_large(folio) && !folio_test_anon(folio) &&
+			  folio_mapping(folio) == vma->vm_file->f_mapping &&
+			  folio->index == linear_page_index(vma, addr);
+		folio = NULL;
+		goto out;
+	}
 	if (folio_test_large(folio) || folio_test_ksm(folio) ||
 	    folio_test_anon(folio) != anon || !folio_try_get(folio))
 		folio = NULL;
 out:
 	pte_unmap_unlock(ptep, ptl);
 	return folio;
+}
+
+static bool ub_ring_spare_tail(const struct ub_ring_job *j)
+{
+	return j->run.spare && j->run.index + 1 == j->run.nr;
+}
+
+/* A matching young primary held no reference. Rewrite only the claimant's
+ * working copy because producers can still read the command history.
+ */
+static void ub_ring_switch_spare(struct ub_ring *b)
+{
+	struct ub_ring_job *j = b->job;
+	unsigned int last = UP_MGLRU_BATCH - 1;
+	unsigned long offset = j->run.spare - UP_MGLRU_PAGES;
+
+	j->req.slot[last] = j->run.spare;
+	j->target[last].addr = b->scope->region->file_start + (offset << PAGE_SHIFT);
+	j->result.spare_slot = j->run.spare;
 }
 
 static int ub_charge_isolate(struct ub_ring *b, struct scan_control *sc, struct list_head *list)
@@ -503,9 +534,19 @@ static int ub_charge_isolate(struct ub_ring *b, struct scan_control *sc, struct 
 	for (i = 0; i < j->req.count; i++) {
 		u16 slot = j->req.slot[i];
 		bool recent = false;
+		bool spare = i == UP_MGLRU_BATCH - 1 && ub_ring_spare_tail(j);
 
 		j->cap.original[i] = ub_ring_lookup(vmas[!j->anon], j->target[i].addr,
-						    ub_image_phys(b->last, slot), j->anon, &recent);
+						    ub_image_phys(b->last, slot), j->anon,
+						    &recent, spare);
+		if (spare && recent) {
+			ub_ring_switch_spare(b);
+			recent = false;
+			slot = j->req.slot[i];
+			j->cap.original[i] = ub_ring_lookup(vmas[1], j->target[i].addr,
+							    ub_image_phys(b->last, slot),
+							    false, &recent, true);
+		}
 		if (recent)
 			j->result.recent |= BIT(i);
 	}
@@ -681,6 +722,18 @@ static noinline unsigned long ub_ring_reclaim(struct lruvec *lv, struct scan_con
 finish:
 	if (held)
 		mmput_async(held);
+	if (static_branch_unlikely(&upager_trace_max) && !rc && ub_ring_spare_tail(j)) {
+		static atomic_t remaining = ATOMIC_INIT(16);
+		u16 primary = j->run.cmd[j->run.index].slot[UP_MGLRU_BATCH - 1];
+		int left = atomic_dec_if_positive(&remaining);
+
+		if (left >= 0)
+			pr_info("UP_CHARGE spare seq=%llu index=%u primary=%u spare=%u used=%u\n",
+				j->req.seq, j->run.index, primary, j->run.spare,
+				!!j->result.spare_slot);
+		if (left == 15)
+			dump_stack();
+	}
 	ub_path(true, "route=claim bg=%u anon=%u seq=%llu index=%u run=%u count=%u "
 		"rc=%d scanned=%u isolated=%08x recent=%08x sent=%08x freed=%08x budget=%lu",
 		!!bg, j->anon, j->req.seq, j->run.index, j->run.nr, j->req.count, rc,

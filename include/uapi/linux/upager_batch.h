@@ -649,7 +649,11 @@ struct up_mglru_apply {
  */
 struct up_mglru_result {
 	__aligned_u64 seq;
-	__u32 count, isolated, pageout, reclaimed, recent, reserved;
+	__u32 count, isolated, pageout, reclaimed, recent;
+	union {
+		__u32 reserved;
+		__u32 spare_slot; /* Local copy of optional ring DONE metadata. */
+	};
 };
 #define UP_PRE_MGLRU_APPLY _IOW(0xb7, 112, struct up_mglru_apply)
 #define UP_PRE_MGLRU_RESULT _IOR(0xb7, 113, struct up_mglru_result)
@@ -790,6 +794,23 @@ struct up_ring_run_cool {
 	__aligned_u64 marked[UP_MGLRU_PAGES / 64];
 };
 #define UP_RING_COOL_RUN _IOWR(0xb7, 133, struct up_ring_run_cool)
+/* Like REPLACE_RUN, with one conditional nomination for position 31 of
+ * the final command. All pending commands must remain full. slot is one
+ * eligible cold file slot outside the consumed prefix and new suffix.
+ * Only a young primary PTE with matching identity at initial lookup
+ * switches that position to the spare. No retry after isolation.
+ *
+ * On a switch a successful final DONE carries spare_slot == slot and
+ * bit 31 of every mask refers exclusively to the spare, even if skipped.
+ * Otherwise spare_slot is zero. There is still one DONE per command and
+ * at most 32 isolation attempts. A later successful replacement drops
+ * the old spare. No COOL_RUN on a REPLACE_SPARE receipt.
+ */
+struct up_ring_run_spare {
+	struct up_ring_run_replace run;
+	__u32 slot, reserved;
+};
+#define UP_RING_REPLACE_SPARE _IOW(0xb7, 134, struct up_ring_run_spare)
 /* After ARM_SWAP or ARM_BG_SWAP succeeds and before refreshing, DRAIN
  * accepts one SQ command with the same seq and a nonempty ordered subset
  * of submitted but unreclaimed logical slots. The first valid request
@@ -830,12 +851,16 @@ struct up_ring_run_cool {
  * latches OVERFLOW and stops submissions. Drain or discard the CQ
  * before RESYNC. Successful RESYNC drops outstanding SQ commands
  * without DONE and publishes a new full inventory. Ring ioctls take a
- * zero argument except CHECK_SCOPE, PEEK, REPLACE, PEEK_RUN and
- * REPLACE_RUN and REPLACE_TRIM, which take pointers.
+ * zero argument except CHECK_SCOPE, PEEK, REPLACE, PEEK_RUN, REPLACE_RUN,
+ * REPLACE_TRIM, COOL_RUN and REPLACE_SPARE, which take pointers.
  */
 struct up_ring_event {
 	__aligned_u64 seq;
-	__u16 op, slot, state, reserved;
+	__u16 op, slot, state;
+	union {
+		__u16 reserved;
+		__u16 spare_slot; /* Only on a REPLACE_SPARE switch. */
+	};
 	union {
 		struct { __u32 pages[2], full; } begin;
 		struct { __aligned_u64 phys_addr; } page;
