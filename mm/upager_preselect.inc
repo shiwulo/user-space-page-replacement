@@ -490,7 +490,8 @@ static int ub_ticket_close(struct inode *inode, struct file *file)
 
 static int ub_pre_snapshot(struct file *file, unsigned int windows, bool background,
 		     struct mem_cgroup *target, struct ub_ticket *parent,
-		       unsigned long *exclude, enum lru_list lru, bool chain, bool quad, int nid, enum ub_scope scope)
+		       unsigned long *exclude, enum lru_list lru, bool chain, bool quad, int nid, enum ub_scope scope,
+		     bool mapped_only)
 {
 	struct scan_control sc = { .reclaim_idx = MAX_NR_ZONES - 1 };
 	struct ub_ticket *t;
@@ -594,6 +595,11 @@ next_class:
 			break;
 		if (exclude && test_bit(hash_ptr(f, 16), exclude))
 			continue;
+		/* A pooled offer is resolved against live PTEs. Skip unmapped
+		 * folios here, but still verify each mapping during lookup.
+		 */
+		if (mapped_only && !folio_mapped(f))
+			continue;
 		if (!up_classic_eligible(f, lv, &sc, is_file_lru(lru), is_active_lru(lru)) ||
 		    (!is_file_lru(lru) && !folio_test_swapbacked(f)) ||
 		    !folio_try_get(f))
@@ -666,7 +672,8 @@ out:
 }
 
 static int ub_create(struct file *file, unsigned int windows, bool background,
-		     struct mem_cgroup *target, struct ub_ticket *parent, enum lru_list lru, bool chain, bool quad, int nid, enum ub_scope scope)
+		     struct mem_cgroup *target, struct ub_ticket *parent, enum lru_list lru, bool chain, bool quad, int nid, enum ub_scope scope,
+		     bool mapped_only)
 {
 	unsigned long *exclude = NULL;
 	unsigned int i, first = 0, end = 0;
@@ -704,7 +711,7 @@ static int ub_create(struct file *file, unsigned int windows, bool background,
 		for (i = first; i < end; i++)
 			__set_bit(hash_ptr(parent->pages[i], 16), exclude);
 	}
-	rc = ub_pre_snapshot(file, windows, background, target, parent, exclude, lru, chain, quad, nid, scope);
+	rc = ub_pre_snapshot(file, windows, background, target, parent, exclude, lru, chain, quad, nid, scope, mapped_only);
 out:
 	kvfree(exclude);
 	mutex_unlock(&ub_build_lock);
@@ -713,17 +720,17 @@ out:
 
 static int ub_ticket_open(struct inode *inode, struct file *file)
 {
-	return ub_create(file, 1, false, NULL, NULL, LRU_INACTIVE_FILE, false, false, NUMA_NO_NODE, UB_UNSCOPED);
+	return ub_create(file, 1, false, NULL, NULL, LRU_INACTIVE_FILE, false, false, NUMA_NO_NODE, UB_UNSCOPED, false);
 }
 
 static int ub_bulk_open(struct inode *inode, struct file *file)
 {
-	return ub_create(file, UP_PRE_WINDOWS, false, NULL, NULL, LRU_INACTIVE_FILE, false, false, NUMA_NO_NODE, UB_UNSCOPED);
+	return ub_create(file, UP_PRE_WINDOWS, false, NULL, NULL, LRU_INACTIVE_FILE, false, false, NUMA_NO_NODE, UB_UNSCOPED, false);
 }
 
 static int ub_background_open(struct inode *inode, struct file *file)
 {
-	return ub_create(file, UP_BG_WINDOWS, true, NULL, NULL, LRU_INACTIVE_FILE, false, false, NUMA_NO_NODE, UB_UNSCOPED);
+	return ub_create(file, UP_BG_WINDOWS, true, NULL, NULL, LRU_INACTIVE_FILE, false, false, NUMA_NO_NODE, UB_UNSCOPED, false);
 }
 
 static ssize_t ub_ticket_read(struct file *file, char __user *buf, size_t n, loff_t *off)
@@ -1570,7 +1577,7 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 		       joint_cmd == UP_PRE_BIND_WIDE ? UP_WIDE_WINDOWS :
 		       joint_cmd ? (joint_cmd == UP_PRE_BIND_MIX ? 1 : 2) :
 		       (background || is_active_lru(lru)) ? UP_BG_WINDOWS : UP_PRE_WINDOWS,
-		       background, memcg, parent, lru, chain, quad, nid, scope);
+		       background, memcg, parent, lru, chain, quad, nid, scope, pooled);
 	if (rc) {
 		fput(ticket);
 		goto put_fd;

@@ -50,11 +50,13 @@ def read_bitmap(take, gen, side, both=False, high=None, mapped=False, protect=Fa
     return {v for v in marked if 0 <= v < 8192}
 
 
-def read_stride(take, gen, side, picks, bitmap=False, high=None, mapped=False, protect=False, sample_file=False, delta_file=False, previous_file=None, window=None, dense=False):
+def read_stride(take, gen, side, picks, bitmap=False, high=None, mapped=False, protect=False, sample_file=False, delta_file=False, previous_file=None, window=None, dense=False, renewed=None):
     check(len(picks) == (8 if mapped else 4), "file mask count")
     avoid = read_bitmap(take, gen, side, bitmap == "both", high, mapped, protect, sample_file, delta_file) if bitmap else set(range(0, 3072, 16))
     if sample_file:
         avoid, expected_reads = avoid
+        if renewed:
+            expected_reads = set(range(3136, 3328))
         if dense and gen == 4:
             expected_reads.update(range(3136, 3328))
             if side == high:
@@ -70,7 +72,9 @@ def read_stride(take, gen, side, picks, bitmap=False, high=None, mapped=False, p
             mask = 0
             for b in range(32):
                 page = int(m[2][16*b:16*b+16], 16) - 8192*side
-                check((0 <= page < 3072 if w < 8 else 3072 <= page < 8192) and page not in seen, page)
+                is_active = page >= 3072 and (not renewed or page not in renewed[3])
+                check(0 <= page < 8192 and is_active == (w >= 8) and page not in seen and
+                      (not renewed or page not in renewed[2]), page)
                 seen.add(page)
                 room = len(fifo if w < 8 else active_fifo) < 1536 if dense else chosen < 384
                 if (room and page not in avoid and (window is None or page not in window)
@@ -146,7 +150,7 @@ def read_absent(take, side, bitmap=False, count=192, delta_file=False):
     return missing
 
 
-def read_region(take, gen, masks, bank=None, recent=False, observe=False, sample=False, reset_refs=False, window=None, pooled=False, dense=False):
+def read_region(take, gen, masks, bank=None, recent=False, observe=False, sample=False, reset_refs=False, window=None, pooled=False, dense=False, renewed=None):
     """Resolve the two anonymous queues without exporting guest frame numbers."""
     seen = set()
     current = set()
@@ -154,7 +158,8 @@ def read_region(take, gen, masks, bank=None, recent=False, observe=False, sample
     for w in (*range(4), *range(12, 16)):
         active = int(w >= 12)
         picked = 0
-        avoid = anon_history(bank, gen) if bank is not None and not observe else set()
+        avoid = (set(range(192)) if renewed else
+                 anon_history(bank, gen) if bank is not None and not observe else set())
         if pooled and gen == 4:
             avoid.update(range(192))
             if dense:
@@ -174,7 +179,9 @@ def read_region(take, gen, masks, bank=None, recent=False, observe=False, sample
             mask = int(masks[w][j//4:j//4+16], 16)
             for k in range(64):
                 page = int(m[1][4*k:4*k+4], 16)
-                check((3072 <= page < 8192 if active else page < 3072) and page not in seen, page)
+                changed = renewed and page in renewed[1]
+                check(0 <= page < 8192 and bool(active) == (page >= 3072 and not changed)
+                      and not (page < 3072 and changed) and page not in seen, page)
                 if sample:
                     if young >> k & 1:
                         current.add(page)

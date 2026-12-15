@@ -25,6 +25,9 @@ def damaged(raw):
     for replacement in ("", line + "\n" + line, "QD_LANE gen=4 slot=2",
                         f"QD_LANE gen=4 slot={slots[1]}", f"QD_LANE gen=3 slot={slots[0]}"):
         yield raw.replace(line, replacement, 1)
+    if "QD_REARM gen=5 " in raw:
+        yield raw.replace("QD_REARM gen=5 ", "QD_REARM gen=4 ", 1)
+        yield raw.replace("QD_WINDOW gen=5 previous=4", "QD_WINDOW gen=5 previous=3", 1)
     if "QD_CHOICE " in raw:
         # Reverse the cap decision without changing the recorded assignment.
         from check_repeat import fields
@@ -84,7 +87,7 @@ def damaged(raw):
 
 def replay(path):
     raw = path.read_text()
-    suite = re.search(r"(?m)^START (qd-direct-(?:lanes|single|epoch|renew|flush|rearm|readback|window|revisit|return|pool|dense|during|watch|choice|normal|four|spread)[01])$", raw)[1]
+    suite = re.search(r"(?m)^START (qd-direct-(?:lanes|single|epoch|renew|flush|rearm|readback|window|revisit|return|pool|dense|during|watch|choice|normal|four|spread|renewal)[01])$", raw)[1]
     with contextlib.redirect_stdout(io.StringIO()):
         verify(Stream(raw), suite)
         count = 0

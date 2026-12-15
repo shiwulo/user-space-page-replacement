@@ -358,6 +358,14 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 			scope_unchanged(&p[i].side[1-side], &p[i+1].side[1-side]);
 		}
 	}
+	if (renewal) {
+		uint64_t deadline = stamp_ns() + UINT64_C(2200000000);
+
+		while (ticket_staged(0, 1) != 5 || ticket_staged(1, 1) != 5) {
+			check(stamp_ns() < deadline, "post-pressure ticket");
+			usleep(10000);
+		}
+	}
 	for (unsigned i = 0; i < 2; i++)
 		check(!kill(daemon[i], SIGTERM), "direct stop");
 	if (mode >= SCOPE_DIRECT_PARALLEL) {

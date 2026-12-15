@@ -3360,3 +3360,15 @@ audit_file_prefix.py 另外列出配置差額，不會放寬完整檢查。六�
 - qd-direct-four1 符合序列 `46713bd8ee32f3c58758799b87af0c99c2620080831e1f2dcc5f3cb35286fd52`
 - qd-direct-spread0 符合序列 `bc477ed5b17b5dcdc91295874f866135c64dd99751cbbfe1fb6c3a9e8e11b619`
 - qd-direct-spread1 符合序列 `8f35bceed1e2e3cfbf41b991312529fd321e7207f5a6679e837d10f343370429`
+
+### 353–354 · 同一 daemon 於壓力後重新出票
+
+第 353 組雙向均未完成第五張票，區域查詢報 EXDEV，缺少逐頁失敗原因。第 354 組改為命令 98 建立候選時略過當下無映射的 folio，仍保留原掃描上限，解析索引時仍須驗工作程序的實際映射。兩方向都在第一次施壓後、完整讀回前完成第五輪，兩側各觀察到 192 個匿名頁與 192 個檔案頁被存取。由前輪端點逐頁排除缺頁，並按實際降級調整類別。四類選頁重新驗證後停止 daemon。這組沒有消費第五張票。
+
+- 353 映像 SHA-256 `3f7505a0ddfdab4939219c7b705db8566bc9f45419d355baab89b585d9d4f987`
+- qd-direct-renewal0 失敗序列 `dfcfe043fda76a9ba5cdef7a35e690da8f60b8b206ae3d68288eb21f774a9f42`
+- qd-direct-renewal1 失敗序列 `e7e509c7d2d4171a0a27799f4069c296387a417abd885740546e0f5240c73fea`
+
+- 354 映像 SHA-256 `3fee291a4d21ff16d3163a6e67ce6a0d14d622868c118d6dafefaa52f88c2f1c`
+- qd-direct-renewal0 符合序列 `88a49d4b022dadc555b3c1db1a2fd629616d9d5d8083adc8feab98d996c68681`
+- qd-direct-renewal1 符合序列 `733818aa92d03764ea894b1bbaa7e1622929631a3481ba3ca7cd0bd1d533e479`
