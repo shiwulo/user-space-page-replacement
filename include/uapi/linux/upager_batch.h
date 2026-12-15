@@ -196,4 +196,10 @@ struct up_tail_result {
 	__u32 calls, reserved;
 };
 #define UP_PRE_TAIL_RETIRE _IOR(0xb7, 35, struct up_tail_result)
+/* Background offers and ledger unchanged. Only the reply tables grow. */
+#define UP_PRE_BIND_BG_WIDE _IOW(0xb7, 37, __s32)
+struct up_bg_wide_reply {
+	struct up_batch_reply masks[UP_QUAD_WINDOWS];
+	__u16 anon[1025], file[1025], age[1025], age_anon[1025];
+};
 #endif

@@ -40,7 +40,8 @@ def verify_bg(take, suite):
         check(1024 <= c[k] == c[k+"_kswapd"] <= w[k+"_kswapd"], c)
     check(c["pgscan"] >= c["pgsteal"] and w["pgscan_kswapd"] >= w["pgsteal_kswapd"] ==
           w["pgsteal_file"] + w["pgsteal_anon"], w)
-    gens = verify_daemon(take, "bg-half")
+    wide = suite == "kswapd-bg-wide"
+    gens = verify_daemon(take, "bg-wide" if wide else "bg-half")
     check(len(gens) == 2, suite)
     idle, g = gens
     check(not idle["count"] and not idle["tail"]["calls"] and idle["reason"] == "timer", suite)
@@ -73,4 +74,6 @@ def verify_bg(take, suite):
     check(scan >= steal >= 0 and refill >= deact >= 0 and
           anon >= g["anon"]["reclaimed"] and file >= g["file"]["reclaimed"], c)
     check(all(g[k]["isolated"] == g[k]["taken"] > 0 and not idle[k]["dropped"] for k in names), used)
+    if wide:
+        check(any(r["before_anon"] + r["before_file"] > 512 for r in g["rows"]), suite)
     check(g["tail"]["calls"] > 0 and used[3] > g["tail"]["taken"], suite)

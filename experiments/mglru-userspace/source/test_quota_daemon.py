@@ -8,6 +8,17 @@ from check_quota_daemon import POLICIES, PLANS, WIDE, TRI, verify_text
 
 
 class TestQuotaDaemon(unittest.TestCase):
+    def test_bg_upper_budget(self):
+        log = self.logs["bg-wide"]
+        for old, new in (("before=1023 assigned=512", "before=1023 assigned=511"),
+                         ("before=1024 assigned=512", "before=1025 assigned=512"),
+                         ("assigned_anon=256 assigned_file=768", "assigned_anon=255 assigned_file=769"),
+                         ("direct=0 kswapd=255", "direct=255 kswapd=0")):
+            with self.subTest(old=old):
+                self.assertIn(old, log)
+                with self.assertRaises(ValueError):
+                    verify_text(log.replace(old, new, 1), "bg-wide")
+
     def test_bg_route(self):
         log = self.logs["bg-half"]
         for count in (47, 144):

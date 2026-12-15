@@ -334,3 +334,35 @@ static void quad_guards(int ctl, int cg, int tail)
 	      !close(fd), "quad expiry replay");
 	printf("MIX_QUAD guards=%d dropped=6144\n", tail ? 7 : 6);
 }
+
+static void bg_guards(int ctl, int cg)
+{
+	struct up_batch_offer offers[UP_QUAD_WINDOWS];
+	struct up_bg_wide_reply q = {};
+	struct up_tail_result result;
+	int fd = ioctl(ctl, UP_PRE_BIND_BG_WIDE, &cg);
+
+	check(fd >= 0 && read(fd, offers, sizeof(offers)) == sizeof(offers), "background offers");
+	for (unsigned i = 0; i < UP_QUAD_WINDOWS; i++) {
+		q.masks[i].seq = offers[i].seq;
+		for (unsigned j = 0; j < 6; j++)
+			q.masks[i].mask[j] = UINT64_MAX;
+	}
+	for (unsigned b = 1; b <= 1024; b++)
+		q.age[b] = q.age_anon[b] = (b + 1) / 2;
+	check(write(fd, &q, sizeof(struct up_quad_reply)) < 0 && errno == EMSGSIZE, "short table");
+	q.file[1024] = 1025;
+	check(write(fd, &q, sizeof(q)) < 0 && errno == EINVAL, "excess file budget");
+	q.file[1024] = 1024;
+	q.age[513] = 256;
+	check(write(fd, &q, sizeof(q)) < 0 && errno == EINVAL, "short age");
+	q.age[513] = 257;
+	q.age_anon[1024] = 1025;
+	check(write(fd, &q, sizeof(q)) < 0 && errno == EINVAL, "long age");
+	q.age_anon[1024] = 512;
+	check(write(fd, &q, sizeof(q)) == sizeof(q), "last element only");
+	check(!ioctl(fd, UP_PRE_TAIL_RETIRE, &result) && !result.calls &&
+	      !result.quad.tri.base.count && result.quad.tri.base.file.queued == 1536 &&
+	      !close(fd), "unused background");
+	printf("MIX_BG guards=4 limit=1024\n");
+}

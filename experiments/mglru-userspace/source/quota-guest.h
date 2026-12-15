@@ -2,7 +2,7 @@
 /* The controller observes the daemon's standard output only. */
 #include <signal.h>
 
-static unsigned wait_staged(unsigned minimum)
+static unsigned wait_records(const char *prefix, unsigned minimum)
 {
 	char line[1024];
 	unsigned staged = 0;
@@ -13,14 +13,19 @@ static unsigned wait_staged(unsigned minimum)
 		check(f != NULL, "read daemon log");
 		staged = 0;
 		while (fgets(line, sizeof(line), f))
-			if (!strncmp(line, "QD_STAGED ", 10) && strchr(line, '\n'))
+			if (!strncmp(line, prefix, strlen(prefix)) && strchr(line, '\n'))
 				staged++;
 		check(!ferror(f) && !fclose(f), "read staged");
 		if (staged < minimum)
 			usleep(10000);
 	}
-	check(staged >= minimum, "daemon refresh");
+	check(staged >= minimum, prefix);
 	return staged;
+}
+
+static unsigned wait_staged(unsigned minimum)
+{
+	return wait_records("QD_STAGED ", minimum);
 }
 
 static pid_t start_quota(const char *policy)

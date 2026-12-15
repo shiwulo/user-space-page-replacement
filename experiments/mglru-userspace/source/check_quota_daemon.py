@@ -12,7 +12,7 @@ PLANS = ("plan-file", "plan-anon", "plan-balanced", "plan-only")
 WIDE = ("wide-anon", "wide-file", "wide-balanced")
 BUDGET = ("tri-trim", "tri-slim")
 EARLY = ("tri-early", "tri-light") + BUDGET
-TAIL = ("tail-full", "tail-half", "bg-half")
+TAIL = ("tail-full", "tail-half", "bg-half", "bg-wide")
 QUAD = ("quad-full", "quad-half") + TAIL
 TRI = ("tri-full", "tri-half") + EARLY + QUAD
 U64 = (1 << 64) - 1
@@ -42,7 +42,7 @@ def amounts(policy, b):
 
 def table_hash(policy):
     h = 0xcbf29ce484222325
-    for b in range(513):
+    for b in range(1025 if policy == "bg-wide" else 513):
         for n in amounts(policy, b):
             for byte in n.to_bytes(2, "little"):
                 h = ((h ^ byte) * 0x100000001b3) & U64
@@ -93,7 +93,7 @@ def age_budget(policy, b):
 
 def age_hash(policy):
     h = 0xcbf29ce484222325
-    for b in range(513):
+    for b in range(1025 if policy == "bg-wide" else 513):
         for byte in age_budget(policy, b).to_bytes(2, "little"):
             h = (h ^ byte) * 0x100000001b3 & U64
     return f"{h:016x}"
@@ -107,8 +107,9 @@ def verify_daemon(take, policy):
     names = NAMES + ("active",) if tri else NAMES
     if policy in QUAD:
         names += ("active_anon",)
-    anon_age = "tri-full" if policy in ("quad-full", "tail-full") else "tri-half"
+    anon_age = policy if policy == "bg-wide" else "tri-full" if policy in ("quad-full", "tail-full") else "tri-half"
     width = 4 if policy in WIDE + TRI else 1
+    maximum = 1024 if policy == "bg-wide" else 512
     capacity = width * 384
     digest = table_hash(policy)
     while True:
@@ -151,7 +152,7 @@ def verify_daemon(take, policy):
             check(row.pop("gen") == gen and row["idx"] == idx and max(row.values()) < 2**32, row)
             b = row["before_anon"] + row["before_file"]
             minimum = 0 if policy in EARLY + QUAD else 2 if policy in POLICIES else 1
-            check(minimum <= b <= 512 and 1 <= row["priority"] <= 12, row)
+            check(minimum <= b <= maximum and 1 <= row["priority"] <= 12, row)
             check(sum(amounts(policy, b)) == budget(policy, b), row)
             for name, n in zip(NAMES, amounts(policy, b)):
                 t = totals[name]
@@ -171,7 +172,7 @@ def verify_daemon(take, policy):
                 aa = kind == "active_anon"
                 x = fields(take("QD_AGE_ANON " if aa else "QD_AGE "), "gen idx before assigned taken isolated aged")
                 active = totals[kind]
-                check(x["gen"] == gen and x["idx"] == idx and x["before"] <= 512 and
+                check(x["gen"] == gen and x["idx"] == idx and x["before"] <= maximum and
                       x["aged"] <= x["isolated"] <= x["taken"] <= x["assigned"] ==
                       age_budget(anon_age if aa else policy, x["before"]) <= capacity - active["taken"], x)
                 if not b and not aa:
@@ -193,8 +194,8 @@ def verify_daemon(take, policy):
             prefix = f"QD_CLASS gen={gen} name={name} "
             t = fields("CLASS " + take(prefix)[len(prefix):], CLASS)
             check(t["selected"] == capacity == t["taken"] + t["queued"] + t["dropped"] and
-                  t["kswapd" if policy == "bg-half" else "direct"] == t["taken"] and
-                  t["direct" if policy == "bg-half" else "kswapd"] == t["fallback"] == 0 and
+                  t["kswapd" if policy.startswith("bg-") else "direct"] == t["taken"] and
+                  t["direct" if policy.startswith("bg-") else "kswapd"] == t["fallback"] == 0 and
                   all(t[k] == v for k, v in totals[name].items()), t)
             entry[name] = t
         check(not (any(entry[k]["dropped"] for k in names) and

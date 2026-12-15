@@ -84,7 +84,7 @@ static bool ub_quota_valid(const u16 *anon, const u16 *file,
 {
 	unsigned int b;
 
-	for (b = 0; b <= 512; b++) {
+	for (b = 0; b <= (q->extended ? 1024 : 512); b++) {
 		unsigned int a = anon[b], f = file[b];
 
 		if (!a && !f)
@@ -113,9 +113,14 @@ static bool ub_quota_take(struct ub_ticket *t, struct scan_control *sc,
 	struct ub_quota *q = t->quota;
 	struct up_quota_result *r = &q->result.quad.tri.base;
 	unsigned int b = nr[LRU_INACTIVE_ANON] + nr[LRU_INACTIVE_FILE];
-	unsigned int a = q->anon[b], f = q->file[b];
+	unsigned int max_budget = q->extended ? 1024 : 512;
+	unsigned int a, f;
 
 	lockdep_assert_held(&ub_ticket_lock);
+	if (b > max_budget)
+		return false;
+	a = q->anon[b];
+	f = q->file[b];
 	if (!b && (!q->early || !q->age || !nr[LRU_ACTIVE_FILE] ||
 		   !(sc->may_deactivate & DEACTIVATE_FILE)))
 		return false;
@@ -129,14 +134,14 @@ static bool ub_quota_take(struct ub_ticket *t, struct scan_control *sc,
 	if (q->age_anon && (sc->may_deactivate & DEACTIVATE_ANON)) {
 		unsigned long before = nr[LRU_ACTIVE_ANON];
 
-		if (before > 512 || q->age_anon[before] > q->result.quad.active_anon.queued)
+		if (before > max_budget || q->age_anon[before] > q->result.quad.active_anon.queued)
 			return false;
 	}
 	if (q->age && (sc->may_deactivate & DEACTIVATE_FILE)) {
 		unsigned long before = nr[LRU_ACTIVE_FILE];
 		struct up_age_row *row = &q->result.quad.tri.aging[r->count];
 
-		if (before > 512 || q->age[before] > q->result.quad.tri.active.queued)
+		if (before > max_budget || q->age[before] > q->result.quad.tri.active.queued)
 			return false;
 		row->before = before;
 		row->assigned = q->age[before];

@@ -216,8 +216,10 @@ int main(int argc, char **argv)
 	int restart = argc == 2 && !strcmp(argv[1], "qd-restart");
 	int expired = argc == 2 && !strcmp(argv[1], "qd-expire");
 	int stall = expired || (argc == 2 && !strcmp(argv[1], "qd-stall"));
-	int background = argc == 2 && !strcmp(argv[1], "kswapd-tail-half");
-	int quad = background || stall || restart || long_tail || (argc == 2 && (!strcmp(argv[1], "qd-burst-tail-full") ||
+	int bg_wide = argc == 2 && !strcmp(argv[1], "kswapd-bg-wide");
+	int background = bg_wide || (argc == 2 && !strcmp(argv[1], "kswapd-tail-half"));
+	int bg_guard = argc == 2 && !strcmp(argv[1], "qd-bg-guard");
+	int quad = bg_guard || background || stall || restart || long_tail || (argc == 2 && (!strcmp(argv[1], "qd-burst-tail-full") ||
 				 !strcmp(argv[1], "qd-burst-tail-half") ||
 				 !strcmp(argv[1], "qd-burst-quad-full") ||
 				 !strcmp(argv[1], "qd-burst-quad-half")));
@@ -257,8 +259,8 @@ int main(int argc, char **argv)
 				  !strcmp(argv[1], "qd-burst-plan-only"));
 	const char *policy = NULL;
 
-	if (background)
-		policy = "bg-half";
+	if (background || bg_guard)
+		policy = (bg_guard || bg_wide) ? "bg-wide" : "bg-half";
 	else if (restart || stall)
 		policy = "tail-half";
 	else if (quad_guard)
@@ -310,6 +312,8 @@ int main(int argc, char **argv)
 	check(a.present == anon_pages && !a.swapped && !a.swap && !a.cache && a.disk == PAGES &&
 	      a.aa == (anon_pages - COLD) * PAGE && a.ia == COLD_LEN && a.af == LEN - COLD_LEN && a.fi == COLD_LEN &&
 	      a.bytes > DROP, "baseline");
+	if (bg_guard)
+		bg_guards(ctl, cg);
 	if (restart)
 		restart_quota(ctl, cg);
 	if (quad_guard)
@@ -374,6 +378,8 @@ int main(int argc, char **argv)
 			printf("MIX_RESUME end=%llu\n", (unsigned long long)stamp_ns());
 			check(!kill(daemon, SIGTERM) && !kill(daemon, SIGCONT), "resume daemon");
 		}
+		if (bg_guard)
+			check(wait_records("QD_DONE ", 2) == 2, "background cancellation");
 		stop_quota(daemon, current, stall);
 	} else if (table) {
 		retire_quota(fd, &ledger, &m, current);

@@ -1557,3 +1557,46 @@ UP_PRE_BIND_BUDGET 在 EARLY 的同一格式允許每個非零原始額度 B 提
 - kswapd-tail-half 符合序列 `14aafcdf09c2763d98fbafda64a8be20a6a5e1fcf2c7e57bff639b5baf7ebf9a`
 - kswapd-tail-half 符合序列 `1f0a1acdcff7fda2efdc4682485c170ad305e4a1490288e0d1912965568b4849`
 - kswapd-tail-half 符合序列 `86cbf61e1912efe7f6c756c46ac072b17b7fd367c239c45cda74a85998b817dd`
+
+### 背景額度擴充與同目標直接壓力（133–136）
+
+新增專用綁定命令，四張額度表由 513 項延長至 1025 項。清單仍各 1536 頁，舊命令維持原長度。新命令拒絕舊長度、過額檔案、過低活躍檔案及過高活躍匿名額度，另測僅最後一項有效可提交。檢查器要求新模式確有超過 512 頁的使用者空間分配。
+
+133–134 在同核心各三次背景開機可重現第十輪。但背景票與直接壓力同時存在時，兩次直接對照都拒收。四類未被誤用，然而交換 PTE 與 pswpout 分別是 1421/357 和 1299/330。等候磁碟閒置不足以排除未送出的交換快取頁。此結果與未消費的額外引用妨礙 pageout 相符，未能逐頁證明原因。
+
+135–136 同目標非活躍直接掃描碰到閒置背景配額票，先解除未用引用。控制端只在四次降限都結束後等待退役報告。三次重測都見 PRI、零取用、未用 6144 頁，交換 PTE 與 pswpout 分別同為 163、200、201。保留原檢查條件。未涵蓋同時已有掃描執行中的時序。
+
+調整後同核心兩種背景模式各三次，原表每次九列，取用非活躍匿名 196、檔案 588，活躍檔案 412、匿名 352。延長表每次十列，依序為 395、1185、805、552。第十輪原額共 796 頁，分配匿名 199、檔案 597。票內檔案均實收，匿名均送出但票內實收為零。延長表仍另有 4189–4253 頁實收。未固定每次全域工作量，不作效能推論。
+
+- 133 映像 SHA-256 `caad2b73e9765cef9aa6eabd00e528016554558f72f0fc629fee4d7afb626e72`
+- kswapd-bg-wide 符合序列 `c261a3126241da7b2e688f33cb488c01363fd5b64bf257bd4e31db952501df23`
+- kswapd-tail-half 符合序列 `f19cfa4d4281df0e8f73789b06fbe9505b82fc797c5238b20fd67c692a284368`
+
+- 134 映像 SHA-256 `caad2b73e9765cef9aa6eabd00e528016554558f72f0fc629fee4d7afb626e72`
+- kswapd-bg-wide 符合序列 `e2d24ad3b57df4b57c71c6a238174f0ad12a3ec0984b5405606e578b0185a627`
+- kswapd-bg-wide 符合序列 `b0980d9462cf0217ca3127db2a2b7f44d619b499ac1754ce1ac46e448e3c7929`
+- kswapd-handoff 符合序列 `a161f673aa7b27df40f626fc9fe6c093dcdea323e72e42060cd8061673ac3eee`
+- kswapd-tail-half 符合序列 `ef2c242d3ad7fc569b11bb2b8aff6f1fa53ef8e5ac9a0cf3ecadbe4e55063c24`
+- kswapd-tail-half 符合序列 `33bb7b8015b4b4247a01bd63282e35272b3ddef35091003f771b64d8db9be8e9`
+- qd-bg-guard 失敗序列 `085343b70cf16cf6968049ff3b6387b86576af88ad3cf629c3313caf0ca873d5`
+- qd-bg-guard 失敗序列 `2c6ae3edc77182397b4088e86c78f5975d1d8c836d08ab7806c1533708f37871`
+- qd-burst-tail-half 符合序列 `f97b5dc09cd47a0475bfc6f0d76a067661e03d6688845aa2f4bd34a8e480fa57`
+- small 符合序列 `57315d501e451dbd2f179ed893b6b251cd5d3863e439fcf02e18337f0f89f4ae`
+
+- 135 映像 SHA-256 `8a737263e7823f3f03e62776fcaacd528d292efa445edeeb3d9b6f002eb7cfe0`
+- kswapd-bg-wide 符合序列 `e4892c18275cee7b3a6e7a34804957551ff6ccf65afa5488c3a61ca70a3cb00b`
+- kswapd-tail-half 符合序列 `eb8a78c3a1c28d6b28dba0c26a14bdf72ca39c8d18374b6aa00ac14d0aa32076`
+- qd-bg-guard 符合序列 `df593c6f9da511d621dac21c9b80667acae0a55f0a107d57ed6f937d8eb707bf`
+
+- 136 映像 SHA-256 `8a737263e7823f3f03e62776fcaacd528d292efa445edeeb3d9b6f002eb7cfe0`
+- kswapd-bg-wide 符合序列 `8c2c06be69a3e78cab6122dd85e55f336470a8ea27393e175531b6f34c701aa9`
+- kswapd-bg-wide 符合序列 `fc0ba7dd760df5e43e81af0b969085ab109a88d31ae9e7d98e97235fe9cc78ac`
+- kswapd-handoff 符合序列 `bf8e47dbb122adae894d41dc511d178a2ea026de74b8ccf6345a9b6538dea9b0`
+- kswapd-tail-half 符合序列 `10554d25e0883bf15747f279ab4ef41e96c71a3dbed37998715f24526ce3c840`
+- kswapd-tail-half 符合序列 `4957ccfb454ea014b409465e51df74bd53406e3271995d8d9298a1f34de24ff2`
+- qd-bg-guard 符合序列 `299e3a11c3f78b0b9a8f3e647d0c49a384b509f1184fcd082c62dd3c96a229e5`
+- qd-bg-guard 符合序列 `00fbdc5237493b7207a2621926f873f4b873924e0f20939a8ebb5f58a7de9b7e`
+- qd-burst-tail-half 符合序列 `a8a16cb0fa7e349747b5ff0f65b4f33d29b949d53067296344eb1ec061c98791`
+- qd-long-tail-half 符合序列 `d9e02d73ea9ff18437346f76c9525cbad4bb9b7decd5252600b8f4e2b93eb6ba`
+- qd-quad-guard 符合序列 `0ecc8c935f8a93fcc4b59b2a4012b50d533f2c6c1fd5a1bf1615a4cec068af74`
+- small 符合序列 `7c0aa312f4f01a716711f0d9443973d8e6c8cfd6fb4cc5f6e4110dee4b6ab9e6`
