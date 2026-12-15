@@ -35,6 +35,10 @@ while memory.max consumes the same run. It checks stale updates, allows
 an optional shorter last batch and identifies native losses by file offset.
 The two four-batch replay tools also use read-only `debugfs` to verify
 the contents of the archived ext4 image.
+The [second PTE observation](review/charge-cooling.md) lets the daemon
+fill the final slot after a group of pages stops receiving reads for
+500 ms. A renewed read after nomination caused the kernel to skip the
+page in both directions. This option defaults to off.
 In a separate [paired memory.max test](review/host-pebs-selection.md),
 the daemon uses corroborated host PEBS hits to protect hot file pages
 accessed through a second mapping. Optional [same-boot kernel stacks](review/host-pebs-selection.md#同一次開機的核心回傳與呼叫堆疊)
