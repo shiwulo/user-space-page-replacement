@@ -11,7 +11,7 @@ struct entry {
 	uint64_t cookie;
 	uint64_t seq;
 	int64_t pos;		/* ascending = scanned first; low = list tail */
-	uint32_t nr_pages;
+	uint32_t nr_pages, cost;
 	uint8_t type, field, referenced, ws, eligible, swapcache, state, tier;
 };
 
@@ -33,7 +33,7 @@ struct upm_vec {
 	int64_t head_ctr, tail_ctr;
 	struct entry *e;
 	int32_t *freelist;
-	uint32_t nfree, tracked, nselected;
+	uint32_t nfree, tracked, nselected, large_folios;
 	struct hmap map;
 	struct shadow *sh;
 	uint32_t sh_head;
@@ -351,6 +351,8 @@ static void free_entry(struct upm_vec *v, struct entry *e)
 	hmap_del(&v->map, e->cookie);
 	if (e->state == ST_SELECTED)
 		v->nselected--;
+	if (e->nr_pages > 1)
+		v->large_folios--;
 	v->tracked--;
 	e->state = ST_FREE;
 	v->freelist[v->nfree++] = (int32_t)(e - v->e);
@@ -457,6 +459,8 @@ int upm_add(struct upm_vec *v, const struct upm_page *p)
 	head_insert(v, e);
 	hmap_put(&v->map, e->cookie, idx);
 	v->tracked++;
+	if (e->nr_pages > 1)
+		v->large_folios++;
 	v->st.added++;
 	return UPM_OK;
 }
@@ -512,6 +516,21 @@ int upm_observe(struct upm_vec *v, const struct upm_obs *o)
 	}
 	e->tier = (uint8_t)upm_tier_of(refs_of(e), e->ws);
 	v->st.observed++;
+	return UPM_OK;
+}
+
+int upm_set_cost(struct upm_vec *v, uint64_t cookie, uint32_t cost)
+{
+	int32_t i;
+
+	if (!v)
+		return UPM_E_INVAL;
+	i = hmap_get(&v->map, cookie);
+	if (i < 0)
+		return fail(v, UPM_E_NOENT);
+	if (v->e[i].state != ST_RESIDENT)
+		return fail(v, UPM_E_STATE);
+	v->e[i].cost = cost;
 	return UPM_OK;
 }
 
@@ -680,18 +699,92 @@ static int cmp_pos(const void *a, const void *b)
 	return (x > y) - (x < y);
 }
 
+/* Type, oldest effective sequence, page size and eligibility are fixed
+ * before ranking. Use the cookie only to make replay order canonical. */
+static int cmp_score(const struct entry *a, const struct entry *b)
+{
+	if (a->tier != b->tier)
+		return a->tier - b->tier;
+	if (refs_of(a) != refs_of(b))
+		return (int)refs_of(a) - (int)refs_of(b);
+	if (a->ws != b->ws)
+		return a->ws - b->ws;
+	if (a->cost != b->cost)
+		return a->cost > b->cost ? 1 : -1;
+	return b->swapcache - a->swapcache;
+}
+
+static int cmp_candidate(const void *a, const void *b)
+{
+	const struct entry *x = *(struct entry *const *)a, *y = *(struct entry *const *)b;
+	int d = cmp_score(x, y);
+
+	return d ? d : (x->cookie > y->cookie) - (x->cookie < y->cookie);
+}
+
+/* SplitMix64, discarding the incomplete residue cycle before reduction. */
+static uint32_t draw_below(uint64_t *state, uint32_t bound)
+{
+	uint64_t x, reject = -(uint64_t)bound % bound;
+
+	do {
+		x = mix(*state);
+		*state += UINT64_C(0x9e3779b97f4a7c15);
+	} while (x < reject);
+	return (uint32_t)(x % bound);
+}
+
+static void order_candidates(struct entry **items, uint32_t n, uint32_t take,
+			     uint64_t seed, struct upm_select_info *info)
+{
+	uint32_t first = take, end = take, i;
+
+	qsort(items, n, sizeof(*items), cmp_candidate);
+	if (take == n || cmp_score(items[take - 1], items[take]))
+		return;
+	while (first && !cmp_score(items[first - 1], items[take]))
+		first--;
+	while (end < n && !cmp_score(items[end], items[take]))
+		end++;
+	info->tie_size = end - first;
+	info->tie_drawn = take - first;
+	/* Partial Fisher-Yates on [first, end). Earlier groups stay intact. */
+	for (i = first; i < take; i++) {
+		uint32_t j = i + draw_below(&seed, end - i);
+		struct entry *tmp = items[i];
+
+		items[i] = items[j];
+		items[j] = tmp;
+	}
+}
+
+static void nominate(struct upm_vec *v, struct entry *e, struct upm_pick *pick)
+{
+	e->state = ST_SELECTED;
+	v->nselected++;
+	pick->cookie = e->cookie;
+	pick->type = e->type;
+	pick->tier = e->tier;
+	pick->nr_pages = e->nr_pages;
+	pick->seq = v->min_seq[e->type];
+	v->st.selected++;
+	v->st.selected_pages += e->nr_pages;
+}
+
 /* scan_folios(): returns scanned pages, 0 when nothing could be isolated */
 static uint64_t scan_type(struct upm_vec *v, uint64_t nr_to_scan, uint32_t type, uint32_t tier,
 			  struct upm_pick *picks, uint32_t cap, uint32_t *npicks,
-			  struct upm_select_info *info)
+			  struct upm_select_info *info, const uint64_t *seed)
 {
 	uint64_t scanned = 0, isolated = 0, sorted = 0;
 	uint64_t remaining = nr_to_scan < UPM_MAX_BATCH ? nr_to_scan : UPM_MAX_BATCH;
 	uint64_t old = v->min_seq[type];
-	uint32_t hist = hist_of(old), i, n = 0;
+	uint32_t hist = hist_of(old), i, n = 0, candidates = 0;
 
 	if (upm_nr_gens(v, type) == UPM_MIN_GENS)
 		return 0;
+	if (seed)
+		remaining -= info->scanned;
 	for (i = 0; i < v->cfg.capacity; i++) {
 		struct entry *e = &v->e[i];
 
@@ -719,30 +812,37 @@ static uint64_t scan_type(struct upm_vec *v, uint64_t nr_to_scan, uint32_t type,
 			sorted += e->nr_pages;
 			info->ineligible_pages += e->nr_pages;
 			v->st.ineligible_moves++;
+		} else if (seed) {
+			/* Compact the visited prefix without touching the unscanned tail. */
+			v->scratch[candidates++] = e;
 		} else {
-			e->state = ST_SELECTED;
-			e->tier = (uint8_t)t;
-			v->nselected++;
-			picks[*npicks].cookie = e->cookie;
-			picks[*npicks].type = type;
-			picks[*npicks].tier = t;
-			picks[*npicks].nr_pages = e->nr_pages;
-			picks[*npicks].seq = old;
-			(*npicks)++;
+			nominate(v, e, &picks[(*npicks)++]);
 			isolated += e->nr_pages;
-			v->st.selected++;
-			v->st.selected_pages += e->nr_pages;
 		}
 		remaining--;
 		if (isolated >= UPM_MIN_BATCH)
 			break;
 	}
+	if (seed) {
+		uint32_t take = candidates < cap ? candidates : cap;
+
+		info->scanned += scanned;
+		if (take > UPM_MIN_BATCH)
+			take = UPM_MIN_BATCH;
+		if (take) {
+			order_candidates(v->scratch, candidates, take, *seed, info);
+			for (i = 0; i < take; i++)
+				nominate(v, v->scratch[i], &picks[(*npicks)++]);
+			isolated = take;
+		}
+	}
 	info->sorted += sorted;
 	return isolated || !remaining ? scanned : 0;
 }
 
-int upm_select(struct upm_vec *v, uint32_t sw, uint64_t nr_to_scan,
-	       struct upm_pick *picks, uint32_t cap, struct upm_select_info *info)
+static int select_batch(struct upm_vec *v, uint32_t sw, uint64_t nr_to_scan,
+			struct upm_pick *picks, uint32_t cap, struct upm_select_info *info,
+			const uint64_t *seed)
 {
 	struct upm_select_info local;
 	uint32_t type, i, npicks = 0;
@@ -751,7 +851,8 @@ int upm_select(struct upm_vec *v, uint32_t sw, uint64_t nr_to_scan,
 	if (!info)
 		info = &local;
 	memset(info, 0, sizeof(*info));
-	if (!v || !picks || !cap || sw > UPM_SWAPPINESS_ANON_ONLY || !nr_to_scan)
+	if (!v || !picks || !cap || sw > UPM_SWAPPINESS_ANON_ONLY || !nr_to_scan ||
+	    (seed && v->large_folios))
 		return v ? fail(v, UPM_E_INVAL) : UPM_E_INVAL;
 
 	if (evictable_min_seq(v, sw) + UPM_MIN_GENS > v->max_seq) {
@@ -766,12 +867,13 @@ int upm_select(struct upm_vec *v, uint32_t sw, uint64_t nr_to_scan,
 
 		info->type = type;
 		info->tier = tier;
-		scanned = scan_type(v, nr_to_scan, type, tier, picks, cap, &npicks, info);
+		scanned = scan_type(v, nr_to_scan, type, tier, picks, cap, &npicks, info, seed);
 		if (scanned)
 			break;
 		type = !type;
 	}
-	info->scanned = scanned;
+	if (!seed)
+		info->scanned = scanned;
 	info->picked = npicks;
 	try_inc_min_seq(v, sw);
 	if (evictable_min_seq(v, sw) + UPM_MIN_GENS > v->max_seq) {
@@ -786,6 +888,19 @@ int upm_select(struct upm_vec *v, uint32_t sw, uint64_t nr_to_scan,
 	if (info->status == UPM_NO_CANDIDATE)
 		v->st.no_candidate++;
 	return info->status;
+}
+
+int upm_select(struct upm_vec *v, uint32_t sw, uint64_t nr_to_scan,
+	       struct upm_pick *picks, uint32_t cap, struct upm_select_info *info)
+{
+	return select_batch(v, sw, nr_to_scan, picks, cap, info, NULL);
+}
+
+int upm_select_seeded(struct upm_vec *v, uint32_t sw, uint64_t nr_to_scan,
+		      struct upm_pick *picks, uint32_t cap, struct upm_select_info *info,
+		      uint64_t seed)
+{
+	return select_batch(v, sw, nr_to_scan, picks, cap, info, &seed);
 }
 
 /* --------------------------------------------------------- feedback */
@@ -888,7 +1003,7 @@ uint64_t upm_hist_protected(const struct upm_vec *v, uint32_t h, uint32_t t, uin
 
 int upm_selfcheck(const struct upm_vec *v)
 {
-	uint32_t i, used = 0, sel = 0;
+	uint32_t i, used = 0, sel = 0, large = 0;
 
 	for (i = 0; i < v->cfg.capacity; i++) {
 		const struct entry *e = &v->e[i];
@@ -896,6 +1011,7 @@ int upm_selfcheck(const struct upm_vec *v)
 		if (e->state == ST_FREE)
 			continue;
 		used++;
+		large += e->nr_pages > 1;
 		sel += e->state == ST_SELECTED;
 		if (hmap_get(&v->map, e->cookie) != (int32_t)i)
 			return -1;
@@ -904,7 +1020,8 @@ int upm_selfcheck(const struct upm_vec *v)
 		if (e->state == ST_RESIDENT && v->max_seq - eff_seq(v, e) >= v->cfg.window)
 			return -3;
 	}
-	if (used != v->tracked || sel != v->nselected || used + v->nfree != v->cfg.capacity)
+	if (used != v->tracked || sel != v->nselected || large != v->large_folios ||
+	    used + v->nfree != v->cfg.capacity)
 		return -4;
 	if (v->max_seq - v->min_seq[0] + 1 > v->cfg.window + 1 ||
 	    v->max_seq - v->min_seq[1] + 1 > v->cfg.window + 1)

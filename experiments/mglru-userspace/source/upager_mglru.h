@@ -120,6 +120,8 @@ struct upm_select_info {
 	uint64_t protected_pages; /* counted into protected[] */
 	uint64_t ineligible_pages;
 	bool need_aging;	/* evictable_min_seq + 2 > max_seq afterwards */
+	uint32_t tie_size;	/* partial cutoff group only, zero for a full group */
+	uint32_t tie_drawn;	/* number sampled without replacement from that group */
 };
 
 struct upm_ctrl_pos {
@@ -159,6 +161,9 @@ void upm_destroy(struct upm_vec *v);
 /* Input.  upm_add() places a page by lru_gen_folio_seq() rules. */
 int upm_add(struct upm_vec *v, const struct upm_page *p);
 int upm_observe(struct upm_vec *v, const struct upm_obs *o);
+/* Seeded selection only. Update on each trusted snapshot. Lower cost
+ * precedes higher cost (e.g. active + 2 * dirty), initial cost zero. */
+int upm_set_cost(struct upm_vec *v, uint64_t cookie, uint32_t cost);
 /* Page freed/unmapped/migrated elsewhere: forget it without any feedback. */
 int upm_invalidate(struct upm_vec *v, uint64_t cookie);
 
@@ -174,6 +179,19 @@ int upm_age(struct upm_vec *v, uint32_t swappiness);
  */
 int upm_select(struct upm_vec *v, uint32_t swappiness, uint64_t nr_to_scan,
 	       struct upm_pick *picks, uint32_t cap, struct upm_select_info *info);
+
+/*
+ * Opt-in tie breaking for base pages. Requires one cookie per current folio
+ * in this memcg/node and eligible observations from a trusted window.
+ * Reject vectors containing larger folios. Visit at most min(nr_to_scan,
+ * UPM_MAX_BATCH) oldest entries across both types, nominate at most
+ * min(cap, UPM_MIN_BATCH). Rank within a type and generation by tier,
+ * refs, workingset, cost and swap-cache status. Only a partially selected group
+ * is randomized. Log seed and retain the same input state for replay.
+ */
+int upm_select_seeded(struct upm_vec *v, uint32_t swappiness, uint64_t nr_to_scan,
+		      struct upm_pick *picks, uint32_t cap, struct upm_select_info *info,
+		      uint64_t seed);
 
 /* Feedback: the page was really evicted / was not. */
 int upm_confirm(struct upm_vec *v, uint64_t cookie);

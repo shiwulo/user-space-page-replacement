@@ -44,6 +44,7 @@ struct up_ring_client {
 	uint32_t cq_head, sq_tail;
 	struct up_mglru_epoch epoch;
 	uint64_t slot_pa[UPR_SLOTS];
+	uint64_t slot_since[UPR_SLOTS];
 	struct pa_map pamap;
 	struct up_ring_stats st;
 };
@@ -264,6 +265,7 @@ static void drop_slot_pa(struct up_ring_client *r, uint16_t slot)
 	if (old_pa) {
 		pamap_del(&r->pamap, old_pa);
 		r->slot_pa[slot] = 0;
+		r->slot_since[slot] = 0;
 	}
 }
 
@@ -271,13 +273,18 @@ static void set_slot_pa(struct up_ring_client *r, uint16_t slot, uint64_t pa)
 {
 	int32_t prev;
 
+	if (pa == r->slot_pa[slot])
+		return;
 	drop_slot_pa(r, slot);
 	if (!pa)
 		return;
 	prev = pamap_put(&r->pamap, pa, (int32_t)slot);
-	if (prev >= 0 && (uint16_t)prev != slot)
+	if (prev >= 0 && (uint16_t)prev != slot) {
 		r->slot_pa[prev] = 0;
+		r->slot_since[prev] = 0;
+	}
 	r->slot_pa[slot] = pa;
+	r->slot_since[slot] = r->epoch.seq;
 }
 
 /* Consume one atomic BEGIN .. END unit starting at r->cq_head. */
@@ -366,6 +373,7 @@ static int consume_one_batch(struct up_ring_client *r, uint32_t cq_tail)
 	if (full) {
 		memset(&r->epoch, 0, sizeof(r->epoch));
 		memset(r->slot_pa, 0, sizeof(r->slot_pa));
+		memset(r->slot_since, 0, sizeof(r->slot_since));
 		pamap_clear(&r->pamap);
 		r->st.full_syncs++;
 	} else {
@@ -872,6 +880,15 @@ int up_ring_lookup_pa(const struct up_ring_client *r, uint64_t phys_addr,
 		return -ENOENT;
 	*slot_out = (uint16_t)slot;
 	return 0;
+}
+
+uint64_t up_ring_slot_since(const struct up_ring_client *r, uint64_t seq, uint32_t slot)
+{
+	if (!r || !r->have_epoch || r->revoked || slot >= UPR_SLOTS ||
+	    seq != r->epoch.seq || !r->slot_pa[slot] ||
+	    (load_acq_u32(&r->cq->flags) & UP_RING_OVERFLOW))
+		return 0;
+	return r->slot_since[slot];
 }
 
 int up_ring_sq_enqueue(struct up_ring_client *r, const struct up_mglru_apply *req)

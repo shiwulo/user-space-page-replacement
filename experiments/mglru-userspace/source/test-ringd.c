@@ -2094,8 +2094,64 @@ static void test_run_cli(void)
 	CHECK(rd_parse_cli(13, args, &cfg, out) == 2);
 	args[12] = "anon";
 	CHECK(rd_parse_cli(13, args, &cfg, out) == 2);
+	args[9] = "--tie-seed";
+	args[10] = "0";
+	CHECK(rd_parse_cli(13, args, &cfg, out) == 0 && cfg.random_ties && !cfg.tie_seed);
+	args[10] = "4294967295";
+	CHECK(rd_parse_cli(13, args, &cfg, out) == 0 && cfg.tie_seed == UINT32_MAX);
+	args[10] = "4294967296";
+	CHECK(rd_parse_cli(13, args, &cfg, out) == 2);
+	args[10] = "-1";
+	CHECK(rd_parse_cli(13, args, &cfg, out) == 2);
+	args[10] = "5";
+	args[11] = "--tie-seed";
+	args[12] = "9";
+	CHECK(rd_parse_cli(13, args, &cfg, out) == 2);
 	fclose(out);
 	close(fd);
+}
+
+static void test_seeded_coverage(void)
+{
+	struct rd_cfg cfg = {
+		.ring_fd = 3, .interval_ms = 50, .hold_ms = 500, .batch = 32,
+		.random_ties = true, .tie_seed = 12345,
+	};
+	struct sim_kernel k;
+	struct up_ring_client *r;
+	struct rd_ctx c;
+	FILE *out = tmpfile();
+	int err;
+
+	sim_init(&k, CHG_IMMEDIATE_OK);
+	k.inject_gap_once = true;
+	r = sim_client(&k);
+	CHECK(out && rd_init(&c, &cfg, r, k.sig_pfd[0], &err) == 0);
+	for (unsigned i = 0; i < 3; i++)
+		CHECK(!rd_step_unarmed(&c, false, out));
+	CHECK(c.resets == 1 && c.epochs_since_reset == 1 && !c.draws);
+	CHECK(!rd_step_unarmed(&c, false, out));
+	/* A missed timer deadline also discards the prior warm-up. */
+	c.sampling_gap = true;
+	CHECK(!rd_step_unarmed(&c, false, out));
+	CHECK(c.resets == 2 && c.epochs_since_reset == 1 && !c.draws);
+	CHECK(!rd_step_unarmed(&c, false, out));
+	/* Of the 32 cold slots, one changes identity, one loses its PA,
+	 * one aliases another, and one just became young. */
+	k.live_pa[UP_MGLRU_PAGES + 32] = sim_pa(2000);
+	k.live_pa[UP_MGLRU_PAGES + 33] = 0;
+	k.live_pa[UP_MGLRU_PAGES + 34] = k.live_pa[UP_MGLRU_PAGES + 35];
+	k.live_state[1][36] |= UP_MGLRU_YOUNG;
+	CHECK(!rd_step_unarmed(&c, false, out));
+	CHECK(c.armed && c.npicks == 27 && c.draws == 1);
+	for (unsigned i = 0; i < c.npicks; i++)
+		CHECK(c.picks[i].cookie == UP_MGLRU_PAGES + 37 + i);
+	CHECK(!rd_disarm_for_shutdown(&c, out));
+	CHECK(c.confirmed_total == 27 && !k.non_cold_nominated_bug && !k.hot_reclaimed_bug);
+	rd_free(&c);
+	up_ring_close(r);
+	sim_free(&k);
+	fclose(out);
 }
 
 static void test_run_mode(enum charge_mode mode, uint32_t cold, uint32_t limit,
@@ -2236,6 +2292,7 @@ int main(void)
 	test_anon_drain_estale_no_candidates_and_shutdown();
 	test_bg_inactive_file_only_and_cli_modes();
 	test_file_runs();
+	test_seeded_coverage();
 	test_bg_swap_mode();
 	printf("test-ringd: %d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;

@@ -647,6 +647,24 @@ static void test_initial_full_and_delta_epoch(void)
 	CHECK(up_ring_lookup_pa(r, synth_pa(103), &slot) == -ENOENT);
 	CHECK(up_ring_lookup_pa(r, synth_pa(101), &slot) == -ENOENT);
 	CHECK(up_ring_lookup_pa(r, synth_pa(999), &slot) == 0 && slot == 25);
+	CHECK(up_ring_slot_since(r, ep->seq, 2) == 2);
+	CHECK(!up_ring_slot_unique(r, ep->seq - 1, 2));
+	CHECK(!up_ring_slot_unique(r, ep->seq, 19));
+	CHECK(!up_ring_slot_unique(r, ep->seq, UPR_SLOTS));
+	/* One PA, two observations. Only one can enter the cutoff group. */
+	k.live_pa[25] = k.live_pa[2];
+	k.live_state[0][5] ^= UP_MGLRU_YOUNG;
+	CHECK(up_ring_refresh(r, ep) == 0);
+	CHECK(!up_ring_slot_unique(r, ep->seq, 2));
+	CHECK(up_ring_slot_since(r, ep->seq, 25) == 3);
+	CHECK(up_ring_slot_since(r, ep->seq, 5) == 1);
+	k.live_pa[25] = 0;
+	CHECK(up_ring_refresh(r, ep) == 0);
+	CHECK(!up_ring_slot_unique(r, ep->seq, 25));
+	CHECK(!up_ring_slot_unique(r, ep->seq, 2));
+	k.live_pa[25] = synth_pa(1000);
+	CHECK(up_ring_resync(r, ep) == 0);
+	CHECK(up_ring_slot_since(r, ep->seq, 5) == ep->seq);
 
 	up_ring_close(r);
 	fk_free(&k);

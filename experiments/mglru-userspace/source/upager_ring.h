@@ -131,6 +131,15 @@ int up_ring_get_epoch(const struct up_ring_client *r, struct up_mglru_epoch *epo
 int up_ring_lookup_pa(const struct up_ring_client *r, uint64_t phys_addr,
 		      uint16_t *slot_out);
 
+/* First inventory with this canonical eligible identity. Zero if stale,
+ * missing or superseded by another slot. No PA escapes. */
+uint64_t up_ring_slot_since(const struct up_ring_client *r, uint64_t seq, uint32_t slot);
+static inline bool up_ring_slot_unique(const struct up_ring_client *r, uint64_t seq,
+				      uint32_t slot)
+{
+	return up_ring_slot_since(r, seq, slot) != 0;
+}
+
 /* Stage one up_mglru_apply into SQ without calling UP_RING_ENTER yet.
  * Refuses with -EBUSY while armed, or -ENOSPC when UP_RING_OVERFLOW is set. */
 int up_ring_sq_enqueue(struct up_ring_client *r, const struct up_mglru_apply *req);

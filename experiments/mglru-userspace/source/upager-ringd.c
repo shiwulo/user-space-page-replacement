@@ -70,6 +70,8 @@ struct rd_cfg {
 	enum rd_mode mode;
 	bool drain_enabled;
 	uint32_t drain_ms;
+	bool random_ties;
+	uint32_t tie_seed;
 };
 
 struct rd_ctx {
@@ -84,6 +86,8 @@ struct rd_ctx {
 	uint32_t last_nid;
 	bool have_epoch;
 	uint32_t epochs_since_reset;
+	uint64_t missed_ticks, draws;
+	bool sampling_gap;
 	uint8_t last_refs[RD_SLOTS];
 
 	/* Outstanding ARMED batch state */
@@ -617,8 +621,15 @@ static const char *rd_select_picks(struct rd_ctx *c, uint32_t pol_sw)
 	while (c->run_count < c->cfg.file_batches &&
 	       (!c->cfg.max_dones || c->dones + c->run_count < c->cfg.max_dones)) {
 		struct upm_select_info si;
-		int st = upm_select(c->v, pol_sw, UPM_MAX_BATCH, c->picks + c->npicks,
-				    c->cfg.batch, &si);
+		struct upm_pick *next = c->picks + c->npicks;
+		uint64_t seed = (uint64_t)c->cfg.tie_seed + c->draws;
+		int st;
+
+		if (c->cfg.random_ties)
+			st = upm_select_seeded(c->v, pol_sw, UPM_MAX_BATCH, next,
+					       c->cfg.batch, &si, seed);
+		else
+			st = upm_select(c->v, pol_sw, UPM_MAX_BATCH, next, c->cfg.batch, &si);
 
 		if (st < 0) {
 			reject_picks(c, c->npicks);
@@ -629,6 +640,15 @@ static const char *rd_select_picks(struct rd_ctx *c, uint32_t pol_sw)
 			if (!c->npicks && st == UPM_NEED_AGING)
 				status = "need_aging";
 			break;
+		}
+		if (c->cfg.random_ties) {
+			/* stderr keeps the existing supervisor protocol unchanged. */
+			fprintf(stderr, "ACCESS_TIE source=pte epoch=%" PRIu64
+				" seed=%" PRIu64 " type=%u generation=%" PRIu64
+				" scanned=%" PRIu64 " tie=%u drawn=%u nominated=%u budget=%u\n",
+				c->last_seq, seed, si.type, next->seq, si.scanned,
+				si.tie_size, si.tie_drawn, si.picked, c->cfg.batch);
+			c->draws++;
 		}
 		c->run_size[c->run_count++] = si.picked;
 		c->npicks += si.picked;
@@ -717,14 +737,17 @@ static int rd_process_epoch(struct rd_ctx *c, FILE *out)
 	bool gap = false, aged = false;
 	uint32_t kind, i, young = 0, inval = 0, present[2] = { 0, 0 };
 	const char *upm = "ok";
+	uint32_t unknown = 0, fresh = 0, available = 0;
 	char slots[RD_SLOT_TEXT];
 
-	if (c->have_epoch && (full || e->seq != c->last_seq + 1U || e->nid != c->last_nid)) {
+	if (c->have_epoch && (full || e->seq != c->last_seq + 1U ||
+			      e->nid != c->last_nid || c->sampling_gap)) {
 		gap = true;
 		if (rd_reset_mglru(c))
 			return -1;
 	}
 	c->have_epoch = true;
+	c->sampling_gap = false;
 	c->last_seq = e->seq;
 	c->last_nid = e->nid;
 
@@ -743,6 +766,30 @@ static int rd_process_epoch(struct rd_ctx *c, FILE *out)
 			struct upm_page_info pi;
 			bool known = upm_page_info(c->v, slot, &pi) == UPM_OK;
 
+			if (c->cfg.random_ties) {
+				uint64_t since = up_ring_slot_since(c->ring, e->seq, slot);
+
+				/* Unknown coverage never contributes a cold vote. A new
+				 * identity must survive a full interval before selection. */
+				unknown += !pres || !since;
+				fresh += since && since == e->seq;
+				if (known && (!since || since == e->seq)) {
+					if (upm_invalidate(c->v, slot) != UPM_OK)
+						return -1;
+					c->last_refs[slot] = 0;
+					known = false;
+					inval++;
+				}
+				if (pres && !since) {
+					/* No identity for refault or ranking. Count the
+					 * observation without restoring a shadow. */
+					present[kind]++;
+					young += yg;
+					continue;
+				}
+				elig = elig && !yg && since && since < e->seq && known;
+				available += elig && kind == rd_target_type(c);
+			}
 			if (!pres) {
 				if (known && upm_invalidate(c->v, slot) == UPM_OK)
 					inval++;
@@ -779,7 +826,8 @@ static int rd_process_epoch(struct rd_ctx *c, FILE *out)
 						.young = true,
 						.eligible = elig,
 					};
-					(void)upm_observe(c->v, &o);
+					if (upm_observe(c->v, &o) != UPM_OK)
+						c->add_errors++;
 				}
 			} else {
 				struct upm_obs o = {
@@ -795,6 +843,10 @@ static int rd_process_epoch(struct rd_ctx *c, FILE *out)
 					c->add_errors++;
 				c->last_refs[slot] = (uint8_t)refs;
 			}
+			if (c->cfg.random_ties &&
+			    upm_set_cost(c->v, slot, (s & UP_MGLRU_ACTIVE ? 1U : 0U) |
+					 (s & UP_MGLRU_DIRTY ? 2U : 0U)) != UPM_OK)
+				return -1;
 		}
 		for (; i < UP_MGLRU_PAGES; i++) {
 			uint32_t slot = kind * UP_MGLRU_PAGES + i;
@@ -810,6 +862,16 @@ static int rd_process_epoch(struct rd_ctx *c, FILE *out)
 	c->invalidated_total += inval;
 	c->epochs_since_reset++;
 	c->samples++;
+
+	if (c->cfg.random_ties) {
+		fprintf(stderr, "ACCESS_SAMPLE source=pte epoch=%" PRIu64
+			" young=%u unknown=%u fresh=%u available=%u missed=%" PRIu64
+			" gap=%u overflows=%" PRIu64 " refaults=%" PRIu64 "\n",
+			c->last_seq, young, unknown, fresh, available, c->missed_ticks,
+			gap, up_ring_get_stats(c->ring)->overflows, upm_get_stats(c->v)->refault_hits);
+		if (c->add_errors)
+			return -1;
+	}
 
 	{
 		uint32_t pol_sw = rd_policy_swappiness(c);
@@ -855,6 +917,8 @@ static int rd_step_unarmed(struct rd_ctx *c, bool via_readable, FILE *out)
 	if (rc < 0) {
 		if (rc == -ESTALE)
 			return 1;
+		if (c->cfg.random_ties)
+			c->sampling_gap = true;
 		if (rc == -EAGAIN)
 			return 0;	/* transient invalidating spin: wait for next tick */
 		c->samples++;
@@ -1141,8 +1205,24 @@ static int rd_run_loop(struct rd_ctx *c, FILE *out)
 		}
 
 		timer_ready = rd_fd_selectable(c->timer_fd) && FD_ISSET(c->timer_fd, &rfds);
-		if (timer_ready)
-			drain_fd(c->timer_fd);
+		if (timer_ready) {
+			uint64_t ticks;
+
+			/* timerfd coalesces expirations. One wake, at most one
+			 * inventory, and no catch-up loop charging empty epochs. */
+			if (read(c->timer_fd, &ticks, sizeof(ticks)) != sizeof(ticks)) {
+				if (errno == EINTR || errno == EAGAIN)
+					continue;
+				exit_status = "error";
+				exit_reason = "timer";
+				exit_code = 1;
+				break;
+			}
+			if (c->cfg.random_ties && !c->armed && !c->drain_pending && ticks > 1) {
+				c->missed_ticks += ticks - 1;
+				c->sampling_gap = true;
+			}
+		}
 		ring_ready = watch_ring && rd_fd_selectable(rfd) && FD_ISSET(rfd, &rfds);
 
 		if (c->armed) {
@@ -1223,7 +1303,7 @@ static int usage_err(FILE *out)
 	fprintf(out, "ERROR status=usage msg=upager-ringd --ring-fd N --interval-ms 1..60000 "
 		"--batch 1..32 --swappiness 0..201 [--hold-ms 5..9000] [--max-samples K] "
 		"[--max-dones K] [--mode file|anon|bg|bg-anon] [--drain-ms 0..9000] "
-		"[--file-batches 1..4]\n");
+		"[--file-batches 1..4] [--tie-seed 0..4294967295]\n");
 	fflush(out);
 	return 2;
 }
@@ -1263,6 +1343,10 @@ static int rd_parse_cli(int argc, const char *const *argv, struct rd_cfg *cfg_ou
 			    parse_u32(argv[i + 1], 1, UP_RING_FILE_RUN_MAX, &cfg.file_batches))
 				return usage_err(out);
 			got_file_batches = true;
+		} else if (!strcmp(argv[i], "--tie-seed")) {
+			if (cfg.random_ties || parse_u32(argv[i + 1], 0, UINT32_MAX, &cfg.tie_seed))
+				return usage_err(out);
+			cfg.random_ties = true;
 		} else if (!strcmp(argv[i], "--swappiness")) {
 			if (parse_u32(argv[i + 1], 0, 201, &cfg.swappiness))
 				return usage_err(out);
