@@ -2751,3 +2751,19 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - qd-direct-stride0 符合序列 `8a22ee905c46c5e5b66abf4c1fdb723ca25487ac88daffa6f98773c72bcb2c43`
 - qd-direct-stride0 符合序列 `c455d967f951f9f555a8edc9b69c7a241ac19ef9614930a38541367b9f502058`
 - qd-direct-stride1 符合序列 `da804c61cfba060774eb28978dcaf6ff175a1849b7f5dc9d08cf095e25a39633`
+
+### 266–267　應用讀取位圖與兩側獨立選頁
+
+在獨立 guest 使用 `upager-quota --direct-audit 0 --mapping /dev/vdb --avoid-bitmap /exclusions` 配合 cgroup 及 tail 策略。此原型的位圖為 2048 位元組，第 i 個檔案頁對應第 i/8 位元組的低位起第 i%8 位。每代綁定前重讀，發布端以完整檔案改名。檔案長度錯誤、候選位置超過 16383 或任何一窗不足 384 個可選位置皆停止提交。與固定步距互斥。
+
+第一代讀到全零。第一次提交後 worker 在每 16 頁中依組別和區段編號選一個位置，讀取並核對資料後標記共 192 頁。控制程序等讀取完成才發布。第二代 daemon 依位圖選頁，獨立重建兩代位圖與提名順序。266 兩個單側窗通過。267 兩窗雙方同時使用完整位圖，每窗 384 個重讀頁全數駐留，兩側實收 583 與 572 頁，交換策略後數量跟著換邊，與兩份提名前綴完全相符。單側位圖回歸符合。固定步距回歸窗尾端取鎖忙一次，額外降級 32 頁，拒收。101 項離線測試及 ASan/UBSan 位圖讀取、容量及範圍對照通過。測試使用單次發布及兩代票，尚未覆蓋配置觸頂。
+
+- 266 映像 SHA-256 `6c2f4e9b509998c9baac82b0395b0e50f58a20ce86b6bf6d2e54172e6c74bfe4`
+- qd-direct-bitmap0 符合序列 `5a7bf2819ebaff841a85367a50031ff121efb65bf015068d01187d229bf854a9`
+- qd-direct-bitmap1 符合序列 `028adc9d34ed21893b75828cefa0ca026cbb949009c2608d5bbebf9b486b4952`
+
+- 267 映像 SHA-256 `6c2f4e9b509998c9baac82b0395b0e50f58a20ce86b6bf6d2e54172e6c74bfe4`
+- qd-direct-bitmap1 符合序列 `a6b7128b49a6aee4f7fca0ebcf67c36c7222491af35fc9e620328df651cb7c13`
+- qd-direct-both0 符合序列 `60bbe5e2bab4178b903a21527e8ed1e9accae06ce1a50c4895929bab144f87b6`
+- qd-direct-both1 符合序列 `f3ecb5d095896a1212da8260932f3b840f002e764a92905aa7c1761b44d8a0a9`
+- qd-direct-stride0 失敗序列 `0dff941d2fb9e31b333bcea044eb0eaa29bbd826853224fa5215226b82b3a17f`

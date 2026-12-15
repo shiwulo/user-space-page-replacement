@@ -112,7 +112,9 @@ def read_busy(take, writer, retry=False):
 def verify_concurrent(take, suite):
     retry = suite in ("qd-proactive-retry0", "qd-proactive-retry1")
     touch = suite in ("qd-direct-touch0", "qd-direct-touch1")
-    stride = suite in ("qd-direct-stride0", "qd-direct-stride1")
+    both = suite in ("qd-direct-both0", "qd-direct-both1")
+    bitmap = both or suite in ("qd-direct-bitmap0", "qd-direct-bitmap1")
+    stride = bitmap or suite in ("qd-direct-stride0", "qd-direct-stride1")
     audit = touch or stride or suite in ("qd-direct-audit0", "qd-direct-audit1")
     direct_probe = audit or suite in ("qd-direct-lock0", "qd-direct-lock1")
     probe = retry or suite in ("qd-proactive-lock0", "qd-proactive-lock1")
@@ -125,11 +127,14 @@ def verify_concurrent(take, suite):
     else:
         check(take("MIX_SCOPE_GUARDS ") ==
               f"MIX_SCOPE_GUARDS high={high} nid=0 same=1 unrelated=1 mixed=2 busy=2", suite)
+    absent = {}
     if touch or stride:
-        check(take("MIX_TOUCH ") == f"MIX_TOUCH side={high} stride=16 reads=192 lost=0", suite)
-    if stride:
-        from check_stride import read_absent
-        absent = read_absent(take, high)
+        for side in range(2) if both else (high,):
+            check(take("MIX_TOUCH ") ==
+                  f"MIX_TOUCH side={side} stride={0 if bitmap else 16} reads=192 lost=0", suite)
+            if stride:
+                from check_stride import read_absent
+                absent[side] = read_absent(take, side, bitmap)
     v0, before = snapshot(take, 0, direct=direct)
     writers, clusters = [], []
     ns = overlap(take, writers, direct)
@@ -152,7 +157,7 @@ def verify_concurrent(take, suite):
         if direct:
             policy = "tail-full" if side == high else "tail-half"
         gens = verify_daemon(take, policy, timed=timed, audit_file=audit,
-                             stride=side if stride and side == high else None)
+                             stride=side if side in absent else None, bitmap="both" if both else bitmap)
         check(len(gens) == 2, suite)
         idle, live = gens
         check(idle["reason"] == "timer" and not idle["count"] and not idle["tail"]["calls"]
@@ -161,9 +166,9 @@ def verify_concurrent(take, suite):
             check(not idle["clusters"], suite)
             clusters.append(cluster_intervals(live, writers[side]))
         seq.extend(g["seq_anon"] for g in gens)
-        if stride and side == high:
-            check(absent == set(live["fifo"][:live["file"]["taken"]]), "actual file losses")
-            print(suite, "selected absent", len(absent))
+        if side in absent:
+            check(absent[side] == set(live["fifo"][:live["file"]["taken"]]), "actual file losses")
+            print(suite, "side", side, "selected absent", len(absent[side]))
         if touch and side == high:
             check(not any(requested[side]), requested)
             used.append(touch_result(before[side], after[side], live, suite))

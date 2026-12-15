@@ -4,8 +4,29 @@ import re
 from check_repeat import check
 
 
-def read_stride(take, gen, side, picks):
+def history(side):
+    return {16*i + (3*i*i + 5*i + 7*side + 1) % 16 for i in range(192)}
+
+
+def read_bitmap(take, gen, side, both=False):
+    buf = bytearray()
+    for i in range(0, 2048, 256):
+        prefix = f"QD_EXCLUDE gen={gen} byte={i} bits="
+        line = take(prefix)
+        m = re.fullmatch(prefix+r"([0-9a-f]{512})", line)
+        check(m, "bitmap chunk")
+        buf.extend(bytes.fromhex(m[1]))
+    marked = {i-8192*side for i in range(16384) if buf[i//8] >> (i%8) & 1}
+    expected = set() if gen == 1 else history(side)
+    if both and gen != 1:
+        expected.update(i+8192*(1-2*side) for i in history(1-side))
+    check(marked == expected, "application reads")
+    return {v for v in marked if 0 <= v < 8192}
+
+
+def read_stride(take, gen, side, picks, bitmap=False):
     check(len(picks) == 4, "file mask count")
+    avoid = read_bitmap(take, gen, side, bitmap == "both") if bitmap else set(range(0, 3072, 16))
     seen, fifo = set(), []
     for w in range(4, 8):
         chosen = bits = 0
@@ -19,7 +40,7 @@ def read_stride(take, gen, side, picks):
                 page = int(m[2][16*b:16*b+16], 16) - 8192*side
                 check(0 <= page < 3072 and page not in seen, page)
                 seen.add(page)
-                if chosen < 384 and page % 16:
+                if chosen < 384 and page not in avoid:
                     mask |= 1 << b
                     fifo.append(page)
                     chosen += 1
@@ -31,7 +52,7 @@ def read_stride(take, gen, side, picks):
     return fifo
 
 
-def read_absent(take, side):
+def read_absent(take, side, bitmap=False):
     missing = set()
     for start in range(0, 8192, 512):
         prefix = f"MIX_ABSENT side={side} start={start} mask="
@@ -41,5 +62,6 @@ def read_absent(take, side):
         for k in range(8):
             mask = int(m[1][16*k:16*k+16], 16)
             missing.update(start+64*k+b for b in range(64) if mask >> b & 1)
-    check(all(i < 3072 and i % 16 for i in missing), "hot or active loss")
+    avoid = history(side) if bitmap else set(range(0, 3072, 16))
+    check(all(i < 3072 and i not in avoid for i in missing), "hot or active loss")
     return missing

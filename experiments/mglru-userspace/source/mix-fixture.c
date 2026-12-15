@@ -8,6 +8,8 @@
 enum { COLD = 3072, COLD_LEN = COLD * PAGE, DROP = 128 * PAGE };
 
 static int target_node = -1, touch_side = -1;
+static unsigned char *application_bits;
+static int both_readers;
 static unsigned anon_pages = COLD;
 static int refresh_bg, remap_reuse, history_run;
 static unsigned prefix;
@@ -111,9 +113,19 @@ reload:
 	check(!madvise(scratch, PAGE, MADV_COLD), "drain");
 	signal_fd(ready);
 	await_fd(resume);
-	if (touch_side >= 0 && offset == (unsigned)touch_side * LEN) {
-		for (unsigned i = 0; i < COLD_LEN; i += 16 * PAGE)
-			check(((volatile unsigned char *)file)[i] == tag(offset + i), "late file read");
+	if (both_readers || (touch_side >= 0 && offset == (unsigned)touch_side * LEN)) {
+		for (unsigned i = 0; i < COLD / 16; i++) {
+			unsigned index = i * 16;
+			if (application_bits)
+				index += (3*i*i + 5*i + 7*(offset / LEN) + 1) % 16;
+			check(((volatile unsigned char *)file)[index * PAGE] == tag(offset + index * PAGE),
+			      "application file read");
+			if (application_bits) {
+				unsigned page = index + offset / PAGE;
+
+				application_bits[page / 8] |= 1U << (page % 8);
+			}
+		}
 		signal_fd(ready);
 		await_fd(resume);
 	}
@@ -404,6 +416,14 @@ int main(int argc, char **argv)
 		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', SCOPE_SURVIVE);
 	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-offline0") || !strcmp(argv[1], "qd-proactive-offline1")))
 		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', SCOPE_OFFLINE);
+	both_readers = argc == 2 && (!strcmp(argv[1], "qd-direct-both0") || !strcmp(argv[1], "qd-direct-both1"));
+	if (argc == 2 && (both_readers || !strcmp(argv[1], "qd-direct-bitmap0") || !strcmp(argv[1], "qd-direct-bitmap1"))) {
+		touch_side = argv[1][strlen(argv[1]) - 1] - '0';
+		application_bits = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+		check(application_bits != MAP_FAILED, "shared exclusions");
+		memset(application_bits, 0, PAGE);
+		return scope_wave(disk, touch_side, SCOPE_DIRECT_BITMAP);
+	}
 	if (argc == 2 && (!strcmp(argv[1], "qd-direct-stride0") || !strcmp(argv[1], "qd-direct-stride1"))) {
 		touch_side = argv[1][strlen(argv[1]) - 1] - '0';
 		return scope_wave(disk, touch_side, SCOPE_DIRECT_STRIDE);

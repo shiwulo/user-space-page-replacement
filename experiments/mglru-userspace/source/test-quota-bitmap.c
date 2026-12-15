@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: GPL-2.0
+/* Run in a disposable directory. Only the index ioctl is simulated. */
+#define ioctl mock_indices
+#define main quota_program_main
+#include "upager-quota.c"
+#undef main
+#undef ioctl
+#include <stdarg.h>
+#include <stdlib.h>
+#include <assert.h>
+
+static unsigned shift;
+static int short_result;
+
+int mock_indices(int fd, unsigned long cmd, ...)
+{
+	va_list args;
+	struct up_pre_indices *ix;
+
+	assert(fd == 37 && cmd == UP_PRE_INDICES);
+	va_start(args, cmd);
+	ix = va_arg(args, struct up_pre_indices *);
+	va_end(args);
+	assert(ix->fd == 22 && ix->window >= 4 && ix->window < 8);
+	assert(ix->seq == ix->window + 1 && !(ix->start % 64) && ix->start < 512);
+	ix->count = short_result ? 63 : 64;
+	for (unsigned i = 0; i < 64; i++)
+		ix->index[i] = shift + (ix->window - 4) * 512 + ix->start + i;
+	return 0;
+}
+
+int main(void)
+{
+	struct up_batch_offer q[16] = {};
+	union wire_reply buf = {};
+	struct reply r = reply_for(&buf, TAIL_HALF);
+	unsigned char bits[2049] = {};
+	char name[] = "image.XXXXXX";
+	int fd = mkstemp(name);
+
+	assert(fd >= 0);
+	avoid_bitmap = name;
+	for (unsigned w = 4; w < 8; w++) {
+		q[w].seq = w+1;
+		q[w].limit = 384;
+	}
+	assert(read_exclusions(name) == EINVAL);
+	assert(read_exclusions(".") == EINVAL);
+	memset(bits, 255, 16);
+	assert(write(fd, bits, sizeof(bits)) == sizeof(bits));
+	assert(read_exclusions(name) == EINVAL);
+	assert(!ftruncate(fd, 2048) && !read_exclusions(name));
+	assert(!select_stride(37, 22, q, r));
+	for (unsigned i = 0; i < 8; i++)
+		assert(r.masks[4].mask[i] == (i < 2 ? 0 : UINT64_MAX));
+	exclusions[16] = 1;
+	assert(select_stride(37, 22, q, r) == ENOSPC);
+	memset(exclusions, 0, sizeof(exclusions));
+	shift = 16384-2048;
+	assert(!select_stride(37, 22, q, r));
+	shift++;
+	assert(select_stride(37, 22, q, r) == ERANGE);
+	short_result = 1;
+	assert(select_stride(37, 22, q, r) == EPROTO);
+	assert(!close(fd) && !unlink(name));
+	assert(read_exclusions(name) == ENOENT);
+	return 0;
+}

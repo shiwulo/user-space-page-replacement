@@ -1002,6 +1002,36 @@ static int log_times(int fd, uint64_t gen, const struct up_quota_result *ledger)
 
 /* Only the 4 inactive file windows, in the order used at commit. */
 static unsigned avoid_every;
+static const char *avoid_bitmap;
+static unsigned char exclusions[2048];
+
+static int read_exclusions(const char *path)
+{
+	struct stat st;
+	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+	int rc = 0;
+
+	if (fd < 0)
+		return errno;
+	if (fstat(fd, &st))
+		rc = errno;
+	else if (!S_ISREG(st.st_mode) || st.st_size != sizeof(exclusions) ||
+		 read(fd, exclusions, sizeof(exclusions)) != sizeof(exclusions))
+		rc = EINVAL;
+	close(fd);
+	return rc;
+}
+
+static void report_exclusions(uint64_t gen)
+{
+	for (unsigned i = 0; i < sizeof(exclusions); i += 256) {
+		printf("QD_EXCLUDE gen=%" PRIu64 " byte=%u bits=", gen, i);
+		for (unsigned j = i; j < i + 256; j++)
+			printf("%02x", (unsigned)exclusions[j]);
+		putchar('\n');
+	}
+}
+
 static __u64 file_ids[4][UP_BATCH_MAX];
 
 static int select_stride(int fd, int disk, const struct up_batch_offer *q, struct reply r)
@@ -1018,10 +1048,17 @@ static int select_stride(int fd, int disk, const struct up_batch_offer *q, struc
 				return errno;
 			if (ix.count != 64)
 				return EPROTO;
+			if (avoid_bitmap)
+				for (unsigned i = 0; i < ix.count; i++)
+					if (ix.index[i] >= sizeof(exclusions) * 8)
+						return ERANGE;
 			memcpy(&file_ids[k][j], ix.index, sizeof(ix.index));
 		}
 		for (unsigned j = 0; j < UP_BATCH_MAX && selected < q[w].limit; j++) {
-			if (!(file_ids[k][j] % avoid_every))
+			uint64_t page = file_ids[k][j];
+
+			if (avoid_bitmap ? (exclusions[page / 8] & (1U << (page % 8))) :
+			    !(page % avoid_every))
 				continue;
 			m->mask[j / 64] |= UINT64_C(1) << (j % 64);
 			selected++;
@@ -1077,6 +1114,11 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		int64_t start = now_ms();
 		if (start < 0)
 			return errno;
+		if (avoid_bitmap) {
+			rc = read_exclusions(avoid_bitmap);
+			if (rc)
+				return rc;
+		}
 		struct up_node_bind node = { .cgfd = cg, .nid = nid };
 		int fd = nid >= 0 ? ioctl(ctl, scope == 4 ? UP_PRE_BIND_DIRECT_AUDIT :
 				       scope == 3 ? UP_PRE_BIND_DIRECT_SCOPE :
@@ -1164,7 +1206,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 				return rc;
 			}
 		}
-		if (!rc && avoid_every)
+		if (!rc && (avoid_every || avoid_bitmap))
 			rc = select_stride(fd, disk, q, r);
 		else if (!rc && disk >= 0)
 			rc = file_offsets(fd, disk, q, &r, gen + 1, p, &best);
@@ -1195,7 +1237,9 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		if (refresh)
 			refresh_log(gen + 1, errors);
 		staged(++gen, q, r, p);
-		if (avoid_every)
+		if (avoid_bitmap)
+			report_exclusions(gen);
+		if (avoid_every || avoid_bitmap)
 			log_stride(gen, r);
 		rc = wait_event(ep, sig, start + 1400, &why);
 		int err = p >= BG_LOG ? retire_cmd(fd, UP_PRE_LOG_RETIRE, &log, &waits) :
@@ -1361,7 +1405,9 @@ int main(int argc, char **argv)
 			events = argv[i + 1];
 		else if (!strcmp(argv[i], "--mapping") && !mapping)
 			mapping = argv[i + 1];
-		else if (!strcmp(argv[i], "--avoid-every") && !avoid_every) {
+		else if (!strcmp(argv[i], "--avoid-bitmap") && !avoid_bitmap && !avoid_every)
+			avoid_bitmap = argv[i+1];
+		else if (!strcmp(argv[i], "--avoid-every") && !avoid_every && !avoid_bitmap) {
 			int step = parse_node(argv[i + 1]);
 
 			if (step < 4)
@@ -1393,11 +1439,12 @@ int main(int argc, char **argv)
 	for (p = ANON; p < POLICY_COUNT && name && strcmp(name, policies[p]); p++)
 		;
 	if ((retry_clock && !watch_mode(p)) || (warm_best && !two_mode(p)) || (history_fd >= 0) != live_mode(p) || !!events != history_mode(p) || (events && parse_history(events)) ||
-	    (avoid_every && scope != 4) || !!mapping != (avoid_every || joint_mode(p) || p == BG_SPAN_FIRST || p == BG_SPAN_LAST) ||
+	    ((avoid_every || avoid_bitmap) && scope != 4) ||
+	    !!mapping != (avoid_bitmap || avoid_every || joint_mode(p) || p == BG_SPAN_FIRST || p == BG_SPAN_LAST) ||
 	    (refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (scope >= 3 ? (p != TAIL_HALF && p != TAIL_FULL) : nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only) | --direct-scope N | --direct-audit N (tail policies only)] [--mapping PATH (file retention)] [--avoid-every N (direct audit)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)] [--retry-clock | --retry-pair | --retry-mirror]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only) | --direct-scope N | --direct-audit N (tail policies only)] [--mapping PATH (file retention)] [--avoid-every N | --avoid-bitmap PATH (direct audit)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)] [--retry-clock | --retry-pair | --retry-mirror]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

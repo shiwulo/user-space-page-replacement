@@ -167,7 +167,7 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     result = []
@@ -316,7 +316,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             order = read_order(take, gen, policy, selected)
         if stride is not None:
             from check_stride import read_stride
-            fifo = read_stride(take, gen, stride, stride_masks)
+            fifo = read_stride(take, gen, stride, stride_masks, bitmap)
         if audit_file:
             path_line = take("QD_PATHS ")
         clusters = []

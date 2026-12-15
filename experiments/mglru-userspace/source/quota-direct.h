@@ -14,6 +14,44 @@ static void direct_guards(int ctl, const int cg[2])
 	      errno == EBUSY && !close(fd), "proactive excludes direct");
 }
 
+static void publish_exclusions(void)
+{
+	int fd = open("/exclusions.tmp", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+
+	check(fd >= 0 && write(fd, application_bits, 2048) == 2048 && !close(fd) &&
+	      !rename("/exclusions.tmp", "/exclusions"), "publish exclusions");
+}
+
+static void direct_presence(const struct scope_point *point, unsigned side, enum scope_mode mode)
+{
+	if (mode >= SCOPE_DIRECT_TOUCH) {
+		unsigned reads = 0, lost = 0;
+		for (unsigned i = 0; i < COLD; i++) {
+			unsigned page = side * PAGES + i;
+
+			if (application_bits ? !(application_bits[page / 8] & (1U << (page % 8))) : i % 16)
+				continue;
+			reads++;
+			lost += !point->side[side].file[i];
+		}
+		printf("MIX_TOUCH side=%u stride=%u reads=%u lost=%u\n", side,
+		       application_bits ? 0U : 16U, reads, lost);
+	}
+	if (mode >= SCOPE_DIRECT_STRIDE) {
+		for (unsigned j = 0; j < PAGES; j += 512) {
+			printf("MIX_ABSENT side=%u start=%u mask=", side, j);
+			for (unsigned k = 0; k < 512; k += 64) {
+				uint64_t mask = 0;
+				for (unsigned b = 0; b < 64; b++)
+					if (!point->side[side].file[j+k+b])
+						mask |= UINT64_C(1) << b;
+				printf("%016llx", (unsigned long long)mask);
+			}
+			putchar('\n');
+		}
+	}
+}
+
 static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned first,
 		       struct scope_point p[3], enum scope_mode mode)
 {
@@ -27,10 +65,13 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 	if (split)
 		first = 0;
 	direct_guards(ctl, cg);
+	if (application_bits)
+		publish_exclusions();
 	start = stamp_ns();
 	for (unsigned i = 0; i < 2; i++) {
 		daemon[i] = launch_at(split && i == full ? "tail-full" : "tail-half", 1, 0,
 				      pair_logs[i], scope_group[i],
+				      mode == SCOPE_DIRECT_BITMAP && (both_readers || i == full) ? "--direct-bitmap" :
 				      mode == SCOPE_DIRECT_STRIDE && i == full ? "--direct-stride" :
 				      mode >= SCOPE_DIRECT_AUDIT ? "--direct-audit" : "--direct-scope");
 		while (!ticket_staged(i, 1)) {
@@ -38,13 +79,25 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 			usleep(2000);
 		}
 	}
+	if (application_bits) {
+		for (unsigned i = 0; i < 2; i++) {
+			if (!both_readers && i != full)
+				continue;
+			signal_fd(w[i].resume);
+			await_fd(w[i].touched);
+			close(w[i].touched);
+		}
+		publish_exclusions();
+		check(ticket_staged(0, 1) == 1 && ticket_staged(1, 1) == 1,
+		      "publish during first ticket");
+	}
 	while (ticket_staged(0, 1) != 2 || ticket_staged(1, 1) != 2) {
 		check(stamp_ns() - start < UINT64_C(2200000000), "direct refresh");
 		usleep(5000);
 	}
 	check(scope_bind(ctl, cg[first], UP_PRE_BIND_DIRECT_SCOPE) < 0 &&
 	      errno == EBUSY, "direct both occupied");
-	if (mode >= SCOPE_DIRECT_TOUCH) {
+	if (mode >= SCOPE_DIRECT_TOUCH && !application_bits) {
 		signal_fd(w[full].resume);
 		await_fd(w[full].touched);
 		close(w[full].touched);
@@ -76,26 +129,9 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 		check(!kill(daemon[i], SIGTERM), "direct stop");
 	if (mode >= SCOPE_DIRECT_PARALLEL) {
 		printf("MIX_DIRECT_PAR full=%u rejected=5 nid=0\n", full);
-		if (mode >= SCOPE_DIRECT_TOUCH) {
-			unsigned lost = 0;
-
-			for (unsigned i = 0; i < COLD; i += 16)
-				lost += !p[1].side[full].file[i];
-			printf("MIX_TOUCH side=%u stride=16 reads=%u lost=%u\n", full, COLD / 16, lost);
-		}
-		if (mode == SCOPE_DIRECT_STRIDE) {
-			for (unsigned j = 0; j < PAGES; j += 512) {
-				printf("MIX_ABSENT side=%u start=%u mask=", full, j);
-				for (unsigned k = 0; k < 512; k += 64) {
-					uint64_t mask = 0;
-					for (unsigned b = 0; b < 64; b++)
-						if (!p[1].side[full].file[j+k+b])
-							mask |= UINT64_C(1) << b;
-					printf("%016llx", (unsigned long long)mask);
-				}
-				putchar('\n');
-			}
-		}
+		for (unsigned side = 0; side < 2; side++)
+			if (both_readers || side == full)
+				direct_presence(&p[1], side, mode);
 		scope_report(0, &p[0]);
 		concurrent_report(&pair);
 		scope_report(1, &p[1]);

@@ -89,7 +89,7 @@ static void dual_start_at(struct dual_worker *w, unsigned cpu, unsigned region, 
 	close(ready[1]);
 	close(resume[0]);
 	await_fd(ready[0]);
-	if (touch_side >= 0 && (unsigned)touch_side == region)
+	if (both_readers || (touch_side >= 0 && (unsigned)touch_side == region))
 		w->touched = ready[0];
 	else
 		close(ready[0]);

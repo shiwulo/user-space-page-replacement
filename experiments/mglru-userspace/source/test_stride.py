@@ -43,3 +43,25 @@ class Stride(unittest.TestCase):
         for page in (0, 16, 512, 3073, 8191):
             with self.assertRaises(ValueError):
                 replay(page)
+
+    def test_bitmap(self):
+        from check_stride import history, read_bitmap
+
+        for side in (0, 1):
+            image = bytearray(2048)
+            for i in range(192):
+                page = 8192*side + 16*i + (i*(3*i+5)+7*side+1) % 16
+                image[page//8] |= 1 << (page%8)
+
+            def parse(gen, data, who=side):
+                def take(prefix):
+                    j = int(prefix.split("byte=")[1].split()[0])
+                    return prefix+data[j:j+256].hex()
+                return read_bitmap(take, gen, who)
+
+            self.assertEqual(parse(1, bytes(2048)), set())
+            self.assertEqual(parse(2, image), history(side))
+            for gen, data, who in ((1, image, side), (2, bytes(2048), side),
+                                   (2, image, 1-side), (2, image[:-1], side)):
+                with self.assertRaises(ValueError):
+                    parse(gen, data, who)
