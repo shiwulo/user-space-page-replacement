@@ -23,6 +23,7 @@ static void ub_ring_test_cleanup(void *data)
 	mem_cgroup_put(b->scope->memcg);
 	vfree(b->cq);
 	vfree(b->last);
+	vfree(b->next);
 }
 
 static int ub_ring_test_init(struct kunit *test)
@@ -723,7 +724,53 @@ static void ub_ring_test_holes(struct kunit *test)
 	}
 }
 
+/* Use the KUnit thread's real mm and memcg, without publishing a job
+ * or enabling a root-memcg registration from userspace.
+ */
+static void ub_ring_test_anon(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct ub_region *r = &f->region;
+	struct ub_ring *b = &f->ring;
+	struct up_ring_event *ev = b->cq->event;
+	unsigned long addr;
+
+	if (!f->scope.memcg || !capable(CAP_SYS_ADMIN))
+		kunit_skip(test, "Require memcg and CAP_SYS_ADMIN");
+	addr = kunit_vm_mmap(test, NULL, 0, PAGE_SIZE, PROT_READ | PROT_WRITE,
+			    MAP_ANONYMOUS | MAP_PRIVATE, 0);
+	KUNIT_ASSERT_NE(test, addr, 0UL);
+	KUNIT_ASSERT_LT(test, addr, (unsigned long)TASK_SIZE);
+	KUNIT_ASSERT_EQ(test, put_user(9U, (u32 __user *)addr), 0);
+	lru_add_drain_all();
+	r->mm = current->mm;
+	r->start = addr;
+	r->end = addr + PAGE_SIZE;
+	r->file_start = r->file_end = 0;
+	f->scope.nid = numa_node_id();
+	KUNIT_EXPECT_EQ(test, ub_mglru_enable(r, f->scope.nid, false), -EXDEV);
+	r->mapping_file = &f->file;
+	KUNIT_EXPECT_EQ(test, ub_mglru_enable(r, f->scope.nid, true), -EXDEV);
+	r->mapping_file = NULL;
+	b->next = vzalloc(sizeof(*b->next));
+	KUNIT_ASSERT_NOT_NULL(test, b->next);
+	KUNIT_ASSERT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_REFRESH, 0), 0);
+	KUNIT_ASSERT_EQ(test, b->cq->tail, 3U);
+	KUNIT_EXPECT_EQ(test, ev[0].op, UP_RING_BEGIN);
+	KUNIT_EXPECT_EQ(test, ev[0].begin.pages[0], 1U);
+	KUNIT_EXPECT_EQ(test, ev[0].begin.pages[1], 0U);
+	KUNIT_EXPECT_EQ(test, ev[1].op, UP_RING_ADD);
+	KUNIT_EXPECT_EQ(test, ev[1].slot, 0U);
+	KUNIT_EXPECT_TRUE(test, ev[1].state & UP_MGLRU_PRESENT);
+	KUNIT_EXPECT_EQ(test, ev[2].op, UP_RING_END);
+	/* The fixture originally marked two file slots as eligible. */
+	f->sq.cmd[0].seq = ev[0].seq;
+	KUNIT_EXPECT_EQ(test, ub_mglru_validate(&f->scope, &f->sq.cmd[0]), -EINVAL);
+	KUNIT_EXPECT_EQ(test, b->cq->sq_head, 0U);
+}
+
 static struct kunit_case ub_ring_test_cases[] = {
+	KUNIT_CASE(ub_ring_test_anon),
 	KUNIT_CASE(ub_ring_test_holes),
 	KUNIT_CASE(ub_ring_test_match),
 	KUNIT_CASE(ub_ring_test_validate),

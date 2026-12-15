@@ -136,7 +136,8 @@ static long ub_region_set(struct file *file, unsigned int cmd, unsigned long arg
 	bool valid;
 
 #ifdef CONFIG_UPAGER_MGLRU
-	if (cmd == UP_PRE_MGLRU_ENABLE || cmd == UP_PRE_MGLRU_EPOCH ||
+	if (cmd == UP_PRE_MGLRU_ENABLE || cmd == UP_PRE_MGLRU_ENABLE_ANON ||
+	    cmd == UP_PRE_MGLRU_EPOCH ||
 	    cmd == UP_PRE_MGLRU_REVOKE || cmd == UP_PRE_MGLRU_APPLY ||
 	    cmd == UP_PRE_MGLRU_RESULT || cmd == UP_PRE_MGLRU_RING)
 		return ub_mglru_ioctl(file, cmd, arg);
@@ -200,6 +201,11 @@ static long ub_region_set(struct file *file, unsigned int cmd, unsigned long arg
 		vma = vma_lookup(mm, in.start);
 		if (r->mm != mm)
 			rc = -EXDEV;
+#ifdef CONFIG_UPAGER_MGLRU
+		/* The notifier and ring see immutable bounds from ENABLE onward. */
+		else if (r->mglru)
+			rc = -EBUSY;
+#endif
 		else if (r->mapping_file)
 			rc = -EBUSY;
 		else if (!ub_read_mapping(vma, end))

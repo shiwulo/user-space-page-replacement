@@ -2,24 +2,36 @@
 /* Boot with kunit.autorun=0 and run via KUnit debugfs after swapon. This suite
  * has a private mm. It never publishes a job into the charge registry.
  */
-static int ub_swap_test_prepare(struct ub_ring *b, struct folio *f)
+static void ub_swap_test_unregister(void *data)
 {
+	struct ub_mglru_scope *s = data;
+
+	mmu_notifier_unregister(&s->notifier, s->region->mm);
+}
+
+static int ub_swap_test_prepare(struct ub_ring_fixture *fixture, struct folio *f)
+{
+	struct ub_ring *b = &fixture->ring;
 	struct ub_mglru_scope *s = b->scope;
 	struct mm_struct *mm = s->region->mm;
 	unsigned long addr = s->region->start;
-	struct ub_unmap target = { .mm = mm, .addr = addr, .stale = &s->stale };
-	struct ub_mglru_walk walk = {
-		.scope = s, .start = addr, .phys = b->last->phys, .out = b->last->epoch.state[0],
-	};
-	struct vm_area_struct *vma;
+	struct ub_ring_job *j = b->job;
 	int rc;
 
-	mmap_read_lock(mm);
-	vma = vma_lookup(mm, addr);
-	rc = vma ? ub_mglru_sample_range(&walk, vma, addr + PAGE_SIZE) : -ENOENT;
-	mmap_read_unlock(mm);
-	if (rc || !test_bit(0, s->eligible))
+	rc = ub_ring_ioctl(&fixture->file, UP_RING_REFRESH, 0);
+	if (rc || b->cq->tail != 3 || !test_bit(0, s->eligible))
 		return rc ?: -EINVAL;
+	b->sq->cq_head = b->cq->tail;
+	/* Model a claimed single-slot request. Use the real notifier,
+	 * unmap, swap write and completion to build the DRAIN receipt.
+	 */
+	j->req = (struct up_mglru_apply){ .seq = s->ready, .count = 1 };
+	j->anon = true;
+	j->target[0] = (struct ub_unmap){ .mm = mm, .addr = addr, .stale = &s->stale };
+	j->result.seq = s->ready;
+	j->result.count = 1;
+	s->ready = 0;
+	b->phase = UB_JOB_RUNNING;
 
 	folio_lock(f);
 	if (folio_test_swapcache(f) || !folio_isolate_lru(f)) {
@@ -30,12 +42,12 @@ static int ub_swap_test_prepare(struct ub_ring *b, struct folio *f)
 	if (rc)
 		goto unlock;
 	folio_mark_dirty(f);
-	if (!ub_try_to_unmap(f, &target)) {
+	if (!ub_try_to_unmap(f, &j->target[0])) {
 		folio_free_swap(f);
 		rc = -ESTALE;
 		goto unlock;
 	}
-	b->drain.entry[0] = f->swap;
+	j->cap.entry[0] = f->swap;
 	if (!folio_clear_dirty_for_io(f)) {
 		rc = -EIO;
 		goto unlock;
@@ -50,6 +62,13 @@ unlock:
 putback:
 	folio_putback_lru(f);
 	lru_add_drain_all();
+	if (!rc) {
+		j->result.isolated = 1;
+		j->result.pageout = 1;
+		ub_ring_complete(b, 0);
+		if (b->drain.pending != 1 || b->cq->tail != 4)
+			return -ESTALE;
+	}
 	return rc;
 }
 
@@ -68,7 +87,7 @@ static void ub_swap_test_remove(struct kunit *test)
 	unsigned int i;
 	int rc;
 
-	if (!s->memcg || lru_gen_enabled() || !get_nr_swap_pages())
+	if (!s->memcg || !capable(CAP_SYS_ADMIN) || lru_gen_enabled() || !get_nr_swap_pages())
 		kunit_skip(test, "Run after swapon with memcg and classic LRU");
 	data = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
 	copy = kunit_kmalloc(test, PAGE_SIZE, GFP_KERNEL);
@@ -81,20 +100,26 @@ static void ub_swap_test_remove(struct kunit *test)
 	KUNIT_ASSERT_NE(test, addr, 0UL);
 	KUNIT_ASSERT_LT(test, addr, (unsigned long)TASK_SIZE);
 	KUNIT_ASSERT_EQ(test, copy_to_user((void __user *)addr, data, PAGE_SIZE), 0UL);
-	KUNIT_ASSERT_EQ(test, get_user_pages_unlocked(addr, 1, &page, FOLL_WRITE), 1L);
-	f = page_folio(page);
 	s->region->mm = current->mm;
 	s->region->start = addr;
 	s->region->end = addr + PAGE_SIZE;
+	s->region->file_start = s->region->file_end = 0;
+	s->notifier.ops = &ub_mglru_notifier_ops;
+	KUNIT_ASSERT_EQ(test, mmu_notifier_register(&s->notifier, current->mm), 0);
+	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, ub_swap_test_unregister, s), 0);
+	b->next = vzalloc(sizeof(*b->next));
+	KUNIT_ASSERT_NOT_NULL(test, b->next);
+	memset(b->sq, 0, sizeof(*b->sq));
+	KUNIT_ASSERT_EQ(test, get_user_pages_unlocked(addr, 1, &page, FOLL_WRITE), 1L);
+	f = page_folio(page);
 	s->nid = folio_nid(f);
 	lru_add_drain_all();
-	rc = ub_swap_test_prepare(b, f);
+	rc = ub_swap_test_prepare(fixture, f);
 	if (rc) {
 		folio_put(f);
 		KUNIT_FAIL(test, "swap preparation failed (%d)", rc);
 		return;
 	}
-	b->drain.expires = jiffies + 10 * HZ;
 	mmap_read_lock(current->mm);
 	/* Neither a changed swap key nor a moved page permits isolation. */
 	b->drain.entry[0].val ^= 1;
@@ -114,8 +139,27 @@ static void ub_swap_test_remove(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, res.isolated, 1U);
 	KUNIT_ASSERT_EQ(test, res.reclaimed, 0U);
 
+	KUNIT_ASSERT_EQ(test, s->generation - b->generation, 1ULL);
+	KUNIT_ASSERT_EQ(test, b->cq->event[3].done.pageout, 1U);
+	KUNIT_ASSERT_EQ(test, b->cq->event[3].done.reclaimed, 0U);
+	b->sq->cq_head = 4;
+	b->sq->cmd[0] = b->job->req;
+	smp_store_release(&b->sq->tail, 1U);
+	KUNIT_ASSERT_EQ(test, ub_ring_ioctl(&fixture->file, UP_RING_DRAIN, 0), 0);
+	KUNIT_ASSERT_EQ(test, smp_load_acquire(&b->cq->tail), 5U);
+	KUNIT_ASSERT_EQ(test, b->cq->event[4].op, UP_RING_DONE);
+	KUNIT_ASSERT_EQ(test, b->cq->event[4].seq, b->job->req.seq);
+	KUNIT_ASSERT_EQ(test, b->cq->event[4].done.status, 0);
+	KUNIT_EXPECT_EQ(test, b->cq->event[4].done.isolated, 1U);
+	KUNIT_EXPECT_EQ(test, b->cq->event[4].done.reclaimed, 1U);
+	KUNIT_EXPECT_EQ(test, b->cq->event[4].done.pageout, 0U);
+	b->sq->cmd[1] = b->job->req;
+	smp_store_release(&b->sq->tail, 2U);
+	KUNIT_ASSERT_EQ(test, ub_ring_ioctl(&fixture->file, UP_RING_DRAIN, 0), 0);
+	KUNIT_ASSERT_EQ(test, smp_load_acquire(&b->cq->tail), 6U);
+	KUNIT_EXPECT_EQ(test, b->cq->event[5].done.status, -ESTALE);
+	KUNIT_EXPECT_EQ(test, b->cq->event[5].done.reclaimed, 0U);
 	mmap_read_lock(current->mm);
-	ub_drain_one(b, 0, 1, &res);
 	ptep = ub_drain_lock_pte(current->mm, addr, b->drain.entry[0], &ptl);
 	if (!ptep) {
 		mmap_read_unlock(current->mm);
@@ -128,9 +172,6 @@ static void ub_swap_test_remove(struct kunit *test)
 	if (cached)
 		folio_put(cached);
 	KUNIT_EXPECT_PTR_EQ(test, cached, NULL);
-	KUNIT_EXPECT_EQ(test, res.isolated, 3U);
-	KUNIT_EXPECT_EQ(test, res.reclaimed, 2U);
-	KUNIT_EXPECT_EQ(test, res.pageout, 0U);
 	KUNIT_ASSERT_EQ(test, copy_from_user(copy, (void __user *)addr, PAGE_SIZE), 0UL);
 	KUNIT_EXPECT_MEMEQ(test, copy, data, PAGE_SIZE);
 }

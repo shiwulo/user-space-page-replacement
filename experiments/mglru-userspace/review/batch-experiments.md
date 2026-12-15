@@ -4126,3 +4126,28 @@ AGY-57 將兩個方向登記為 mglru-max-cold0 和 mglru-max-cold1。經由 run
 - mglru-ring 符合序列 `ded6a1502a600041e78a8065e13b7dc39f7f984d23e5ccb3e695ff4858407619`
 - mglru-ringd-cold0 符合序列 `a4e59dcbab729941d287e38a4a3c472f2cffa8f79cfed648cb7cff1478b025e2`
 - mglru-ringd-cold1 符合序列 `499c8a28d7182f798fca4ea7543cc6d3dad5de9081659f55b51b525d4522fabe`
+
+### 445–447 · 僅授權匿名區間與交換快取再提名
+
+UP_PRE_MGLRU_ENABLE_ANON 允許擁有者只登記私有匿名區間。原本的 ENABLE 仍需要兩個區間。啟用後，範圍固定，不能再追加檔案區間。匿名模式的檔案列長度為零，取樣不必走訪第二段頁表。權限、記憶體群組與節點限制維持不變。
+
+第 445 組兩次開機各通過 22 項共享環核心測試。測試執行緒使用自己的實際匿名映射與預建的核心測試物件，檢查錯誤啟用模式、單列清單及上次留下的檔案提名資格已清除。測試未以根記憶體群組跳過正式啟用限制。
+
+- 445 映像 SHA-256 `de7ec7145a22fb802d25c93bf7a79e2dd35f9bf153baf2a6a0c485795bfd0bd9`，符合序列 `8c085d18745557733c1a98b6dd6f4d305a20a9a19b4ba2f40be9b8e00dff4a30`
+
+- 445 映像 SHA-256 `de7ec7145a22fb802d25c93bf7a79e2dd35f9bf153baf2a6a0c485795bfd0bd9`，符合序列 `de5d0aa62adee1f662d63a50417533bf2b7a4b86e655845694f843a9c31a7d4c`
+
+第 446 組兩個客體均在啟用交換裝置後跑八次，每個客體 pswpout 和 pswpin 各增加八。測試以 REFRESH 取樣，模擬一筆已由核心取得的單頁命令，實際執行解除映射、MMU notifier、交換寫入與完成發布。移除額外引用後，從 SQ 送出 DRAIN，第一次 DONE 回報釋放一頁且沒有再次寫出。重送得到 ESTALE 且實收為零。每次都保留交換頁表項目，確認快取已清空後逐位元組比對讀回的 4,096 位元組。這裡沒有執行真正的配額壓力、ARM_SWAP 註冊或獨立政策程序。
+
+- 446 映像 SHA-256 `de7ec7145a22fb802d25c93bf7a79e2dd35f9bf153baf2a6a0c485795bfd0bd9`，符合序列 `4d51c034d9f375246580ac9b219180943d1bb0a37cf30e092dd774b37ccfa254`
+- 446 映像 SHA-256 `de7ec7145a22fb802d25c93bf7a79e2dd35f9bf153baf2a6a0c485795bfd0bd9`，符合序列 `e20dfa859734344c5755eff09c91029d7f66c04b7571fa15f75e8f3a650bcdc9`
+
+第 447 組一般映像回歸原有雙區間的逐頁取樣、共享環、配額回收兩方向與獨立政策程序兩方向，六個案例通過。同步設定時仍有 AppArmor Kconfig 第 120 行的既有警告，重新建置沒有新警告。停用實驗介面時另以 olddefconfig 確認設定，mm/vmscan.o 在 -Werror 下編譯成功。
+
+- 447 映像 SHA-256 `d7892806726233e890befdc7c70974c6061b203cccf1d871afa9d13f40e138e4`
+- mglru-epoch 符合序列 `efc4f9263ec54049de7d26f796a028be2e5426ca2ec3233ee4e5df06c93878cb`
+- mglru-max-cold0 符合序列 `8d2cb1f2d2f1f6c27b10396cffd3845a257a6f1653c5f06c94b2a1d94e502c9c`
+- mglru-max-cold1 符合序列 `a9ffb06df1784858a4767a67207daea19e9fc94cdae227b84b34e2db46478ab0`
+- mglru-ring 符合序列 `be50760bc2d0b23e78a47b6d2d68b3b531423f4e9da4722718aeed2f9b7152de`
+- mglru-ringd-cold0 符合序列 `25b8da535b4b1d94657bcacf1f97768509a0bd7777c19f2b9cbf7819a4b54220`
+- mglru-ringd-cold1 符合序列 `020ea4dbe4dca1525957d9268ba1cf9e3256c419701c84f6c536c3d217ca09af`

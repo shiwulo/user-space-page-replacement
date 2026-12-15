@@ -1402,10 +1402,11 @@ config UPAGER_MGLRU
 	depends on LRU_GEN_WALKS_MMU && MEMCG && DEBUG_FS && 64BIT
 	select MMU_NOTIFIER
 	help
-	  Let a privileged owner opt in to accessed-bit sampling on two
-	  bounded registered ranges. A second opt-in allows a privileged
+	  Let a privileged owner opt in to accessed-bit sampling on a
+	  bounded anonymous range and optionally a second read-only
+	  block mapping. A separate opt-in allows a privileged
 	  consumer to correlate eligible physical page addresses with
-	  samples through a shared ring. Unmapping either range revokes
+	  samples through a shared ring. Unmapping a registered range revokes
 	  access. Userspace manages generations and eviction policy.
 	  The kernel validates choices at reclaim time. This experimental
 	  interface is intended for disposable test guests.

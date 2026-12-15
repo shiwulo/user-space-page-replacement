@@ -31,7 +31,7 @@ static void ub_mglru_release(struct mmu_notifier *mn, struct mm_struct *mm)
 static bool ub_mglru_overlaps(struct ub_region *r, const struct mmu_notifier_range *range)
 {
 	return (range->start < r->end && range->end > r->start) ||
-	       (range->start < r->file_end && range->end > r->file_start);
+	       (r->file_end && range->start < r->file_end && range->end > r->file_start);
 }
 
 /* Parallel and nested invalidations are possible. CLEAR (e.g. COW)
@@ -95,9 +95,13 @@ static bool ub_mglru_ranges(struct ub_region *r, struct vm_area_struct **vmas)
 {
 	mmap_assert_locked(r->mm);
 	vmas[0] = vma_lookup(r->mm, r->start);
+	vmas[1] = NULL;
+	if (!ub_private_range(vmas[0], r->end))
+		return false;
+	if (!r->mapping_file)
+		return true;
 	vmas[1] = vma_lookup(r->mm, r->file_start);
-	return ub_private_range(vmas[0], r->end) &&
-	       ub_read_mapping(vmas[1], r->file_end) &&
+	return ub_read_mapping(vmas[1], r->file_end) &&
 	       vmas[1]->vm_file == r->mapping_file &&
 	       linear_page_index(vmas[1], r->file_start) == r->file_index;
 }
@@ -105,7 +109,7 @@ static bool ub_mglru_ranges(struct ub_region *r, struct vm_area_struct **vmas)
 /* Registration begins at ENABLE. Older SET operations do not authorize
  * per-offset observations, nor do they confer identity across a remap.
  */
-static long ub_mglru_enable(struct ub_region *r, unsigned int nid)
+static long ub_mglru_enable(struct ub_region *r, unsigned int nid, bool anon_only)
 {
 	struct mm_struct *mm = current->mm;
 	struct vm_area_struct *vmas[2];
@@ -114,7 +118,9 @@ static long ub_mglru_enable(struct ub_region *r, unsigned int nid)
 
 	if (nid >= MAX_NUMNODES || !node_state(nid, N_MEMORY))
 		return -EINVAL;
-	if (!mm || mm != r->mm || !r->mapping_file)
+	if (!mm || mm != r->mm)
+		return -EXDEV;
+	if (anon_only != !r->mapping_file)
 		return -EXDEV;
 	if (r->mglru)
 		return READ_ONCE(r->mglru->stale) ? -ESTALE : -EBUSY;
@@ -294,7 +300,8 @@ static int ub_mglru_sample(struct ub_mglru_scope *s, struct up_mglru_epoch *out,
 	bitmap_zero(s->eligible, 2 * UP_MGLRU_PAGES);
 	out->seq = ++s->seq;
 	out->nid = s->nid;
-	for (unsigned int type = 0; type < 2; type++) {
+	out->pages[1] = 0;
+	for (unsigned int type = 0; type < ARRAY_SIZE(vmas) && vmas[type]; type++) {
 		unsigned long end = type ? r->file_end : r->end;
 
 		walk.file = type;
@@ -546,6 +553,7 @@ static long ub_mglru_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 	struct up_mglru_apply req;
 	struct up_mglru_result result;
 	struct up_mglru_epoch *out = NULL;
+	bool enable = cmd == UP_PRE_MGLRU_ENABLE || cmd == UP_PRE_MGLRU_ENABLE_ANON;
 	u32 nid = 0;
 	int rc;
 
@@ -564,12 +572,12 @@ static long ub_mglru_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 	} else if (cmd == UP_PRE_MGLRU_APPLY) {
 		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
 			return -EFAULT;
-	} else if (cmd == UP_PRE_MGLRU_ENABLE && get_user(nid, (u32 __user *)arg)) {
+	} else if (enable && get_user(nid, (u32 __user *)arg)) {
 		return -EFAULT;
 	}
 	mutex_lock(&r->lock);
-	if (cmd == UP_PRE_MGLRU_ENABLE) {
-		rc = ub_mglru_enable(r, nid);
+	if (enable) {
+		rc = ub_mglru_enable(r, nid, cmd == UP_PRE_MGLRU_ENABLE_ANON);
 	} else if (!r->mglru) {
 		rc = -EACCES;
 	} else if (cmd == UP_PRE_MGLRU_RING) {

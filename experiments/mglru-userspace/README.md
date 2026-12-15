@@ -22,7 +22,10 @@ export KERNEL="$profile/arch/x86/boot/bzImage"
 ```
 
 The ring daemon uses timerfd for periodic samples and select for completions.
-The owner enables its two regions and passes the ring descriptor across exec.
+For the file tests, the owner enables both regions and passes the ring
+descriptor across exec. An anonymous-only owner can use
+`UP_PRE_MGLRU_ENABLE_ANON` immediately after `UP_PRE_REGION_SET`. The
+file row then has zero pages and the region cannot be extended in place.
 For example, with the ring open on fd 3, the following command waits for two
 file batches under memory.max pressure.
 

@@ -580,7 +580,7 @@ struct up_region_file_epoch {
 #define UP_PRE_REGION_INDICES _IOWR(0xb7, 86, struct up_pre_indices)
 #define UP_PRE_ACTIVE_INDICES _IOWR(0xb7, 83, struct up_pre_indices)
 /* Optional raw observations for a userspace multi-gen LRU. The owner
- * registers both ranges, then enables a single (memcg, node) scope.
+ * registers one or both ranges, then enables a single (memcg, node) scope.
  * Slots are logical offsets for this region fd, never physical identities.
  * Row 0 is anonymous, row 1 is the read-only block mapping. Empty PTEs
  * are zero. A swapped PTE carries no device, offset or folio identity.
@@ -613,6 +613,11 @@ struct up_mglru_query {
 	__u32 bytes, reserved;
 };
 #define UP_PRE_MGLRU_ENABLE _IOW(0xb7, 109, __u32) /* owner opts into sampling and reclaim on node */
+/* Alternative to ENABLE after REGION_SET only. The owner authorizes
+ * anonymous slots only, with pages[1] == 0. FILE_SET cannot extend
+ * this scope, even after revocation. Use a fresh fd for both ranges.
+ */
+#define UP_PRE_MGLRU_ENABLE_ANON _IOW(0xb7, 123, __u32)
 #define UP_PRE_MGLRU_EPOCH _IOW(0xb7, 110, struct up_mglru_query)
 #define UP_PRE_MGLRU_REVOKE _IO(0xb7, 111) /* owner, terminal for MGLRU */
 
