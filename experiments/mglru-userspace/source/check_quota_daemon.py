@@ -7,7 +7,7 @@ from check_mix import CLASS
 from check_quota import ROW, NAMES, split
 from check_repeat import fields, check
 
-WATCH = ("bg-watch-cache", "bg-watch-write")
+WATCH = ("bg-watch-cache", "bg-watch-write", "bg-watch-split")
 ORDER = ("bg-order-cache", "bg-order-write") + WATCH
 REUSE = ("bg-reuse", "bg-reuse-zero", "bg-reuse-new", "bg-reuse-audit") + ORDER
 LOG = ("bg-log",) + REUSE

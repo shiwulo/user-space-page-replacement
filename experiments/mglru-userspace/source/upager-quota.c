@@ -18,12 +18,12 @@
 enum policy {
 	ANON, FILE_FIRST, BALANCED, PLAN_ANON, PLAN_FILE, PLAN_BALANCED, PLAN_ONLY,
 	WIDE_ANON, WIDE_FILE, WIDE_BALANCED, TRI_FULL, TRI_HALF, TRI_EARLY, TRI_LIGHT, TRI_TRIM, TRI_SLIM,
-	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, BG_WIDE, PROACTIVE_HALF, BG_DEEP, PROACTIVE_AA_FULL, PROACTIVE_AA_75, BG_RESERVE, BG_ALT, BG_COMPACT, BG_TRIM, BG_FILE, BG_SPAN, BG_SPAN_HALF, BG_SPAN_CAP, BG_SPAN_FIRST, BG_SPAN_LAST, BG_PAIR, BG_LONG, BG_LOG, BG_REUSE, BG_REUSE_ZERO, BG_REUSE_NEW, BG_REUSE_AUDIT, BG_ORDER_CACHE, BG_ORDER_WRITE, BG_WATCH_CACHE, BG_WATCH_WRITE, POLICY_COUNT
+	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, BG_WIDE, PROACTIVE_HALF, BG_DEEP, PROACTIVE_AA_FULL, PROACTIVE_AA_75, BG_RESERVE, BG_ALT, BG_COMPACT, BG_TRIM, BG_FILE, BG_SPAN, BG_SPAN_HALF, BG_SPAN_CAP, BG_SPAN_FIRST, BG_SPAN_LAST, BG_PAIR, BG_LONG, BG_LOG, BG_REUSE, BG_REUSE_ZERO, BG_REUSE_NEW, BG_REUSE_AUDIT, BG_ORDER_CACHE, BG_ORDER_WRITE, BG_WATCH_CACHE, BG_WATCH_WRITE, BG_WATCH_SPLIT, POLICY_COUNT
 };
 static const char *const policies[] = {
 	"anon", "file", "balanced", "plan-anon", "plan-file", "plan-balanced", "plan-only",
 	"wide-anon", "wide-file", "wide-balanced", "tri-full", "tri-half", "tri-early", "tri-light", "tri-trim", "tri-slim",
-	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75", "bg-reserve", "bg-alt", "bg-compact", "bg-trim", "bg-file", "bg-span", "bg-span-half", "bg-span-cap", "bg-span-first", "bg-span-last", "bg-pair", "bg-long", "bg-log", "bg-reuse", "bg-reuse-zero", "bg-reuse-new", "bg-reuse-audit", "bg-order-cache", "bg-order-write", "bg-watch-cache", "bg-watch-write"
+	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75", "bg-reserve", "bg-alt", "bg-compact", "bg-trim", "bg-file", "bg-span", "bg-span-half", "bg-span-cap", "bg-span-first", "bg-span-last", "bg-pair", "bg-long", "bg-log", "bg-reuse", "bg-reuse-zero", "bg-reuse-new", "bg-reuse-audit", "bg-order-cache", "bg-order-write", "bg-watch-cache", "bg-watch-write", "bg-watch-split"
 };
 static const char *const names[] = {"anon", "file", "active", "active_anon"};
 
@@ -55,7 +55,7 @@ union wire_reply {
 
 static int watch_mode(enum policy p)
 {
-	return p == BG_WATCH_CACHE || p == BG_WATCH_WRITE;
+	return p == BG_WATCH_CACHE || p == BG_WATCH_WRITE || p == BG_WATCH_SPLIT;
 }
 
 static int order_mode(enum policy p)
@@ -96,15 +96,23 @@ static void allow_new(struct up_bg_reuse_reply *reply, const struct up_batch_off
 /* Stable partition across all IA windows. No kernel sort or comparison. */
 static void order_anon(struct up_bg_order_reply *r, const struct up_batch_offer *q, enum policy p)
 {
-	unsigned n = 0;
+	unsigned n = 0, groups = p == BG_WATCH_SPLIT ? 3 : 2;
 
 	allow_new(&r->base, q);
-	for (unsigned pass = 0; pass < 2; pass++) {
+	for (unsigned pass = 0; pass < groups; pass++) {
 		for (unsigned i = 0; i < UP_ORDER_SLOTS; i++) {
 			unsigned f = q[i / UP_BATCH_MAX].flags[i % UP_BATCH_MAX];
 			int cached = (f & (UP_BATCH_DIRTY | UP_BATCH_UNMAPPED_SWAP)) == UP_BATCH_UNMAPPED_SWAP;
 
-			if ((cached != (p == BG_ORDER_CACHE || p == BG_WATCH_CACHE)) == pass)
+			unsigned rank = cached != (p == BG_ORDER_CACHE || p == BG_WATCH_CACHE);
+
+			if (p == BG_WATCH_SPLIT) {
+				__u64 word = r->base.allow[i / UP_BATCH_MAX][i % UP_BATCH_MAX / 64];
+
+				/* Start eligible writes, then release clean pages before the rest. */
+				rank = (word >> (i % 64)) & 1 ? 0 : cached ? 1 : 2;
+			}
+			if (rank == pass)
 				r->order[n++] = i;
 		}
 	}
@@ -988,7 +996,7 @@ int main(int argc, char **argv)
 	    (refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only)] [--mapping PATH (first/last only)] [--single-wave]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only)] [--mapping PATH (first/last only)] [--single-wave]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

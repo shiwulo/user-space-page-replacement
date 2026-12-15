@@ -16,7 +16,8 @@ class Order(unittest.TestCase):
                        for i in range(0, 3584, 128)]
             return read_order(lambda prefix: records.pop(0), 1, policy, flags)
 
-        for name, seq in (("bg-order-cache", clean+dirty), ("bg-order-write", dirty+clean)):
+        for name, seq in (("bg-order-cache", clean+dirty), ("bg-order-write", dirty+clean),
+                          ("bg-watch-split", dirty[:1024]+clean+dirty[1024:])):
             self.assertEqual(run(seq, name), seq)
             for left, right in ((0, 1), (127, 128), (511, 512), (0, 3583)):
                 bad = seq.copy()

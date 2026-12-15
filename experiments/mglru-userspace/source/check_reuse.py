@@ -46,9 +46,13 @@ def read_order(take, gen, policy, flags):
         slots = line[len(prefix):]
         check(re.fullmatch("[0-9a-f]{512}", slots), line)
         order.extend(int(slots[j:j+4], 16) for j in range(0, 512, 4))
-    first = policy.endswith("-cache")
-    check(order == sorted(range(3584), key=lambda i: (flags[i] & 12 == 8) != first),
-          "daemon IA order")
+    clean = [i for i, f in enumerate(flags) if f & 12 == 8]
+    writes = [i for i, f in enumerate(flags) if f & 12 != 8]
+    if policy == "bg-watch-split":
+        expected = writes[:1024] + clean + writes[1024:]
+    else:
+        expected = clean + writes if policy.endswith("-cache") else writes + clean
+    check(order == expected, "daemon IA order")
     return order
 
 

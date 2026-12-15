@@ -2312,3 +2312,16 @@ bg-refresh 沿用命令 44。當上一次回收退役時 IF 剩餘少於 IA，da
 - kswapd-bg-watch-write 符合序列 `896a0e53bdc33d94f5259f185d30cdfde063362176ba83558f82a00ba949a56f`
 - kswapd-bg-watch-write 失敗序列 `a0ab6fa2ef7a3ce513b8e91275442b1917a0def10058a7ea04c82429ead1bedf`
 - kswapd-bg-watch-write 符合序列 `3a3f12d504ff3d580eb287bc9ca59ede171df1b12691a644f1c72c8d5bd332b4`
+
+### P9 把可直接釋放頁排在兩段寫出之間（217）
+
+沿用 216 映像，使用者先排最多 1,024 頁預授權寫出，再排乾淨未映射 swapcache，最後才排其他新寫出頁。同類保持原序。48 種策略合成、78 項離線測試通過。
+
+五次開機三次符合。三段排序一次未用到二取，另外兩次同樣取 639 頁，一次全實收且票外無差額，另一次只實收 371 頁，268 頁寫回中。先寫出對照沒有用到二取，乾淨優先對照有 210 頁仍在寫回。兩個未全數隔離窗都拒收。排序能控制提名順序，不能保證裝置完成時間。
+
+- 217 映像 SHA-256 `414b1ef0af6b0f814b0b0be83b399a504d361f9ccf1ca1bbc8278754a8cf0d55`
+- kswapd-bg-watch-cache 失敗序列 `18cbc87f144addbaea866b29068f25455053485038566a2207c27820b8fe3404`
+- kswapd-bg-watch-split 符合序列 `0088116adb4badd2fea08e03f7c4da1a662b79be7c3ada9d4a32a407eae311bf`
+- kswapd-bg-watch-split 符合序列 `793dbc8b583d5a9da1740df1e2fd2d80d1fb969fe3997ae138bedda52004c4c9`
+- kswapd-bg-watch-split 失敗序列 `917839b397810d232f156d28dd0a573c3ccc59e40a9e7ad83354514678fa4433`
+- kswapd-bg-watch-write 符合序列 `400d6b0ed799059d71e245991c3ca93725f936e6d483c86d98dbd062732d9553`

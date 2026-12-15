@@ -128,7 +128,15 @@ static void pair_sample(enum policy policy, unsigned gen)
 		for (unsigned i = 0; i < UP_ORDER_SLOTS; i++) {
 			unsigned odd = (i < UP_ORDER_SLOTS / 2) == (policy == BG_ORDER_WRITE || policy == BG_WATCH_WRITE);
 
-			assert(buf.ordered.order[i] == (i * 2) % UP_ORDER_SLOTS + odd);
+			if (policy == BG_WATCH_SPLIT) {
+				unsigned halfway = UP_ORDER_SLOTS / 2;
+				unsigned slot = i < 1024 ? 2*i+1 : i < 1024+halfway ?
+						2*(i-1024) : 2*(i-halfway)+1;
+
+				assert(buf.ordered.order[i] == slot);
+			} else {
+				assert(buf.ordered.order[i] == (i * 2) % UP_ORDER_SLOTS + odd);
+			}
 		}
 		order_anon(&buf.ordered, q, policy);
 	}
