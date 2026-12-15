@@ -26,7 +26,7 @@ static void node_placement(int nid, unsigned point)
 	check(seen == 15 && feof(f) && !ferror(f) && !fclose(f), "two-node stats");
 }
 
-static void node_guards(int ctl, int cg, int nid)
+static void node_bind_guards(int ctl, int cg, int nid)
 {
 	struct up_node_bind req = { .cgfd = cg, .nid = UINT32_MAX };
 
@@ -37,7 +37,13 @@ static void node_guards(int ctl, int cg, int nid)
 	req.nid = nid;
 	req.reserved[1] = 1;
 	check(ioctl(ctl, UP_PRE_BIND_NODE, &req) < 0 && errno == EINVAL, "reserved node");
-	req.reserved[1] = 0;
+}
+
+static void node_guards(int ctl, int cg, int nid)
+{
+	struct up_node_bind req = { .cgfd = cg };
+
+	node_bind_guards(ctl, cg, nid);
 	req.nid = 1 - nid;
 	check(ioctl(ctl, UP_PRE_BIND_NODE, &req) < 0 && errno == EAGAIN, "empty node");
 	printf("MIX_NODE_GUARDS nid=%d rejected=5\n", nid);

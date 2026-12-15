@@ -32,7 +32,7 @@ static __attribute__((noinline)) void prepare_stack(void)
 	pages[sizeof(pages) - 1] = 0;
 }
 
-static __attribute__((noinline)) void load_data(unsigned char *anon, unsigned char *file, int disk, int ready, int resume)
+static __attribute__((noinline)) void load_data(unsigned char *anon, unsigned char *file, int disk, int ready, int resume, unsigned offset)
 {
 	cpu_set_t cpus;
 	unsigned char *scratch = mmap(NULL, PAGE, PROT_READ | PROT_WRITE,
@@ -47,9 +47,9 @@ static __attribute__((noinline)) void load_data(unsigned char *anon, unsigned ch
 	check(!resident(file, PAGES), "fresh data disk");
 	control(CG "cgroup.procs", "0");
 	for (unsigned i = 0; i < anon_pages * PAGE; i++)
-		anon[i] = tag(i);
+		anon[i] = tag(offset + i);
 	for (unsigned i = 0; i < LEN; i++)
-		check(file[i] == tag(i), "initial data");
+		check(file[i] == tag(offset + i), "initial data");
 	check(!madvise(anon, anon_pages * PAGE, MADV_COLD) && !madvise(file, LEN, MADV_COLD), "cold");
 	if (anon_pages > COLD) {
 		int mem = open("/proc/self/mem", O_RDONLY | O_CLOEXEC);
@@ -58,21 +58,21 @@ static __attribute__((noinline)) void load_data(unsigned char *anon, unsigned ch
 		for (unsigned pass = 0; pass < 3; pass++)
 			for (unsigned i = COLD_LEN; i < LEN; i += PAGE)
 				check(pread(mem, scratch, 1, (off_t)(uintptr_t)(anon + i)) == 1 &&
-				      *scratch == tag(i), "active anon");
+				      *scratch == tag(offset + i), "active anon");
 		close(mem);
 	}
 	/* Keep more file pages active than inactive to avoid cache_trim_mode. */
 	for (unsigned pass = 0; pass < 3; pass++)
 		for (unsigned i = COLD_LEN; i < LEN; i += PAGE)
-			check(pread(disk, scratch, 1, i) == 1 && *scratch == tag(i), "warm");
+			check(pread(disk, scratch, 1, offset + i) == 1 && *scratch == tag(offset + i), "warm");
 	check(!madvise(scratch, PAGE, MADV_COLD), "drain");
 	signal_fd(ready);
 	await_fd(resume);
 	for (unsigned i = 0; i < anon_pages * PAGE; i++)
-		if (anon[i] != tag(i))
+		if (anon[i] != tag(offset + i))
 			_exit(3);
 	for (unsigned i = 0; i < LEN; i++)
-		if (file[i] != tag(i))
+		if (file[i] != tag(offset + i))
 			_exit(4);
 	_exit(0);
 }
@@ -128,7 +128,7 @@ struct state {
 	unsigned present, swapped, disk;
 };
 
-static struct state snapshot(const char *phase, int pm, unsigned char *anon, unsigned char *file)
+static struct state mapping_state(int pm, unsigned char *anon, unsigned char *file)
 {
 	struct state s = {};
 	uint64_t entries[PAGES];
@@ -141,6 +141,11 @@ static struct state snapshot(const char *phase, int pm, unsigned char *anon, uns
 		s.swapped += (entries[i] >> 62) & 1;
 	}
 	s.disk = resident(file, PAGES);
+	return s;
+}
+
+static struct state report_state(const char *phase, struct state s)
+{
 	s.bytes = value(CG "memory.current");
 	s.swap = value(CG "memory.swap.current");
 	s.aa = counter(CG "memory.stat", "active_anon");
@@ -167,6 +172,11 @@ static struct state snapshot(const char *phase, int pm, unsigned char *anon, uns
 	       "steal_file=%lu bg=%lu refill=%lu deact=%lu\n", phase, s.scan, s.steal,
 	       s.scan_a, s.scan_f, s.steal_a, s.steal_f, s.bg, s.refill, s.deact);
 	return s;
+}
+
+static struct state snapshot(const char *phase, int pm, unsigned char *anon, unsigned char *file)
+{
+	return report_state(phase, mapping_state(pm, anon, file));
 }
 
 static void report(const char *name, const struct up_pre_stats *s)
@@ -207,11 +217,14 @@ static void wait_idle(void)
 #include "quota-zone.h"
 #include "quota-node.h"
 #include "quota-proactive.h"
+#include "quota-dual.h"
 
 int main(int argc, char **argv)
 {
 	int ready[2], resume[2];
 	int disk = open("/dev/vdb", O_RDONLY | O_CLOEXEC);
+	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-dual0") || !strcmp(argv[1], "qd-proactive-dual1")))
+		return dual_wave(disk, argv[1][strlen(argv[1]) - 1] - '0');
 	unsigned char *file = map_data(disk);
 	int tail_guard = argc == 2 && !strcmp(argv[1], "qd-tail-guard");
 	int quad_guard = tail_guard || (argc == 2 && !strcmp(argv[1], "qd-quad-guard"));
@@ -305,7 +318,7 @@ int main(int argc, char **argv)
 	if (!child) {
 		close(ready[0]);
 		close(resume[1]);
-		load_data(anon, file, disk, ready[1], resume[0]);
+		load_data(anon, file, disk, ready[1], resume[0], 0);
 	}
 	close(ready[1]);
 	close(resume[0]);

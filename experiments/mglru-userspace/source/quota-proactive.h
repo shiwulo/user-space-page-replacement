@@ -16,8 +16,7 @@ static void proactive_counts(unsigned point)
 	putchar('\n');
 }
 
-static int proactive_wave(int guard, pid_t daemon, int pm, unsigned char *anon,
-			  unsigned char *file, struct state a, int resume, pid_t child)
+static void proactive_write(int guard, pid_t daemon)
 {
 	static const char request[] = "2097152 swappiness=100";
 	int fd = open(CG "memory.reclaim", O_WRONLY | O_CLOEXEC);
@@ -39,6 +38,12 @@ static int proactive_wave(int guard, pid_t daemon, int pm, unsigned char *anon,
 	check(n == (ssize_t)sizeof(request) - 1, "write memory.reclaim");
 	wait_idle();
 	proactive_counts(1);
+}
+
+static int proactive_wave(int guard, pid_t daemon, int pm, unsigned char *anon,
+			  unsigned char *file, struct state a, int resume, pid_t child)
+{
+	proactive_write(guard, daemon);
 	struct state z = snapshot("after", pm, anon, file);
 
 	check(z.scan == a.scan && z.steal == a.steal && z.bg == a.bg &&

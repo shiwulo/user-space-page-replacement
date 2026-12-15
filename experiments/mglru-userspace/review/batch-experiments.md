@@ -1690,3 +1690,21 @@ UP_PRE_BIND_BUDGET 在 EARLY 的同一格式允許每個非零原始額度 B 提
 - qd-long-tail-half 符合序列 `d5c710d9d89a9c7cf6da8ad9513473abf05ac039353853df334eac03eaab981c`
 - qd-proactive-half 符合序列 `cac10421943718a5d1acc6b6dbad5c2ceabba24ad3bd0ac1465d53483268f632`
 - small 符合序列 `3e2be6ca52d8c5411b89ef0c4490984e190da947ebef5c535d1c71a689f259a6`
+
+### 雙節點同時有候選，單票對照
+
+CPU 0 發出一次 2 MiB memory.reclaim，各節點同屬一個 cgroup，依序確認各有 32 MiB 匿名頁及 32 MiB 唯讀檔案頁。兩段磁碟範圍不重疊，讀回使用全域偏移。兩個 worker 等待回收結束後各自核對內容。逐節點檢查 LRU 位元組、交換 PTE 與駐留頁，另比對 cgroup 和 VM 計數。
+
+146 兩次初跑時外層檢查器尚未支援新模式而拒收。補完檢查後重播兩份序列均符合，以下 146 記重播結果。147 另做四次雙負載與兩次單負載回歸。合併六次雙負載，每方向三次，指定節點送交換 80–98 頁、檔案實收 238–291 頁，另一節點檔案實收 228–276 頁、匿名實收 8–60 頁。兩節點合計差額符合未綁節點端點變化。掃描計數為全窗差額，未逐頁記錄原生掃描的節點。不能據此宣稱跨節點完全接管。
+
+- 146 映像 SHA-256 `9aad347e6f3182c3d92d007480dac46a71c71bb9c03dd031220807d56528dc11`
+- qd-proactive-dual0 符合序列 `a83d84f3bd6ea5cd63369472cdedc08f0a9e2f75ef2216ce06dfb9a7af557b18`
+- qd-proactive-dual1 符合序列 `2ed9f00abf12f5d0a768277e43e030686b08f5b48dfb33c3c34c3296c4559c51`
+
+- 147 映像 SHA-256 `9aad347e6f3182c3d92d007480dac46a71c71bb9c03dd031220807d56528dc11`
+- qd-proactive-dual0 符合序列 `0078ca2c39c57238fa05ee8a9f1752d469757c2a1d47466c440f65050ea5f451`
+- qd-proactive-dual0 符合序列 `57703185db34633215fa24413c783d4ec52dd9a5fc58afcbf458bf234ba4933d`
+- qd-proactive-dual1 符合序列 `8cd9afec9a2b47c3d7d8782481fe632b667f40f55ef491504d09f72ef2610bb3`
+- qd-proactive-dual1 符合序列 `553e62f0154176a1aad77ccc175147e762cef4168e4a8c79f56406b4d876eca1`
+- qd-proactive-n0 符合序列 `3b44e7d0a996c9b7b785a275cef391b349f71dc6e10414a4c63ea604b036c786`
+- qd-proactive-n1 符合序列 `de925b66769db7dfe6947830906989563f8c3c4065a066afe3cc5176cd8372f7`

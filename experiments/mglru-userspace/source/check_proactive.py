@@ -3,7 +3,8 @@ from check_mix import PAGE, STATE, VM, baseline, tagged
 from check_quota_daemon import verify_daemon
 from check_repeat import check, fields
 
-MODES = ("qd-proactive-guard", "qd-proactive-half", "qd-proactive-n0", "qd-proactive-n1")
+MODES = ("qd-proactive-guard", "qd-proactive-half", "qd-proactive-n0", "qd-proactive-n1",
+         "qd-proactive-dual0", "qd-proactive-dual1")
 CG = ("max oom oom_kill pgscan pgsteal pgscan_proactive pgsteal_proactive "
       "pgscan_direct pgsteal_direct pgscan_kswapd pgsteal_kswapd pgrefill pgdeactivate")
 NAMES = ("anon", "file", "active", "active_anon")
@@ -21,12 +22,57 @@ def placement(take, nid, point, state):
         remaining.remove(k)
 
 
+LRU = "inactive_anon inactive_file active_file active_anon"
+DUAL = "present swapped resident " + LRU
+
+
+def dual_snapshot(take, point, state):
+    rows = []
+    for nid in range(2):
+        r = fields(take("MIX_DUAL "), "point nid offset " + DUAL)
+        check((r["point"], r["nid"], r["offset"]) == (point, nid, nid * 8192 * PAGE), r)
+        check(r["present"] + r["swapped"] == 8192 and r["resident"] <= 8192, r)
+        check(all(r[k] % PAGE == 0 for k in LRU.split()), r)
+        check(r["inactive_file"] + r["active_file"] == r["resident"] * PAGE and
+              r["present"] * PAGE <= r["inactive_anon"] + r["active_anon"] <= 8192 * PAGE, r)
+        if not point:
+            check(r["present"] == r["resident"] == 8192 and
+                  r["inactive_anon"] == r["inactive_file"] == 3072 * PAGE and
+                  r["active_anon"] == r["active_file"] == 5120 * PAGE, r)
+        rows.append(r)
+    check(all(rows[0][k] + rows[1][k] == state[k] for k in DUAL.split()), state)
+    return rows
+
+
+def dual_result(rows, node, used, other, deact):
+    local, remote = rows[node], rows[1 - node]
+    check(local["swapped"] == used[0] and 8192 - local["resident"] == used[1] and
+          local["active_file"] == (5120 - used[2]) * PAGE and
+          local["active_anon"] == (5120 - used[3]) * PAGE and
+          local["inactive_anon"] + local["active_anon"] == 8192 * PAGE, local)
+    check(other["file"][0] == other["file"][1] == 8192 - remote["resident"] > 0 and
+          other["anon"][0] == remote["swapped"] + other["anon"][1] and
+          (8192 - other["anon"][1]) * PAGE == remote["inactive_anon"] + remote["active_anon"] and
+          remote["swapped"] > 0, remote)
+    check(deact > 0 and remote["active_anon"] + remote["active_file"] == (10240 - deact) * PAGE
+          and max(remote["active_anon"], remote["active_file"]) <= 5120 * PAGE, remote)
+
+
 def verify_proactive(take, suite):
     check(suite in MODES, suite)
     guard = suite == MODES[0]
-    a, v0 = baseline(take, True)
+    dual = suite in MODES[4:]
+    if dual:
+        a = tagged(take, "MIX_STATE phase=before", STATE)
+        v0 = tagged(take, "MIX_VM phase=before", VM)
+        check(a["swap"] == a["cached"] == 0 and a["bytes"] >= 32768 * PAGE, a)
+    else:
+        a, v0 = baseline(take, True)
     node = int(suite[-1]) if suite in MODES[2:] else None
-    if node is not None:
+    if dual:
+        dual_snapshot(take, 0, a)
+        check(take("MIX_DUAL_GUARDS ") == f"MIX_DUAL_GUARDS nid={node} rejected=4", suite)
+    elif node is not None:
         placement(take, node, 0, a)
         check(take("MIX_NODE_GUARDS ") == f"MIX_NODE_GUARDS nid={node} rejected=5", suite)
     c0 = tagged(take, "MIX_PRO_CG point=0", CG)
@@ -44,7 +90,11 @@ def verify_proactive(take, suite):
     c1 = tagged(take, "MIX_PRO_CG point=1", CG)
     z = tagged(take, "MIX_STATE phase=after", STATE)
     v1 = tagged(take, "MIX_VM phase=after", VM)
-    if node is not None:
+    if dual:
+        rows = dual_snapshot(take, 1, z)
+        for nid in range(2):
+            check(take("MIX_DUAL_READ ") == f"MIX_DUAL_READ nid={nid} data_ok=1", suite)
+    elif node is not None:
         placement(take, node, 1, z)
     check(take("MIX_READ ") == "MIX_READ data_ok=1 oom=0 killed=0", suite)
     check(take("END ") == f"END {suite} 0", suite)
@@ -91,6 +141,10 @@ def verify_proactive(take, suite):
         check(g["tail"]["calls"] and g["tail"]["taken"] < used[3], g["tail"])
         check(g["pageout"] == used[0] and not g["anon"]["reclaimed"] and
               g["file"]["reclaimed"] == used[1], used)
+        if dual:
+            check(refill == deact, (refill, deact))
+            dual_result(rows, node, used, other, deact)
+            return
         check(all(pair == (0, 0) for pair in other.values()) and refill == deact == 0, other)
         check(a["active_anon"] - z["active_anon"] == used[3] * PAGE and
               a["active_file"] - z["active_file"] == used[2] * PAGE, z)
