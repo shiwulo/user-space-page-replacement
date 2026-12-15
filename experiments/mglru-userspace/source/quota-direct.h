@@ -17,6 +17,19 @@ static void volume_guards(int ctl, int cg)
 		d.base.file[b] = (b + 1) / 2;
 		d.base.age[b] = d.base.age_anon[b] = b;
 	}
+	if (active_map) {
+		struct up_pre_indices ix = { .window = 4, .seq = q[4].seq };
+
+		check(ioctl(fd, UP_PRE_ACTIVE_INDICES, &ix) < 0 && errno == EOPNOTSUPP,
+		      "active query on inactive");
+		ix.window = 8;
+		ix.seq = q[8].seq;
+		check(ioctl(fd, UP_PRE_INDICES, &ix) < 0 && errno == EOPNOTSUPP,
+		      "inactive query on active");
+		ix.seq++;
+		check(ioctl(fd, UP_PRE_ACTIVE_INDICES, &ix) < 0 && errno == ESTALE,
+		      "stale active offer");
+	}
 	check(write(fd, &d, sizeof(d.base)) == -1 && errno == EMSGSIZE, "short volume");
 	for (unsigned i = 0; i < 3; i++) {
 		d.base.file[511] = (unsigned[]){ 0, 255, 512 }[i];

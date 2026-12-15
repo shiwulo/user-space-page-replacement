@@ -934,7 +934,7 @@ free:
 /* Only resolve offsets against a readable mapping supplied by the caller.
  * No folio addresses or global page identifiers leave the kernel.
  */
-static long ub_indices(struct ub_ticket *t, void __user *arg)
+static long ub_indices(struct ub_ticket *t, void __user *arg, bool active)
 {
 	struct up_pre_indices *out;
 	struct folio *refs[64];
@@ -949,11 +949,14 @@ static long ub_indices(struct ub_ticket *t, void __user *arg)
 		rc = -EFAULT;
 		goto free;
 	}
-	/* Direct audit tickets expose only the four inactive file windows. */
-	if (t->quota && t->quota->file_cap &&
-	    (out->window < UP_QUAD_WINDOWS / 4 || out->window >= UP_QUAD_WINDOWS / 2)) {
-		rc = -EOPNOTSUPP;
-		goto free;
+	/* Keep inactive and active file offsets on separate commands. */
+	if (t->quota && t->quota->file_cap) {
+		unsigned int first = active ? 8 : 4;
+
+		if (out->window < first || out->window >= first + 4) {
+			rc = -EOPNOTSUPP;
+			goto free;
+		}
 	}
 	/* Mixed ordered tickets expose only the six file windows. */
 	if (t->quota && t->quota->paired && out->window < UP_LONG_ANON_WINDOWS) {
@@ -1028,9 +1031,14 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 	struct up_pre_stats stats;
 	bool notify = false, complete;
 
+	if (cmd == UP_PRE_ACTIVE_INDICES) {
+		if (!t->quota || !t->quota->file_cap || !t->quota->flexible)
+			return -EOPNOTSUPP;
+		return ub_indices(t, (void __user *)arg, true);
+	}
 	if (cmd == UP_PRE_INDICES && t->quota &&
 	    (t->quota->file_cap || t->quota->file_only || (t->quota->reuse && t->quota->reuse->ordered)))
-		return ub_indices(t, (void __user *)arg);
+		return ub_indices(t, (void __user *)arg, false);
 	if (cmd == UP_PRE_FILE_PATHS) {
 		struct ub_quota *q = t->quota;
 
@@ -1167,7 +1175,7 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 	if (cmd == UP_PRE_INDICES && !is_file_lru(t->lru))
 		return -EOPNOTSUPP;
 	if (cmd == UP_PRE_INDICES)
-		return ub_indices(t, (void __user *)arg);
+		return ub_indices(t, (void __user *)arg, false);
 	if (cmd != UP_PRE_STATS && cmd != UP_PRE_RETIRE)
 		return -ENOTTY;
 	spin_lock(&ub_ticket_lock);

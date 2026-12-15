@@ -17,11 +17,12 @@ int mock_indices(int fd, unsigned long cmd, ...)
 	va_list args;
 	struct up_pre_indices *ix;
 
-	assert(fd == 37 && cmd == UP_PRE_INDICES);
+	assert(fd == 37);
 	va_start(args, cmd);
 	ix = va_arg(args, struct up_pre_indices *);
 	va_end(args);
-	assert(ix->fd == 22 && ix->window >= 4 && ix->window < 8);
+	assert(ix->fd == 22 && ix->window >= 4 && ix->window < (mapped_age ? 12U : 8U));
+	assert(cmd == (ix->window < 8 ? UP_PRE_INDICES : UP_PRE_ACTIVE_INDICES));
 	assert(ix->seq == ix->window + 1 && !(ix->start % 64) && ix->start < 512);
 	ix->count = short_result ? 63 : 64;
 	for (unsigned i = 0; i < 64; i++)
@@ -40,7 +41,7 @@ int main(void)
 
 	assert(fd >= 0);
 	avoid_bitmap = name;
-	for (unsigned w = 4; w < 8; w++) {
+	for (unsigned w = 4; w < 12; w++) {
 		q[w].seq = w+1;
 		q[w].limit = 384;
 	}
@@ -65,6 +66,12 @@ int main(void)
 	exclusions[16] = 1;
 	assert(select_stride(37, 22, q, r) == ENOSPC);
 	memset(exclusions, 0, sizeof(exclusions));
+	mapped_age = 1;
+	exclusions[2048/8+8] = 1;
+	assert(!select_stride(37, 22, q, r));
+	assert(!r.masks[8].mask[0] && !(r.masks[8].mask[1] & 1));
+	assert(r.masks[8].mask[7] == 1 && !count_marked());
+	mapped_age = 0;
 	shift = 16384-2048;
 	assert(!select_stride(37, 22, q, r));
 	shift++;

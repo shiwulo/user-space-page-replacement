@@ -8,7 +8,7 @@ def history(side, count=192):
     return {16*i + (3*i*i + 5*i + 7*side + 1) % 16 for i in range(count)}
 
 
-def read_bitmap(take, gen, side, both=False, high=None):
+def read_bitmap(take, gen, side, both=False, high=None, mapped=False):
     buf = bytearray()
     for i in range(0, 2048, 256):
         prefix = f"QD_EXCLUDE gen={gen} byte={i} bits="
@@ -18,7 +18,10 @@ def read_bitmap(take, gen, side, both=False, high=None):
         buf.extend(bytes.fromhex(m[1]))
     marked = {i-8192*side for i in range(16384) if buf[i//8] >> (i%8) & 1}
     def reads(i):
-        return history(i, 192 if high is None or high == i else 48)
+        pages = history(i, 192 if high is None or high == i else 48)
+        if mapped:
+            pages.update(range(3072+13, 8192, 32))
+        return pages
 
     expected = set() if gen == 1 else reads(side)
     if both and gen != 1:
@@ -27,11 +30,11 @@ def read_bitmap(take, gen, side, both=False, high=None):
     return {v for v in marked if 0 <= v < 8192}
 
 
-def read_stride(take, gen, side, picks, bitmap=False, high=None):
-    check(len(picks) == 4, "file mask count")
-    avoid = read_bitmap(take, gen, side, bitmap == "both", high) if bitmap else set(range(0, 3072, 16))
+def read_stride(take, gen, side, picks, bitmap=False, high=None, mapped=False):
+    check(len(picks) == (8 if mapped else 4), "file mask count")
+    avoid = read_bitmap(take, gen, side, bitmap == "both", high, mapped) if bitmap else set(range(0, 3072, 16))
     seen, fifo = set(), []
-    for w in range(4, 8):
+    for w in range(4, 12 if mapped else 8):
         chosen = bits = 0
         for j in range(0, 512, 32):
             prefix = f"QD_STRIDE gen={gen} window={w} start={j} mask="
@@ -41,18 +44,24 @@ def read_stride(take, gen, side, picks, bitmap=False, high=None):
             mask = 0
             for b in range(32):
                 page = int(m[2][16*b:16*b+16], 16) - 8192*side
-                check(0 <= page < 3072 and page not in seen, page)
+                check((0 <= page < 3072 if w < 8 else 3072 <= page < 8192) and page not in seen, page)
                 seen.add(page)
-                if chosen < 384 and page not in avoid:
+                if chosen < 384 and page not in avoid and (w != 8 or j+b >= 64):
                     mask |= 1 << b
-                    fifo.append(page)
+                    if w < 8:
+                        fifo.append(page)
                     chosen += 1
             check(mask == int(m[1], 16), line)
             bits |= mask << j
         expected = "".join(f"{bits >> i & (2**64-1):016x}" for i in range(0, 512, 64))
         check(picks[w-4] == expected, "submitted file mask")
         check(chosen == 384, w)
-    return fifo if high is None else (fifo, len(seen & avoid))
+    inactive = {i for i in seen & avoid if i < 3072}
+    if mapped:
+        active = (seen & avoid) - inactive
+        check(bool(active) == (gen > 1), "active intersection")
+        print(f"side={side} gen={gen} active excluded={len(active)}")
+    return fifo if high is None else (fifo, len(inactive))
 
 
 def read_absent(take, side, bitmap=False, count=192):

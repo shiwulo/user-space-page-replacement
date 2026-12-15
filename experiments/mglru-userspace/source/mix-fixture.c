@@ -9,7 +9,7 @@ enum { COLD = 3072, COLD_LEN = COLD * PAGE, DROP = 128 * PAGE };
 
 static int target_node = -1, touch_side = -1;
 static unsigned char *application_bits;
-static int both_readers, ratio_test, adaptive, shift_heat, direct_burst, volume_test, auto_scan, auto_age;
+static int both_readers, ratio_test, adaptive, shift_heat, direct_burst, volume_test, auto_scan, auto_age, active_map;
 static unsigned anon_pages = COLD;
 static int refresh_bg, remap_reuse, history_run;
 static unsigned prefix;
@@ -128,6 +128,15 @@ reload:
 			if (application_bits) {
 				unsigned page = index + offset / PAGE;
 
+				application_bits[page / 8] |= 1U << (page % 8);
+			}
+		}
+		if (active_map) {
+			for (unsigned j = COLD + 13; j < PAGES; j += 32) {
+				unsigned page = offset / PAGE + j;
+
+				check(((volatile unsigned char *)file)[j * PAGE] == tag(page * PAGE),
+				      "active application read");
 				application_bits[page / 8] |= 1U << (page % 8);
 			}
 		}
@@ -424,8 +433,10 @@ int main(int argc, char **argv)
 	if (argc == 2 && (!strcmp(argv[1], "qd-direct-mid0") || !strcmp(argv[1], "qd-direct-mid1")))
 		allocation_pages = 512;
 	volume_test = argc == 2 && (!strcmp(argv[1], "qd-direct-volume0") || !strcmp(argv[1], "qd-direct-volume1"));
-	auto_age = argc == 2 && (!strcmp(argv[1], "qd-direct-autoage0") ||
-				 !strcmp(argv[1], "qd-direct-autoage1"));
+	active_map = argc == 2 && (!strcmp(argv[1], "qd-direct-mapped0") ||
+				   !strcmp(argv[1], "qd-direct-mapped1"));
+	auto_age = active_map || (argc == 2 && (!strcmp(argv[1], "qd-direct-autoage0") ||
+				 !strcmp(argv[1], "qd-direct-autoage1")));
 	auto_scan = auto_age || (argc == 2 && (!strcmp(argv[1], "qd-direct-autoscan0") ||
 				  !strcmp(argv[1], "qd-direct-autoscan1")));
 	direct_burst = auto_scan || (argc == 2 && (!strcmp(argv[1], "qd-direct-burst0") ||

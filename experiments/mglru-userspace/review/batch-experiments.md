@@ -2936,3 +2936,16 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - qd-direct-autoage0 符合序列 `338422616c87ccac5ed8acff118363fdffd226c7bcb0042162b8e3be48845c25`
 - qd-direct-autoage1 符合序列 `b44003faf0317d19a15648c1860078dcc84350ce7951647b4709a37e161f23f2`
 - qd-direct-autoscan0 符合序列 `fe5cd210cfb9bab7852e31a0636e7ca5eea8fda5d30131ee07670704a7c7471c`
+
+### 292–293 活躍檔案指定排除
+
+命令 83 只接受直接總量票的活躍檔案窗 8–11，沿用可讀映射、序號與有效期檢查。--age mapped 在活躍檔案窗另外選頁，首窗保留原本 64 槽避讓。每側另讀 160 個活躍頁，第二、三代各有 64 頁出現在 2048 候選，重建位圖、偏移、每窗 384 個選擇均排除交集。非活躍比例只計非活躍交集。兩輪雙向與一個對照全過。293 增加兩種錯窗與錯序號拒收。106 項離線檢查與 C sanitizer 測試過。仍待獨立核對活躍檔案逐頁降級結果。
+
+- 292 映像 SHA-256 `ff897c204ba79eb508980cdb199fc3637d9c2b8661af85d2936f3b4376e27034`
+- qd-direct-mapped0 符合序列 `b5b68b8990200bb8de9d324f4b41d3fe09e280cd9f89d5d4be89db079c5db49b`
+- qd-direct-mapped1 符合序列 `47a55dc83e0d700302148654c4140f8fa4af48b875144abac3556ff315f1d9a3`
+
+- 293 映像 SHA-256 `ff897c204ba79eb508980cdb199fc3637d9c2b8661af85d2936f3b4376e27034`
+- qd-direct-autoage0 符合序列 `4b007091a569206060e4bd18bf0380f31a4cb3261475c76f5d3099c9c740834a`
+- qd-direct-mapped0 符合序列 `94e2113800cf98c6f1f314a1fb0b64efe26321f82bf3576939c23981c7c10f01`
+- qd-direct-mapped1 符合序列 `5829c293da15aa735b80b0520e9e539fce356d5073e11296db6068a8a1ead5c2`

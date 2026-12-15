@@ -466,6 +466,7 @@ struct up_direct_result {
 	struct up_direct_extra extra;
 };
 /* Long direct ledger, with half to all of each inactive scan budget. */
+#define UP_PRE_ACTIVE_INDICES _IOWR(0xb7, 83, struct up_pre_indices)
 #define UP_PRE_BIND_DIRECT_VOLUME _IOW(0xb7, 82, struct up_node_bind)
 #define UP_PRE_BIND_DIRECT_LONG _IOW(0xb7, 76, struct up_node_bind)
 /* Diagnostic only. Count successful lock acquisitions at each retry depth. */

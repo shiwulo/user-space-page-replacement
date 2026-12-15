@@ -1035,7 +1035,7 @@ static int log_times(int fd, uint64_t gen, const struct up_quota_result *ledger)
 
 /* Only the 4 inactive file windows, in the order used at commit. */
 static unsigned anon_percent, scan_percent;
-static int auto_percent, auto_volume, adaptive_age;
+static int auto_percent, auto_volume, adaptive_age, mapped_age;
 
 /* Favor the less protected class for demotion. Keep the boosted target
  * within one cluster wherever the kernel lower bound permits it.
@@ -1098,7 +1098,7 @@ static void report_exclusions(uint64_t gen)
 	}
 }
 
-static __u64 file_ids[4][UP_BATCH_MAX];
+static __u64 file_ids[8][UP_BATCH_MAX];
 
 /* Count only marked pages in this ticket, across all four file windows. */
 static unsigned count_marked(void)
@@ -1121,7 +1121,7 @@ static unsigned heat_percent(unsigned marked)
 
 static int select_stride(int fd, int disk, const struct up_batch_offer *q, struct reply r)
 {
-	for (unsigned k = 0; k < 4; k++) {
+	for (unsigned k = 0; k < (mapped_age ? 8U : 4U); k++) {
 		unsigned w = k + 4, selected = 0;
 		struct up_batch_reply *m = &r.masks[w];
 
@@ -1129,7 +1129,7 @@ static int select_stride(int fd, int disk, const struct up_batch_offer *q, struc
 		for (unsigned j = 0; j < UP_BATCH_MAX; j += 64) {
 			struct up_pre_indices ix = { .fd = disk, .window = w, .seq = q[w].seq, .start = j };
 
-			if (ioctl(fd, UP_PRE_INDICES, &ix))
+			if (ioctl(fd, k >= 4 ? UP_PRE_ACTIVE_INDICES : UP_PRE_INDICES, &ix))
 				return errno;
 			if (ix.count != 64)
 				return EPROTO;
@@ -1139,7 +1139,7 @@ static int select_stride(int fd, int disk, const struct up_batch_offer *q, struc
 						return ERANGE;
 			memcpy(&file_ids[k][j], ix.index, sizeof(ix.index));
 		}
-		for (unsigned j = 0; j < UP_BATCH_MAX && selected < q[w].limit; j++) {
+		for (unsigned j = k == 4 ? 64 : 0; j < UP_BATCH_MAX && selected < q[w].limit; j++) {
 			uint64_t page = file_ids[k][j];
 
 			if (avoid_bitmap ? (exclusions[page / 8] & (1U << (page % 8))) :
@@ -1156,7 +1156,7 @@ static int select_stride(int fd, int disk, const struct up_batch_offer *q, struc
 
 static void log_stride(uint64_t gen, struct reply r)
 {
-	for (unsigned k = 0; k < 4; k++) {
+	for (unsigned k = 0; k < (mapped_age ? 8U : 4U); k++) {
 		for (unsigned j = 0; j < UP_BATCH_MAX; j += 32) {
 			printf("QD_STRIDE gen=%" PRIu64 " window=%u start=%u mask=%08x ids=",
 			       gen, k + 4, j, (unsigned)(r.masks[k + 4].mask[j / 64] >> (j % 64)));
@@ -1517,8 +1517,11 @@ int main(int argc, char **argv)
 			mapping = argv[i + 1];
 		else if (!strcmp(argv[i], "--avoid-bitmap") && !avoid_bitmap && !avoid_every)
 			avoid_bitmap = argv[i+1];
-		else if (!strcmp(argv[i], "--age") && !adaptive_age && !strcmp(argv[i+1], "auto"))
+		else if (!strcmp(argv[i], "--age") && !adaptive_age &&
+			 (!strcmp(argv[i+1], "auto") || !strcmp(argv[i+1], "mapped"))) {
 			adaptive_age = 1;
+			mapped_age = !strcmp(argv[i+1], "mapped");
+		}
 		else if (!strcmp(argv[i], "--scan-percent") && !scan_percent && !auto_volume) {
 			if (!strcmp(argv[i + 1], "auto")) {
 				auto_volume = 1;
@@ -1579,7 +1582,7 @@ int main(int argc, char **argv)
 	    (refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (scope >= 3 ? (p != TAIL_HALF && p != TAIL_FULL) : nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only) | --direct-scope N | --direct-audit N | --direct-long N (requires bitmap) (tail policies only)] [--mapping PATH (file retention)] [--age auto (requires tail-half and automatic scan)] [--scan-percent 50..100|auto (auto requires --anon-percent auto)] [--anon-percent auto|1..99 (direct-long only)] [--avoid-every N | --avoid-bitmap PATH (direct audit)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)] [--retry-clock | --retry-pair | --retry-mirror]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only) | --direct-scope N | --direct-audit N | --direct-long N (requires bitmap) (tail policies only)] [--mapping PATH (file retention)] [--age auto|mapped (requires tail-half and automatic scan)] [--scan-percent 50..100|auto (auto requires --anon-percent auto)] [--anon-percent auto|1..99 (direct-long only)] [--avoid-every N | --avoid-bitmap PATH (direct audit)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)] [--retry-clock | --retry-pair | --retry-mirror]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

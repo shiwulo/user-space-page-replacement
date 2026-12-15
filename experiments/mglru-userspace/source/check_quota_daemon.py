@@ -123,7 +123,7 @@ def pick(line, gen, name, window=None, limit=384, size=512, omit=None, stride_ma
     start = 64 if name.startswith("active") and window == 0 else 0
     check(m and 0 < int(m[1]) <= U64, line)
     if stride_masks is not None:
-        check(name == "file" and size == 512 and limit == 384 and omit is None, line)
+        check(name in ("file", "active") and size == 512 and limit == 384 and omit is None, line)
         stride_masks.append(m[3])
     elif omit is None:
         check(m[3] == cold_mask(m[2], int(m[1]), start, limit), line)
@@ -181,7 +181,7 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     result = []
@@ -294,7 +294,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             if omit is not None:
                 capacity -= 1 if isinstance(omit, int) else len(omit)
             seq, flags = pick(line, gen, name, window if width > 1 else None, limit, size, omit,
-                              stride_masks if stride is not None and name == "file" else None)
+                              stride_masks if stride is not None and (name == "file" or (mapped and name == "active")) else None)
             if slot == 0:
                 a = seq
                 check(not result or (result[-1]["first_seq"] + len(layout) <= a and
@@ -344,7 +344,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             order = read_order(take, gen, policy, selected)
         if stride is not None:
             from check_stride import read_stride
-            fifo = read_stride(take, gen, stride, stride_masks, bitmap, phase_high if high is not None else None)
+            fifo = read_stride(take, gen, stride, stride_masks, bitmap, phase_high if high is not None else None, mapped)
             if high is not None:
                 fifo, marked = fifo
         if long_direct:
