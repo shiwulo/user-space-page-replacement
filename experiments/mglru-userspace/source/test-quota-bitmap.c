@@ -21,6 +21,14 @@ int mock_indices(int fd, unsigned long cmd, ...)
 	va_start(args, cmd);
 	ix = va_arg(args, struct up_pre_indices *);
 	va_end(args);
+	if (cmd == UP_PRE_REGION_YOUNG) {
+		assert(ix->fd == 23 && (ix->window < 4 || (ix->window >= 12 && ix->window < 16)));
+		ix->count = short_result ? 63 : 64;
+		for (unsigned i = 0; i < 64; i++)
+			ix->index[i] = (i == 63 ? UP_PRE_YOUNG_FLAG : 0) |
+				       (shift + (ix->window < 4 ? ix->window : ix->window - 6) * 512 + ix->start + i);
+		return 0;
+	}
 	assert(ix->fd == 22 && ix->window >= 4 && ix->window < (mapped_age ? 12U : 8U));
 	assert(cmd == (ix->window < 8 ? UP_PRE_INDICES : UP_PRE_ACTIVE_INDICES));
 	assert(ix->seq == ix->window + 1 && !(ix->start % 64) && ix->start < 512);
@@ -97,6 +105,21 @@ int main(void)
 	assert(select_anon(r) == ENOSPC);
 	observe_bank = 1;
 	assert(!select_anon(r) && r.masks[0].mask[0] == UINT64_MAX);
+	sample_young = 1;
+	anon_bank = -1;
+	region_fd = 23;
+	observe_bank = 0;
+	shift = 0;
+	assert(region_offsets(37, q) == EPROTO);
+	short_result = 0;
+	assert(!region_offsets(37, q) && !select_anon(r));
+	assert(young_masks[7][7] == (UINT64_C(1) << 63) && region_ids[7][511] == 5119);
+	assert(r.masks[0].mask[0] == UINT64_MAX / 2 && r.masks[0].mask[6] == 63);
+	assert(!r.masks[12].mask[0] && r.masks[12].mask[1] == UINT64_MAX / 2);
+	shift = 3073;
+	assert(region_offsets(37, q) == ERANGE);
+	memset(young_masks, 255, sizeof(young_masks));
+	assert(select_anon(r) == ENOSPC);
 	assert(!close(fd) && !unlink(name));
 	assert(read_exclusions(name) == ENOENT);
 	return 0;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
-/* An opt-in range is bound once by its owner. Only the numerical offsets
- * of nominated pages in this live range can leave the ticket. A reference
+/* An opt-in range is bound once by its owner. Only offsets and optional
+ * accessed bits of nominated pages in this live range can leave the ticket. A reference
  * to the mm descriptor does not keep the exiting task's mappings alive.
  */
 struct ub_region {
@@ -80,7 +80,7 @@ static int ub_region_create(void)
 	return fd;
 }
 
-static int ub_region_offsets(struct file *file, struct folio **refs, unsigned int n, u64 *ids)
+static int ub_region_offsets(struct file *file, struct folio **refs, unsigned int n, u64 *ids, bool sample)
 {
 	struct ub_region *r = file->private_data;
 	struct mm_struct *mm = smp_load_acquire(&r->mm);
@@ -99,7 +99,7 @@ static int ub_region_offsets(struct file *file, struct folio **refs, unsigned in
 	for (i = 0; i < n; i++) {
 		struct folio *f = refs[i];
 		unsigned long addr;
-		bool present = false;
+		bool present = false, young = false;
 
 		if (!folio_trylock(f)) {
 			rc = -EAGAIN;
@@ -118,15 +118,19 @@ static int ub_region_offsets(struct file *file, struct folio **refs, unsigned in
 			DEFINE_FOLIO_VMA_WALK(pvmw, f, vma, addr, PVMW_SYNC);
 
 			if (page_vma_mapped_walk(&pvmw)) {
-				present = pvmw.address == addr && pvmw.pte &&
-					  pte_present(ptep_get(pvmw.pte));
+				if (pvmw.address == addr && pvmw.pte) {
+					pte_t pte = ptep_get(pvmw.pte);
+
+					present = pte_present(pte);
+					young = sample && present && pte_young(pte);
+				}
 				page_vma_mapped_walk_done(&pvmw);
 			}
 		}
 		folio_unlock(f);
 		if (!present)
 			goto unlock;
-		ids[i] = (addr - r->start) >> PAGE_SHIFT;
+		ids[i] = ((addr - r->start) >> PAGE_SHIFT) | (young ? UP_PRE_YOUNG_FLAG : 0);
 	}
 	rc = 0;
 unlock:

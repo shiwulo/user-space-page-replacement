@@ -107,7 +107,7 @@ def read_absent(take, side, bitmap=False, count=192):
     return missing
 
 
-def read_region(take, gen, masks, bank=None, recent=False, observe=False):
+def read_region(take, gen, masks, bank=None, recent=False, observe=False, sample=False):
     """Resolve the two anonymous queues without exporting guest frame numbers."""
     seen = set()
     queues = ([], [])
@@ -115,9 +115,14 @@ def read_region(take, gen, masks, bank=None, recent=False, observe=False):
         active = int(w >= 12)
         picked = 0
         avoid = anon_history(bank, gen) if bank is not None and not observe else set()
-        for prior in range(max(1, gen-recent), gen):
+        for prior in range(1 if sample else max(1, gen-recent), gen):
             avoid |= anon_history(bank, prior)
         for j in range(0, 512, 64):
+            if sample:
+                prefix = f"QD_YOUNG gen={gen} window={w} start={j} mask="
+                m = re.fullmatch(prefix+r"([0-9a-f]{16})", take(prefix))
+                check(m, "anonymous accessed bits")
+                young = int(m[1], 16)
             prefix = f"QD_REGION gen={gen} window={w} start={j} ids="
             line = take(prefix)
             m = re.fullmatch(prefix+r"([0-9a-f]{256})", line)
@@ -126,6 +131,8 @@ def read_region(take, gen, masks, bank=None, recent=False, observe=False):
             for k in range(64):
                 page = int(m[1][4*k:4*k+4], 16)
                 check((3072 <= page < 8192 if active else page < 3072) and page not in seen, page)
+                if sample:
+                    check(bool(young >> k & 1) == (page in avoid), (gen, w, page, "young mismatch"))
                 seen.add(page)
                 marked = bool(mask >> k & 1)
                 if bank is not None:

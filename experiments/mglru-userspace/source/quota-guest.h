@@ -76,9 +76,9 @@ static pid_t launch_at(const char *policy, int single, int nid, const char *path
 			execl("/bin/upager-quota", "upager-quota", "--cgroup", group, "--policy", policy,
 			      "--direct-long", "0", "--mapping", "/dev/vdb", "--avoid-bitmap", "/exclusions",
 			      "--anon-percent", "auto", "--scan-percent", "auto", "--age", "mapped",
-			      "--region-fd", arg, retain_anon ? "--retain-bank" :
+			      "--region-fd", arg, sample_anon ? "--sample-young" : retain_anon ? "--retain-bank" :
 			      observe_anon ? "--observe-bank" : recent_anon ? "--recent-bank" : protect_anon ? "--anon-bank" : NULL,
-			      region_launch == region_fds[0] ? "0" : "1",
+			      sample_anon ? "1" : region_launch == region_fds[0] ? "0" : "1",
 			      reserve_try ? "--lock-tries" : NULL, "4", trace_try ? "--try-report" : NULL, "1", NULL);
 			_exit(127);
 		}

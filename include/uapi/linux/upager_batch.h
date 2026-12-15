@@ -472,6 +472,11 @@ struct up_anon_region {
 };
 #define UP_PRE_REGION_CREATE _IO(0xb7, 84)
 #define UP_PRE_REGION_SET _IOW(0xb7, 85, struct up_anon_region)
+/* Same region-relative page number, plus the sampled PTE young bit.
+ * The query does not clear the bit or change page state.
+ */
+#define UP_PRE_YOUNG_FLAG (1ULL << 63)
+#define UP_PRE_REGION_YOUNG _IOWR(0xb7, 89, struct up_pre_indices)
 #define UP_PRE_REGION_INDICES _IOWR(0xb7, 86, struct up_pre_indices)
 #define UP_PRE_ACTIVE_INDICES _IOWR(0xb7, 83, struct up_pre_indices)
 /* Same reply as VOLUME. Permit four additional nonblocking lock attempts

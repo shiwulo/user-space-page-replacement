@@ -3,12 +3,13 @@
 static void region_guards(int ctl, int ticket, const struct up_batch_offer *q)
 {
 	struct up_pre_indices ix = { .window = 0, .seq = q[0].seq };
+	unsigned long region_cmd = sample_anon ? UP_PRE_REGION_YOUNG : UP_PRE_REGION_INDICES;
 	int holder = ioctl(ctl, UP_PRE_REGION_CREATE);
 	pid_t child;
 
 	check(holder >= 0, "empty region");
 	ix.fd = holder;
-	check(ioctl(ticket, UP_PRE_REGION_INDICES, &ix) == -1 && errno == ESTALE, "empty binding");
+	check(ioctl(ticket, region_cmd, &ix) == -1 && errno == ESTALE, "empty binding");
 	child = fork();
 	check(child >= 0, "fork temporary region");
 	if (!child) {
@@ -17,25 +18,25 @@ static void region_guards(int ctl, int ticket, const struct up_batch_offer *q)
 
 		_exit(page == MAP_FAILED || ioctl(holder, UP_PRE_REGION_SET, &in));
 	}
-	check(join(child) && ioctl(ticket, UP_PRE_REGION_INDICES, &ix) == -1 &&
+	check(join(child) && ioctl(ticket, region_cmd, &ix) == -1 &&
 	      errno == ESTALE && !close(holder), "exited region");
 	ix.fd = ctl;
-	check(ioctl(ticket, UP_PRE_REGION_INDICES, &ix) == -1 && errno == EACCES, "wrong region type");
+	check(ioctl(ticket, region_cmd, &ix) == -1 && errno == EACCES, "wrong region type");
 	ix.fd = region_fds[1];
-	check(ioctl(ticket, UP_PRE_REGION_INDICES, &ix) == -1 && errno == EXDEV, "peer region");
+	check(ioctl(ticket, region_cmd, &ix) == -1 && errno == EXDEV, "peer region");
 	ix.fd = region_fds[0];
 	ix.seq++;
-	check(ioctl(ticket, UP_PRE_REGION_INDICES, &ix) == -1 && errno == ESTALE, "stale anon seq");
+	check(ioctl(ticket, region_cmd, &ix) == -1 && errno == ESTALE, "stale anon seq");
 	ix.seq = q[4].seq;
 	ix.window = 4;
-	check(ioctl(ticket, UP_PRE_REGION_INDICES, &ix) == -1 && errno == EOPNOTSUPP, "file window");
+	check(ioctl(ticket, region_cmd, &ix) == -1 && errno == EOPNOTSUPP, "file window");
 	ix.seq = q[8].seq;
 	ix.window = 8;
-	check(ioctl(ticket, UP_PRE_REGION_INDICES, &ix) == -1 && errno == EOPNOTSUPP,
+	check(ioctl(ticket, region_cmd, &ix) == -1 && errno == EOPNOTSUPP,
 	      "active file window");
 	ix.seq = q[12].seq;
 	ix.window = 12;
-	check(!ioctl(ticket, UP_PRE_REGION_INDICES, &ix) && ix.count == 64, "active region");
+	check(!ioctl(ticket, region_cmd, &ix) && ix.count == 64, "active region");
 }
 
 /* Every negative uses the same offer and a single change from a valid reply. */
@@ -88,7 +89,7 @@ static void volume_guards(int ctl, int cg)
 	if (use_region) {
 		struct up_pre_indices ix = { .window = 0, .seq = q[0].seq, .fd = region_fds[0] };
 
-		check(ioctl(fd, UP_PRE_REGION_INDICES, &ix) == -1 && errno == ESTALE,
+		check(ioctl(fd, sample_anon ? UP_PRE_REGION_YOUNG : UP_PRE_REGION_INDICES, &ix) == -1 && errno == ESTALE,
 		      "region after commit");
 	}
 	check(!close(fd), "close volume");
@@ -110,7 +111,7 @@ static void direct_guards(int ctl, const int cg[2])
 
 static void publish_exclusions(void)
 {
-	int len = protect_anon ? 4096 : 2048;
+	int len = protect_anon && !sample_anon ? 4096 : 2048;
 	int fd = open("/exclusions.tmp", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
 
 	check(fd >= 0 && write(fd, application_bits, len) == len && !close(fd) &&
@@ -129,7 +130,7 @@ static void direct_presence(const struct scope_point *point, unsigned side, enum
 			reads++;
 			lost += !point->side[side].file[i];
 		}
-		if (cool_anon)
+		if (cool_anon && !sample_anon)
 			printf("MIX_COLD side=%u phase=2 first=%u stride=32 pages=%u\n",
 			       side, 3 + 5 * side, COLD / 32);
 		printf("MIX_TOUCH side=%u stride=%u reads=%u lost=%u\n", side,
@@ -190,7 +191,7 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 		}
 	}
 	for (unsigned phase = 0; application_bits && phase <= (unsigned)shift_heat; phase++) {
-		memset(application_bits, 0, protect_anon ? 4096 : 2048);
+		memset(application_bits, 0, protect_anon && !sample_anon ? 4096 : 2048);
 		for (unsigned i = 0; i < 2; i++) {
 			if (!both_readers && i != full)
 				continue;

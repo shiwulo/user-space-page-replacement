@@ -1033,7 +1033,9 @@ static int log_times(int fd, uint64_t gen, const struct up_quota_result *ledger)
 	return ferror(stdout) ? EIO : 0;
 }
 
-/* Only the 4 inactive file windows, in the order used at commit. */
+/* Anonymous windows are resolved against the worker's bound region. */
+static int sample_young;
+static uint64_t young_masks[8][UP_BATCH_MAX / 64];
 static int region_fd = -1;
 static __u64 region_ids[8][UP_BATCH_MAX];
 
@@ -1045,13 +1047,19 @@ static int region_offsets(int fd, const struct up_batch_offer *q)
 		for (unsigned j = 0; j < UP_BATCH_MAX; j += 64) {
 			struct up_pre_indices ix = { .fd = region_fd, .window = w, .seq = q[w].seq, .start = j };
 
-			if (ioctl(fd, UP_PRE_REGION_INDICES, &ix))
+			if (ioctl(fd, sample_young ? UP_PRE_REGION_YOUNG : UP_PRE_REGION_INDICES, &ix))
 				return errno;
 			if (ix.count != 64)
 				return EPROTO;
-			for (unsigned b = 0; b < ix.count; b++)
+			young_masks[k][j/64] = 0;
+			for (unsigned b = 0; b < ix.count; b++) {
+				if (sample_young && (ix.index[b] & UP_PRE_YOUNG_FLAG)) {
+					young_masks[k][j/64] |= UINT64_C(1) << b;
+					ix.index[b] &= ~UP_PRE_YOUNG_FLAG;
+				}
 				if (ix.index[b] >= 8192)
 					return ERANGE;
+			}
 			memcpy(&region_ids[k][j], ix.index, sizeof(ix.index));
 		}
 	}
@@ -1062,6 +1070,9 @@ static void log_region(uint64_t gen)
 {
 	for (unsigned k = 0; k < 8; k++)
 		for (unsigned j = 0; j < UP_BATCH_MAX; j += 64) {
+			if (sample_young)
+				printf("QD_YOUNG gen=%" PRIu64 " window=%u start=%u mask=%016" PRIx64 "\n",
+				       gen, k < 4 ? k : k+8, j, young_masks[k][j/64]);
 			printf("QD_REGION gen=%" PRIu64 " window=%u start=%u ids=", gen, k < 4 ? k : k+8, j);
 			for (unsigned b = 0; b < 64; b++)
 				printf("%04llx", region_ids[k][j+b]);
@@ -1119,7 +1130,10 @@ static int select_anon(struct reply r)
 		for (unsigned j = k == 4 ? 64 : 0; j < 512 && picked < 384; j++) {
 			unsigned page = region_ids[k][j];
 
-			if (!observe_bank && ((exclusions[2048 + 1024*anon_bank + page/8] |
+			if (sample_young) {
+				if (young_masks[k][j/64] & (UINT64_C(1) << (j%64)))
+					continue;
+			} else if (!observe_bank && ((exclusions[2048 + 1024*anon_bank + page/8] |
 			     previous_anon[page/8] | older_anon[page/8]) & (1U << (page%8))))
 				continue;
 			m->mask[j/64] |= UINT64_C(1) << (j%64);
@@ -1370,7 +1384,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			rc = file_offsets(fd, disk, q, &r, gen + 1, p, &best);
 		if (!rc && region_fd >= 0)
 			rc = region_offsets(fd, q);
-		if (!rc && anon_bank >= 0)
+		if (!rc && (sample_young || anon_bank >= 0))
 			rc = select_anon(r);
 		unsigned marked = 0;
 		if (!rc && auto_percent) {
@@ -1620,6 +1634,8 @@ int main(int argc, char **argv)
 			anon_bank = parse_node(argv[i+1]);
 			if (anon_bank < 0 || anon_bank > 1)
 				return 2;
+		} else if (!strcmp(argv[i], "--sample-young") && !sample_young && !strcmp(argv[i+1], "1")) {
+			sample_young = 1;
 		} else if (!strcmp(argv[i], "--try-report") && !try_report && !strcmp(argv[i+1], "1")) {
 			try_report = 1;
 		} else if (!strcmp(argv[i], "--lock-tries") && !lock_tries && !strcmp(argv[i+1], "4")) {
@@ -1687,7 +1703,7 @@ int main(int argc, char **argv)
 	for (p = ANON; p < POLICY_COUNT && name && strcmp(name, policies[p]); p++)
 		;
 	if ((retry_clock && !watch_mode(p)) || (warm_best && !two_mode(p)) || (history_fd >= 0) != live_mode(p) || !!events != history_mode(p) || (events && parse_history(events)) ||
-	    (try_report && !lock_tries) || (lock_tries && !auto_volume) || (anon_bank >= 0 && region_fd < 0) || (region_fd >= 0 && !mapped_age) || (adaptive_age && (!auto_volume || p != TAIL_HALF)) || (auto_volume && !auto_percent) || (scan_percent && !anon_percent && !auto_percent) ||
+	    (sample_young && (region_fd < 0 || anon_bank >= 0)) || (try_report && !lock_tries) || (lock_tries && !auto_volume) || (anon_bank >= 0 && region_fd < 0) || (region_fd >= 0 && !mapped_age) || (adaptive_age && (!auto_volume || p != TAIL_HALF)) || (auto_volume && !auto_percent) || (scan_percent && !anon_percent && !auto_percent) ||
 	    ((anon_percent || auto_percent) && scope != 5) || ((avoid_every || avoid_bitmap) && scope < 4) || (scope == 5 && !avoid_bitmap) ||
 	    !!mapping != (avoid_bitmap || avoid_every || joint_mode(p) || p == BG_SPAN_FIRST || p == BG_SPAN_LAST) ||
 	    (refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||

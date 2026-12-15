@@ -3069,3 +3069,18 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - qd-direct-plain0 符合序列 `cf45f84b31828edce6c7c1ba53bfbc19a7b0d71a1ce09af124caa48bd78d23e3`
 - qd-direct-tries0 符合序列 `2269d13f97c347b36eceb2dffd38fe63b304269de0d92b6a2688184b0af270f8`
 - qd-direct-tries1 符合序列 `8377dd8b0babc6f268cc57fd270006ee5f13a9b666df6561e6a4cbda05dcf1cf`
+
+### P10 第 312–313 組　匿名頁存取位元取樣
+
+命令 89 在既有匿名區域身分檢查期間從同一份在場 PTE 取得 young，以最高位回報。命令 86 維持原格式。daemon 設定 --sample-young 1 後跳過已存取頁，匿名讀取不再寫入應用位圖，也省去首輪到期的 MADV_COLD。測試仍保留初始化降溫、檔案位圖和工作程序的區域登記。
+
+兩方向各兩窗通過。每窗兩側各四代，每代各 4096 個位置，共 32768 個候選觀測，含跨代重複。兩側合計非活躍及活躍匿名候選各代各見 0、128、256、384 個存取位元。逐位與預定讀取集合相交核對，四類取用前綴符合端點，讀回通過。313 另驗提交後拒查、舊介面回歸。位元未由查詢清除，無法辨別次數及時序，全熱時候選不足仍拒絕。
+
+- 312 映像 SHA-256 `6f3a07d9ba974823a923ac771c461c736de8733d3361138ab49212c91d2c7462`
+- qd-direct-sample0 符合序列 `5a1b48cb0945dfe5ecdc733c38cddefc2bb576593bec4b2b679b05da6730fb51`
+- qd-direct-sample1 符合序列 `48ac34149c4b6ec272267a4b8b427e1c287de145e0390c9f4e55a68e955a8d8a`
+
+- 313 映像 SHA-256 `6f3a07d9ba974823a923ac771c461c736de8733d3361138ab49212c91d2c7462`
+- qd-direct-sample0 符合序列 `afca641f513796b18d6a99d182f3457b8bb33471cb3866ab7518d804679d6fee`
+- qd-direct-sample1 符合序列 `a2d5334243dcf975d361aef08b24680555d8bdafa81d151a2a2d4a9a8484602a`
+- qd-direct-tries0 符合序列 `55e3722767342fe77186127209e7900dcdc90a523c2f9204d24ce281b3f72428`

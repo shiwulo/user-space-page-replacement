@@ -181,7 +181,7 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     result = []
@@ -348,14 +348,14 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             order = read_order(take, gen, policy, selected)
         if stride is not None:
             from check_stride import read_stride
-            fifo = read_stride(take, gen, stride, stride_masks, bitmap, phase_high if high is not None else None, mapped, protect)
+            fifo = read_stride(take, gen, stride, stride_masks, bitmap, phase_high if high is not None else None, mapped, protect and not sample)
             if mapped:
                 fifo, marked, active_fifo = fifo
             elif high is not None:
                 fifo, marked = fifo
         if region:
             from check_stride import read_region
-            anon_queues = read_region(take, gen, region_masks, stride if protect else None, recent, observe)
+            anon_queues = read_region(take, gen, region_masks, stride if protect else None, recent, observe, sample)
         if long_direct:
             check(policy in ("tail-full", "tail-half") and audit_file and bitmap, policy)
             tail_pages = 8 if policy == "tail-full" else 6 if auto_age and percent == 25 else 4

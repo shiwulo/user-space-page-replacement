@@ -136,7 +136,8 @@ def complete_assignment(ticket):
 def verify_concurrent(take, suite):
     retry = suite in ("qd-proactive-retry0", "qd-proactive-retry1")
     retain = suite in ("qd-direct-retain0", "qd-direct-retain1")
-    trace_try = suite in ("qd-direct-tries0", "qd-direct-tries1")
+    sample = suite in ("qd-direct-sample0", "qd-direct-sample1")
+    trace_try = sample or suite in ("qd-direct-tries0", "qd-direct-tries1")
     reserve = trace_try or suite in ("qd-direct-reserve0", "qd-direct-reserve1")
     plain = reserve or suite in ("qd-direct-plain0", "qd-direct-plain1")
     cool = plain or suite in ("qd-direct-cool0", "qd-direct-cool1")
@@ -180,7 +181,7 @@ def verify_concurrent(take, suite):
     if touch or stride:
         for side in range(2) if both else (high,):
             reads = 48 if adaptive and side != high else 192
-            if cool:
+            if cool and not sample:
                 check(take("MIX_COLD ") ==
                       f"MIX_COLD side={side} phase=2 first={3+5*side} stride=32 pages=96", suite)
             check(take("MIX_TOUCH ") ==
@@ -215,7 +216,7 @@ def verify_concurrent(take, suite):
         if direct:
             policy = "tail-full" if not ratio and side == high else "tail-half"
         gens = verify_daemon(take, policy, timed=timed, audit_file=audit, long_direct=direct_retry or suite[:-1] == "qd-direct-long",
-                             high=high if adaptive else None, shift=shift, auto_volume=auto_scan, auto_age=auto_age, mapped=mapped, region=region, protect=protect, recent=2 if retain else int(recent), observe=observe, reserve=reserve, trace_try=trace_try,
+                             high=high if adaptive else None, shift=shift, auto_volume=auto_scan, auto_age=auto_age, mapped=mapped, region=region, protect=protect, recent=2 if retain else int(recent), observe=observe, reserve=reserve, trace_try=trace_try, sample=sample,
                              percent=(25 if side == high or volume else 12) if ratio and not adaptive else 0,
                              volume=(100 if side == high else 75) if volume else 0,
                              stride=side if side in absent else None, bitmap="both" if both else bitmap)
@@ -243,13 +244,13 @@ def verify_concurrent(take, suite):
             if region:
                 if protect and not observe:
                     from check_stride import anon_history
-                    if retain:
+                    if retain or sample:
                         check(anon_delta[side].isdisjoint(anon_history(side, len(gens)-2)), "older anonymous read")
                     if recent:
                         check(anon_delta[side].isdisjoint(anon_history(side, len(gens)-1)), "prior anonymous read")
                     check(anon_delta[side].isdisjoint(anon_history(side, len(gens))), "protected anonymous page")
                 ia, aa = live["anon_queues"]
-                if cool:
+                if cool and not sample:
                     released = set(ia[:swapped]) & anon_history(side, 2)
                     check(released and released <= anon_delta[side], "released cohort unused")
                     print(suite, "side", side, "released and swapped", len(released))
