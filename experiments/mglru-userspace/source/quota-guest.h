@@ -2,6 +2,8 @@
 /* The controller observes the daemon's standard output only. */
 #include <signal.h>
 
+static char quota_history[256];
+
 static unsigned wait_records(const char *prefix, unsigned minimum)
 {
 	char line[1024];
@@ -39,6 +41,11 @@ static pid_t launch_at(const char *policy, int single, int nid, const char *path
 	check(daemon >= 0, "start daemon");
 	if (!daemon) {
 		check(dup2(log, STDOUT_FILENO) == STDOUT_FILENO, "daemon output");
+		if (!strcmp(policy, "bg-lfu") || !strcmp(policy, "bg-lru")) {
+			execl("/bin/upager-quota", "upager-quota", "--cgroup", group, "--policy", policy,
+			      "--mapping", "/dev/vdb", "--history", quota_history, "--single-wave", NULL);
+			_exit(127);
+		}
 		if (!strcmp(policy, "bg-span-first") || !strcmp(policy, "bg-span-last") ||
 		    !strcmp(policy, "bg-keep-low") || !strcmp(policy, "bg-keep-high")) {
 			execl("/bin/upager-quota", "upager-quota", "--cgroup", group, "--policy", policy,

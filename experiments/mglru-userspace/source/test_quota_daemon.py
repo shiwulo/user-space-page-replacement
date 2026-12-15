@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 import unittest
 
-from check_quota_daemon import JOINT, KEEP, SPAN, POLICIES, PLANS, WIDE, TRI, verify_text
+from check_quota_daemon import HISTORY, JOINT, KEEP, SPAN, POLICIES, PLANS, WIDE, TRI, verify_text
 
 
 class TestQuotaDaemon(unittest.TestCase):
@@ -82,6 +82,19 @@ class TestQuotaDaemon(unittest.TestCase):
                             "-o", str(exe)], check=True)
             cls.logs = {p: subprocess.check_output([exe, p], text=True) for p in POLICIES + PLANS + WIDE + TRI + SPAN + JOINT + ("bg-file",)}
 
+    def test_history(self):
+        from check_quota_daemon import retained
+        self.assertEqual(retained([5, 3], "bg-lru", [7]), 5)
+        self.assertEqual(retained([5, 3], "bg-lfu", [3, 5]), 5)
+        self.assertEqual(retained([5, 3], "bg-lfu", [3, 3, 5]), 3)
+        self.assertEqual(retained([5, 3], "bg-lru", [3, 3, 5]), 5)
+        for policy in HISTORY:
+            log = self.logs[policy]
+            for bad in ("", "1,,2", "-1", "18446744073709551616", ",".join(["123"]*33)):
+                with self.subTest(policy=policy, bad=bad), self.assertRaises(ValueError):
+                    verify_text(log.replace("QD_HISTORY gen=1 ids=123,1120,123,123,1120",
+                                            f"QD_HISTORY gen=1 ids={bad}"), policy)
+
     def test_joint(self):
         for p in JOINT:
             log = self.logs[p]
@@ -89,7 +102,12 @@ class TestQuotaDaemon(unittest.TestCase):
             for r, n in zip(records, (2561, 2893, 3071, 3072)):
                 self.assertEqual(r["offsets"], [(i*997+123) % 8192 for i in range(n)])
                 self.assertEqual(r["file"]["selected"], n - 1)
-            other = JOINT[p == JOINT[0]]
+            modes = HISTORY if p in HISTORY else JOINT[:2]
+            other = modes[1] if p == modes[0] else modes[0]
+            if p in HISTORY:
+                self.assertTrue(all(r["saved"] == (123 if p == "bg-lfu" else 1120) for r in records))
+                with self.assertRaises(ValueError):
+                    verify_text(log.replace("QD_HISTORY gen=2 ids=123", "QD_HISTORY gen=2 ids=124"), p)
             for a, b in ((p, other), ("ids=123,1120,", "ids=123,123,"),
                          ("seq=8 start=0", "seq=7 start=0"), ("seq=13 start=0", "seq=12 start=0")):
                 self.assertIn(a, log)

@@ -9,7 +9,8 @@ enum { COLD = 3072, COLD_LEN = COLD * PAGE, DROP = 128 * PAGE };
 
 static int target_node = -1;
 static unsigned anon_pages = COLD;
-static int refresh_bg, remap_reuse;
+static int refresh_bg, remap_reuse, history_run;
+static unsigned trace_pages[] = {4096, 5120, 4096, 4096, 4096, 5120};
 
 /* Fault resident swap entries back in without reading from the device.
  * The parent independently verifies both PTE counts and pswpin.
@@ -78,6 +79,14 @@ reload:
 		anon[i] = tag(offset + i);
 	for (unsigned i = 0; i < LEN; i++)
 		check(file[i] == tag(offset + i), "initial data");
+	if (history_run) {
+		for (unsigned j = 0; j < sizeof(trace_pages) / sizeof(*trace_pages); j++) {
+			unsigned off = trace_pages[j] * PAGE;
+
+			check(((volatile unsigned char *)file)[off] == tag(offset + off), "history byte");
+			check(write(ready, &trace_pages[j], sizeof(unsigned)) == sizeof(unsigned), "history event");
+		}
+	}
 	check(!madvise(anon, anon_pages * PAGE, MADV_COLD) && !madvise(file, LEN, MADV_COLD), "cold");
 	if (anon_pages > COLD) {
 		int mem = open("/proc/self/mem", O_RDONLY | O_CLOEXEC);
@@ -321,9 +330,17 @@ int main(int argc, char **argv)
 	int stop = argc == 2 && !strcmp(argv[1], "kswapd-bg-stop");
 	int trim = argc == 2 && !strcmp(argv[1], "kswapd-bg-trim");
 	int file_only = argc == 2 && !strcmp(argv[1], "kswapd-bg-file");
+	int flip = argc == 2 && (!strcmp(argv[1], "kswapd-bg-lfu-flip") ||
+				 !strcmp(argv[1], "kswapd-bg-lru-flip"));
+	int lfu = argc == 2 && (!strcmp(argv[1], "kswapd-bg-lfu") ||
+			       !strcmp(argv[1], "kswapd-bg-lfu-flip"));
+	history_run = flip || lfu || (argc == 2 && !strcmp(argv[1], "kswapd-bg-lru"));
+	if (flip)
+		for (unsigned j = 0; j < sizeof(trace_pages) / sizeof(*trace_pages); j++)
+			trace_pages[j] = trace_pages[j] == 4096 ? 5120 : 4096;
 	int probe_low = argc == 2 && !strcmp(argv[1], "kswapd-bg-probe-low");
 	int probe_high = argc == 2 && !strcmp(argv[1], "kswapd-bg-probe-high");
-	const char *one = probe_low || (argc == 2 && !strcmp(argv[1], "kswapd-bg-keep-low-one")) ?
+	const char *one = history_run ? (lfu ? "bg-lfu" : "bg-lru") : probe_low || (argc == 2 && !strcmp(argv[1], "kswapd-bg-keep-low-one")) ?
 			  "bg-keep-low" : probe_high || (argc == 2 && !strcmp(argv[1], "kswapd-bg-keep-high-one")) ?
 			  "bg-keep-high" : NULL;
 	int positions = argc == 2 && (one || !strcmp(argv[1], "kswapd-bg-keep-low") ||
@@ -440,6 +457,20 @@ int main(int argc, char **argv)
 	}
 	close(ready[1]);
 	close(resume[0]);
+	if (history_run) {
+		size_t used = 0;
+
+		for (unsigned j = 0; j < sizeof(trace_pages) / sizeof(*trace_pages); j++) {
+			unsigned id;
+
+			check(read(ready[0], &id, sizeof(id)) == sizeof(id) && id == trace_pages[j], "history");
+			int n = snprintf(quota_history + used, sizeof(quota_history) - used,
+					 "%s%u", j ? "," : "", id);
+
+			check(n > 0 && (size_t)n < sizeof(quota_history) - used, "history length");
+			used += n;
+		}
+	}
 	await_fd(ready[0]);
 	for (unsigned i = 0; i < 60; i++) {
 		if (counter(CG "memory.stat", "active_file") == LEN - COLD_LEN &&
@@ -562,6 +593,8 @@ int main(int argc, char **argv)
 				saved_cluster = value(cluster);
 				control(cluster, "0");
 				check(saved_cluster && !value(cluster), "disable swap readahead");
+				if (history_run)
+					printf("MIX_HISTORY ids=%s\n", quota_history);
 				printf("MIX_CLUSTER before=%lu active=0\n", saved_cluster);
 			}
 			if (positions)
@@ -637,8 +670,8 @@ int main(int argc, char **argv)
 				check(end.present == z.present && end.swapped == z.swapped &&
 			      end.disk == z.disk && end.bg == z.bg, "refill disturbed workload");
 		}
-		if (probe_low || probe_high)
-			probe_extremes(file, probe_low);
+		if (probe_low || probe_high || history_run)
+			probe_extremes(file, probe_low || (lfu != flip), history_run);
 		signal_fd(resume[1]);
 		check(join(child), "background readback");
 		if (fixed) {

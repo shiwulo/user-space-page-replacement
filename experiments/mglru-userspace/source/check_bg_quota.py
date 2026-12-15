@@ -1,6 +1,6 @@
 """Attribute one global reclaim wave to the target and its single working ticket."""
 from check_mix import PAGE, STATE, VM, tagged
-from check_quota_daemon import JOINT, KEEP, LOG, LONG, PAIRED, verify_daemon
+from check_quota_daemon import HISTORY, JOINT, KEEP, LOG, LONG, PAIRED, verify_daemon
 from check_repeat import check, fields
 
 
@@ -59,11 +59,15 @@ def verify_bg(take, suite):
     remap = suite in ("kswapd-bg-reuse-remap", "kswapd-bg-reuse-audit-map")
     expiry = audit or remap or suite == "kswapd-bg-reuse-expire"
     probe = suite in ("kswapd-bg-probe-low", "kswapd-bg-probe-high")
-    one = probe or suite in ("kswapd-bg-keep-low-one", "kswapd-bg-keep-high-one")
+    flip = suite in ("kswapd-bg-lfu-flip", "kswapd-bg-lru-flip")
+    recorded = flip or suite[7:] in HISTORY
+    one = recorded or probe or suite in ("kswapd-bg-keep-low-one", "kswapd-bg-keep-high-one")
     policy = "bg-reuse-audit" if audit else "bg-reuse-new" if expiry else suite[7:]
-    if probe:
+    if flip:
+        policy = policy[:-5]
+    elif probe:
         policy = policy.replace("probe", "keep")
-    elif one:
+    elif one and not recorded:
         policy = policy[:-4]
     keep = policy in KEEP + JOINT
     paired = policy in PAIRED
@@ -104,6 +108,9 @@ def verify_bg(take, suite):
             n = z["inactive_file"] // PAGE - 2560
             check(0 < n < 512 and take("MIX_SPAN ") ==
                   f"MIX_SPAN final={n} index={n-1} queued=1", suite)
+        if recorded:
+            events = [5120, 4096, 5120, 5120, 5120, 4096] if flip else [4096, 5120, 4096, 4096, 4096, 5120]
+            check(take("MIX_HISTORY ") == "MIX_HISTORY ids=" + ",".join(map(str, events)), suite)
         if one:
             knob = fields(take("MIX_CLUSTER "), "before active")
             check(knob["before"] > 0 and knob["active"] == 0, knob)
@@ -161,15 +168,19 @@ def verify_bg(take, suite):
                 check(take("MIX_CLUSTER ") == f"MIX_CLUSTER active=0 restored={knob['before']}", suite)
             ids = fresh[1]["offsets"]
             if policy in JOINT:
-                saved = min(ids) if policy == JOINT[0] else max(ids)
+                saved = fresh[1]["saved"]
+                if recorded:
+                    check(all(t["history"] == events and set(events) <= set(t["offsets"])
+                              for t in fresh), suite)
+                    check(saved == (events[0] if policy == "bg-lfu" else events[-1]), suite)
             else:
                 saved = ids[0 if suite.endswith("-first") else -1]
             check(len(before) == z["resident"] and len(after) == final["resident"], suite)
             check(all(set(u["offsets"]) <= before for u in fresh), suite)
             check(after == (before - set(ids)) | {saved} and final["inactive_file"] == PAGE, saved)
             check(fresh[1]["file"]["queued"] == 0 and (paired or not fresh[1]["stop"]["reason"]), suite)
-            if probe:
-                read_probes(take, ids, saved)
+            if probe or recorded:
+                read_probes(take, events if recorded else ids, saved)
             print("kept offset", saved, "first", ids[0], "last", ids[-1], "removed", len(before-after))
         if carry:
             t = fresh[1]

@@ -165,6 +165,15 @@ static void pair_sample(enum policy policy, unsigned gen)
 		for (unsigned w = 0; w < UP_SPAN_WINDOWS; w++)
 			for (unsigned j = 0; j < q[r.windows + w].count; j++)
 				ids[w][j] = ((w * 512 + j) * 997 + 123) % 8192;
+		if (history_mode(policy)) {
+			assert(parse_history("") && parse_history("1,") && parse_history("1,,2"));
+			assert(parse_history("-1") && parse_history("18446744073709551616"));
+			assert(!parse_history("18446744073709551615") && history[0] == UINT64_MAX);
+			assert(!parse_history("123,1120,123,1120"));
+			assert(history_score(1120, BG_LFU) > history_score(123, BG_LFU));
+			assert(!parse_history("123,1120,123,123,1120"));
+			report_history(gen);
+		}
 		keep_offset(q, &r, ids, policy);
 		assert(!log_offsets(q, &r, gen, ids));
 	}

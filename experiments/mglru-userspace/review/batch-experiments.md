@@ -2366,3 +2366,23 @@ bg-refresh 沿用命令 44。當上一次回收退役時 IF 剩餘少於 IA，da
 - kswapd-bg-probe-high 符合序列 `b338dcba3ba466dc5991754e5cd64bbcada1e02cbb4d1769076b5ed42c0a7a37`
 - kswapd-bg-probe-low 符合序列 `f9657d7708055053381e0e2a74ffe1a491ffc3c8bf344244bdbe4d9735c609f7`
 - kswapd-bg-probe-low 符合序列 `c64ce1fe9ac34d788df88a106deb75a6ce8338a751983c2fa5e29ec354708e12`
+
+### P9 應用程式歷史決定保留頁（222–223）
+
+在隔離 guest 的 upager-quota 加入 bg-lfu、bg-lru。兩者沿用命令 63、64。搭配 --mapping 指向可讀映射，--history 傳入由舊到新的頁索引，以逗號分隔 1 至 32 個無符號十進位整數。啟動時解析一次，兩代用同一份紀錄。LFU 比較出現次數，同次數取最近者。LRU 保留最後讀取的頁。未出現頁並列，以候選順序決定。檔案六窗僅保留一頁，匿名頁仍採三段排序。這只使用應用程式選擇回報的存取，沒有觀測所有記憶體參照。
+
+客體負載在初次載入後、MADV_COLD 之前，額外讀六次對映位元組。每次核對資料後經管線回報頁索引。控制程序將同一序列傳給 daemon。重播器比較兩代輸入、候選索引、保留遮罩、駐留位圖和結算後的兩頁讀取。原序列為 4096、5120、4096、4096、4096、5120，反向對照交換兩個頁號而維持讀取位置及次數。兩組皆固定先探測 4096 再探測 5120。
+
+222 四窗三窗通過，223 四窗全過。八窗的檔案結果一致隨歷史反轉，LFU 保留讀四次的頁，LRU 保留末次讀取頁。保留頁未增加讀取，另一頁增加一次八個磁區。222 的一個 LFU 窗匿名二取 923 頁，仍有 133 頁寫回，僅回收 790，整窗拒收。223 有三窗二取為零，不能證明二取成效。下一步檢查同一程序在換票時更新歷史。
+
+- 222 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
+- kswapd-bg-lfu 失敗序列 `a0c5155cf6140138805f268eab8c20d3358ccc39d991770a95ea42b4d6be93f0`
+- kswapd-bg-lfu 符合序列 `ca05d330c50a417d8741493b24e245a4d8fc53ee52e7b3b173cc9e1b1554bf3d`
+- kswapd-bg-lru 符合序列 `089923aeca2034060c27fcab24c2d6086bc702a9e9970313549338cd16cfc712`
+- kswapd-bg-lru 符合序列 `6f79646bd8fccd2e0f5197ae2fd9e13d30f2b4ddc0df7fc612d3de6372aae5e3`
+
+- 223 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
+- kswapd-bg-lfu-flip 符合序列 `dfc6f570d80b1bd700bf9ca7c387f5987cc8919b228acbf03112e71a37e7bd9f`
+- kswapd-bg-lfu-flip 符合序列 `76af0ea80688725a48f895b3be388a7fbe62b3d2299875055df10a7445f2dbfe`
+- kswapd-bg-lru-flip 符合序列 `24aa589a8154c9614c2fa0fe67e40746015ab34bdfd2ab59880a6cb86233f439`
+- kswapd-bg-lru-flip 符合序列 `514343eebcfe08cc0dceca18e73318a2211d54f4f0db96a7d092bb7c125b5caf`

@@ -15,7 +15,7 @@ static struct read_totals read_disk_totals(void)
 	return t;
 }
 
-static void probe_extremes(unsigned char *file, int low)
+static void probe_extremes(unsigned char *file, int low, int recorded)
 {
 	unsigned bound[2] = { PAGES, 0 };
 	const char prefix[] = "QD_INDEX gen=2 ";
@@ -46,6 +46,10 @@ static void probe_extremes(unsigned char *file, int low)
 		}
 	}
 	check(!ferror(f) && !fclose(f) && bound[0] < bound[1], "extreme offsets");
+	if (recorded) {
+		bound[0] = 4096;
+		bound[1] = 5120;
+	}
 	/* Fixed read order across both arms. Only the retention choice changes. */
 	for (unsigned i = 0; i < 2; i++) {
 		unsigned off = bound[i] * PAGE;

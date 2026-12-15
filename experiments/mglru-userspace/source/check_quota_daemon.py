@@ -7,7 +7,8 @@ from check_mix import CLASS
 from check_quota import ROW, NAMES, split
 from check_repeat import fields, check
 
-JOINT = ("bg-keep-low", "bg-keep-high")
+HISTORY = ("bg-lfu", "bg-lru")
+JOINT = ("bg-keep-low", "bg-keep-high") + HISTORY
 WATCH = ("bg-watch-cache", "bg-watch-write", "bg-watch-split") + JOINT
 ORDER = ("bg-order-cache", "bg-order-write") + WATCH
 REUSE = ("bg-reuse", "bg-reuse-zero", "bg-reuse-new", "bg-reuse-audit") + ORDER
@@ -143,6 +144,15 @@ def age_hash(policy, alt=False, conserve=False):
     return f"{h:016x}"
 
 
+def retained(ids, policy, history):
+    if policy == "bg-keep-low":
+        return min(ids)
+    if policy == "bg-keep-high":
+        return max(ids)
+    last = {v: i for i, v in enumerate(history)}
+    return max(ids, key=lambda v: (history.count(v) if policy == "bg-lfu" else 0, last.get(v, -1)))
+
+
 def verify_daemon(take, policy, stop=False, refresh=False, timed=False):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
@@ -186,6 +196,13 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False):
             return result
         gen = len(result) + 1
         indices = []
+        history = []
+        if policy in HISTORY:
+            match = re.fullmatch(rf"QD_HISTORY gen={gen} ids=([0-9]{{1,20}}(?:,[0-9]{{1,20}}){{0,31}})", line)
+            check(match, line)
+            history = list(map(int, match[1].split(",")))
+            check(max(history) <= U64 and (not result or history == result[0]["history"]), history)
+            line = take("QD_")
         if policy in KEEP + JOINT:
             while line.startswith("QD_INDEX "):
                 item = re.fullmatch(rf"QD_INDEX gen={gen} seq={UINT} start={UINT} ids=([0-9]+(?:,[0-9]+){{0,31}})", line)
@@ -195,7 +212,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False):
         if policy in JOINT:
             ids = [v for _, _, chunk in indices for v in chunk]
             check(ids, "missing mixed offsets")
-            extreme = min(ids) if policy == JOINT[0] else max(ids)
+            extreme = retained(ids, policy, history)
             omitted = divmod(ids.index(extreme), 512)
         selected = []
         sizes = []
@@ -265,6 +282,9 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False):
         check(m and int(m[2]) <= 2000 and int(m[3]) <= (96 if policy in LOG else 64), line)
         entry = dict(gen=gen, reason=m[1], waits=int(m[2]), count=int(m[3]), overflow=0,
                      first_seq=first, seq_anon=a, seq_file=f, anon_fifo=selected, rows=[], aging=[], aging_anon=[], pageout=0)
+        if policy in JOINT:
+            entry["saved"] = extreme
+            entry["history"] = history
         if policy in ORDER:
             entry["order"] = order
         if policy in KEEP + JOINT:
