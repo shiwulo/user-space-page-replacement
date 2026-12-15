@@ -157,6 +157,77 @@ static void ub_ticket_put(struct kref *ref)
 	}
 }
 
+/* No borrowed ticket or task pointer on the lockless refusal path. Only
+ * the pinned task can complete its sample. A new begin resets the CPU.
+ */
+struct ub_writer_probe {
+	struct up_writer_busy data;
+	u64 birth;
+	pid_t owner;
+};
+
+static DEFINE_PER_CPU(struct ub_writer_probe, ub_writer_probes);
+
+static bool ub_writer_owner(struct ub_writer_probe *p)
+{
+	return p->owner == current->pid && p->birth == current->start_boottime;
+}
+
+static long ub_writer_window(unsigned int cmd, unsigned long arg)
+{
+	struct ub_writer_probe *p;
+	struct up_writer_busy out;
+
+	if (current->nr_cpus_allowed != 1)
+		return -EINVAL;
+	p = get_cpu_ptr(&ub_writer_probes);
+	if (cmd == UP_PRE_BUSY_BEGIN) {
+		memset(p, 0, sizeof(*p));
+		p->owner = current->pid;
+		p->birth = current->start_boottime;
+		p->data.pid = task_pid_vnr(current);
+		p->data.cpu = smp_processor_id();
+		put_cpu_ptr(&ub_writer_probes);
+		return 0;
+	}
+	if (!ub_writer_owner(p)) {
+		put_cpu_ptr(&ub_writer_probes);
+		return -ESTALE;
+	}
+	out = p->data;
+	p->owner = 0;
+	put_cpu_ptr(&ub_writer_probes);
+	return copy_to_user((void __user *)arg, &out, sizeof(out)) ? -EFAULT : 0;
+}
+
+static void ub_writer_busy(struct scan_control *sc, const unsigned long *nr)
+{
+	struct ub_writer_probe *p;
+	struct up_writer_busy *s;
+
+	if (!sc->proactive)
+		return;
+	p = get_cpu_ptr(&ub_writer_probes);
+	if (ub_writer_owner(p)) {
+		s = &p->data;
+		s->end_ns = ktime_get_ns();
+		if (!s->start_ns)
+			s->start_ns = s->end_ns;
+		if (nr) {
+			s->passes++;
+			s->anon += nr[LRU_INACTIVE_ANON];
+			s->file += nr[LRU_INACTIVE_FILE];
+			if (sc->may_deactivate & DEACTIVATE_FILE)
+				s->active += nr[LRU_ACTIVE_FILE];
+			if (sc->may_deactivate & DEACTIVATE_ANON)
+				s->active_anon += nr[LRU_ACTIVE_ANON];
+		} else {
+			s->tails++;
+		}
+	}
+	put_cpu_ptr(&ub_writer_probes);
+}
+
 #include "upager_quota.inc"
 
 /* Detach under the lock, then drop references outside it. */
@@ -1135,7 +1206,8 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	struct mem_cgroup *memcg;
 	int cgfd, rc, nid = NUMA_NO_NODE;
 
-	if (cmd != UP_PRE_BIND && cmd != UP_PRE_BIND_ANON && cmd != UP_PRE_BIND_AGE_FILE &&
+	if (cmd != UP_PRE_BUSY_BEGIN && cmd != UP_PRE_BUSY_END &&
+	    cmd != UP_PRE_BIND && cmd != UP_PRE_BIND_ANON && cmd != UP_PRE_BIND_AGE_FILE &&
 	    cmd != UP_PRE_BIND_CHAIN && cmd != UP_PRE_BIND_CHAIN_ANON &&
 	    cmd != UP_PRE_BIND_BACKGROUND && cmd != UP_PRE_BIND_MIX &&
 	    cmd != UP_PRE_BIND_QUOTA && cmd != UP_PRE_BIND_PLAN &&
@@ -1150,6 +1222,8 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 		return -ENOTTY;
 	if (!(ctl->f_mode & FMODE_WRITE) || !capable(CAP_SYS_ADMIN))
 		return -EPERM;
+	if (cmd == UP_PRE_BUSY_BEGIN || cmd == UP_PRE_BUSY_END)
+		return ub_writer_window(cmd, arg);
 	if (cmd == UP_PRE_FILE_BUSY)
 		return put_user((u64)atomic64_read(&ub_file_busy), (u64 __user *)arg);
 	if (cmd == UP_PRE_BIND_TIMED || cmd == UP_PRE_BIND_NODE || cmd == UP_PRE_BIND_SCOPE) {
@@ -1416,8 +1490,10 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 		reason = UP_BG_STOP_PERMISSION;
 	else if (mem_cgroup_get_nr_swap_pages(memcg) < (long)max(a + f, 1UL))
 		reason = UP_BG_STOP_SWAP;
-	if (!spin_trylock(&ub_ticket_lock))
+	if (!spin_trylock(&ub_ticket_lock)) {
+		ub_writer_busy(sc, nr);
 		return NULL;
+	}
 	t = ub_for_node(lv);
 	if (!t || (!t->mixed && !t->quota) || !t->committed || !t->stats.queued ||
 	    t->memcg != memcg || t->nid != lruvec_pgdat(lv)->node_id ||

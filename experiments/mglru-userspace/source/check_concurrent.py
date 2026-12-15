@@ -28,23 +28,32 @@ def overlap(take, writers=None):
     return duration
 
 
-def side_result(before, after, ticket, suite):
+def side_result(before, after, ticket, suite, skipped=(0, 0, 0, 0)):
     a, c0 = before
     z, c1 = after
     c = {k: c1[k] - c0[k] for k in c0}
     used = [ticket[k]["taken"] for k in NAMES]
     validate_active(ticket, used, suite)
-    local_result(z, used)
     ia, fi, af, aa = used
     # Reconcile actual demotions separately from the offered quotas.
     check(sum(row["aged"] for row in ticket["aging"]) == af and
           sum(row["aged"] for row in ticket["aging_anon"]) + ticket["tail"]["aged"] == aa, used)
+    # Busy counts are requested pages only. Test the prediction against
+    # the independent endpoint before rejecting all nonzero skips below.
+    observed = [u + v for u, v in zip(used, skipped)]
+    ia, fi, af, aa = observed
+    actual = [z["swapped"], 8192 - z["resident"], af, aa]
+    local_result(z, actual)
+    check(used[0] <= actual[0] <= ia and used[1] <= actual[1] <= fi, actual)
     check(z["inactive_anon"] - a["inactive_anon"] == aa * PAGE and
-          z["inactive_file"] - a["inactive_file"] == (af - fi) * PAGE, z)
+          z["inactive_file"] - a["inactive_file"] == (af - actual[1]) * PAGE, z)
     check(c["pgscan"] == c["pgscan_proactive"] == ia + fi and
-          c["pgsteal"] == c["pgsteal_proactive"] == fi >= REQUEST // PAGE and
+          c["pgsteal"] == c["pgsteal_proactive"] == actual[1] >= REQUEST // PAGE and
           c["pgrefill"] == c["pgdeactivate"] == af + aa, c)
-    return used
+    if any(skipped):
+        print(f"outside ticket requested={list(skipped)} swapped={actual[0]-used[0]} "
+              f"file_reclaimed={actual[1]-used[1]} aged={af+aa-used[2]-used[3]}")
+    return observed
 
 
 def cluster_intervals(g, writer):
@@ -70,8 +79,22 @@ def intersections(first, second):
     return len(widths), sum(widths)
 
 
+def read_busy(take, writer):
+    b = fields(take("MIX_BUSY "), "side pid cpu passes tails anon file active active_anon start_ns end_ns")
+    check(b["side"] == b["cpu"] == writer["cpu"] and b["pid"] == writer["pid"], b)
+    n = [b[k] for k in NAMES]
+    if b["passes"] or b["tails"]:
+        check(writer["start_ns"] <= b["start_ns"] <= b["end_ns"] <= writer["end_ns"], b)
+        check(bool(b["passes"]) == bool(sum(n)), b)
+    else:
+        check(not (b["start_ns"] or b["end_ns"] or any(n)), b)
+    n[3] += 32 * b["tails"]
+    return n
+
+
 def verify_concurrent(take, suite):
-    timed = suite in ("qd-proactive-timed0", "qd-proactive-timed1")
+    probe = suite in ("qd-proactive-lock0", "qd-proactive-lock1")
+    timed = probe or suite in ("qd-proactive-timed0", "qd-proactive-timed1")
     check(timed or suite in ("qd-proactive-concurrent0", "qd-proactive-concurrent1"), suite)
     high = int(suite[-1])
     check(take("MIX_SCOPE_GUARDS ") ==
@@ -79,6 +102,10 @@ def verify_concurrent(take, suite):
     v0, before = snapshot(take, 0)
     writers, clusters = [], []
     ns = overlap(take, writers)
+    requested = [[0] * 4 for _ in range(2)]
+    if probe:
+        requested = [read_busy(take, w) for w in writers]
+        print(f"{suite} skipped_requests={requested}")
     v1, after = snapshot(take, 1)
     for side in range(2):
         d = fields(take("MIX_PAR_DELTA "), "side pages swapped absent")
@@ -99,7 +126,7 @@ def verify_concurrent(take, suite):
             check(not idle["clusters"], suite)
             clusters.append(cluster_intervals(live, writers[side]))
         seq.extend(g["seq_anon"] for g in gens)
-        used.append(side_result(before[side], after[side], live, suite))
+        used.append(side_result(before[side], after[side], live, suite, requested[side]))
         check(fields(take("MIX_EXIT "), "current")["current"] > 0, suite)
     if timed:
         count, joint = intersections(*clusters)
@@ -110,9 +137,12 @@ def verify_concurrent(take, suite):
     check(used[high][3] > used[1-high][3], used)
     delta = [v1[k] - v0[k] for k in VM.split()]
     anon, file = (sum(row[k] for row in used) for k in (0, 1))
-    check(delta == [anon, file, 0, file, 0, 0], delta)
+    file_steal = sum(8192 - z[0]["resident"] for z in after)
+    check(delta == [anon, file, 0, file_steal, 0, 0], delta)
     for side in range(2):
         check(take("MIX_SCOPE_READ ") == f"MIX_SCOPE_READ side={side} data_ok=1", suite)
     check(take("MIX_READ ") == "MIX_READ data_ok=1 oom=0 killed=0", suite)
     check(take("END ") == f"END {suite} 0", suite)
+    if any(map(any, requested)):
+        raise ValueError(f"skipped requests match scan and age deltas {requested}, not full coverage")
     print(f"{suite} write_interval_overlap_ns={ns} taken={used}")

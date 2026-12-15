@@ -2160,3 +2160,17 @@ bg-refresh 沿用命令 44。當上一次回收退役時 IF 剩餘少於 IA，da
 - qd-proactive-timed0 符合序列 `acee0b0ffe4552e9c9fe8339d5742d5f26a583642113fde591c36359bfe31781`
 - qd-proactive-timed1 符合序列 `c1a3943d0f4bb31402dca9122aa0b9fb393b71d244d7032021f29f5b7a2bcc45`
 - qd-proactive-timed1 符合序列 `67f4842f63d1968ffddf775e26bf8c4311455827a2f32d02666fafd4b27f2971`
+
+### P10 非等待取票拒絕的獨立量測（203）
+
+固定 CPU 的寫入程序在受控 guest 以指令 55 開始、56 結束，記錄 trylock 失敗的 proactive 掃描要求與迴圈後降級次數。每 CPU 一窗，僅相同程序識別與開始時間可讀，不保存程序或票的指標。對照寫入區間、票內各列、端點 LRU 和全機計數，重讀須拒絕。
+
+六次有四次未跳過且完整對帳。兩次有鎖忙，均拒收。第一次第零組跳過一輪與一次尾端降級，匿名和檔案需求 4、7，降級需求 12、37，票外實際掃描 11 頁，換出 4、實收檔案 7、降級 49。第二次第一組跳過一輪，需求 8、15、26、13，票外掃描 23 頁、降級 39 頁，換出 7、檔案實收 5。兩次掃描與降級差額皆可對帳，需求和實收須分開計算。不能據此判定第 192 或 202 組的成因。
+
+- 203 映像 SHA-256 `f743d62a9984dc9e348347f1da63809fe6a866e42b05199e8b982f1d5a7c87f2`
+- qd-proactive-lock0 符合序列 `87c7326267154f197817eb24354d71db91dac26fe2bc199ddbe1e7209e87ab94`
+- qd-proactive-lock0 失敗序列 `9b44b653f787f679c2bb75d5fc111c59fbcc5a7f9af09f9428a13ddf003899f8`
+- qd-proactive-lock0 失敗序列 `bf3819a9f8f41d379561dfb84c6b920d3918b79a3b75c1b80ea249cb965a0910`
+- qd-proactive-lock1 符合序列 `58a946192d2d8bd0fb3018339104c662a7717b0550b131c74ec929dec6e8921d`
+- qd-proactive-lock1 符合序列 `88b8b53af8f2c573ff32adf5b6a47782e15401d6fcedc7b4a34c46b2ac75aad8`
+- qd-proactive-lock1 符合序列 `d2216408c548d60cc9c827d48c6dd51e44b524ae4fcc6d22568d4d99665a8e93`

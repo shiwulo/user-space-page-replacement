@@ -233,6 +233,15 @@ struct up_scope_times {
 	struct up_cluster_time first[64];
 };
 #define UP_PRE_SCOPE_TIMES _IOR(0xb7, 54, struct up_scope_times)
+/* One diagnostic window for a single pinned proactive writer on this CPU.
+ * Sum requested pages on failed trylock, not pages scanned or reclaimed.
+ */
+struct up_writer_busy {
+	__aligned_u64 start_ns, end_ns, anon, file, active, active_anon;
+	__u32 pid, cpu, passes, tails;
+};
+#define UP_PRE_BUSY_BEGIN _IO(0xb7, 55)
+#define UP_PRE_BUSY_END _IOR(0xb7, 56, struct up_writer_busy)
 #define UP_PRE_BIND_NODE _IOW(0xb7, 40, struct up_node_bind)
 /* Same 16 offers as BG_WIDE, exactly 448 picks per window. */
 #define UP_PRE_BIND_BG_DEEP _IOW(0xb7, 41, __s32)

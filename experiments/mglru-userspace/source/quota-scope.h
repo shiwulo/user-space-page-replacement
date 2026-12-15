@@ -226,7 +226,7 @@ static int scope_wave(int disk, unsigned high, int concurrent)
 
 	for (unsigned i = 0; i < 2; i++) {
 		daemon[i] = launch_at(i == high ? "proactive-aa-75" : "proactive-half",
-				      1, 0, pair_logs[i], scope_group[i], concurrent == 2 ? "--timed-scope" : "--scope");
+				      1, 0, pair_logs[i], scope_group[i], concurrent >= 2 ? "--timed-scope" : "--scope");
 		while (!ticket_staged(i, 1)) {
 			check(stamp_ns() - start < UINT64_C(500000000), "scope first bind");
 			usleep(2000);
@@ -242,7 +242,7 @@ static int scope_wave(int disk, unsigned high, int concurrent)
 
 	/* Defer serial output until both writes, samples and stops. */
 	if (concurrent) {
-		concurrent_run(&pair, cg, p, w, start);
+		concurrent_run(&pair, cg, p, w, start, concurrent == 3 ? ctl : -1);
 	} else {
 		scope_sample(&p[0], w);
 		for (unsigned i = 0; i < 2; i++) {

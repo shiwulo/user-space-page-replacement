@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Included by quota-scope.h after the common sampling helpers. */
 struct concurrent_write {
+	struct up_writer_busy busy;
 	uint64_t ready, start, end;
 	ssize_t n;
 	int error;
@@ -14,7 +15,7 @@ struct concurrent_pair {
 };
 
 static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
-			   struct scope_point points[3], struct dual_worker w[2], uint64_t start)
+			   struct scope_point points[3], struct dual_worker w[2], uint64_t start, int ctl)
 {
 	static const char request[] = "2097152 swappiness=100";
 	int ready[2], go[2];
@@ -42,6 +43,8 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 			int fd = openat(cg[i], "memory.reclaim", O_WRONLY | O_CLOEXEC);
 
 			check(fd >= 0 && sched_getcpu() == (int)i, "writer ready");
+			if (ctl >= 0)
+				check(!ioctl(ctl, UP_PRE_BUSY_BEGIN), "begin writer probe");
 			r->ready = stamp_ns();
 			signal_fd(ready[1]);
 			close(ready[1]);
@@ -51,6 +54,14 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 			int error = n < 0 ? errno : 0;
 			uint64_t end = stamp_ns();
 
+			if (ctl >= 0) {
+				struct up_writer_busy empty;
+
+				check(!ioctl(ctl, UP_PRE_BUSY_END, &r->busy) &&
+				      r->busy.pid == (unsigned)getpid() && r->busy.cpu == i &&
+				      ioctl(ctl, UP_PRE_BUSY_END, &empty) == -1 && errno == ESTALE,
+				      "end writer probe");
+			}
 			r->start = begin;
 			r->end = end;
 			r->n = n;
@@ -92,6 +103,15 @@ static void concurrent_report(const struct concurrent_pair *pair)
 		check(r[i].ready <= pair->release && pair->release <= r[i].start &&
 		      r[i].start < r[i].end && r[i].n == (ssize_t)strlen("2097152 swappiness=100") &&
 		      !r[i].error, "concurrent write");
+	for (unsigned i = 0; i < 2; i++) {
+		const struct up_writer_busy *b = &r[i].busy;
+
+		if (b->pid)
+			printf("MIX_BUSY side=%u pid=%u cpu=%u passes=%u tails=%u anon=%llu file=%llu "
+			       "active=%llu active_anon=%llu start_ns=%llu end_ns=%llu\n",
+			       i, b->pid, b->cpu, b->passes, b->tails, b->anon, b->file, b->active,
+			       b->active_anon, b->start_ns, b->end_ns);
+	}
 	/* Only the wall-clock intervals around write(2) must intersect. */
 	check(r[0].start < r[1].end && r[1].start < r[0].end, "no write overlap");
 	check(!munmap(pair->result, PAGE), "writer results");

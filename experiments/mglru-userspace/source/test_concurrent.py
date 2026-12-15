@@ -68,3 +68,22 @@ class Cluster(unittest.TestCase):
                 cluster_intervals(g | dict(clusters=[t | {key:value}]), w)
         with self.assertRaises(ValueError):
             cluster_intervals(g | dict(clusters=[]), w)
+
+
+class BusyWindow(unittest.TestCase):
+    def test_identity_and_time(self):
+        from check_concurrent import read_busy
+        writer = dict(cpu=1, pid=55, start_ns=10, end_ns=60)
+        sample = dict(side=1, pid=55, cpu=1, passes=1, tails=0, anon=4, file=1,
+                      active=2, active_anon=0, start_ns=19, end_ns=19)
+
+        def replay(**change):
+            line = "MIX_BUSY " + " ".join(f"{k}={v}" for k, v in (sample | change).items())
+            return read_busy(lambda _: line, writer)
+
+        self.assertEqual(replay(), [4, 1, 2, 0])
+        self.assertEqual(replay(tails=1, end_ns=30), [4, 1, 2, 32])
+        self.assertEqual(replay(anon=0, file=0, active=0, passes=0, tails=1), [0, 0, 0, 32])
+        for key, v in dict(pid=54, cpu=0, side=0, passes=0, start_ns=9, end_ns=61).items():
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                replay(**{key:v})
