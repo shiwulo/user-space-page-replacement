@@ -51,3 +51,15 @@ python3 -B test_diagnostic.py
 每列 run_cnt 與兩個 CPU 的 map 呼叫總數一致，非選定 CPU 的呼叫都被跳過。18 列 tracepoint 均記錄非 legacy、卸載後 ENOENT、missed 不適用。只有 native_semantic 的兩列有正增量。14 列 kprobe 都記錄已查 missed 且為零。健康列回報 rb_drops、abi_mismatch、unknown_enum、inst_uninit 都為零。
 
 原始 phase rc=2，eq3_reconciled=false。此檢查限定每條 link 使用獨立程式的輸出格式。它不驗證完整 perf fd 生命期，亦不能以零命中證明 16 列的觀測活性。沒有 B 或 A2。
+
+## D04 雙 CPU canary 對照
+
+另以固定工具組及核心建立衍生 initramfs，改用診斷 init，保留其餘 18 個成員的內容及模式。三次獨立開機均只跑符號稽核、含 tracepoint 的 canary 及僅 kprobe 的 canary。每次四個端點均為兩顆 CPU 在線且已啟用 BPF 統計。稽核三次均回傳 2，11 個符號中 shrink_node、age_node、eviction、refault 對應的四項不可觀測。
+
+兩模式各三次均回報附掛兩條 canary kprobe，tracepoint 分別為 18 及 0。兩 CPU 陽性各 8，拆除 CPU1 後增量為 8、0。六份摘要均回報已檢查 kprobe missed 且為零、卸載清理及執行次數對帳成功。這些是工具摘要，缺逐條原始帳及整窗健康資料。
+
+原離線檢查器要求 wrong_cpu_skips 為零，三次都拒收。保留此結果並另行重讀，僅將該欄作為無號計數記錄。六筆均為 24。每次重讀另以八種竄改確認能拒絕型別、範圍、陽性、拆除增量、結束標記、守恆及 missed 異常。
+
+固定版本先執行 BPF 程式陣列，canary 先記 invocation，再依目前 CPU 過濾，只有相符才檢查 phase 與命中。在每次觸發遍歷所有存活實例且沒有其他觸發的模型下，陽性兩個 CPU 各有 8 次異 CPU 跳過，拆除後 CPU1 另有 8 次，合計 24。跳過已計入 invocation。總數無法驗證分布，含 tracepoint 的模式更會合併其他來源。不能把 24 定為驗收值，也不能據此主張 tracepoint 無漏失。
+
+未執行完整 14 條 kprobe 的負載窗或早關負對照。未與其他開機拼接，O1 仍待驗。

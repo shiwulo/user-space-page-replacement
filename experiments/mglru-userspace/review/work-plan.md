@@ -28,7 +28,7 @@
 | A1P | C3,A0 | 整合端、agy | [root 診斷](diagnostic-findings.md)兩個 vCPU 各見 58 次 ID 1，仍缺完整對照。清冊與同建置物件、語意邊及寬探逐一對帳，交代未解析項和正式 fixture，不跨窗補證 |
 | R0 | I2 | 整合端 | 對照 ok、bad、off 回歸與逐位元組讀回。[整筆等待模型](wait-budget.md)已驗合成反例。[候選映像三次開機](r0-candidate.md)已核對 18 筆等待及兩種靜默對照，保留兩次前測失敗。仍待 I2 與獨立時間戳 |
 | M0 | A1P,R0 | 整合端、獨立審查 | 依 [M0 合約](../docs/M0-v1.1-contract.md) 四項逐項結案。不能從 3/4 猜定所缺項 |
-| O1 | C1,C3,A0 | 整合端 | [獨立 A1 附掛紀錄](diagnostic-findings.md)已核對 32 列。仍須同版 ABI、32 條 link、逐 CPU 陽性與缺掛及早關負對照。保存全窗健康和卸載結果 |
+| O1 | C1,C3,A0 | 整合端 | [獨立 A1 附掛紀錄](diagnostic-findings.md)已核對 32 列。D04 另做三次雙 CPU canary 拆除對照，稽核仍缺四項。仍須同版 ABI、32 條 link、逐 CPU 陽性與缺掛及早關負對照。保存全窗健康和卸載結果 |
 | E1 | I2,O1 | 整合端、Codex | [單次中止紀錄](diagnostic-findings.md)已核對 LATE，未取得有效 S1。診斷正常 B 的 ESTALE。逐筆比對回覆內容、接收原因與有效期限，排除重送或延長等待混淆。必要修正回 I1 重建 |
 | F0 | G2,C3 | Codex、agy | [九組測試窗草案](M1-fixtures.md)及[摘要檢查器](F0-offline.md)已完成合成測試。待鎖定 root、leaf、微型選頁、rmap、shadow/refault、debugfs、壓力及背景各窗的觸發與對照規格。待確認實際可觸發 |
 | F1 | M0,O1,E1,F0 | 整合端 | 同映像各窗重建等價負載，依 A1 → B → A2 取獨立 S0/S1，逐筆驗 Eq1–3、等待、零判讀、端點靜止與排空 |
