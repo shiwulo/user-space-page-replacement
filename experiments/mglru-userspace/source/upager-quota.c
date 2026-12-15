@@ -1035,7 +1035,23 @@ static int log_times(int fd, uint64_t gen, const struct up_quota_result *ledger)
 
 /* Only the 4 inactive file windows, in the order used at commit. */
 static unsigned anon_percent, scan_percent;
-static int auto_percent, auto_volume;
+static int auto_percent, auto_volume, adaptive_age;
+
+/* Favor the less protected class for demotion. Keep the boosted target
+ * within one cluster wherever the kernel lower bound permits it.
+ */
+static void direct_age(struct up_direct_reply *d, int protect_file)
+{
+	for (unsigned b = 1; b <= 512; b++) {
+		unsigned half = (b + 1) / 2, more = b - b / 4;
+
+		if (more > 32)
+			more = half > 32 ? half : 32;
+		d->base.age[b] = protect_file ? half : more;
+		d->base.age_anon[b] = protect_file ? more : half;
+	}
+	d->tail_pages = protect_file ? 6 : 4;
+}
 
 /* Both queues receive at least one page when the request allows it.
  * Ties favor file. A single page always goes to file.
@@ -1286,6 +1302,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		if (!rc && auto_percent) {
 			marked = count_marked();
 			anon_percent = heat_percent(marked);
+			if (adaptive_age)
+				direct_age(&buf.direct, anon_percent == 25);
 			if (auto_volume)
 				scan_percent = anon_percent == 25 ? 75 : 100;
 		}
@@ -1482,7 +1500,7 @@ int main(int argc, char **argv)
 	retry_clock = pair_retry || (argc > 1 && !strcmp(argv[argc - 1], "--retry-clock"));
 	argc -= retry_clock;
 	warm_best = argc == 10 && !strcmp(argv[9], "--warm-best");
-	int single = warm_best || ((argc == 6 || argc == 8 || argc == 10 || argc == 12 || argc == 14 || argc == 16) && !strcmp(argv[argc - 1], "--single-wave"));
+	int single = warm_best || ((argc == 6 || argc == 8 || argc == 10 || argc == 12 || argc == 14 || argc == 16 || argc == 18) && !strcmp(argv[argc - 1], "--single-wave"));
 	int nid = -1, scope = 0, i;
 	enum policy p;
 
@@ -1499,6 +1517,8 @@ int main(int argc, char **argv)
 			mapping = argv[i + 1];
 		else if (!strcmp(argv[i], "--avoid-bitmap") && !avoid_bitmap && !avoid_every)
 			avoid_bitmap = argv[i+1];
+		else if (!strcmp(argv[i], "--age") && !adaptive_age && !strcmp(argv[i+1], "auto"))
+			adaptive_age = 1;
 		else if (!strcmp(argv[i], "--scan-percent") && !scan_percent && !auto_volume) {
 			if (!strcmp(argv[i + 1], "auto")) {
 				auto_volume = 1;
@@ -1553,13 +1573,13 @@ int main(int argc, char **argv)
 	for (p = ANON; p < POLICY_COUNT && name && strcmp(name, policies[p]); p++)
 		;
 	if ((retry_clock && !watch_mode(p)) || (warm_best && !two_mode(p)) || (history_fd >= 0) != live_mode(p) || !!events != history_mode(p) || (events && parse_history(events)) ||
-	    (auto_volume && !auto_percent) || (scan_percent && !anon_percent && !auto_percent) ||
+	    (adaptive_age && (!auto_volume || p != TAIL_HALF)) || (auto_volume && !auto_percent) || (scan_percent && !anon_percent && !auto_percent) ||
 	    ((anon_percent || auto_percent) && scope != 5) || ((avoid_every || avoid_bitmap) && scope < 4) || (scope == 5 && !avoid_bitmap) ||
 	    !!mapping != (avoid_bitmap || avoid_every || joint_mode(p) || p == BG_SPAN_FIRST || p == BG_SPAN_LAST) ||
 	    (refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (scope >= 3 ? (p != TAIL_HALF && p != TAIL_FULL) : nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only) | --direct-scope N | --direct-audit N | --direct-long N (requires bitmap) (tail policies only)] [--mapping PATH (file retention)] [--scan-percent 50..100|auto (auto requires --anon-percent auto)] [--anon-percent auto|1..99 (direct-long only)] [--avoid-every N | --avoid-bitmap PATH (direct audit)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)] [--retry-clock | --retry-pair | --retry-mirror]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only) | --direct-scope N | --direct-audit N | --direct-long N (requires bitmap) (tail policies only)] [--mapping PATH (file retention)] [--age auto (requires tail-half and automatic scan)] [--scan-percent 50..100|auto (auto requires --anon-percent auto)] [--anon-percent auto|1..99 (direct-long only)] [--avoid-every N | --avoid-bitmap PATH (direct audit)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)] [--retry-clock | --retry-pair | --retry-mirror]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

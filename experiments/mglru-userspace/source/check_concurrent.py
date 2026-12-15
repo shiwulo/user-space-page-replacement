@@ -135,7 +135,8 @@ def complete_assignment(ticket):
 
 def verify_concurrent(take, suite):
     retry = suite in ("qd-proactive-retry0", "qd-proactive-retry1")
-    auto_scan = suite in ("qd-direct-autoscan0", "qd-direct-autoscan1")
+    auto_age = suite in ("qd-direct-autoage0", "qd-direct-autoage1")
+    auto_scan = auto_age or suite in ("qd-direct-autoscan0", "qd-direct-autoscan1")
     burst = auto_scan or suite in ("qd-direct-burst0", "qd-direct-burst1")
     shift = burst or suite in ("qd-direct-shift0", "qd-direct-shift1")
     adaptive = shift or suite in ("qd-direct-adaptive0", "qd-direct-adaptive1")
@@ -193,7 +194,7 @@ def verify_concurrent(take, suite):
         if direct:
             policy = "tail-full" if not ratio and side == high else "tail-half"
         gens = verify_daemon(take, policy, timed=timed, audit_file=audit, long_direct=direct_retry or suite[:-1] == "qd-direct-long",
-                             high=high if adaptive else None, shift=shift, auto_volume=auto_scan,
+                             high=high if adaptive else None, shift=shift, auto_volume=auto_scan, auto_age=auto_age,
                              percent=(25 if side == high or volume else 12) if ratio and not adaptive else 0,
                              volume=(100 if side == high else 75) if volume else 0,
                              stride=side if side in absent else None, bitmap="both" if both else bitmap)

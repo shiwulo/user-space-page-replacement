@@ -71,7 +71,8 @@ static pid_t launch_at(const char *policy, int single, int nid, const char *path
 		if (nid >= 0 && !strcmp(selector, "--volume-auto")) {
 			execl("/bin/upager-quota", "upager-quota", "--cgroup", group, "--policy", policy,
 			      "--direct-long", "0", "--mapping", "/dev/vdb", "--avoid-bitmap", "/exclusions",
-			      "--anon-percent", "auto", "--scan-percent", "auto", NULL);
+			      "--anon-percent", "auto", "--scan-percent", "auto",
+			      auto_age ? "--age" : NULL, "auto", NULL);
 			_exit(127);
 		}
 		if (nid >= 0 && (!strcmp(selector, "--volume-full") || !strcmp(selector, "--volume-trim"))) {

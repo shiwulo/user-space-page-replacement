@@ -136,6 +136,8 @@ def pick(line, gen, name, window=None, limit=384, size=512, omit=None, stride_ma
 
 
 def age_budget(policy, b):
+    if policy == "boost":
+        return max((b+1)//2, min(32, (3*b+3)//4))
     if policy == "aa-75":
         return (3 * b + 3) // 4
     return b if policy in ("tri-full", "tri-early") else (b + 1) // 2
@@ -179,7 +181,7 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     result = []
@@ -311,9 +313,14 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
         if auto_volume:
             check(high is not None, "missing application heat")
             volume = 75 if percent == 25 else 100
+        file_age = policy
+        if auto_age:
+            check(auto_volume and policy == "tail-half", policy)
+            anon_age = "boost" if percent == 25 else "tri-half"
+            file_age = "tri-half" if percent == 25 else "boost"
         digest = table_hash(policy, percent, volume)
         line = take("QD_STAGED ")
-        extra = f" seq_active={f+width} active={capacity} age_hash={age_hash(policy)}" if tri and not files else ""
+        extra = f" seq_active={f+width} active={capacity} age_hash={age_hash(file_age)}" if tri and not files else ""
         if policy in QUAD:
             extra += f" seq_active_anon={f+2*width} active_anon={capacity} age_anon_hash={age_hash(anon_age)}"
         if policy == "bg-alt":
@@ -342,7 +349,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                 fifo, marked = fifo
         if long_direct:
             check(policy in ("tail-full", "tail-half") and audit_file and bitmap, policy)
-            tail_pages = 8 if policy == "tail-full" else 4
+            tail_pages = 8 if policy == "tail-full" else 6 if auto_age and percent == 25 else 4
             check(take("QD_PLAN ") == f"QD_PLAN gen={gen} tail={tail_pages}", policy)
         if high is not None:
             check(take("QD_HEAT ") == f"QD_HEAT gen={gen} marked={marked}", marked)
@@ -425,7 +432,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                 active = totals[kind]
                 check(x["gen"] == gen and x["idx"] == idx and x["before"] <= maximum and
                       x["aged"] <= x["isolated"] <= x["taken"] <= x["assigned"] ==
-                      age_budget(anon_age if aa else policy, x["before"]) <= capacities[kind] - active["taken"], x)
+                      age_budget(anon_age if aa else file_age, x["before"]) <= capacities[kind] - active["taken"], x)
                 if not b and not aa:
                     check(0 < x["taken"] == x["assigned"], x)
                 check(x["taken"] >= min(x["assigned"], 32), x)

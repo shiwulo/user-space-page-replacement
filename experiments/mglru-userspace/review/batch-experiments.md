@@ -2921,3 +2921,18 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - qd-direct-autoscan0 符合序列 `6a6bff5027bb8e84ca05ff4de776e5b9d63290ca6a8a5f16362f7ad8776bfedd`
 - qd-direct-autoscan1 失敗序列 `779fb78b1bb81b5d262a4e70a1d729a16d1fa133090aabae0b8e6bc8e1235995`
 - qd-direct-volume0 符合序列 `ddf8ea37cd632a62faa1824ccb5d2540bd5fa0492c02a1fb59bb291d801ffa19`
+
+### 290–291 同步調整兩類活躍降級
+
+--age auto 配合兩項自動掃描決策。高交集時檔案降級半額，匿名加量、尾端 6。低交集時交換加量類別，尾端 4。加量取四分之三向上取整，在不低於半額下限制為 32 頁。完整驗算每代兩種表雜湊、尾端、逐列取用及獨立端點。
+
+兩輪交換熱度四窗及自動掃描舊對照過。高交集側匿名換出 230、檔案實收 713、檔案降級 627、匿名降級 989，低交集側依次 107、711、670、668。106 項離線測試及 C sanitizer 回歸過。全窗計數不能辨認每個活躍候選的去向。
+
+- 290 映像 SHA-256 `7f7e68dcd21b3ecb355e429c22f6a153c7468110420eafb17a76eee319ea1e6e`
+- qd-direct-autoage0 符合序列 `a62fb4d1df30fd45608d772897276489825b015f2b4de9188f1c8adb78427506`
+- qd-direct-autoage1 符合序列 `0f8da0599ffe673f928561a8d6b113a55129bc2cc52180a629b2afa84d5b5f84`
+
+- 291 映像 SHA-256 `7f7e68dcd21b3ecb355e429c22f6a153c7468110420eafb17a76eee319ea1e6e`
+- qd-direct-autoage0 符合序列 `338422616c87ccac5ed8acff118363fdffd226c7bcb0042162b8e3be48845c25`
+- qd-direct-autoage1 符合序列 `b44003faf0317d19a15648c1860078dcc84350ce7951647b4709a37e161f23f2`
+- qd-direct-autoscan0 符合序列 `fe5cd210cfb9bab7852e31a0636e7ca5eea8fda5d30131ee07670704a7c7471c`

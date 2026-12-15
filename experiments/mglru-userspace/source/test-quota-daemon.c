@@ -629,6 +629,18 @@ static void direct_sample(enum policy p)
 			assert(r.file[b] && !!r.anon[b] == (total > 1));
 		}
 	}
+	for (int hot = 0; hot <= 1; hot++) {
+		direct_age(&buf.direct, hot);
+		assert(buf.direct.tail_pages == (hot ? 6 : 4));
+		for (unsigned b = 1; b <= 512; b++) {
+			unsigned small = hot ? r.age[b] : r.age_anon[b];
+			unsigned large = hot ? r.age_anon[b] : r.age[b];
+
+			assert(small == (b + 1) / 2 && large >= small && large <= b);
+			assert(large <= 32 || large == small);
+			assert(large >= 32 || large == (3*b + 3) / 4);
+		}
+	}
 	base->count = 129;
 	assert(report(1, "stop", 0, &d.base, 4, p, NULL, NULL, &d.extra, NULL, NULL) == EPROTO);
 	base->count = 64;
