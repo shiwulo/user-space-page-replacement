@@ -7,7 +7,9 @@ src=$(cd "$(dirname "$0")" && pwd)
 mode=${1:-}
 (( $# == 1 )) || exit 2
 case "$mode" in
-    swap-single[01]|swap-idle[01]|swap-late[01]|swap-both[01]) ;;
+    swap-base[01]|swap-full[01]|swap-half[01]|swap-touch[01]|\
+    swap-idlefile[01]|swap-rescue[01]|swap-dual[01]) check=check_swap_file.py ;;
+    swap-single[01]|swap-idle[01]|swap-late[01]|swap-both[01]) check=check_swap_choice.py ;;
     *) exit 2 ;;
 esac
 run=$(mktemp -d "$PWD/swap-choice.XXXXXXXX")
@@ -40,4 +42,4 @@ timeout -k 5 90 "${QEMU:-qemu-system-x86_64}" \
     -append "console=ttyS0 rdinit=/init loglevel=3 upager_lab_driver=1 upager_pressure_guest=1 transparent_hugepage=never oops=panic panic=1 upager_reclaim_trace=1 upager_charge_trace=1" \
     </dev/null >serial.raw 2>qemu.err
 sha256sum serial.raw kernel.dump >manifest.after
-exec python3 -B "$src/check_swap_choice.py" .
+exec python3 -B "$src/$check" .

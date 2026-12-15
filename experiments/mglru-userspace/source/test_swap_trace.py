@@ -2,7 +2,7 @@
 """Negative controls for separating asynchronous writes from direct reclaim."""
 from unittest import TestCase, main
 
-from check_swap_trace import verify_trace
+from check_swap_trace import verify_pair_trace, verify_trace
 from test_charge_decision import ARM, CLAIM, DIRECT, FAULT, PATH, RETURN, RING, stack
 
 
@@ -44,6 +44,65 @@ def fixture(mode="late", cold=0, misses=2):
              PATH + f"ub_ring_enter sample=1 route=drain seq=4 count={n} rc=0 "
              f"isolated={sent} freed={sent}", *stack(ARM), ring(6, 122)]
     return rows
+
+
+def pair_fixture(mode="rescue", cold=1):
+    files = 0 if mode == "base" else 16 if mode == "half" else 32
+    recent = mode in ("touch", "dual")
+    freed = files - recent
+    native = 32 - freed
+    rows = fixture("late", cold, int(native != 0))
+    if files:
+        rows = [s.replace("op=135", "op=136").replace("posted=1", "posted=2") for s in rows]
+        i = next(i for i, row in enumerate(rows) if "route=direct" in row)
+        pair = [PATH + "ub_ring_reclaim sample=1 route=pair seq=4 need=32 anon_freed=0 "
+                f"offered={files} prefix={files} rc=0",
+                *(x.replace("regular-live", "swap-choice") for x in stack(CLAIM))]
+        if mode in ("rescue", "idlefile", "dual"):
+            base = 8320 if cold else 8192
+            pair.append(f"vmscan: UP_CHARGE spare seq=4 index=0 primary={base+112} "
+                        f"spare={base+1} used={int(mode != 'idlefile')}")
+        mask = (1 << freed) - 1
+        hot = 0x80000000 if recent else 0
+        pair.append(PATH + "ub_ring_reclaim sample=2 route=claim bg=0 anon=0 seq=4 index=0 run=0 "
+                    f"count={files} rc=0 scanned={freed} isolated={mask:08x} recent={hot:08x} "
+                    f"sent=00000000 freed={mask:08x} budget=0")
+        rows[i] = PATH + f"shrink_lruvec sample=1 route=direct prior=0 goal=32 freed={freed} " + \
+            f"satisfied={int(not native)}"
+        rows[i:i] = pair
+    return [s.replace("mode=late", "mode="+mode).replace("prior=1 ", f"prior={freed} ")
+            .replace("scan=89 steal=40 reclaimed=40", f"scan={native} steal={native} reclaimed=32")
+            .replace("returned=40", "returned=32") for s in rows]
+
+
+class PairedTrace(TestCase):
+    def test_conditional_files(self):
+        for cold in (0, 1):
+            for mode, n in (("base", 32), ("half", 16), ("touch", 1), ("dual", 1),
+                            ("full", 0), ("idlefile", 0), ("rescue", 0)):
+                rows = pair_fixture(mode, cold)
+                self.assertEqual(verify_pair_trace(rows, mode, cold, 80), (n, n, 32))
+                with self.assertRaises(ValueError):
+                    verify_trace(rows, mode, cold, 80)
+
+    def test_wrong_credit_or_order(self):
+        rows = pair_fixture()
+        for a, b in (("posted=2", "posted=1"), ("op=136", "op=135"),
+                     ("need=32", "need=33"), ("anon_freed=0", "anon_freed=32"),
+                     ("prefix=32", "prefix=31"), ("primary=8432", "primary=8433"),
+                     ("spare=8321 used=1", "spare=8321 used=0"),
+                     ("sample=2 route=claim", "sample=1 route=claim"),
+                     ("sent=00000000", "sent=ffffffff"), ("satisfied=1", "satisfied=0"),
+                     ("scan=0 steal=0", "scan=32 steal=32"), ("returned=32", "returned=64")):
+            i = next(i for i, row in enumerate(rows) if a in row)
+            with self.subTest(field=a), self.assertRaises(ValueError):
+                verify_pair_trace(rows[:i] + [rows[i].replace(a, b)] + rows[i+1:], "rescue", 1, 80)
+
+    def test_missing_pair_stack(self):
+        rows = pair_fixture()
+        i = next(i for i, row in enumerate(rows) if "route=pair" in row)
+        with self.assertRaises(ValueError):
+            verify_pair_trace(rows[:i+1] + rows[i+1+len(stack(CLAIM)):], "rescue", 1, 80)
 
 
 class SwapTrace(TestCase):

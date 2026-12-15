@@ -83,9 +83,22 @@ static int wait_child(pid_t pid)
 	return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 
-static pid_t launch(int ring, int spare)
+static int file_spare(const char *mode)
+{
+	return !strcmp(mode, "idlefile") || !strcmp(mode, "rescue") || !strcmp(mode, "dual");
+}
+
+static int file_pool(const char *mode)
+{
+	return !strcmp(mode, "base") || !strcmp(mode, "half") ||
+	       !strcmp(mode, "full") || !strcmp(mode, "touch") || file_spare(mode);
+}
+
+static pid_t launch(int ring, const char *mode)
 {
 	pid_t owner = getpid(), pid = fork();
+	int spare = strcmp(mode, "single");
+	int pair = file_pool(mode) && strcmp(mode, "base");
 
 	CHECK(pid >= 0);
 	if (pid) {
@@ -101,7 +114,9 @@ static pid_t launch(int ring, int spare)
 	execl("/bin/upager-ringd", "upager-ringd", "--ring-fd", "3", "--mode", "anon",
 	      "--drain-ms", "300", "--batch", "32", "--swappiness", "201",
 	      "--interval-ms", "250", "--hold-ms", "3000", "--tie-seed", "159",
-	      "--max-dones", "1", spare ? "--swap-spare" : NULL, "1", (char *)NULL);
+	      "--max-dones", pair ? "2" : "1", spare ? "--swap-spare" : NULL, "1",
+	      pair ? "--swap-file" : NULL, !strcmp(mode, "half") ? "16" : "32",
+	      file_spare(mode) ? "--swap-file-spare" : NULL, "1", (char *)NULL);
 	_exit(127);
 }
 
@@ -124,7 +139,7 @@ static unsigned char tag(unsigned off, int file)
 	return 1 + (off / PAGE * (file ? 13 : 17) + off / 251) % 251;
 }
 
-static int prepare(unsigned char *anon, unsigned char *file, unsigned char *scratch)
+static int prepare(unsigned char *anon, unsigned char *file, unsigned char *scratch, int mixed)
 {
 	int fd = open("/proc/self/mem", O_RDONLY | O_CLOEXEC);
 	int ctl = open("/sys/kernel/debug/upager_policy", O_RDWR | O_CLOEXEC);
@@ -136,7 +151,9 @@ static int prepare(unsigned char *anon, unsigned char *file, unsigned char *scra
 		anon[i] = tag(i, 0);
 		CHECK(file[i] == tag(i, 1));
 	}
-	for (int pass = 0; pass < 3; pass++)
+	/* The anonymous-only control heats the entire file. For the paired
+	 * trials and their baseline, let the clocked reads determine heat. */
+	for (int pass = 0; !mixed && pass < 3; pass++)
 		for (unsigned i = 0; i < LEN; i += PAGE) {
 			unsigned char byte;
 
@@ -219,7 +236,9 @@ static int worker(int rx, int tx, const char *mode, unsigned cold)
 	char marker[128];
 	cpu_set_t cpus;
 	unsigned base = cold * 128;
-	unsigned resumed = !strcmp(mode, "idle") ? 0 : !strcmp(mode, "both") ? 2 : 1;
+	int dual = !strcmp(mode, "dual");
+	int touch = !strcmp(mode, "touch") || !strcmp(mode, "rescue") || dual;
+	unsigned resumed = !!strcmp(mode, "idle") + !strcmp(mode, "both") + touch + dual;
 	unsigned char *scratch = guarded(PAGE);
 
 	CPU_ZERO(&cpus);
@@ -234,20 +253,22 @@ static int worker(int rx, int tx, const char *mode, unsigned cold)
 	unsigned char *anon = guarded(LEN), *pressure = guarded(CAP * PAGE);
 	unsigned char *file = mmap(NULL, LEN, PROT_READ, MAP_SHARED, disk, 0);
 	CHECK(file != MAP_FAILED && !madvise(file, LEN, MADV_RANDOM));
-	int ring = prepare(anon, file, scratch);
+	int mixed = file_pool(mode);
+	int ring = prepare(anon, file, scratch, mixed);
 	printf("SWAP_SETUP mode=%s cold=%u seed=159 cgid=%lu pages=256\n", mode, cold, st.st_ino);
 	fflush(stdout);
 	snprintf(marker, sizeof(marker), "<6>UP_CHOICE mode=%s cold=%u cgid=%lu tid=%ld\n",
 		 mode, cold, st.st_ino, (long)getpid());
 
 	uint64_t start = now(), late = 0;
-	pid_t daemon = launch(ring, strcmp(mode, "single"));
+	pid_t daemon = launch(ring, mode);
 	for (unsigned ms = 0; ms < 1200; ms += 10) {
 		until(start + ms * MS);
 		for (unsigned i = 0; i < 128; i++)
 			(void)((volatile unsigned char *)anon)[(128 - base + i) * PAGE];
 		for (unsigned i = 0; i < PAGES; i++)
-			(void)((volatile unsigned char *)file)[i * PAGE];
+			if (!mixed || i < base || i >= base + 128)
+				(void)((volatile unsigned char *)file)[i * PAGE];
 		if (ms == 1100) {
 			CHECK(!control("/dev/kmsg", marker));
 			late = now() - start;
@@ -256,8 +277,13 @@ static int worker(int rx, int tx, const char *mode, unsigned cold)
 		if (ms >= 1100 && ms < 1170) {
 			if (resumed)
 				(void)((volatile unsigned char *)anon)[(base + 101) * PAGE];
-			if (resumed == 2)
+			if (touch) {
+				(void)((volatile unsigned char *)file)[(base + 112) * PAGE];
+				if (dual)
+					(void)((volatile unsigned char *)file)[(base + 1) * PAGE];
+			} else if (resumed == 2) {
 				(void)((volatile unsigned char *)anon)[base * PAGE];
+			}
 		}
 	}
 	until(start + 1200 * MS);
@@ -364,7 +390,7 @@ int main(int argc, char **argv)
 	int request[2], reply[2];
 
 	if (argc != 4 || (strcmp(argv[1], "single") && strcmp(argv[1], "idle") &&
-			  strcmp(argv[1], "late") && strcmp(argv[1], "both")) ||
+			  strcmp(argv[1], "late") && strcmp(argv[1], "both") && !file_pool(argv[1])) ||
 	    (strcmp(argv[2], "0") && strcmp(argv[2], "1")) || strcmp(argv[3], "159"))
 		return 2;
 	CHECK(!pipe2(request, O_CLOEXEC) && !pipe2(reply, O_CLOEXEC));
