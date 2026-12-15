@@ -135,7 +135,8 @@ def complete_assignment(ticket):
 
 def verify_concurrent(take, suite):
     retry = suite in ("qd-proactive-retry0", "qd-proactive-retry1")
-    anon_map = suite in ("qd-direct-anonmap0", "qd-direct-anonmap1")
+    region = suite in ("qd-direct-region0", "qd-direct-region1")
+    anon_map = region or suite in ("qd-direct-anonmap0", "qd-direct-anonmap1")
     page_flags = anon_map or suite in ("qd-direct-flags0", "qd-direct-flags1")
     mapped = page_flags or suite in ("qd-direct-mapped0", "qd-direct-mapped1")
     auto_age = mapped or suite in ("qd-direct-autoage0", "qd-direct-autoage1")
@@ -202,7 +203,7 @@ def verify_concurrent(take, suite):
         if direct:
             policy = "tail-full" if not ratio and side == high else "tail-half"
         gens = verify_daemon(take, policy, timed=timed, audit_file=audit, long_direct=direct_retry or suite[:-1] == "qd-direct-long",
-                             high=high if adaptive else None, shift=shift, auto_volume=auto_scan, auto_age=auto_age, mapped=mapped,
+                             high=high if adaptive else None, shift=shift, auto_volume=auto_scan, auto_age=auto_age, mapped=mapped, region=region,
                              percent=(25 if side == high or volume else 12) if ratio and not adaptive else 0,
                              volume=(100 if side == high else 75) if volume else 0,
                              stride=side if side in absent else None, bitmap="both" if both else bitmap)
@@ -227,6 +228,9 @@ def verify_concurrent(take, suite):
             swapped = len({p for p in anon_delta[side] if p < 3072})
             cooled = len(anon_delta[side]) - swapped
             check(swapped == live["pageout"] and cooled == live["active_anon"]["taken"], (swapped, cooled))
+            if region:
+                ia, aa = live["anon_queues"]
+                check(anon_delta[side] == set(ia[:swapped] + aa[:cooled]), "exact anonymous transitions")
             print(suite, "side", side, "swap transitions", swapped, "anon demotions", cooled)
         if page_flags:
             n = live["active"]["taken"]

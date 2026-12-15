@@ -59,7 +59,7 @@ struct ub_ticket {
 	wait_queue_head_t notifications;
 	struct delayed_work expiry;
 	struct mem_cgroup *memcg;
-	unsigned int windows, head;
+	unsigned int windows, head, index_readers;
 	int nid;
 	bool explicit_node;
 	enum ub_scope scope;
@@ -830,6 +830,11 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 	if (t->writing || t->committed || t->expired || time_after_eq(jiffies, t->deadline) ||
 	    css_is_dying(&t->memcg->css))
 		goto fail;
+	/* Never publish while offset lookups still hold folio references. */
+	if (t->index_readers) {
+		rc = -EAGAIN;
+		goto fail;
+	}
 	t->writing = true;
 	source = t->pages;
 	spin_unlock(&ub_ticket_lock);
@@ -931,10 +936,12 @@ free:
 	return rc;
 }
 
+#include "upager_region.inc"
+
 /* Only resolve offsets against a readable mapping supplied by the caller.
  * No folio addresses or global page identifiers leave the kernel.
  */
-static long ub_indices(struct ub_ticket *t, void __user *arg, bool active)
+static long ub_indices(struct ub_ticket *t, void __user *arg, unsigned int cmd)
 {
 	struct up_pre_indices *out;
 	struct folio *refs[64];
@@ -950,8 +957,13 @@ static long ub_indices(struct ub_ticket *t, void __user *arg, bool active)
 		goto free;
 	}
 	/* Keep inactive and active file offsets on separate commands. */
-	if (t->quota && t->quota->file_cap) {
-		unsigned int first = active ? 8 : 4;
+	if (cmd == UP_PRE_REGION_INDICES) {
+		if (out->window >= 4 && out->window < 12) {
+			rc = -EOPNOTSUPP;
+			goto free;
+		}
+	} else if (t->quota && t->quota->file_cap) {
+		unsigned int first = cmd == UP_PRE_ACTIVE_INDICES ? 8 : 4;
 
 		if (out->window < first || out->window >= first + 4) {
 			rc = -EOPNOTSUPP;
@@ -974,7 +986,8 @@ static long ub_indices(struct ub_ticket *t, void __user *arg, bool active)
 		rc = -EBADF;
 		goto free;
 	}
-	if (!(file->f_mode & FMODE_READ) || !file->f_mapping) {
+	if (!(file->f_mode & FMODE_READ) || !file->f_mapping ||
+	    (cmd == UP_PRE_REGION_INDICES && file->f_op != &ub_region_ops)) {
 		rc = -EACCES;
 		goto put;
 	}
@@ -985,11 +998,21 @@ static long ub_indices(struct ub_ticket *t, void __user *arg, bool active)
 		spin_unlock(&ub_ticket_lock);
 		goto put;
 	}
+	if (t->writing || t->index_readers == UINT_MAX) {
+		spin_unlock(&ub_ticket_lock);
+		rc = -EAGAIN;
+		goto put;
+	}
+	t->index_readers++;
 	for (i = 0; i < n; i++) {
 		refs[i] = t->pages[base + i];
 		folio_get(refs[i]);
 	}
 	spin_unlock(&ub_ticket_lock);
+	if (cmd == UP_PRE_REGION_INDICES) {
+		rc = ub_region_offsets(file, refs, n, out->index);
+		goto drop;
+	}
 	for (i = 0; i < n; i++) {
 		struct folio *f = refs[i];
 
@@ -1005,14 +1028,16 @@ static long ub_indices(struct ub_ticket *t, void __user *arg, bool active)
 		out->index[i] = f->index;
 		folio_unlock(f);
 	}
-	if (i == n) {
-		spin_lock(&ub_ticket_lock);
-		if (!t->committed && !t->expired && time_before(jiffies, t->deadline))
-			rc = 0;
-		spin_unlock(&ub_ticket_lock);
-	}
+	if (i == n)
+		rc = 0;
+drop:
 	for (i = 0; i < n; i++)
 		folio_put(refs[i]);
+	spin_lock(&ub_ticket_lock);
+	t->index_readers--;
+	if (!rc && (t->committed || t->expired || time_after_eq(jiffies, t->deadline)))
+		rc = -ESTALE;
+	spin_unlock(&ub_ticket_lock);
 	out->count = n;
 	if (!rc && copy_to_user(arg, out, sizeof(*out)))
 		rc = -EFAULT;
@@ -1031,14 +1056,14 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 	struct up_pre_stats stats;
 	bool notify = false, complete;
 
-	if (cmd == UP_PRE_ACTIVE_INDICES) {
+	if (cmd == UP_PRE_ACTIVE_INDICES || cmd == UP_PRE_REGION_INDICES) {
 		if (!t->quota || !t->quota->file_cap || !t->quota->flexible)
 			return -EOPNOTSUPP;
-		return ub_indices(t, (void __user *)arg, true);
+		return ub_indices(t, (void __user *)arg, cmd);
 	}
 	if (cmd == UP_PRE_INDICES && t->quota &&
 	    (t->quota->file_cap || t->quota->file_only || (t->quota->reuse && t->quota->reuse->ordered)))
-		return ub_indices(t, (void __user *)arg, false);
+		return ub_indices(t, (void __user *)arg, cmd);
 	if (cmd == UP_PRE_FILE_PATHS) {
 		struct ub_quota *q = t->quota;
 
@@ -1175,7 +1200,7 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 	if (cmd == UP_PRE_INDICES && !is_file_lru(t->lru))
 		return -EOPNOTSUPP;
 	if (cmd == UP_PRE_INDICES)
-		return ub_indices(t, (void __user *)arg, false);
+		return ub_indices(t, (void __user *)arg, cmd);
 	if (cmd != UP_PRE_STATS && cmd != UP_PRE_RETIRE)
 		return -ENOTTY;
 	spin_lock(&ub_ticket_lock);
@@ -1446,7 +1471,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	struct mem_cgroup *memcg;
 	int cgfd, rc, nid = NUMA_NO_NODE;
 
-	if (cmd != UP_PRE_DIRECT_BURST_BEGIN && cmd != UP_PRE_DIRECT_BURST_END &&
+	if (cmd != UP_PRE_REGION_CREATE && cmd != UP_PRE_DIRECT_BURST_BEGIN && cmd != UP_PRE_DIRECT_BURST_END &&
 	    cmd != UP_PRE_DIRECT_RETRY_BEGIN && cmd != UP_PRE_DIRECT_RETRY_END &&
 	    cmd != UP_PRE_DIRECT_BUSY_BEGIN && cmd != UP_PRE_DIRECT_BUSY_END &&
 	    cmd != UP_PRE_RETRY_BEGIN && cmd != UP_PRE_RETRY_END &&
@@ -1471,6 +1496,8 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 		return -ENOTTY;
 	if (!(ctl->f_mode & FMODE_WRITE) || !capable(CAP_SYS_ADMIN))
 		return -EPERM;
+	if (cmd == UP_PRE_REGION_CREATE)
+		return ub_region_create();
 	if (cmd == UP_PRE_DIRECT_BURST_BEGIN || cmd == UP_PRE_DIRECT_BURST_END ||
 	    cmd == UP_PRE_DIRECT_RETRY_BEGIN || cmd == UP_PRE_DIRECT_RETRY_END ||
 	    cmd == UP_PRE_DIRECT_BUSY_BEGIN || cmd == UP_PRE_DIRECT_BUSY_END ||

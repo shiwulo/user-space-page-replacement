@@ -227,6 +227,10 @@ static int scope_wave(int disk, unsigned high, enum scope_mode concurrent)
 	for (unsigned i = 0; i < 2; i++) {
 		cg[i] = open(scope_group[i], O_DIRECTORY | O_RDONLY | O_CLOEXEC);
 		check(cg[i] >= 0, "scope group");
+		if (use_region) {
+			region_fds[i] = ioctl(ctl, UP_PRE_REGION_CREATE);
+			check(region_fds[i] >= 0, "create region");
+		}
 		dual_start_at(&w[i], i, i, disk, i ? SCOPE_B "cgroup.procs" : CG "cgroup.procs");
 		scope_ready(i);
 	}

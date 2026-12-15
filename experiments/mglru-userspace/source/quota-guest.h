@@ -68,6 +68,17 @@ static pid_t launch_at(const char *policy, int single, int nid, const char *path
 			      "--mapping", "/dev/vdb", "--single-wave", NULL);
 			_exit(127);
 		}
+		if (nid >= 0 && !strcmp(selector, "--volume-auto") && use_region) {
+			char arg[24];
+
+			check(!fcntl(region_launch, F_SETFD, 0), "inherit region");
+			snprintf(arg, sizeof(arg), "%d", region_launch);
+			execl("/bin/upager-quota", "upager-quota", "--cgroup", group, "--policy", policy,
+			      "--direct-long", "0", "--mapping", "/dev/vdb", "--avoid-bitmap", "/exclusions",
+			      "--anon-percent", "auto", "--scan-percent", "auto", "--age", "mapped",
+			      "--region-fd", arg, NULL);
+			_exit(127);
+		}
 		if (nid >= 0 && !strcmp(selector, "--volume-auto")) {
 			execl("/bin/upager-quota", "upager-quota", "--cgroup", group, "--policy", policy,
 			      "--direct-long", "0", "--mapping", "/dev/vdb", "--avoid-bitmap", "/exclusions",

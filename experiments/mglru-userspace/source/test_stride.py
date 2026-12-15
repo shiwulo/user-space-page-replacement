@@ -84,3 +84,28 @@ class Demotions(unittest.TestCase):
         for hot in (3085, 8173):
             with self.assertRaises(ValueError):
                 replay(expected | {hot})
+
+
+class Region(unittest.TestCase):
+    def test_relative_indices(self):
+        from check_stride import read_region
+
+        def replay(change=None):
+            lines, masks = [], {}
+            for k, w in enumerate((*range(4), *range(12, 16))):
+                masks[w] = "f"*96 + "0"*32
+                for j in range(0, 512, 64):
+                    base = 512*k + (1024 if w >= 12 else 0) + j
+                    ids = list(range(base, base+64))
+                    if change is not None and (w, j) == (12, 0):
+                        ids[0] = change
+                    lines.append(f"QD_REGION gen=3 window={w} start={j} ids=" +
+                                 "".join(f"{i:04x}" for i in ids))
+            return read_region(lambda _: lines.pop(0), 3, masks)
+
+        inactive, active = replay()
+        self.assertEqual(inactive[383:385], [383, 512])
+        self.assertEqual(active[383:385], [3455, 3584])
+        for page in (3071, 3073, 8192):
+            with self.assertRaises(ValueError):
+                replay(page)

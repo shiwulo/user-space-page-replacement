@@ -2975,3 +2975,26 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - qd-direct-anonmap0 符合序列 `a7aa6883a30d38f0a23292de5ce333eafb037d848f429ec8b467357f16679096`
 - qd-direct-anonmap1 符合序列 `9860a0195ca2354ec3f147b715c01f4b866ff9f12640a3d9bcb577e2fac1de29`
 - qd-direct-flags0 符合序列 `fcb8a8e2de3bc6c30253517356e8bee5d7b8e11fdca05115b3c0a363e1e4d829`
+
+### 298–300 工作程序授權的匿名範圍
+
+命令 84–86 建立獨立描述符、由有權限的工作程序一次登記本身可讀的私人匿名範圍、用未提交的總量票查兩組匿名窗。每次最多 64 頁，只回傳區域內頁偏移。描述符固定 mm 與數值區間，不固定 VMA 或頁面，不阻止退出，重新映射仍須按查詢當下解讀。daemon 以 --region-fd 繼承對應描述符。觀察者只在客體內使用頁框號。
+
+298–299 各雙向及舊對照通過。獨立複核後 300 改用目標 VMA 偏移及 PVMW_SYNC 核對目前 PTE，避免依賴其他 mm 的 anon_vma 存活。偏移讀取暫存引用釋放前拒絕並行提交，反向亦拒絕，未刻意製造共用 fd 的競爭。300 雙向及兩個舊對照過。測未登記、錯類型、同層別組、工作程序已退出、錯序號、兩種檔案窗、提交後，以及重複登記、保留欄與檔案映射等拒收。108 項離線測試和 C sanitizer 回歸過。
+
+匿名換出、降級與檔案回收、降級的端點集合分別等於四類 daemon 選擇的取用前綴。這是端點比較，無法推定每頁的執行時序或中途未發生其他變化。
+
+- 298 映像 SHA-256 `f087fff0639f03ce0364aca012c7905029a48b0d630a39a7c1eb1df8b4ce5746`
+- qd-direct-region0 符合序列 `0d33a040b4881947ab3e2fe19261adca828894843036d14ddef1e1ee57094fbe`
+- qd-direct-region1 符合序列 `22754436c08ad37ed6d0c2b293d30c21f2203351932fe024824b33b3bbf43487`
+
+- 299 映像 SHA-256 `f087fff0639f03ce0364aca012c7905029a48b0d630a39a7c1eb1df8b4ce5746`
+- qd-direct-anonmap1 符合序列 `537773b808f951debf4070a1e1cea608d778889e43aac616a5bc4568ea74794d`
+- qd-direct-region0 符合序列 `01af0a4a08b83bfccd13000e7230567ad05fc4cae2b834f840e3f38aee2e5f65`
+- qd-direct-region1 符合序列 `d36217108d2b87e5e97196de3968ea3d1437e6d5a3af2be20c19675e354e6160`
+
+- 300 映像 SHA-256 `4ac67060bb840eccda1d58109b4e48c5790a8f62aacc8ed29852a5acad52ba62`
+- qd-direct-flags1 符合序列 `7fd3274657dc617820ce2177066a7d9c258db8e9a8c1908d60fae15cd2523f60`
+- qd-direct-region0 符合序列 `b820495d67e8dc3f3dd2a0ecccea8a4d041e3071633f24ebe8c4db258d07d852`
+- qd-direct-region1 符合序列 `e57011704dbdf5cf9d6926ca38962fbf9817923183b6095e5d371e6a3b2efd09`
+- qd-direct-volume0 符合序列 `8171d90c5dab49cea56a136f19c02607509310687d4b813db7cd6a627298056b`

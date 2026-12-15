@@ -181,7 +181,7 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     result = []
@@ -264,6 +264,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                 check(policy in TWO and line == f"QD_WARM gen=2 index={extreme} reads=3", line)
                 line = take("QD_PICK ")
         selected = []
+        region_masks = {}
         stride_masks = []
         sizes = []
         if span or pair:
@@ -295,6 +296,8 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                 capacity -= 1 if isinstance(omit, int) else len(omit)
             seq, flags = pick(line, gen, name, window if width > 1 else None, limit, size, omit,
                               stride_masks if stride is not None and (name == "file" or (mapped and name == "active")) else None)
+            if region and name in ("anon", "active_anon"):
+                region_masks[slot] = line.rsplit("mask=", 1)[1]
             if slot == 0:
                 a = seq
                 check(not result or (result[-1]["first_seq"] + len(layout) <= a and
@@ -349,6 +352,9 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                 fifo, marked, active_fifo = fifo
             elif high is not None:
                 fifo, marked = fifo
+        if region:
+            from check_stride import read_region
+            anon_queues = read_region(take, gen, region_masks)
         if long_direct:
             check(policy in ("tail-full", "tail-half") and audit_file and bitmap, policy)
             tail_pages = 8 if policy == "tail-full" else 6 if auto_age and percent == 25 else 4
@@ -486,6 +492,8 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             entry["fifo"] = fifo
             if mapped:
                 entry["active_fifo"] = active_fifo
+                if region:
+                    entry["anon_queues"] = anon_queues
         if audit_file:
             entry["paths"] = file_paths(path_line, gen, entry["file"])
             print("file paths", entry["paths"])

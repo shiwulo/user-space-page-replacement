@@ -97,3 +97,25 @@ def read_absent(take, side, bitmap=False, count=192):
     avoid = history(side, count) if bitmap else set(range(0, 3072, 16))
     check(all(i < 3072 and i not in avoid for i in missing), "hot or active loss")
     return missing
+
+
+def read_region(take, gen, masks):
+    """Resolve the two anonymous queues without exporting guest frame numbers."""
+    seen = set()
+    queues = ([], [])
+    for w in (*range(4), *range(12, 16)):
+        active = int(w >= 12)
+        for j in range(0, 512, 64):
+            prefix = f"QD_REGION gen={gen} window={w} start={j} ids="
+            line = take(prefix)
+            m = re.fullmatch(prefix+r"([0-9a-f]{256})", line)
+            check(m, "anonymous offsets")
+            mask = int(masks[w][j//4:j//4+16], 16)
+            for k in range(64):
+                page = int(m[1][4*k:4*k+4], 16)
+                check((3072 <= page < 8192 if active else page < 3072) and page not in seen, page)
+                seen.add(page)
+                if mask >> k & 1:
+                    queues[active].append(page)
+    check(all(len(q) == 1536 for q in queues), "anonymous selection size")
+    return queues

@@ -10,6 +10,7 @@ enum { COLD = 3072, COLD_LEN = COLD * PAGE, DROP = 128 * PAGE };
 static int target_node = -1, touch_side = -1;
 static unsigned char *application_bits;
 static int both_readers, ratio_test, adaptive, shift_heat, direct_burst, volume_test, auto_scan, auto_age, active_map, page_flags, anon_map;
+static int use_region, region_fds[2] = {-1, -1}, region_launch = -1;
 static unsigned anon_pages = COLD;
 static int refresh_bg, remap_reuse, history_run;
 static unsigned prefix;
@@ -75,6 +76,22 @@ static __attribute__((noinline)) void load_data(unsigned char *anon, unsigned ch
 		memset(remap_vec, 1, sizeof(remap_vec));
 	*(volatile unsigned char *)scratch = 1;
 	check(!resident(file, PAGES), "fresh data disk");
+	if (use_region) {
+		int fd = region_fds[offset / LEN];
+		struct up_anon_region region = { .start = (uintptr_t)anon, .pages = PAGES };
+
+		region.reserved = 1;
+		check(ioctl(fd, UP_PRE_REGION_SET, &region) == -1 && errno == EINVAL, "region reserved");
+		region.reserved = 0;
+		region.start = (uintptr_t)file;
+		check(ioctl(fd, UP_PRE_REGION_SET, &region) == -1 && errno == EINVAL, "region file");
+		region.start = (uintptr_t)anon;
+		check(!ioctl(fd, UP_PRE_REGION_SET, &region) &&
+		      ioctl(fd, UP_PRE_REGION_SET, &region) == -1 && errno == EBUSY, "region bind");
+		for (unsigned i = 0; i < 2; i++)
+			if (region_fds[i] >= 0)
+				close(region_fds[i]);
+	}
 	control(procs, "0");
 	unsigned wave = 1;
 reload:
@@ -433,8 +450,10 @@ int main(int argc, char **argv)
 	if (argc == 2 && (!strcmp(argv[1], "qd-direct-mid0") || !strcmp(argv[1], "qd-direct-mid1")))
 		allocation_pages = 512;
 	volume_test = argc == 2 && (!strcmp(argv[1], "qd-direct-volume0") || !strcmp(argv[1], "qd-direct-volume1"));
-	anon_map = argc == 2 && (!strcmp(argv[1], "qd-direct-anonmap0") ||
-				 !strcmp(argv[1], "qd-direct-anonmap1"));
+	use_region = argc == 2 && (!strcmp(argv[1], "qd-direct-region0") ||
+				   !strcmp(argv[1], "qd-direct-region1"));
+	anon_map = use_region || (argc == 2 && (!strcmp(argv[1], "qd-direct-anonmap0") ||
+				 !strcmp(argv[1], "qd-direct-anonmap1")));
 	page_flags = anon_map || (argc == 2 && (!strcmp(argv[1], "qd-direct-flags0") ||
 				   !strcmp(argv[1], "qd-direct-flags1")));
 	active_map = page_flags || (argc == 2 && (!strcmp(argv[1], "qd-direct-mapped0") ||

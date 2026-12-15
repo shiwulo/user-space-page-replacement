@@ -1,5 +1,43 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Independent direct-pressure tickets for siblings on node zero. */
+static void region_guards(int ctl, int ticket, const struct up_batch_offer *q)
+{
+	struct up_pre_indices ix = { .window = 0, .seq = q[0].seq };
+	int holder = ioctl(ctl, UP_PRE_REGION_CREATE);
+	pid_t child;
+
+	check(holder >= 0, "empty region");
+	ix.fd = holder;
+	check(ioctl(ticket, UP_PRE_REGION_INDICES, &ix) == -1 && errno == ESTALE, "empty binding");
+	child = fork();
+	check(child >= 0, "fork temporary region");
+	if (!child) {
+		void *page = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+		struct up_anon_region in = { .start = (uintptr_t)page, .pages = 1 };
+
+		_exit(page == MAP_FAILED || ioctl(holder, UP_PRE_REGION_SET, &in));
+	}
+	check(join(child) && ioctl(ticket, UP_PRE_REGION_INDICES, &ix) == -1 &&
+	      errno == ESTALE && !close(holder), "exited region");
+	ix.fd = ctl;
+	check(ioctl(ticket, UP_PRE_REGION_INDICES, &ix) == -1 && errno == EACCES, "wrong region type");
+	ix.fd = region_fds[1];
+	check(ioctl(ticket, UP_PRE_REGION_INDICES, &ix) == -1 && errno == EXDEV, "peer region");
+	ix.fd = region_fds[0];
+	ix.seq++;
+	check(ioctl(ticket, UP_PRE_REGION_INDICES, &ix) == -1 && errno == ESTALE, "stale anon seq");
+	ix.seq = q[4].seq;
+	ix.window = 4;
+	check(ioctl(ticket, UP_PRE_REGION_INDICES, &ix) == -1 && errno == EOPNOTSUPP, "file window");
+	ix.seq = q[8].seq;
+	ix.window = 8;
+	check(ioctl(ticket, UP_PRE_REGION_INDICES, &ix) == -1 && errno == EOPNOTSUPP,
+	      "active file window");
+	ix.seq = q[12].seq;
+	ix.window = 12;
+	check(!ioctl(ticket, UP_PRE_REGION_INDICES, &ix) && ix.count == 64, "active region");
+}
+
 /* Every negative uses the same offer and a single change from a valid reply. */
 static void volume_guards(int ctl, int cg)
 {
@@ -17,6 +55,8 @@ static void volume_guards(int ctl, int cg)
 		d.base.file[b] = (b + 1) / 2;
 		d.base.age[b] = d.base.age_anon[b] = b;
 	}
+	if (use_region)
+		region_guards(ctl, fd, q);
 	if (active_map) {
 		struct up_pre_indices ix = { .window = 4, .seq = q[4].seq };
 
@@ -44,7 +84,14 @@ static void volume_guards(int ctl, int cg)
 	d.reserved[2] = 1;
 	check(write(fd, &d, sizeof(d)) == -1 && errno == EINVAL, "reserved volume");
 	d.reserved[2] = 0;
-	check(write(fd, &d, sizeof(d)) == sizeof(d) && !close(fd), "half volume");
+	check(write(fd, &d, sizeof(d)) == sizeof(d), "half volume");
+	if (use_region) {
+		struct up_pre_indices ix = { .window = 0, .seq = q[0].seq, .fd = region_fds[0] };
+
+		check(ioctl(fd, UP_PRE_REGION_INDICES, &ix) == -1 && errno == ESTALE,
+		      "region after commit");
+	}
+	check(!close(fd), "close volume");
 }
 
 static void direct_guards(int ctl, const int cg[2])
@@ -120,6 +167,7 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 		publish_exclusions();
 	start = stamp_ns();
 	for (unsigned i = 0; i < 2; i++) {
+		region_launch = region_fds[i];
 		daemon[i] = launch_at(!ratio_test && split && i == full ? "tail-full" : "tail-half", 1, 0,
 				      pair_logs[i], scope_group[i],
 				      auto_scan ? "--volume-auto" :
@@ -130,6 +178,8 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 				      mode >= SCOPE_DIRECT_BITMAP && (both_readers || i == full) ? "--direct-bitmap" :
 				      mode == SCOPE_DIRECT_STRIDE && i == full ? "--direct-stride" :
 				      mode >= SCOPE_DIRECT_AUDIT ? "--direct-audit" : "--direct-scope");
+		if (use_region)
+			check(!close(region_fds[i]), "parent close region");
 		while (!ticket_staged(i, 1)) {
 			check(stamp_ns() - start < UINT64_C(500000000), "direct bind");
 			usleep(2000);

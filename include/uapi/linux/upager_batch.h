@@ -466,6 +466,13 @@ struct up_direct_result {
 	struct up_direct_extra extra;
 };
 /* Long direct ledger, with half to all of each inactive scan budget. */
+struct up_anon_region {
+	__aligned_u64 start;
+	__u32 pages, reserved;
+};
+#define UP_PRE_REGION_CREATE _IO(0xb7, 84)
+#define UP_PRE_REGION_SET _IOW(0xb7, 85, struct up_anon_region)
+#define UP_PRE_REGION_INDICES _IOWR(0xb7, 86, struct up_pre_indices)
 #define UP_PRE_ACTIVE_INDICES _IOWR(0xb7, 83, struct up_pre_indices)
 #define UP_PRE_BIND_DIRECT_VOLUME _IOW(0xb7, 82, struct up_node_bind)
 #define UP_PRE_BIND_DIRECT_LONG _IOW(0xb7, 76, struct up_node_bind)
