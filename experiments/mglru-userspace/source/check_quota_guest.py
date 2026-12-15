@@ -1,4 +1,4 @@
-"""Cross-check a standalone quota daemon against one or three pressure windows."""
+"""Cross-check a standalone quota daemon against individual windows or a burst."""
 from check_mix import PAGE, STATE, VM, baseline, check_pressure, pressure_delta, tagged
 from check_quota_daemon import verify_daemon
 from check_repeat import check, fields
@@ -10,6 +10,17 @@ def verify_guest(take, suite):
     limit = fields(take("MIX_LIMIT "), "bytes noswap swappiness")
     check(limit == dict(bytes=(a["bytes"] // PAGE - 128) * PAGE,
                         noswap=0, swappiness=200 if blocked else 100), limit)
+    burst = suite.startswith("qd-burst-")
+    if burst:
+        last, end = a["bytes"], 0
+        for i in range(4):
+            step = fields(take("MIX_STEP "), "idx bytes current start end")
+            check(step["idx"] == i and end <= step["start"] < step["end"] < 2**64, step)
+            check(0 < step["current"] <= step["bytes"] == (last // PAGE - 128) * PAGE, step)
+            if not i:
+                start = step["start"]
+            last, end = step["current"], step["end"]
+        print(f"{suite} four_limits_ns={end - start}")
     waves = []
     series = suite.startswith("qd-series-")
     for i in range(3 if series else 0):
@@ -23,6 +34,8 @@ def verify_guest(take, suite):
               and w["last"] >= w["first"], w)
         waves.append((w, z, v))
     policy = "plan-file" if blocked else suite[10:] if series else suite[3:]
+    if burst:
+        policy = suite[9:]
     only = policy == "plan-only"
     gens = verify_daemon(take, policy)
     # The sleeping worker owns at most 3072 anonymous and 8192 file pages.
@@ -34,6 +47,8 @@ def verify_guest(take, suite):
           not gens[0]["count"] and (blocked or gens[1]["count"] > 0), suite)
     current = fields(take("MIX_EXIT "), "current")["current"]
     check(0 < current <= limit["bytes"], current)
+    if burst:
+        check(current == last, current)
     if blocked:
         check(gens[1]["reason"] == "pri" and all(not g["count"] for g in gens), suite)
         check(all(not g[k]["dropped"] for g in gens for k in ("anon", "file")), suite)
@@ -42,7 +57,9 @@ def verify_guest(take, suite):
         check(other["scan_anon"] > 0, other)
         print(f"{suite} declined={len(gens)} other={other}")
         return
-    used, pageout = totals(gens, series, only)
+    used, pageout = totals(gens, series or burst, only)
+    if burst:
+        totals(gens[1:2], False, only)
     if waves:
         check(current == waves[-1][0]["current"], current)
         prior = {}

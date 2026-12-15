@@ -88,3 +88,42 @@ static unsigned long quota_series(int pm, unsigned char *anon, unsigned char *fi
 	}
 	return current;
 }
+
+#include <time.h>
+
+static uint64_t stamp_ns(void)
+{
+	struct timespec ts;
+
+	check(!clock_gettime(CLOCK_MONOTONIC, &ts), "monotonic");
+	return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+/* No policy synchronization, idle wait, serial output or restoration of
+ * memory.max between writes. Record the four writes as one interval.
+ */
+static unsigned long quota_burst(unsigned long bytes)
+{
+	struct {
+		unsigned long target, current;
+		uint64_t start, end;
+	} steps[4];
+	char limit[32];
+
+	for (unsigned i = 0; i < 4; i++) {
+		check(bytes > DROP, "burst headroom");
+		steps[i].target = (bytes - DROP) / PAGE * PAGE;
+		snprintf(limit, sizeof(limit), "%lu", steps[i].target);
+		steps[i].start = stamp_ns();
+		control(CG "memory.max", limit);
+		steps[i].end = stamp_ns();
+		bytes = steps[i].current = value(CG "memory.current");
+		check(bytes && bytes <= steps[i].target, "burst limit");
+	}
+	control(CG "memory.max", "max");
+	for (unsigned i = 0; i < 4; i++)
+		printf("MIX_STEP idx=%u bytes=%lu current=%lu start=%llu end=%llu\n",
+		       i, steps[i].target, steps[i].current,
+		       (unsigned long long)steps[i].start, (unsigned long long)steps[i].end);
+	return bytes;
+}

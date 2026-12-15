@@ -209,8 +209,19 @@ int main(int argc, char **argv)
 				   !strcmp(argv[1], "qd-series-anon") ||
 				   !strcmp(argv[1], "qd-series-balanced"));
 	int blocked = argc == 2 && !strcmp(argv[1], "qd-blocked");
-	const char *policy = blocked ? "plan-file" : series ? argv[1] + 10 : argc == 2 && (!strcmp(argv[1], "qd-file") || !strcmp(argv[1], "qd-anon") ||
-					!strcmp(argv[1], "qd-balanced")) ? argv[1] + 3 : NULL;
+	int burst = argc == 2 && (!strcmp(argv[1], "qd-burst-plan-file") ||
+				  !strcmp(argv[1], "qd-burst-plan-balanced") ||
+				  !strcmp(argv[1], "qd-burst-plan-anon") ||
+				  !strcmp(argv[1], "qd-burst-plan-only"));
+	const char *policy = NULL;
+
+	if (blocked)
+		policy = "plan-file";
+	else if (series || burst)
+		policy = argv[1] + (series ? 10 : 9);
+	else if (argc == 2 && (!strcmp(argv[1], "qd-file") || !strcmp(argv[1], "qd-anon") ||
+			       !strcmp(argv[1], "qd-balanced")))
+		policy = argv[1] + 3;
 	char path[80], limit[32];
 
 	check(argc == 2 && (policy || table || !strcmp(argv[1], "mix-file") || !strcmp(argv[1], "mix-anon") ||
@@ -257,7 +268,9 @@ int main(int argc, char **argv)
 	       value("/proc/sys/vm/swappiness"));
 	unsigned long current;
 
-	if (series)
+	if (burst)
+		current = quota_burst(a.bytes);
+	else if (series)
 		current = quota_series(pm, anon, file, a.bytes);
 	else {
 		control(CG "memory.max", limit);

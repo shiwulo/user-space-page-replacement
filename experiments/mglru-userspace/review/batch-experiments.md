@@ -1241,3 +1241,34 @@ daemon 收到 PLAN 退役通知並記帳後，以可被停機訊號中斷的 50 
 - quota-file 符合序列 `869b00ca3a65f1b15f4057e33ae38dff4b6ab81ec22ecd3b27538cf3ce2e4366`
 - quota-off 符合序列 `f9c18b2d96256c5c130b1092da0e3d8b03a23fef6749121ffc4e57fe7c54184b`
 - small 符合序列 `9e3b1743d805a8ef6286a7c9002bb0155810871da86a277090904b86dc51b064`
+
+### 無窗間同步的四次連降（108–109）
+
+外部 daemon 空閒刷新一次後，按每次 memory.current 再降 128 頁，四次寫入之間不恢復上限、不等補票或 I/O 空閒，也不輸出序列。最後恢復無上限並核對整段。記錄每次寫入的單調時鐘起迄及限額，只把回收量歸入整段。
+
+108 四次因輸出將換行寫成可見字元而拒絕。109 修正輸出後，四種策略各兩次通過。從第一次寫入到最後一次返回約 12.29–14.69 ms，短於 50 ms 補票等待。整段均僅第二代有取用。
+
+| PLAN 策略 | 接受輪次 | 預選取用 | 原生掃描 | 預選實收 | 原生實收 |
+|---|---:|---:|---:|---:|---:|
+| 偏檔案 | 17 | 458 | 286 | 341 | 286 |
+| 平分 | 13 | 569 | 543 | 280 | 543 |
+| 偏匿名 | 7 | 382 | 738 | 96 | 738 |
+| 只選檔案 | 11 | 272 | 840 | 272 | 552 |
+
+各策略兩次計數相同。當前證據無法區分終止是容量不足、保護上限或其他不可接受的條件，下一步獨立增加候選容量。
+
+- 108 映像 SHA-256 `3197eee48d23a92adf7429bfe869771b194edd77477b0eebed1216310f5a364d`
+- qd-burst-plan-anon 失敗序列 `7d110c722e0b47d3f8d59d22b0f7cf0c2300c1cdf15f00470fde3ba1ba077321`
+- qd-burst-plan-balanced 失敗序列 `0f80d1d44211f3f5fcbf5ed637ee4a91ac03ae7209555636c1237c3ec3a2e606`
+- qd-burst-plan-file 失敗序列 `5f82ffe83d60cc3ce0b5060456c5371bc788087780ec582c9c427ac2c3d801b0`
+- qd-burst-plan-only 失敗序列 `87764be0a4253f8a1ae5665c5bf0edcd1aeeea8fe896ba036d4605d08784b8ad`
+
+- 109 映像 SHA-256 `3197eee48d23a92adf7429bfe869771b194edd77477b0eebed1216310f5a364d`
+- qd-burst-plan-anon 符合序列 `e645beaededce6e80316d0d5fc7f0f3f174bceea46f0c7b998bb7adfbfb30644`
+- qd-burst-plan-anon 符合序列 `560bbc63dc282a9f8b702f0c72c74caf086eb6b41afbe3b08c5a1c73bf47e618`
+- qd-burst-plan-balanced 符合序列 `17f1bd8169bfb41fd43ac71a42300065ec7e750ebd12008443d791e8bef1effb`
+- qd-burst-plan-balanced 符合序列 `13e4fc129c7df3fec628c171d530623f5588842780229c4b36c49a0e546a3a92`
+- qd-burst-plan-file 符合序列 `556a0070ff7552af455444902e7bf6cf8e5d1bfa69efc3a4427c030b39f01c46`
+- qd-burst-plan-file 符合序列 `badb06c9c637d9c184724282a843a9d4d7ee2d589c95110e8890e44902e4b7de`
+- qd-burst-plan-only 符合序列 `9b290b51fafc40d48485fb5bbc86b0c61f0bff18f858426ada5c799804c474c7`
+- qd-burst-plan-only 符合序列 `6df4bef59b8fd8d5dabd2a8e454f908fb5ad7441fae40e397b30d0d8373c9f35`
