@@ -42,8 +42,8 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 	}
 	check(scope_bind(ctl, cg[first], UP_PRE_BIND_DIRECT_SCOPE) < 0 &&
 	      errno == EBUSY, "direct both occupied");
-	if (mode == SCOPE_DIRECT_PARALLEL) {
-		concurrent_run(&pair, cg, p, w, start, -1, 0);
+	if (mode >= SCOPE_DIRECT_PARALLEL) {
+		concurrent_run(&pair, cg, p, w, start, mode == SCOPE_DIRECT_LOCK ? ctl : -1, 0);
 	} else {
 		scope_sample(&p[0], w);
 		for (unsigned i = 0; i < 2; i++) {
@@ -67,7 +67,7 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 	}
 	for (unsigned i = 0; i < 2; i++)
 		check(!kill(daemon[i], SIGTERM), "direct stop");
-	if (mode == SCOPE_DIRECT_PARALLEL) {
+	if (mode >= SCOPE_DIRECT_PARALLEL) {
 		printf("MIX_DIRECT_PAR full=%u rejected=5 nid=0\n", full);
 		scope_report(0, &p[0]);
 		concurrent_report(&pair);

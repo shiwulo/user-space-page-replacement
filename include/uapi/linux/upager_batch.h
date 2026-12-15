@@ -435,6 +435,11 @@ struct up_bg_map_reply {
  * different siblings may bind on the same node. No proactive pairing.
  */
 #define UP_PRE_BIND_DIRECT_SCOPE _IOW(0xb7, 71, struct up_node_bind)
+/* Diagnostic only. Count failed reservations in the pinned writer's
+ * non-proactive, targeted direct reclaim. Never retry the acquisition.
+ */
+#define UP_PRE_DIRECT_BUSY_BEGIN _IO(0xb7, 72)
+#define UP_PRE_DIRECT_BUSY_END _IOR(0xb7, 73, struct up_writer_busy)
 
 
 struct up_bg_compact_reply {

@@ -2705,3 +2705,14 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - qd-direct-concurrent0 失敗序列 `66db084034cc4ca865faa60777ac41b4fde62fda719d0f2f9aed30fe472bfaa3`
 - qd-direct-concurrent1 符合序列 `2ea301567666b872ff31ae9385038513e0feb81de545473d10f94a17e21c0466`
 - qd-proactive-concurrent0 符合序列 `0dbabfaacd3eed3d2e47b8fd004efd5c1131709e31017f9e9da64c6a3258afbe`
+
+### 261　直接回收的取票鎖觀測
+
+72–73 只記錄綁定單一 CPU 的 writer 在非主動、有目標群組的直接回收取鎖失敗時，四類請求及尾端次數。與主動窗的結束命令分離，錯誤命令及重讀皆須 ESTALE。此模式不追加取鎖嘗試。四次同步降限皆未觀察到跳過。三次完整通過，另一次半額側檔案隔離 571 頁、實收 570，群組實收也為 570，拒收。該頁已隔離，不能歸因於取票鎖忙。主動鎖觀測對照通過。第 260 組的兩頁差額仍未定位。
+
+- 261 映像 SHA-256 `f3b97a2b267bfd39b598b138bdef0af585443c35a0b8c35dbab7bc405c9230bc`
+- qd-direct-lock0 符合序列 `19900d618000295b74451e7216146b6d43e17f8ff1539e1c3090214bfb2e1a3a`
+- qd-direct-lock0 失敗序列 `75c02cd25f0dafd1f53e0c0931606d107dc8a2394c148b226dcf7f6a478864e3`
+- qd-direct-lock1 符合序列 `2d7c37483d212f12439bc89739bc4d5be5ad70366a9e46bc9fa4c2abbabe5177`
+- qd-direct-lock1 符合序列 `bf3efc66d22b265cd320da4494a740d464d55ee4513feb275c55d9592857ec5e`
+- qd-proactive-lock1 符合序列 `2599a15fb91f095981c1ade8559e55f21a3e6098c4d8d787d222f57e6eba6740`

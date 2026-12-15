@@ -111,9 +111,10 @@ def read_busy(take, writer, retry=False):
 
 def verify_concurrent(take, suite):
     retry = suite in ("qd-proactive-retry0", "qd-proactive-retry1")
+    direct_probe = suite in ("qd-direct-lock0", "qd-direct-lock1")
     probe = retry or suite in ("qd-proactive-lock0", "qd-proactive-lock1")
     timed = probe or suite in ("qd-proactive-timed0", "qd-proactive-timed1")
-    direct = suite in ("qd-direct-concurrent0", "qd-direct-concurrent1")
+    direct = direct_probe or suite in ("qd-direct-concurrent0", "qd-direct-concurrent1")
     check(direct or timed or suite in ("qd-proactive-concurrent0", "qd-proactive-concurrent1"), suite)
     high = int(suite[-1])
     if direct:
@@ -125,7 +126,7 @@ def verify_concurrent(take, suite):
     writers, clusters = [], []
     ns = overlap(take, writers, direct)
     requested = [[0] * 4 for _ in range(2)]
-    if probe:
+    if probe or direct_probe:
         requested = [read_busy(take, w, retry) for w in writers]
         print(f"{suite} skipped_requests={requested}")
     v1, after = snapshot(take, 1, direct=direct)

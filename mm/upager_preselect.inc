@@ -183,7 +183,7 @@ static void ub_ticket_put(struct kref *ref)
  */
 struct ub_writer_probe {
 	struct up_writer_retry data;
-	bool retry;
+	bool retry, direct;
 	u64 birth;
 	pid_t owner;
 };
@@ -203,24 +203,26 @@ static long ub_writer_window(unsigned int cmd, unsigned long arg)
 	if (current->nr_cpus_allowed != 1)
 		return -EINVAL;
 	p = get_cpu_ptr(&ub_writer_probes);
-	if (cmd == UP_PRE_BUSY_BEGIN || cmd == UP_PRE_RETRY_BEGIN) {
+	if (cmd == UP_PRE_DIRECT_BUSY_BEGIN || cmd == UP_PRE_BUSY_BEGIN || cmd == UP_PRE_RETRY_BEGIN) {
 		memset(p, 0, sizeof(*p));
 		p->owner = current->pid;
 		p->birth = current->start_boottime;
 		p->retry = cmd == UP_PRE_RETRY_BEGIN;
+		p->direct = cmd == UP_PRE_DIRECT_BUSY_BEGIN;
 		p->data.busy.pid = task_pid_vnr(current);
 		p->data.busy.cpu = smp_processor_id();
 		put_cpu_ptr(&ub_writer_probes);
 		return 0;
 	}
-	if (!ub_writer_owner(p) || p->retry != (cmd == UP_PRE_RETRY_END)) {
+	if (!ub_writer_owner(p) || p->direct != (cmd == UP_PRE_DIRECT_BUSY_END) ||
+	    p->retry != (cmd == UP_PRE_RETRY_END)) {
 		put_cpu_ptr(&ub_writer_probes);
 		return -ESTALE;
 	}
 	out = p->data;
 	p->owner = 0;
 	put_cpu_ptr(&ub_writer_probes);
-	if (cmd == UP_PRE_BUSY_END)
+	if (cmd == UP_PRE_BUSY_END || cmd == UP_PRE_DIRECT_BUSY_END)
 		return copy_to_user((void __user *)arg, &out.busy, sizeof(out.busy)) ? -EFAULT : 0;
 	return copy_to_user((void __user *)arg, &out, sizeof(out)) ? -EFAULT : 0;
 }
@@ -230,10 +232,10 @@ static bool ub_retry_reservation(struct scan_control *sc, const unsigned long *n
 	struct ub_writer_probe *p;
 	struct up_writer_busy *s;
 
-	if (!sc->proactive || current_is_kswapd())
+	if (current_is_kswapd() || (!sc->proactive && !sc->target_mem_cgroup))
 		return false;
 	p = get_cpu_ptr(&ub_writer_probes);
-	if (ub_writer_owner(p)) {
+	if (ub_writer_owner(p) && p->direct == !sc->proactive) {
 		if (p->retry) {
 			p->data.last_ns = ktime_get_ns();
 			if (!p->data.first_ns)
@@ -1372,7 +1374,8 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	struct mem_cgroup *memcg;
 	int cgfd, rc, nid = NUMA_NO_NODE;
 
-	if (cmd != UP_PRE_RETRY_BEGIN && cmd != UP_PRE_RETRY_END &&
+	if (cmd != UP_PRE_DIRECT_BUSY_BEGIN && cmd != UP_PRE_DIRECT_BUSY_END &&
+	    cmd != UP_PRE_RETRY_BEGIN && cmd != UP_PRE_RETRY_END &&
 	    cmd != UP_PRE_BUSY_BEGIN && cmd != UP_PRE_BUSY_END &&
 	    cmd != UP_PRE_BIND && cmd != UP_PRE_BIND_ANON && cmd != UP_PRE_BIND_AGE_FILE &&
 	    cmd != UP_PRE_BIND_CHAIN && cmd != UP_PRE_BIND_CHAIN_ANON &&
@@ -1392,7 +1395,8 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 		return -ENOTTY;
 	if (!(ctl->f_mode & FMODE_WRITE) || !capable(CAP_SYS_ADMIN))
 		return -EPERM;
-	if (cmd == UP_PRE_RETRY_BEGIN || cmd == UP_PRE_RETRY_END ||
+	if (cmd == UP_PRE_DIRECT_BUSY_BEGIN || cmd == UP_PRE_DIRECT_BUSY_END ||
+	    cmd == UP_PRE_RETRY_BEGIN || cmd == UP_PRE_RETRY_END ||
 	    cmd == UP_PRE_BUSY_BEGIN || cmd == UP_PRE_BUSY_END)
 		return ub_writer_window(cmd, arg);
 	if (cmd == UP_PRE_FILE_BUSY)

@@ -58,7 +58,8 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 
 			check(fd >= 0 && sched_getcpu() == (int)i, "writer ready");
 			if (ctl >= 0)
-				check(!ioctl(ctl, retry ? UP_PRE_RETRY_BEGIN : UP_PRE_BUSY_BEGIN), "begin writer probe");
+				check(!ioctl(ctl, pair->direct ? UP_PRE_DIRECT_BUSY_BEGIN :
+					     retry ? UP_PRE_RETRY_BEGIN : UP_PRE_BUSY_BEGIN), "begin writer probe");
 			r->ready = stamp_ns();
 			signal_fd(ready[1]);
 			close(ready[1]);
@@ -70,8 +71,9 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 
 			if (ctl >= 0) {
 				struct up_writer_retry empty;
-				unsigned long cmd = retry ? UP_PRE_RETRY_END : UP_PRE_BUSY_END;
-				unsigned long wrong = retry ? UP_PRE_BUSY_END : UP_PRE_RETRY_END;
+				unsigned long cmd = pair->direct ? UP_PRE_DIRECT_BUSY_END :
+						    retry ? UP_PRE_RETRY_END : UP_PRE_BUSY_END;
+				unsigned long wrong = pair->direct || retry ? UP_PRE_BUSY_END : UP_PRE_RETRY_END;
 				r->retry = retry;
 
 				check(ioctl(ctl, wrong, &empty) == -1 && errno == ESTALE &&
