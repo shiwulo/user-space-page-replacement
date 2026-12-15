@@ -43,7 +43,12 @@ def budget(policy, b):
     return b
 
 
-def amounts(policy, b):
+def amounts(policy, b, percent=0):
+    if percent:
+        check(policy == "tail-half" and 1 <= percent <= 99, percent)
+        whole, remainder = divmod(percent * b, 100)
+        a = min(b - 1, max(1, whole + (remainder > 50))) if b > 1 else 0
+        return a, b - a
     if policy in PAIRED:
         # The hash covers both identity tables, not a mixed reservation.
         return b, b
@@ -67,10 +72,10 @@ def amounts(policy, b):
     return split("quota-" + policy, b)
 
 
-def table_hash(policy):
+def table_hash(policy, percent=0):
     h = 0xcbf29ce484222325
     for b in range(max_budget(policy) + 1):
-        for n in amounts(policy, b):
+        for n in amounts(policy, b, percent):
             for byte in n.to_bytes(2, "little"):
                 h = ((h ^ byte) * 0x100000001b3) & U64
     return f"{h:016x}"
@@ -167,7 +172,7 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     result = []
@@ -187,7 +192,8 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
     maximum = max_budget(policy)
     limit = 448 if files or policy in ("bg-deep", "bg-reserve", "bg-alt") else 384
     capacity = width * limit
-    digest = table_hash(policy)
+    check(not percent or long_direct, percent)
+    digest = table_hash(policy, percent)
     conserve = False
     retries = 0
     while True:
@@ -321,6 +327,8 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             check(policy in ("tail-full", "tail-half") and audit_file and bitmap, policy)
             tail_pages = 8 if policy == "tail-full" else 4
             check(take("QD_PLAN ") == f"QD_PLAN gen={gen} tail={tail_pages}", policy)
+        if percent:
+            check(take("QD_RATIO ") == f"QD_RATIO gen={gen} percent={percent}", percent)
         if audit_file:
             path_line = take("QD_PATHS ")
         clusters = []
@@ -369,10 +377,10 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                 check(not row["before_anon"] or not row["cap_file"], row)
                 assignment = (row["before_anon"], row["before_file"])
             else:
-                check(sum(amounts(policy, b)) == budget(policy, b), row)
+                check(sum(amounts(policy, b, percent)) == budget(policy, b), row)
                 caps = [row["cap_" + k] for k in NAMES]
                 left = [capacity - totals[k]["taken"] for k in NAMES]
-                assignment = preferred(policy, b, caps, left, conserve)
+                assignment = amounts(policy, b, percent) if percent else preferred(policy, b, caps, left, conserve)
             for name, n in zip(NAMES, assignment):
                 t = totals[name]
                 cap = row["cap_" + name]

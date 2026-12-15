@@ -68,6 +68,13 @@ static pid_t launch_at(const char *policy, int single, int nid, const char *path
 			      "--mapping", "/dev/vdb", "--single-wave", NULL);
 			_exit(127);
 		}
+		if (nid >= 0 && (!strcmp(selector, "--ratio-high") || !strcmp(selector, "--ratio-low"))) {
+			execl("/bin/upager-quota", "upager-quota", "--cgroup", group, "--policy", policy,
+			      "--direct-long", "0", "--mapping", "/dev/vdb", "--avoid-bitmap", "/exclusions",
+			      "--anon-percent", !strcmp(selector, "--ratio-high") ? "25" : "12",
+			      "--single-wave", NULL);
+			_exit(127);
+		}
 		if (nid >= 0 && (!strcmp(selector, "--direct-bitmap") || !strcmp(selector, "--direct-long"))) {
 			execl("/bin/upager-quota", "upager-quota", "--cgroup", group, "--policy", policy,
 			      (!strcmp(selector, "--direct-long") ? selector : "--direct-audit"),

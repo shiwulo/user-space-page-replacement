@@ -122,7 +122,8 @@ def read_busy(take, writer, retry=False):
 
 def verify_concurrent(take, suite):
     retry = suite in ("qd-proactive-retry0", "qd-proactive-retry1")
-    fixed = suite in ("qd-direct-fixed0", "qd-direct-fixed1")
+    ratio = suite in ("qd-direct-ratio0", "qd-direct-ratio1")
+    fixed = ratio or suite in ("qd-direct-fixed0", "qd-direct-fixed1")
     direct_retry = fixed or suite in ("qd-direct-retry0", "qd-direct-retry1")
     touch = suite in ("qd-direct-touch0", "qd-direct-touch1")
     charge = 896 if direct_retry else {
@@ -171,8 +172,9 @@ def verify_concurrent(take, suite):
         check(take("QD_SCOPE ") == "QD_SCOPE nid=0", suite)
         policy = "proactive-aa-75" if side == high else "proactive-half"
         if direct:
-            policy = "tail-full" if side == high else "tail-half"
+            policy = "tail-full" if not ratio and side == high else "tail-half"
         gens = verify_daemon(take, policy, timed=timed, audit_file=audit, long_direct=direct_retry or suite[:-1] == "qd-direct-long",
+                             percent=(25 if side == high else 12) if ratio else 0,
                              stride=side if side in absent else None, bitmap="both" if both else bitmap)
         check(len(gens) == 2, suite)
         idle, live = gens
@@ -197,7 +199,10 @@ def verify_concurrent(take, suite):
         print(f"{suite} cluster_intersections={count} cluster_overlap_ns={joint}")
     seq.sort()
     check(all(a + 16 <= b for a, b in zip(seq, seq[1:])), seq)
-    check(used[high][3] > used[1-high][3], used)
+    if ratio:
+        check(used[high][0] * used[1-high][1] > used[1-high][0] * used[high][1], used)
+    else:
+        check(used[high][3] > used[1-high][3], used)
     delta = [v1[k] - v0[k] for k in VM.split()]
     anon, file = (sum(row[k] for row in used) for k in (0, 1))
     file_steal = sum(8192 - z[0]["resident"] for z in after)

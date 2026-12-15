@@ -9,7 +9,7 @@ enum { COLD = 3072, COLD_LEN = COLD * PAGE, DROP = 128 * PAGE };
 
 static int target_node = -1, touch_side = -1;
 static unsigned char *application_bits;
-static int both_readers;
+static int both_readers, ratio_test;
 static unsigned anon_pages = COLD;
 static int refresh_bg, remap_reuse, history_run;
 static unsigned prefix;
@@ -418,7 +418,9 @@ int main(int argc, char **argv)
 		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', SCOPE_OFFLINE);
 	if (argc == 2 && (!strcmp(argv[1], "qd-direct-mid0") || !strcmp(argv[1], "qd-direct-mid1")))
 		allocation_pages = 512;
-	fixed_limit = argc == 2 && (!strcmp(argv[1], "qd-direct-fixed0") || !strcmp(argv[1], "qd-direct-fixed1"));
+	ratio_test = argc == 2 && (!strcmp(argv[1], "qd-direct-ratio0") || !strcmp(argv[1], "qd-direct-ratio1"));
+	fixed_limit = ratio_test || (argc == 2 && (!strcmp(argv[1], "qd-direct-fixed0") ||
+						   !strcmp(argv[1], "qd-direct-fixed1")));
 	int direct_retry = fixed_limit || (argc == 2 && (!strcmp(argv[1], "qd-direct-retry0") ||
 						       !strcmp(argv[1], "qd-direct-retry1")));
 	int long_direct = argc == 2 && (!strcmp(argv[1], "qd-direct-long0") || !strcmp(argv[1], "qd-direct-long1"));

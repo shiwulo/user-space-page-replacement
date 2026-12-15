@@ -606,6 +606,19 @@ static void direct_sample(enum policy p)
 	assert(buf.direct.tail_pages == (p == TAIL_FULL ? 8 : 4));
 	for (unsigned i = 0; i < 3; i++)
 		assert(!buf.direct.reserved[i]);
+	for (unsigned percent = 1; percent < 100; percent++) {
+		split_direct(r, percent);
+		assert(!r.anon[0] && !r.file[0] && !r.anon[1] && r.file[1] == 1);
+		for (unsigned b = 2; b <= 512; b++) {
+			unsigned a = r.anon[b];
+
+			assert(a && r.file[b] && a + r.file[b] == b);
+			if (a > 1)
+				assert(100 * a < percent * b + 50);
+			if (a < b - 1)
+				assert(100 * a + 50 >= percent * b);
+		}
+	}
 	base->count = 129;
 	assert(report(1, "stop", 0, &d.base, 4, p, NULL, NULL, &d.extra, NULL, NULL) == EPROTO);
 	base->count = 64;

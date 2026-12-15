@@ -69,8 +69,9 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 		publish_exclusions();
 	start = stamp_ns();
 	for (unsigned i = 0; i < 2; i++) {
-		daemon[i] = launch_at(split && i == full ? "tail-full" : "tail-half", 1, 0,
+		daemon[i] = launch_at(!ratio_test && split && i == full ? "tail-full" : "tail-half", 1, 0,
 				      pair_logs[i], scope_group[i],
+				      ratio_test ? (i == full ? "--ratio-high" : "--ratio-low") :
 				      mode >= SCOPE_DIRECT_LONG ? "--direct-long" :
 				      mode >= SCOPE_DIRECT_BITMAP && (both_readers || i == full) ? "--direct-bitmap" :
 				      mode == SCOPE_DIRECT_STRIDE && i == full ? "--direct-stride" :

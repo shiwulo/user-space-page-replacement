@@ -2827,3 +2827,18 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - qd-direct-fixed0 符合序列 `b70cb2a8c241c3275e28bb882fc7e2c130293bbf8530f16858df27a3433ad956`
 - qd-direct-fixed1 符合序列 `ef9ed13ab6c876847c022d4987df020a8cba33e7abf0d780e85fd5116f9151a3`
 - qd-direct-fixed1 符合序列 `7dfaf1f499923fe6bb66e4557ed6642cd53c21723ffabcda1e8f3a3d7eb53864`
+
+### 276–277 由 daemon 分配非活躍頁掃描比例
+
+兩側都採 tail-half 和 4 頁尾端額度，固定上限與重試條件。--direct-long 新增 --anon-percent 1..99，最接近整數，平手偏向檔案，總數為 1 時給檔案，其餘兩類至少各 1 頁。逐列重算 513 組預算雜湊及實際指派，依兩類實際掃描量比較匿名占比。
+
+兩輪雙向及舊對照共五窗通過。交換後 25% 端均換出 241 頁、回收檔案 701 頁，12% 端均為 110、726，重讀頁零損失。比例是各列目標，總量受取整與回收輪次影響。換出只核對頁表和計數，不視為同步實收。103 項離線測試及 sanitizer 回歸過，含所有百分比與 1–512 頁的分配邊界。
+
+- 276 映像 SHA-256 `238a1ee49498ab9673026a8c9df25254e0c56a2682209645c6cd1ad507301006`
+- qd-direct-ratio0 符合序列 `3c36ecc4e31d9a6d7748a2305d66a2a1746d68cd3c3141b623578108ae95b800`
+- qd-direct-ratio1 符合序列 `45bdc8d0236b6cbf16cac2e2d19e59c2d7819678f3d628e17535e1fcb08e2e31`
+
+- 277 映像 SHA-256 `238a1ee49498ab9673026a8c9df25254e0c56a2682209645c6cd1ad507301006`
+- qd-direct-fixed0 符合序列 `ff39daa2fd89d7f5526425ddad921df0d6ab2664470a8ee8094cb1a90a5f2257`
+- qd-direct-ratio0 符合序列 `a4aa3475e9a8d4a7b677afd02fc245f3adb740d8632c14ea70ecd3aade8b9dd5`
+- qd-direct-ratio1 符合序列 `fed1d0578097e1f1e470b39ae83d72b18229c00deb3461ede7e305e3dd6acd75`
