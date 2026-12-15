@@ -139,7 +139,8 @@ def verify_concurrent(take, suite):
     no_extra = suite in ("qd-direct-noextra0", "qd-direct-noextra1")
     miss_probe = no_extra or suite in ("qd-direct-miss0", "qd-direct-miss1")
     flush_epoch = suite in ("qd-direct-flush0", "qd-direct-flush1")
-    watch_pool = suite in ("qd-direct-watch0", "qd-direct-watch1")
+    choice = suite in ("qd-direct-choice0", "qd-direct-choice1")
+    watch_pool = choice or suite in ("qd-direct-watch0", "qd-direct-watch1")
     during = watch_pool or suite in ("qd-direct-during0", "qd-direct-during1")
     dense = during or suite in ("qd-direct-dense0", "qd-direct-dense1")
     pooled = dense or suite in ("qd-direct-pool0", "qd-direct-pool1")
@@ -252,7 +253,7 @@ def verify_concurrent(take, suite):
         if direct:
             policy = "tail-full" if not ratio and side == high else "tail-half"
         gens = verify_daemon(take, policy, timed=timed, audit_file=audit, long_direct=direct_retry or suite[:-1] == "qd-direct-long",
-                             high=high if adaptive else None, shift=shift, auto_volume=auto_scan, auto_age=auto_age, mapped=mapped, region=region, protect=protect, recent=2 if retain else int(recent), observe=observe, reserve=reserve and not no_extra, trace_try=trace_try and not no_extra, sample=sample, sample_file=sample_file, delta_file=delta_file, meter=meter, lanes=lanes, single_try=single_try, reset_refs=reset_refs, renew=renew and not rearm, flush_epoch=flush_epoch, rearm=rearm, keep_window=window, pooled=pooled, dense=dense, watch_pool=watch_pool,
+                             high=high if adaptive else None, shift=shift, auto_volume=auto_scan, auto_age=auto_age, mapped=mapped, region=region, protect=protect, recent=2 if retain else int(recent), observe=observe, reserve=reserve and not no_extra, trace_try=trace_try and not no_extra, sample=sample, sample_file=sample_file, delta_file=delta_file, meter=meter, lanes=lanes, single_try=single_try, reset_refs=reset_refs, renew=renew and not rearm, flush_epoch=flush_epoch, rearm=rearm, keep_window=window, pooled=pooled, dense=dense, watch_pool=watch_pool, choice=choice,
                              percent=(25 if side == high or volume else 12) if ratio and not adaptive else 0,
                              volume=(100 if side == high else 75) if volume else 0,
                              stride=side if side in absent else None, bitmap="both" if both else bitmap)
@@ -270,6 +271,13 @@ def verify_concurrent(take, suite):
         seq.extend(g["seq_anon"] for g in gens)
         if auto_scan:
             complete_assignment(live)
+        if choice:
+            primary = sum(bool(r["assigned_file"] and not r["assigned_anon"]) for r in live["rows"]
+                          if r["before_anon"] + r["before_file"] >= 2)
+            backup = sum(r["before_anon"] + r["before_file"] > r["cap_file"] and r["assigned_anon"] > 0
+                         for r in live["rows"])
+            check(primary and backup, (primary, backup))
+            print(suite, "side", side, "file first", primary, "backup", backup)
         if volume or auto_scan:
             before_total = sum(r["before_anon"] + r["before_file"] for r in live["rows"])
             assigned = sum(r["assigned_anon"] + r["assigned_file"] for r in live["rows"])

@@ -44,6 +44,7 @@ union wire_reply {
 	struct up_tri_reply tri;
 	struct up_quad_reply quad;
 	struct up_direct_reply direct;
+	struct up_direct_choice choice;
 	struct up_bg_wide_reply bg;
 	struct up_bg_deep_reply deep;
 	struct up_bg_alt_reply alt;
@@ -336,7 +337,7 @@ static unsigned file_picks(enum policy p, unsigned n)
 	return p == BG_SPAN_HALF ? (n + 1) / 2 : n;
 }
 
-static int pooled, pool_files, watch_pool, cap_control;
+static int pooled, pool_files, watch_pool, cap_control, dual_choice;
 
 static int prepare(const struct up_batch_offer *q, struct reply r,
 		   enum policy policy, uint64_t last)
@@ -1492,6 +1493,23 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		if (!rc && conserve_file)
 			for (unsigned b = 4; b <= 512; b++)
 				buf.alt.alt_file[b] = (b + 4) / 5;
+		if (!rc && dual_choice) {
+			r.size = sizeof(buf.choice);
+			for (unsigned b = 0; b <= r.max_budget; b++) {
+				buf.choice.prefer_anon[b] = 0;
+				buf.choice.prefer_file[b] = b;
+			}
+			if (!gen) {
+				buf.choice.prefer_file[512]++;
+				if (write(fd, &buf, r.size) != -1 || errno != EINVAL)
+					rc = EPROTO;
+				buf.choice.prefer_file[512]--;
+				buf.choice.reserved = 1;
+				if (write(fd, &buf, r.size) != -1 || errno != EINVAL)
+					rc = EPROTO;
+				buf.choice.reserved = 0;
+			}
+		}
 		if (!rc && pooled && !gen) {
 			/* Same grand total, wrong boundaries for both file queues. */
 			if (!(r.masks[4].mask[0] & 1) || (r.masks[8].mask[0] & 1))
@@ -1590,6 +1608,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			printf("QD_PLAN gen=%" PRIu64 " tail=%u\n", gen, buf.direct.tail_pages);
 		if (auto_percent)
 			printf("QD_HEAT gen=%" PRIu64 " marked=%u\n", gen, marked);
+		if (dual_choice)
+			printf("QD_CHOICE gen=%" PRIu64 " file_first=1 rejected=%u\n", gen, gen == 1 ? 2 : 0);
 		if (cap_control && gen == 4)
 			puts("QD_CAP gen=4 file_only=1");
 		if (anon_percent)
@@ -1820,9 +1840,10 @@ int main(int argc, char **argv)
 		} else if (!strcmp(argv[i], "--range-epoch") && !range_epoch &&
 			   (!strcmp(argv[i+1], "1") || !strcmp(argv[i+1], "2") ||
 			    !strcmp(argv[i+1], "pool") || !strcmp(argv[i+1], "all") || !strcmp(argv[i+1], "watch") ||
-			    !strcmp(argv[i+1], "cap"))) {
+			    !strcmp(argv[i+1], "cap") || !strcmp(argv[i+1], "choice"))) {
+			dual_choice = !strcmp(argv[i+1], "choice");
 			cap_control = !strcmp(argv[i+1], "cap");
-			watch_pool = cap_control || !strcmp(argv[i+1], "watch");
+			watch_pool = dual_choice || cap_control || !strcmp(argv[i+1], "watch");
 			pool_files = watch_pool || !strcmp(argv[i+1], "all");
 			pooled = pool_files || !strcmp(argv[i+1], "pool");
 			range_epoch = pooled ? 2 : argv[i+1][0] - '0';

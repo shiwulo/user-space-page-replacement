@@ -3319,3 +3319,22 @@ audit_file_prefix.py 另外列出配置差額，不會放寬完整檢查。六�
 - qd-direct-cap1 符合序列 `0e20ffa6f6351e5acac9012f5f38d052fe902ab39e849f835b5021362937396a`
 - qd-direct-watch0 符合序列 `7ce379a7983a5faeb3e1fff99425bba30a037dfe43f9a742dcb23c93a3ccfdf4`
 - qd-direct-watch1 符合序列 `5bd0063ed8027feb0cdc34f99981d121186773fb273ae899b16b03138ed3d6f7`
+
+### 347–349 · 同張票的兩個配額選項
+
+第 347 組兩窗重播在匿名讀回失敗。低讀檔側有 58 次程序輕微缺頁，當下 cgroup 尚未更新，檔案全讀時才一併反映。第 348 組起僅在這個政策的匿名讀回後另等 2.5 秒，原先的計數條件不變。
+
+第 348–349 組方向 1 兩窗通過。在至少兩頁的掃描中，兩側全檔案首選各用 41、32 次，受檔案上限限制後改用熱度配額各 24、31 次。兩份通過紀錄分別拒絕 74 個主檢查變造與 13 個檔案檢查變造。方向 0 兩窗失敗，分別有側 1、側 0 在同側施壓期間沒有完成整輪讀取。第 348 組單表回歸通過。雙 vCPU 排程無法保證每個讀者在指定期間內實際執行，尚不能認定雙向穩定。
+
+- 347 映像 SHA-256 `ea76f9b0ef7f08bb9e5206ff6c87863480fde7aa836adb32c3e6a6f92150552a`
+- qd-direct-choice0 失敗序列 `fd8850269dab570d207932032e9595fef3e82721935a5ab97cd9339734b3dfbf`
+- qd-direct-choice1 失敗序列 `0e0bf3a4f8e15ac12e106b8f75ae7b6e6ee92edd0c8f94d5556098bf9e7c049d`
+
+- 348 映像 SHA-256 `ea76f9b0ef7f08bb9e5206ff6c87863480fde7aa836adb32c3e6a6f92150552a`
+- qd-direct-choice0 失敗序列 `dd21f351d48e308de1166a9e62c3417d48a5273ea1e54ce429f0613c2801318d`
+- qd-direct-choice1 符合序列 `1faf1d43a41b82c095fb705d1959e009d05a622a0508de1a081bf07810bdca5c`
+- qd-direct-watch0 符合序列 `4fc73de1062ae7eb5562a6b0c8ca3e82a52779d0edb92f9f9d84b826db2648b6`
+
+- 349 映像 SHA-256 `ea76f9b0ef7f08bb9e5206ff6c87863480fde7aa836adb32c3e6a6f92150552a`
+- qd-direct-choice0 失敗序列 `0f449bd341c41185d7327b748a580f7305ec0f308082aaf74b157fe6528953ef`
+- qd-direct-choice1 符合序列 `39868bd1aa71c7e6e44b527ea6b9d37d39da8758204e23b6d2cfbd074c5c845a`

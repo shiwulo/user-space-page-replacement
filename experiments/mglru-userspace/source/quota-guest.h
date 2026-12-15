@@ -84,7 +84,7 @@ static pid_t launch_at(const char *policy, int single, int nid, const char *path
 				      "--direct-long", "0", "--sample-file", delta_file ? "delta" : "1", "--sample-young", "1",
 				      "--anon-percent", "auto", "--scan-percent", "auto", "--age", "mapped",
 				      "--region-fd", arg, no_extra ? NULL : "--lock-tries", single_try ? "0" : "4", "--try-report", show_lane ? "lane" : meter_try ? "both" : "1",
-				      rearm ? "--range-epoch" : renew ? "--epoch-fd" : NULL, cap_control ? "cap" : watch_pool ? "watch" : dense ? "all" : pool_mode ? "pool" : keep_window ? "2" : rearm ? "1" : renew ? epoch : NULL, flush_epoch ? "--flush-epoch" : NULL, "1", NULL);
+				      rearm ? "--range-epoch" : renew ? "--epoch-fd" : NULL, choice_mode ? "choice" : cap_control ? "cap" : watch_pool ? "watch" : dense ? "all" : pool_mode ? "pool" : keep_window ? "2" : rearm ? "1" : renew ? epoch : NULL, flush_epoch ? "--flush-epoch" : NULL, "1", NULL);
 				_exit(127);
 			}
 			execl("/bin/upager-quota", "upager-quota", "--cgroup", group, "--policy", policy,

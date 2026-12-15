@@ -25,6 +25,25 @@ def damaged(raw):
     for replacement in ("", line + "\n" + line, "QD_LANE gen=4 slot=2",
                         f"QD_LANE gen=4 slot={slots[1]}", f"QD_LANE gen=3 slot={slots[0]}"):
         yield raw.replace(line, replacement, 1)
+    if "QD_CHOICE " in raw:
+        # Reverse the cap decision without changing the recorded assignment.
+        from check_repeat import fields
+        from check_direct_cap import ROW
+        flipped = set()
+        for line in raw.splitlines():
+            if not line.startswith("QD_ROW gen=4 "):
+                continue
+            r = fields(line, ROW)
+            b = r["before_anon"] + r["before_file"]
+            preferred = b <= r["cap_file"]
+            if b < 2 or not r["before_anon"] or preferred in flipped:
+                continue
+            flipped.add(preferred)
+            altered = line.replace(f" cap_file={r['cap_file']} ", f" cap_file={b-int(preferred)} ")
+            yield raw.replace(line, altered, 1)
+        if len(flipped) != 2:
+            raise ValueError("missing preferred or backup row")
+        yield raw.replace("QD_CHOICE gen=1 file_first=1 rejected=2", "QD_CHOICE gen=1 file_first=1 rejected=1", 1)
     if "QD_BG_STOP " in raw:
         yield raw.replace("QD_BG_STOP gen=4 reason=0", "QD_BG_STOP gen=4 reason=9", 1)
     if "MIX_DURING " in raw:
@@ -63,7 +82,7 @@ def damaged(raw):
 
 def replay(path):
     raw = path.read_text()
-    suite = re.search(r"(?m)^START (qd-direct-(?:lanes|single|epoch|renew|flush|rearm|readback|window|revisit|return|pool|dense|during|watch)[01])$", raw)[1]
+    suite = re.search(r"(?m)^START (qd-direct-(?:lanes|single|epoch|renew|flush|rearm|readback|window|revisit|return|pool|dense|during|watch|choice)[01])$", raw)[1]
     with contextlib.redirect_stdout(io.StringIO()):
         verify(Stream(raw), suite)
         count = 0

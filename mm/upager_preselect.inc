@@ -32,6 +32,7 @@ struct ub_quota {
 	struct ub_reuse *reuse;
 	struct up_batch_reply *table;
 	const u16 *anon, *file, *age, *age_anon;
+	const struct up_direct_choice *choice;
 	union {
 		struct up_tail_result result;
 		struct up_proactive_result pro;
@@ -785,6 +786,7 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 	bool compact = quad && t->windows == UP_COMPACT_WINDOWS;
 	bool deep = quad && t->quota->deep;
 	bool extended = quad && t->quota->extended;
+	bool choice = t->pooled && n == sizeof(struct up_direct_choice);
 	unsigned int picks_per_window = deep || file_only ? 448 : 384;
 	unsigned int max_budget = paired || deep || file_only ? 2048 : extended ? 1024 : 512;
 	bool tri = t->quota && t->windows == UP_TRI_WINDOWS;
@@ -802,6 +804,7 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 		  deep && t->quota->alternate ? sizeof(struct up_bg_alt_reply) :
 		  deep ? sizeof(struct up_bg_deep_reply) :
 		  extended ? sizeof(struct up_bg_wide_reply) :
+		  choice ? sizeof(struct up_direct_choice) :
 		  t->quota && t->quota->extra ? sizeof(struct up_direct_reply) :
 		  quad ? sizeof(struct up_quad_reply) : tri ? sizeof(struct up_tri_reply) :
 		  wide ? sizeof(struct up_wide_reply) : t->quota ? sizeof(struct up_quota_reply) :
@@ -974,6 +977,13 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 				goto invalid;
 		if (!ub_quota_valid(anon, file_budget, t->quota, (file_only ? t->windows : per_class) * picks_per_window))
 			goto invalid;
+		if (choice) {
+			const struct up_direct_choice *c = (const void *)r;
+
+			if (c->reserved || !ub_quota_valid(c->prefer_anon, c->prefer_file,
+							   t->quota, per_class * picks_per_window))
+				goto invalid;
+		}
 		empty_table = (!anon || !memchr_inv(anon, 0, (max_budget + 1) * sizeof(*anon))) &&
 			      !memchr_inv(file_budget, 0, (max_budget + 1) * sizeof(*file_budget));
 	}
@@ -1041,6 +1051,8 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 		struct up_quota_result *result = &t->quota->result.quad.tri.base;
 
 		t->quota->table = r;
+		if (choice)
+			t->quota->choice = (const void *)r;
 		if (ordered) {
 			t->quota->reuse->order = order;
 			t->quota->reuse->partner = partner;

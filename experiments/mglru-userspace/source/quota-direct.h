@@ -222,7 +222,7 @@ static void direct_restore(struct dual_worker w[2], struct scope_point p[3])
 		}
 		wait_idle();
 		/* Small deltas can stay per-CPU until periodic memcg flush. */
-		if (revisit && phase == 1)
+		if ((revisit && phase == 1) || (choice_mode && phase == 2))
 			usleep(2500000);
 		memset(&p[2], 0, sizeof(p[2]));
 		scope_sample(&p[2], w);

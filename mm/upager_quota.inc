@@ -275,6 +275,16 @@ static enum up_bg_stop_reason ub_quota_take(struct ub_ticket *t, struct scan_con
 		return UP_BG_STOP_EMPTY;
 	if (q->running || (b && !a && !f))
 		return UP_BG_STOP_EMPTY;
+	if (q->choice) {
+		unsigned int pa = q->choice->prefer_anon[b];
+		unsigned int pf = q->choice->prefer_file[b];
+
+		if (pa <= caps[0] && pf <= caps[1] &&
+		    pa <= r->anon.queued && pf <= r->file.queued) {
+			a = pa;
+			f = pf;
+		}
+	}
 	if (a > caps[0])
 		return UP_BG_STOP_CAP_ANON;
 	if (f > caps[1])

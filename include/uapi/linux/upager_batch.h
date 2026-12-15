@@ -459,6 +459,15 @@ struct up_direct_reply {
 	__u16 reserved[3];
 };
 
+/* Optional longer DIRECT_POOL reply. Use the preferred row when it
+ * fits both live caps and queues, otherwise try the base allocation.
+ */
+struct up_direct_choice {
+	struct up_direct_reply base;
+	__u16 prefer_anon[513], prefer_file[513];
+	__u32 reserved;
+};
+
 struct up_direct_extra {
 	struct up_quota_round rows[64];
 	struct up_age_row active[64], active_anon[64];

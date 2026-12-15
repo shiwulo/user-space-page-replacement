@@ -60,3 +60,7 @@ qd-direct-pool0、qd-direct-pool1 使用 --range-epoch pool，把匿名兩類分
 ## 壓力期間持續讀取
 
 qd-direct-during0、qd-direct-during1 在同側施壓時持續讀取。qd-direct-watch0、qd-direct-watch1 另要求退役後的 UP_PRE_BG_STOP 全零。這個欄位只涵蓋已記錄的拒絕，仍需核對取鎖失敗、各類實取和實際頁面變化。qd-direct-cap0、qd-direct-cap1 只供負對照，第四輪改填全檔案掃描表。check_direct_cap.py 由主檢查器呼叫，驗證超過檔案上限、退役、額外原生掃描、壓力與讀回，不授予完整覆蓋結論。
+
+## 兩組配額
+
+qd-direct-choice0、qd-direct-choice1 透過命令 98 使用較長的 up_direct_choice。兩個表各自驗證 0 至 512 的掃描預算。daemon 提交全檔案首選表及熱度調整的基本表。掃描時先核對首選的兩類上限與佇列餘量，不足時再核對基本表。兩個選項共用頁面順序和活躍頁政策。不等待使用者空間。舊長度仍只啟用基本表。當首選與基本表在單頁上相同時，僅憑分配結果無法區分。首票另送超額和非零保留欄兩次錯誤請求，驗證核心拒絕。
