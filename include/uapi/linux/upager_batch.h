@@ -811,9 +811,26 @@ struct up_ring_run_spare {
 	__u32 slot, reserved;
 };
 #define UP_RING_REPLACE_SPARE _IOW(0xb7, 134, struct up_ring_run_spare)
-/* After ARM_SWAP or ARM_BG_SWAP succeeds and before refreshing, DRAIN
- * accepts one SQ command with the same seq and a nonempty ordered subset
- * of submitted but unreclaimed logical slots. The first valid request
+/* Direct anonymous ARM with one alternative to the last of 32 entries.
+ * The SQ carries the primary command. Pass the additional raw anonymous
+ * slot here, including slot zero. All 33 slots must be distinct, eligible
+ * and not young in the same inventory. The usual charge and swap limits
+ * apply to one batch. A matching young primary permits one spare lookup.
+ *
+ * A successful switch sets DONE.spare_slot to UP_RING_ANON_SPARE | slot.
+ * Masks at bit 31 then refer only to the alternate, including pageout
+ * and recent. Zero means no switch. DRAIN takes untagged effective slots
+ * restricted to pending pageouts from that completion.
+ */
+#define UP_RING_ANON_SPARE (1U << 15)
+struct up_ring_swap_spare {
+	__u32 slot, reserved;
+};
+#define UP_RING_ARM_SWAP_SPARE _IOW(0xb7, 135, struct up_ring_swap_spare)
+/* After ARM_SWAP, ARM_BG_SWAP or ARM_SWAP_SPARE and before refreshing,
+ * DRAIN accepts one SQ command with the same seq and a nonempty subset
+ * of submitted but unreclaimed logical slots, in any caller-chosen
+ * order without duplicates. The first valid request
  * consumes the entire opportunity, even if pages are busy. It expires
  * after 10 seconds and may become stale earlier on mapping changes.
  * After DONE, a CLEAR outside all pending pages still invalidates the
@@ -852,14 +869,14 @@ struct up_ring_run_spare {
  * before RESYNC. Successful RESYNC drops outstanding SQ commands
  * without DONE and publishes a new full inventory. Ring ioctls take a
  * zero argument except CHECK_SCOPE, PEEK, REPLACE, PEEK_RUN, REPLACE_RUN,
- * REPLACE_TRIM, COOL_RUN and REPLACE_SPARE, which take pointers.
+ * REPLACE_TRIM, COOL_RUN, REPLACE_SPARE and ARM_SWAP_SPARE take pointers.
  */
 struct up_ring_event {
 	__aligned_u64 seq;
 	__u16 op, slot, state;
 	union {
 		__u16 reserved;
-		__u16 spare_slot; /* Only on a REPLACE_SPARE switch. */
+		__u16 spare_slot; /* File slot or tagged anonymous slot on a switch. */
 	};
 	union {
 		struct { __u32 pages[2], full; } begin;

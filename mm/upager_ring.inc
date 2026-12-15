@@ -370,7 +370,8 @@ static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	struct ub_mglru_scope *s = b->scope;
 	bool arm = cmd == UP_RING_ARM || cmd == UP_RING_ARM_SWAP ||
 		   cmd == UP_RING_ARM_BG || cmd == UP_RING_ARM_BG_SWAP ||
-		   cmd == UP_RING_ARM_FILE_RUN;
+		   cmd == UP_RING_ARM_FILE_RUN || cmd == UP_RING_ARM_SWAP_SPARE;
+	struct up_ring_swap_spare swap = {};
 	u32 used, posted, sq_tail;
 	u32 index = 0, batches = 0, marked = 0;
 	bool rejoin = false;
@@ -458,8 +459,14 @@ static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 			rc = ub_ring_replace(b, &req);
 		goto out;
 	}
-	if (arg)
+	if (cmd == UP_RING_ARM_SWAP_SPARE) {
+		if (copy_from_user(&swap, (void __user *)arg, sizeof(swap)))
+			return -EFAULT;
+		if (swap.reserved)
+			return -EINVAL;
+	} else if (arg) {
 		return -EINVAL;
+	}
 	if (cmd != UP_RING_REFRESH && cmd != UP_RING_RESYNC && cmd != UP_RING_ENTER &&
 	    cmd != UP_RING_CANCEL && cmd != UP_RING_DRAIN && !arm)
 		return -ENOTTY;
@@ -488,7 +495,7 @@ static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	} else if (b->cq->flags & UP_RING_OVERFLOW) {
 		rc = -ENOSPC;
 	} else if (arm) {
-		rc = ub_ring_arm(file, UP_RING_CQ_SIZE - used, posted, cmd);
+		rc = ub_ring_arm(file, UP_RING_CQ_SIZE - used, posted, cmd, swap.slot);
 		ub_path(true, "route=arm op=%u posted=%u rc=%d", _IOC_NR(cmd), posted, rc);
 	} else if (cmd == UP_RING_ENTER || cmd == UP_RING_DRAIN) {
 		rc = ub_ring_enter(b, UP_RING_CQ_SIZE - used, posted, cmd == UP_RING_DRAIN);
@@ -505,7 +512,8 @@ out:
 	     cmd == UP_RING_PEEK || cmd == UP_RING_REPLACE ||
 	     cmd == UP_RING_ARM_FILE_RUN || cmd == UP_RING_PEEK_RUN ||
 	     cmd == UP_RING_REPLACE_RUN || cmd == UP_RING_REPLACE_TRIM ||
-	     cmd == UP_RING_COOL_RUN || cmd == UP_RING_REPLACE_SPARE))
+	     cmd == UP_RING_COOL_RUN || cmd == UP_RING_REPLACE_SPARE ||
+	     cmd == UP_RING_ARM_SWAP || cmd == UP_RING_ARM_SWAP_SPARE || cmd == UP_RING_DRAIN))
 		ub_trace_file_cmd(b, cmd, rc, index, batches, marked);
 	mutex_unlock(&s->region->lock);
 	if (rejoin)

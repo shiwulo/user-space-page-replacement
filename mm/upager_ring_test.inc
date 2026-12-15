@@ -1972,6 +1972,127 @@ static void ub_ring_test_spare_stale(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, e->done.isolated | e->done.reclaimed, 0U);
 }
 
+static void ub_swap_spare_setup(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct up_mglru_apply *req = &f->sq.cmd[0];
+
+	ub_ring_test_require_arm(test);
+	f->ring.last->seq = req->seq;
+	f->ring.last->pages[0] = 33;
+	req->count = UP_MGLRU_BATCH;
+	for (int i = 0; i < req->count; i++)
+		req->slot[i] = i + 1;
+	bitmap_set(f->scope.eligible, 0, 34);
+}
+
+static int ub_swap_spare_arm(struct ub_ring_fixture *f, u32 spare)
+{
+	int rc;
+
+	mutex_lock(&f->region.lock);
+	rc = ub_ring_arm(&f->file, UP_RING_CQ_SIZE, f->sq.tail, UP_RING_ARM_SWAP_SPARE, spare);
+	mutex_unlock(&f->region.lock);
+	return rc;
+}
+
+static void ub_ring_test_swap_bounds(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct up_mglru_apply *req = &f->sq.cmd[0];
+
+	ub_swap_spare_setup(test);
+	KUNIT_EXPECT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_ARM_SWAP_SPARE, 0), -EFAULT);
+	KUNIT_EXPECT_EQ(test, ub_swap_spare_arm(f, 32), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ub_swap_spare_arm(f, 33), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ub_swap_spare_arm(f, 1U << 16), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ub_swap_spare_arm(f, UP_RING_ANON_SPARE), -EINVAL);
+	f->sq.tail++;
+	KUNIT_EXPECT_EQ(test, ub_swap_spare_arm(f, 0), -EINVAL);
+	f->sq.tail--;
+	req->count--;
+	req->slot[31] = 0;
+	KUNIT_EXPECT_EQ(test, ub_swap_spare_arm(f, 0), -EINVAL);
+	KUNIT_EXPECT_EQ(test, f->ring.cq->sq_head, 0U);
+	KUNIT_EXPECT_EQ(test, ub_ring_phase(&f->ring), UB_JOB_IDLE);
+}
+
+static void ub_ring_test_swap_inventory(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+
+	ub_swap_spare_setup(test);
+	f->ring.last->state[0][1] = UP_MGLRU_YOUNG;
+	KUNIT_EXPECT_EQ(test, ub_swap_spare_arm(f, 0), -EINVAL);
+	f->ring.last->state[0][1] = 0;
+	f->ring.last->state[0][0] = UP_MGLRU_YOUNG;
+	KUNIT_EXPECT_EQ(test, ub_swap_spare_arm(f, 0), -EINVAL);
+	f->ring.last->state[0][0] = 0;
+	__clear_bit(0, f->scope.eligible);
+	KUNIT_EXPECT_EQ(test, ub_swap_spare_arm(f, 0), -EINVAL);
+	__set_bit(0, f->scope.eligible);
+	f->ring.last->seq++;
+	KUNIT_EXPECT_EQ(test, ub_swap_spare_arm(f, 0), -ESTALE);
+	KUNIT_EXPECT_EQ(test, f->scope.ready, 42ULL);
+	KUNIT_EXPECT_EQ(test, f->ring.cq->sq_head, 0U);
+}
+
+static void ub_swap_spare_claim(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+
+	ub_swap_spare_setup(test);
+	KUNIT_ASSERT_EQ(test, ub_swap_spare_arm(f, 0), 0);
+	KUNIT_ASSERT_TRUE(test, f->job.anon);
+	KUNIT_ASSERT_FALSE(test, f->job.background);
+	KUNIT_ASSERT_TRUE(test, f->job.cap.userspace_drain);
+	KUNIT_ASSERT_TRUE(test, ub_ring_spare_tail(&f->job));
+	spin_lock(&ub_job_lock);
+	ub_ring_claim(&f->ring, f->job.run.registry);
+	spin_unlock(&ub_job_lock);
+	KUNIT_EXPECT_EQ(test, ub_nr_armed, 0U);
+	ub_ring_switch_spare(&f->ring);
+	KUNIT_EXPECT_EQ(test, f->job.req.slot[31], 0U);
+	KUNIT_EXPECT_EQ(test, f->job.target[31].addr, f->region.start);
+	KUNIT_EXPECT_EQ(test, f->sq.cmd[0].slot[31], 32U);
+}
+
+static void ub_ring_test_swap_zero(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct ub_ring_job *j = &f->job;
+	struct up_ring_event *e = &f->ring.cq->event[0];
+
+	ub_swap_spare_claim(test);
+	j->result.isolated = j->result.pageout = BIT(31);
+	j->cap.entry[31].val = 123;
+	j->target[31].removed = true;
+	f->scope.generation++;
+	ub_ring_complete(&f->ring, 0);
+	KUNIT_EXPECT_EQ(test, e->spare_slot, UP_RING_ANON_SPARE);
+	KUNIT_EXPECT_EQ(test, e->done.pageout, BIT(31));
+	KUNIT_EXPECT_EQ(test, e->done.reclaimed, 0U);
+	KUNIT_EXPECT_EQ(test, f->ring.drain.pending, BIT(31));
+	KUNIT_EXPECT_EQ(test, f->ring.drain.slot[31], 0U);
+	KUNIT_EXPECT_EQ(test, f->ring.drain.entry[31].val, 123UL);
+	KUNIT_EXPECT_EQ(test, f->scope.watch.count, 1U);
+	KUNIT_EXPECT_EQ(test, f->scope.watch.slot[0], 0U);
+}
+
+static void ub_ring_test_swap_stale(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct up_ring_event *e = &f->ring.cq->event[0];
+
+	ub_swap_spare_claim(test);
+	f->job.result.recent = BIT(31);
+	ub_ring_complete(&f->ring, -ESTALE);
+	KUNIT_EXPECT_EQ(test, e->done.status, -ESTALE);
+	KUNIT_EXPECT_EQ(test, e->spare_slot, 0U);
+	KUNIT_EXPECT_EQ(test, e->done.recent, 0U);
+	KUNIT_EXPECT_EQ(test, f->ring.drain.pending, 0U);
+}
+
 static void ub_ring_test_spare_race(struct kunit *test)
 {
 	struct ub_ring_fixture *f = test->priv;
@@ -2008,6 +2129,10 @@ static struct kunit_case ub_ring_test_cases[] = {
 	KUNIT_CASE(ub_ring_test_spare_invalid),
 	KUNIT_CASE(ub_ring_test_spare_switch),
 	KUNIT_CASE(ub_ring_test_spare_stale),
+	KUNIT_CASE(ub_ring_test_swap_bounds),
+	KUNIT_CASE(ub_ring_test_swap_inventory),
+	KUNIT_CASE(ub_ring_test_swap_zero),
+	KUNIT_CASE(ub_ring_test_swap_stale),
 	KUNIT_CASE(ub_ring_test_spare_race),
 	KUNIT_CASE(ub_ring_test_cool_set),
 	KUNIT_CASE(ub_ring_test_cool_cursor),

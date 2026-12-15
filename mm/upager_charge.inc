@@ -105,7 +105,30 @@ static void ub_ring_prepare(struct ub_ring *b)
 	j->cap.userspace_drain = j->anon;
 }
 
-static int ub_ring_arm(struct file *file, u32 free, u32 posted, unsigned int cmd)
+static int ub_ring_swap_spare(struct ub_ring *b, u32 spare)
+{
+	struct ub_ring_job *j = b->job;
+	unsigned int i;
+
+	if (j->req.seq != b->last->seq)
+		return -ESTALE;
+	if (j->req.count != UP_MGLRU_BATCH || spare >= UP_MGLRU_PAGES ||
+	    spare >= b->last->pages[0] || !test_bit(spare, b->scope->eligible) ||
+	    (b->last->state[0][spare] & UP_MGLRU_YOUNG))
+		return -EINVAL;
+	for (i = 0; i < j->req.count; i++) {
+		u16 slot = j->req.slot[i];
+
+		if (slot == spare || slot >= b->last->pages[0] ||
+		    (b->last->state[0][slot] & UP_MGLRU_YOUNG))
+			return -EINVAL;
+	}
+	/* Keep slot zero distinguishable from an ordinary anonymous ARM. */
+	j->run.spare = UP_RING_ANON_SPARE | spare;
+	return 0;
+}
+
+static int ub_ring_arm(struct file *file, u32 free, u32 posted, unsigned int cmd, u32 spare)
 {
 	struct ub_ring *b = file->private_data;
 	struct ub_mglru_scope *s = b->scope;
@@ -118,6 +141,8 @@ static int ub_ring_arm(struct file *file, u32 free, u32 posted, unsigned int cmd
 
 	if (!posted)
 		return -EAGAIN;
+	if (cmd == UP_RING_ARM_SWAP_SPARE && posted != 1)
+		return -EINVAL;
 	if (nr > UP_RING_FILE_RUN_MAX)
 		return -E2BIG;
 	if (free < nr)
@@ -127,11 +152,14 @@ static int ub_ring_arm(struct file *file, u32 free, u32 posted, unsigned int cmd
 	/* A previous completion may have beaten its delayed timeout. */
 	cancel_delayed_work_sync(&b->timeout);
 	memset(j, 0, sizeof(*j));
-	j->anon = cmd == UP_RING_ARM_SWAP || cmd == UP_RING_ARM_BG_SWAP;
+	j->anon = cmd == UP_RING_ARM_SWAP || cmd == UP_RING_ARM_BG_SWAP ||
+		  cmd == UP_RING_ARM_SWAP_SPARE;
 	j->background = cmd == UP_RING_ARM_BG || cmd == UP_RING_ARM_BG_SWAP;
 	if (cmd == UP_RING_ARM_FILE_RUN)
 		j->run.nr = nr;
 	rc = ub_ring_snapshot(b, head, nr);
+	if (!rc && cmd == UP_RING_ARM_SWAP_SPARE)
+		rc = ub_ring_swap_spare(b, spare);
 	if (rc)
 		return rc;
 	if (j->run.nr)
@@ -471,7 +499,7 @@ static struct folio *ub_ring_lookup(struct vm_area_struct *vma, unsigned long ad
 	if (!pte_present(pte) || (!anon && (pte_dirty(pte) || pte_write(pte))))
 		goto out;
 	/* Original commands report recency of the virtual address. Require
-	 * the registered file page for both sides of a conditional slot.
+	 * the registered page for both sides of a conditional slot.
 	 */
 	if (pte_young(pte) && !verify_young) {
 		*recent = true;
@@ -482,9 +510,14 @@ static struct folio *ub_ring_lookup(struct vm_area_struct *vma, unsigned long ad
 		goto out;
 	folio = page_folio(page);
 	if (pte_young(pte)) {
-		*recent = !folio_test_large(folio) && !folio_test_anon(folio) &&
-			  folio_mapping(folio) == vma->vm_file->f_mapping &&
-			  folio->index == linear_page_index(vma, addr);
+		if (!folio_test_large(folio) && !folio_test_ksm(folio) &&
+		    folio_test_anon(folio) == anon) {
+			if (anon)
+				*recent = folio_test_swapbacked(folio);
+			else
+				*recent = folio_mapping(folio) == vma->vm_file->f_mapping &&
+					  folio->index == linear_page_index(vma, addr);
+		}
 		folio = NULL;
 		goto out;
 	}
@@ -498,7 +531,7 @@ out:
 
 static bool ub_ring_spare_tail(const struct ub_ring_job *j)
 {
-	return j->run.spare && j->run.index + 1 == j->run.nr;
+	return j->run.spare && (j->anon || j->run.index + 1 == j->run.nr);
 }
 
 /* A matching young primary held no reference. Rewrite only the claimant's
@@ -508,10 +541,13 @@ static void ub_ring_switch_spare(struct ub_ring *b)
 {
 	struct ub_ring_job *j = b->job;
 	unsigned int last = UP_MGLRU_BATCH - 1;
-	unsigned long offset = j->run.spare - UP_MGLRU_PAGES;
+	struct ub_region *r = b->scope->region;
+	unsigned long start = j->anon ? r->start : r->file_start;
+	u16 slot = j->run.spare & ~UP_RING_ANON_SPARE;
+	unsigned long offset = slot % UP_MGLRU_PAGES;
 
-	j->req.slot[last] = j->run.spare;
-	j->target[last].addr = b->scope->region->file_start + (offset << PAGE_SHIFT);
+	j->req.slot[last] = slot;
+	j->target[last].addr = start + (offset << PAGE_SHIFT);
 	j->result.spare_slot = j->run.spare;
 }
 
@@ -543,9 +579,9 @@ static int ub_charge_isolate(struct ub_ring *b, struct scan_control *sc, struct 
 			ub_ring_switch_spare(b);
 			recent = false;
 			slot = j->req.slot[i];
-			j->cap.original[i] = ub_ring_lookup(vmas[1], j->target[i].addr,
+			j->cap.original[i] = ub_ring_lookup(vmas[!j->anon], j->target[i].addr,
 							    ub_image_phys(b->last, slot),
-							    false, &recent, true);
+							    j->anon, &recent, true);
 		}
 		if (recent)
 			j->result.recent |= BIT(i);
@@ -611,6 +647,7 @@ static noinline unsigned long ub_ring_reclaim(struct lruvec *lv, struct scan_con
 	struct mm_struct *held = NULL;
 	enum vm_event_item event;
 	unsigned int i, taken, scanned, freed = 0;
+	u16 primary;
 	bool is_file;
 	LIST_HEAD(list);
 	int rc;
@@ -644,6 +681,7 @@ static noinline unsigned long ub_ring_reclaim(struct lruvec *lv, struct scan_con
 	b = file->private_data;
 	j = b->job;
 	is_file = !j->anon;
+	primary = j->req.slot[UP_MGLRU_BATCH - 1];
 	if (bg) {
 		rc = -ESTALE;
 		if (!mmget_not_zero(b->scope->region->mm))
@@ -724,12 +762,12 @@ finish:
 		mmput_async(held);
 	if (static_branch_unlikely(&upager_trace_max) && !rc && ub_ring_spare_tail(j)) {
 		static atomic_t remaining = ATOMIC_INIT(16);
-		u16 primary = j->run.cmd[j->run.index].slot[UP_MGLRU_BATCH - 1];
+		u16 spare = j->run.spare & ~UP_RING_ANON_SPARE;
 		int left = atomic_dec_if_positive(&remaining);
 
 		if (left >= 0)
 			pr_info("UP_CHARGE spare seq=%llu index=%u primary=%u spare=%u used=%u\n",
-				j->req.seq, j->run.index, primary, j->run.spare,
+				j->req.seq, j->run.index, primary, spare,
 				!!j->result.spare_slot);
 		if (left == 15)
 			dump_stack();
