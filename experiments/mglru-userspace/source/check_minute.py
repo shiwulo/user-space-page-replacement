@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0
 """Cross-check the three-minute PEBS trial against guest and host clocks."""
+import argparse
 from hashlib import sha256
 from pathlib import Path
 import re
@@ -115,24 +116,37 @@ def read_verified(mode, run, require_raw=False):
     return results, duration, windows, evidence
 
 
-def verify(mode, run, require_raw=False):
-    results, duration, _, evidence = read_verified(mode, run, require_raw)
+def coverage(windows, require_all=False):
+    """Bit i identifies a hit on test page i, independent of the guest label."""
+    masks = [sum(1 << i for i, n in enumerate(hits) if n) for _, _, hits in windows]
+    expected = [0x00ff] * 3 + [0xff00] * 3 + [0x00ff] * 3
+    if require_all:
+        require(masks == expected, "incomplete hot-page coverage in a sample window")
+    return (f"full_windows={sum(m == e for m, e in zip(masks, expected))}/9 "
+            "hit_masks=" + ",".join(f"{m:04x}" for m in masks))
+
+
+def verify(mode, run, require_raw=False, require_all=False):
+    results, duration, windows, evidence = read_verified(mode, run, require_raw or require_all)
+    summary = coverage(windows, require_all)
     print(evidence)
     for group, when, n, checked, bins in results:
         print(f"group={group} switch_ns={when} samples={n} roundtrips={checked} "
               f"A={sum(bins[:8])} B={sum(bins[8:])} matched={sum(bins)}")
+    print(summary)
     print(f"mode={mode} duration_ns={duration} hot_sets=ABA windows=9 "
           "cold_hits=0 offset_errors=0 complete=1")
 
 
 if __name__ == "__main__":
-    args = sys.argv[1:]
-    strict = args[:1] == ["--require-raw"]
-    if strict:
-        args = args[1:]
-    if len(args) != 2:
-        sys.exit("usage: check_minute.py [--require-raw] minute|quick RUN")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--require-raw", action="store_true")
+    parser.add_argument("--require-all-hot", action="store_true",
+                        help="require raw replay and all eight hot pages in each of nine windows")
+    parser.add_argument("mode", choices=("minute", "quick"))
+    parser.add_argument("run", type=Path)
+    args = parser.parse_args()
     try:
-        verify(args[0], Path(args[1]), require_raw=strict)
+        verify(args.mode, args.run, require_raw=args.require_raw, require_all=args.require_all_hot)
     except (ValueError, OSError) as exc:
         sys.exit(f"minute verification failed: {exc}")

@@ -112,6 +112,9 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(len(self.raw), 9 * WIDTH)
         summary = self.replay()
         self.assertIn("samples=180 edge_samples=9 multiplexed_windows=0", summary)
+        self.assertIn("full_windows=9/9", summary)
+        with redirect_stdout(StringIO()):
+            verify("quick", Path.cwd(), require_all=True)
         self.assertIn("cold_hits=0 offset_errors=0 complete=1", summary)
         self.assertEqual(self.wire.count(b"RECORDED\n"), 9)
         for path in (Path(PERF_FILE), Path(PROOF_FILE)):

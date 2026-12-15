@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from check_minute import NS, parse, verify
+from check_minute import NS, coverage, parse, parse_windows, verify
 from qemu_minute import audit
 
 
@@ -33,6 +33,19 @@ def records(seconds=60):
 
 
 class MinuteTest(unittest.TestCase):
+    def test_all_hot_per_window(self):
+        guest, host = records()
+        windows = parse_windows("minute", guest, host)[2]
+        self.assertEqual(coverage(windows, True), "full_windows=9/9 hit_masks="
+                         "00ff,00ff,00ff,ff00,ff00,ff00,00ff,00ff,00ff")
+        # The total and the minute's union stay intact when one sample
+        # moves to its neighbor in one window.
+        sparse = host.replace("bins=1,1", "bins=2,0", 1)
+        windows = parse_windows("minute", guest, sparse)[2]
+        self.assertTrue(coverage(windows).startswith("full_windows=8/9 hit_masks=00fd,"))
+        with self.assertRaisesRegex(ValueError, "coverage"):
+            coverage(windows, True)
+
     def test_switching(self):
         rows, duration = parse("minute", *records())
         self.assertEqual(duration, 180 * NS)

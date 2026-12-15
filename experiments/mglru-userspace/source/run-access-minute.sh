@@ -44,3 +44,6 @@ timeout -k 5 245 python3 -B "$src/qemu_minute.py" "${QEMU:-qemu-system-x86_64}" 
     </dev/null >serial.raw 2>qemu.err
 sha256sum serial.raw minute.log minute.perf minute-proof.jsonl >manifest.after
 python3 -B "$src/check_minute.py" --require-raw "${arg:-minute}" .
+if [[ -z $arg ]]; then
+    python3 -B "$src/plot_minute.py" . >hot-pages.svg
+fi
