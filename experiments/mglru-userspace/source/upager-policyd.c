@@ -20,6 +20,7 @@ static int mapping = -1;
 static unsigned char hot[1024];
 static uint64_t chosen[UP_PRE_WINDOWS * 256];
 static const char *live_bitmap;
+static int watch_bitmap;
 
 /* The producer publishes a complete regular file by rename. Open once
  * per offer, before binding. An existing ticket keeps its own selection.
@@ -185,7 +186,7 @@ static int stage(int fd, enum up_select_policy policy, uint64_t *seq, unsigned *
 	return 0;
 }
 
-static int monitor(int fd, int interval, int64_t created, unsigned selected, int watch)
+static int monitor(int fd, int interval, int64_t created, unsigned selected, int watch, const unsigned char *snapshot)
 {
 	int64_t start = now_ms(), changed = start;
 	uint32_t prior = 0;
@@ -198,6 +199,14 @@ static int monitor(int fd, int interval, int64_t created, unsigned selected, int
 
 		if (now < 0)
 			return errno;
+		if (watch_bitmap) {
+			int rc = load_bitmap(live_bitmap);
+
+			if (rc)
+				return rc;
+			if (memcmp(snapshot, hot, sizeof(hot)))
+				break;
+		}
 		int hint = !anonymous && !aging;
 		if (hint ? ioctl(fd, UP_PRE_REMAINING, &b.queued) : ioctl(fd, UP_PRE_STATS, &b)) {
 			if (errno == EINTR)
@@ -289,6 +298,7 @@ static int retire(int fd, struct up_pre_stats *b)
 }
 
 struct selection {
+	unsigned char snapshot[sizeof(hot)];
 	int fd, active, follow, from_chain;
 	unsigned count;
 	uint64_t gen;
@@ -304,6 +314,8 @@ static int fill(struct selection *slot, int ctl, int cg, int parent,
 		if (rc)
 			return rc;
 	}
+	if (watch_bitmap)
+		memcpy(slot->snapshot, hot, sizeof(hot));
 	slot->created = now_ms();
 	if (slot->created < 0)
 		return errno;
@@ -485,7 +497,7 @@ static int run(int ctl, int cg, enum up_select_policy policy, int depth)
 			continue;
 		if (!err && !stopping)
 			err = monitor(slots[0].fd, 1400 / depth, slots[0].created, slots[0].count,
-				      pipeline && chain && n == 1);
+				      pipeline && chain && n == 1, slots[0].snapshot);
 		/* POLLIN allows a clean standby. Keep the parent live until
 		 * POLLPRI or the original administrative deadline. */
 		if (err == -EINPROGRESS) {
@@ -508,7 +520,7 @@ static int run(int ctl, int cg, enum up_select_policy policy, int depth)
 			else if (err == EBUSY || err == EAGAIN || err == ESTALE || err == EINTR || err == ENOSPC)
 				err = 0;
 			if (!err && !stopping)
-				err = monitor(slots[0].fd, 1400, slots[0].created, slots[0].count, 0);
+				err = monitor(slots[0].fd, 1400, slots[0].created, slots[0].count, 0, slots[0].snapshot);
 		}
 		int rc = finish(slots[0], &consumed, &reclaimed);
 		if (rc)
@@ -532,8 +544,10 @@ int main(int argc, char **argv)
 	if ((argc == 9 || (argc == 10 && !strcmp(argv[9], "--prefetch"))) &&
 	    !strcmp(argv[4], "skip-hot") &&
 	    !strcmp(argv[5], "--mapping") &&
-	    (!strcmp(argv[7], "--bitmap") || !strcmp(argv[7], "--live-bitmap"))) {
-		if (!strcmp(argv[7], "--live-bitmap"))
+	    (!strcmp(argv[7], "--bitmap") || !strcmp(argv[7], "--live-bitmap") ||
+	     !strcmp(argv[7], "--watch-bitmap"))) {
+		watch_bitmap = !strcmp(argv[7], "--watch-bitmap");
+		if (watch_bitmap || !strcmp(argv[7], "--live-bitmap"))
 			live_bitmap = argv[8];
 		if (load_bitmap(argv[8]))
 			return 2;
@@ -570,7 +584,7 @@ int main(int argc, char **argv)
 	    (mapping < 0 && !cascade && strcmp(argv[4], "cold") && strcmp(argv[4], "random") &&
 	     (!anonymous || aging || (strcmp(argv[4], "drain") &&
 			     (depth != 2 || strcmp(argv[4], "recycle")))))) {
-		fprintf(stderr, "usage: upager-policyd --cgroup PATH --policy skip-hot --mapping PATH (--bitmap PATH | --live-bitmap PATH) [--prefetch] | cold|random|drain|recycle|cascade|pipeline [--background] [--prefetch] [--anon|--age-anon|--age-file [--follow-half|--follow-all]]\n");
+		fprintf(stderr, "usage: upager-policyd --cgroup PATH --policy skip-hot --mapping PATH (--bitmap PATH | --live-bitmap PATH | --watch-bitmap PATH) [--prefetch] | cold|random|drain|recycle|cascade|pipeline [--background] [--prefetch] [--anon|--age-anon|--age-file [--follow-half|--follow-all]]\n");
 		return 2;
 	}
 	drain = !strcmp(argv[4], "drain");

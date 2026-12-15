@@ -7,13 +7,19 @@ from check_repeat import check
 def verify_direct(take, mode):
     waves = {}
     missing = {}
-    rotate = mode.startswith("live-")
+    timed = mode.startswith(("watch-", "timer-"))
+    rotate = timed or mode.startswith("live-")
     dual = rotate or mode.startswith("dual-")
     expected = {}
     observed = {}
     traced = dual or mode in ("even", "odd")
     stripe = int(mode.endswith("odd"))
     for i in range(3):
+        if timed and i:
+            line = take("COLD ")
+            update = re.fullmatch(rf"COLD update={i} generation=(\d+) duration_ns=([1-9]\d*)(?: sync_ns=([1-9]\d*))?", line)
+            check(update, line)
+            print("update", i, int(update[2]), "ns", "sync", update[3] or "included")
         lost = set()
         if traced:
             for start in range(0, 8192, 512):
@@ -26,6 +32,8 @@ def verify_direct(take, mode):
         check(m, line)
         gen, absent = map(int, m.groups())
         check(gen >= max(waves, default=0 if dual else 1) + (2 if dual else 1) and 512 <= absent <= 1024, line)
+        if timed and i:
+            check(int(update[1]) == gen, line)
         waves[gen] = absent
         if traced:
             expected[gen] = (stripe + i) % 2 if rotate else stripe

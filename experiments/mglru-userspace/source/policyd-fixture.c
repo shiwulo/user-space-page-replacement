@@ -3,6 +3,7 @@
 #include "policy-load.h"
 #include <linux/upager_batch.h>
 #include <sys/ioctl.h>
+#include <time.h>
 
 static unsigned char bits[PAGES / 8];
 
@@ -34,6 +35,47 @@ static void absent_ids(unsigned char *p, unsigned phase)
 	}
 }
 
+static uint64_t stamp(void)
+{
+	struct timespec ts;
+
+	check(!clock_gettime(CLOCK_MONOTONIC, &ts), "clock");
+	return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+/* Observe complete reports. A ticket may already have retired when
+ * sampled, so replay must independently confirm both consumptions.
+ */
+static unsigned current_pair(void)
+{
+	FILE *f = fopen("/policy.log", "r");
+	char line[2304];
+	unsigned n = 0, consecutive = 0, retired = 0;
+	int same = 0;
+
+	check(f != NULL, "reports");
+	while (fgets(line, sizeof(line), f)) {
+		if (!strchr(line, '\n'))
+			break;
+		if (!strncmp(line, "COLD seq=", 9)) {
+			char *p = strstr(line, " bitmap=");
+
+			if (p) {
+				p += 8;
+				same = strspn(p, bits[0] == 0x11 ? "1" : "2") == 2048;
+			}
+		} else if (!strncmp(line, "STAGED ", 7)) {
+			n++;
+			consecutive = same ? consecutive + 1 : 0;
+			same = 0;
+		} else if (!strncmp(line, "RETIRED ", 8)) {
+			retired++;
+		}
+	}
+	check(!ferror(f) && !fclose(f), "read reports");
+	return consecutive >= 2 && n == retired + 2 ? n : 0;
+}
+
 static unsigned stages(void)
 {
 	FILE *f = fopen("/policy.log", "r");
@@ -54,9 +96,11 @@ int main(int argc, char **argv)
 	__u64 start = 0, end;
 
 	check(argc == 2 && !pipe2(ready, O_CLOEXEC) && !pipe2(resume, O_CLOEXEC), "pipes");
-	int rotate = !strncmp(argv[1], "live-", 5);
+	int watch = !strncmp(argv[1], "watch-", 6);
+	int timed = watch || !strncmp(argv[1], "timer-", 6);
+	int rotate = timed || !strncmp(argv[1], "live-", 5);
 	int dual = rotate || !strncmp(argv[1], "dual-", 5);
-	const char *kind = argv[1] + (dual ? 5 : 0);
+	const char *kind = argv[1] + (timed ? 6 : dual ? 5 : 0);
 	int stripe = !strcmp(kind, "even") ? 0 : !strcmp(kind, "odd") ? 1 : -1;
 	int stall = !strcmp(argv[1], "stream-stall");
 	int stream = stall || !strcmp(argv[1], "stream");
@@ -90,7 +134,7 @@ int main(int argc, char **argv)
 		check(dup2(log, 1) == 1, "stdout");
 		if (stripe >= 0) {
 			execl("/bin/upager-policyd", "upager-policyd", "--cgroup", CG, "--policy",
-			      "skip-hot", "--mapping", "/dev/vdb", rotate ? "--live-bitmap" : "--bitmap",
+			      "skip-hot", "--mapping", "/dev/vdb", watch ? "--watch-bitmap" : rotate ? "--live-bitmap" : "--bitmap",
 			      "/history", dual ? "--prefetch" : NULL, NULL);
 			_exit(127);
 		}
@@ -100,10 +144,16 @@ int main(int argc, char **argv)
 	}
 	close(log);
 	for (int i = 0; i < PHASES; i++) {
+		uint64_t begin = 0, sync = 0;
+
 		if (i && stripe >= 0) {
 			read_hot(ready[0], rotate ? (stripe + i) % 2 : stripe);
-			if (rotate)
+			if (timed)
+				sync = stamp();
+			if (rotate && !timed) {
+				begin = stamp();
 				publish_hot();
+			}
 		}
 		if (i || !stream)
 			await_fd(ready[0]);
@@ -111,9 +161,21 @@ int main(int argc, char **argv)
 			usleep(50000);
 		check(counter(CG "memory.stat", "file") == LEN, "charge");
 		unsigned goal = !i ? 2 : (stream ? 0 : stages() + (rotate ? 3 : dual ? 2 : 1));
-		for (int j = 0; goal && j < 400 && stages() < goal; j++)
-			usleep(10000);
-		unsigned gen = stream && i ? 0 : stages();
+		unsigned gen = 0;
+
+		if (timed && i) {
+			begin = stamp();
+			publish_hot();
+			goal = 2;
+			for (int j = 0; j < 400 && !(gen = current_pair()); j++)
+				usleep(10000);
+			printf("COLD update=%d generation=%u duration_ns=%llu sync_ns=%llu\n",
+			       i, gen, (unsigned long long)(stamp() - begin), (unsigned long long)(begin - sync));
+		} else {
+			for (int j = 0; goal && j < 400 && stages() < goal; j++)
+				usleep(10000);
+			gen = stream && i ? 0 : stages();
+		}
 		check(gen >= goal && resident(p, PAGES) == PAGES, "idle refresh");
 		if (stream) {
 			printf("COLD phase=%d active=%lu inactive=%lu anon=%lu refill=%lu\n", i,

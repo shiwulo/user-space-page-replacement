@@ -68,6 +68,22 @@ class TestDirectHistory(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.replay(text.replace(original, bad, 1), "live-even")
 
+    def test_refresh_latency(self):
+        lines = []
+        for line in sample(True):
+            if line.startswith(("COLD phase=1 start=0 ", "COLD phase=2 start=0 ")):
+                phase = int(line.split()[1][-1])
+                lines.append(f"COLD update={phase} generation={2*phase+2} duration_ns=10240000")
+            lines.append(line)
+        for mode in ("timer-even", "watch-even"):
+            text = "\n".join(lines).replace("END live-even", "END " + mode)
+            self.replay(text, mode)
+            for old, new in (("duration_ns=10240000", "duration_ns=0"),
+                             ("update=1 generation=4", "update=1 generation=5"),
+                             ("update=1 ", "update=2 ")):
+                with self.subTest(mode=mode, old=old), self.assertRaises(ValueError):
+                    self.replay(text.replace(old, new, 1), mode)
+
     def test_corruption(self):
         text = "\n".join(sample())
         for old, new in (

@@ -2456,3 +2456,25 @@ upager-policyd 的 skip-hot 搭配 --mapping PATH --bitmap PATH，可另加 --pr
 - policyd-dual-even 符合序列 `88114c23ac4d47ed307d352d984c8f5edcd457fa46a35c7a191e009d3ea954af`
 - policyd-live-even 符合序列 `6bafd3410509c1c90c94f3e58ec3334a3221fa5fd63b2d36473e7bdafd91b2df`
 - policyd-live-odd 符合序列 `a4825d98c8808447e344d7c28f73379c6585866092d6777007d809bbf653bcee`
+
+### P9 熱門位圖更新到雙槽交接（232–233）
+
+--watch-bitmap PATH 沿用原子替換約定。每槽分別保存其提交使用的 1024 位元組，daemon 在既有監看迴圈中重讀位圖並與前槽比較。內容不同時提早走正常退役流程，後槽接替後依自己的快照再做判斷。控制組 --live-bitmap 只在取票前讀取。兩者都可能在舊票生效時消費舊選擇。更新作業都在使用者空間，監看迴圈通常休眠 25 ms，沒有保證更新上限。
+
+測量以客體單調時鐘計算，從建立替換檔案前到觀察到連續兩張未退役票都記下本輪位圖。每次讀取日誌後若還未就緒就休眠 10 ms。重播核對位圖、序號、實際回收與駐留。此數值包含檔案與觀察成本。控制端等到新票再降限，不能推論連續壓力時沒有舊票消費。
+
+232 四窗通過。更新與負載同步重疊，控制組四次觀察 1182–1213 ms，監看組兩個首次更新各約 805 ms，第二次約 11 及 22 ms。計時包含等待負載與 cgroup 檔案計量就緒，不能將全部時間歸因於換票。
+
+233 四窗通過。改為先等就緒，再建立與發布位圖。首次就緒時間 753.6–904.0 ms，第二次 0.50–0.72 ms。自然退役四次觀察 1027.6–1246.7 ms，監看組 10.5–22.0 ms。兩組皆通過缺頁及帳務核對，控制組一窗各輪實收 976、687、688，其他各輪實收 976。不同窗回收量有差異，這些觀察值不代表一般效能或尾端延遲。
+
+- 232 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
+- policyd-timer-even 符合序列 `6efad9df1fc4ccc65150478121d7455cb649542a1d75c795edf0428fee025050`
+- policyd-timer-odd 符合序列 `fd2d497b30cc7834a22750e21013560dddfbd9b6fe556c76095b166f2d3437b9`
+- policyd-watch-even 符合序列 `cf502c2dccf11e207736a3c021f2441af881c2994ccb9227f2577a8c6b941f16`
+- policyd-watch-odd 符合序列 `9d0e10456ce769ab044011c3865644e216a541864499086162c600d13123ab27`
+
+- 233 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
+- policyd-timer-even 符合序列 `d415882b8d738fbbef1f04cc2105db68a146896799a32e54bfd0469899140831`
+- policyd-timer-odd 符合序列 `613b004b55adf3f25041b50df45ac9e58de133bd3a215b60658b39d334afc598`
+- policyd-watch-even 符合序列 `3dd8c7286944cd30ecef2cb6d76e0f23070b7776ca7e9ce11631f47ec4004c68`
+- policyd-watch-odd 符合序列 `ea19bd250223dbde72cc7d7fb441bcc3fa8c1c8c8ffcc7ffed1b729a7093e8d3`
