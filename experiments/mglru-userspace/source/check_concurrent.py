@@ -139,7 +139,8 @@ def verify_concurrent(take, suite):
     no_extra = suite in ("qd-direct-noextra0", "qd-direct-noextra1")
     miss_probe = no_extra or suite in ("qd-direct-miss0", "qd-direct-miss1")
     flush_epoch = suite in ("qd-direct-flush0", "qd-direct-flush1")
-    extend = suite in ("qd-direct-extend0", "qd-direct-extend1")
+    tight = suite in ("qd-direct-tight0", "qd-direct-tight1")
+    extend = tight or suite in ("qd-direct-extend0", "qd-direct-extend1")
     second = extend or suite in ("qd-direct-second0", "qd-direct-second1")
     renewal = second or suite in ("qd-direct-renewal0", "qd-direct-renewal1")
     spread = suite in ("qd-direct-spread0", "qd-direct-spread1")
@@ -231,6 +232,8 @@ def verify_concurrent(take, suite):
     v0, before = snapshot(take, 0, direct=direct)
     writers, clusters = [], []
     reads_live = []
+    if tight:
+        check(take("MIX_PRIME ") == "MIX_PRIME sides=2 start=1024 pages=256", suite)
     if four:
         check(take("MIX_CPUS ") == "MIX_CPUS online=4 reader0=2 reader1=3", "reader placement")
     if during:
@@ -286,7 +289,7 @@ def verify_concurrent(take, suite):
         if direct:
             policy = "tail-full" if not ratio and side == high else "tail-half"
         gens = verify_daemon(take, policy, timed=timed, audit_file=audit, long_direct=direct_retry or suite[:-1] == "qd-direct-long",
-                             high=high if adaptive else None, shift=shift, auto_volume=auto_scan, auto_age=auto_age, mapped=mapped, region=region, protect=protect, recent=2 if retain else int(recent), observe=observe, reserve=reserve and not no_extra, trace_try=trace_try and not no_extra, sample=sample, sample_file=sample_file, delta_file=delta_file, meter=meter, lanes=lanes, single_try=single_try, reset_refs=reset_refs, renew=renew and not rearm, flush_epoch=flush_epoch, rearm=rearm, keep_window=window, pooled=pooled, dense=dense, watch_pool=watch_pool, choice=choice, normal=normal, feedback=second, extend=extend,
+                             high=high if adaptive else None, shift=shift, auto_volume=auto_scan, auto_age=auto_age, mapped=mapped, region=region, protect=protect, recent=2 if retain else int(recent), observe=observe, reserve=reserve and not no_extra, trace_try=trace_try and not no_extra, sample=sample, sample_file=sample_file, delta_file=delta_file, meter=meter, lanes=lanes, single_try=single_try, reset_refs=reset_refs, renew=renew and not rearm, flush_epoch=flush_epoch, rearm=rearm, keep_window=window, pooled=pooled, dense=dense, watch_pool=watch_pool, choice=choice, normal=normal, feedback=second, extend=extend, tight=tight,
                              renewed=(after[side][0], anon_delta[side], absent[side], demoted[side]) if renewal else None,
                              percent=(25 if side == high or volume else 12) if ratio and not adaptive else 0,
                              volume=(100 if side == high else 75) if volume else 0,
@@ -300,9 +303,19 @@ def verify_concurrent(take, suite):
                 slots2.append(t["slot"])
                 complete_assignment(t)
                 counts = [t[k]["taken"] for k in NAMES]
+                # Keep the strict outcome gate even when a withheld page
+                # explains the difference between isolation and removal.
+                if t["paths"]["kept"]:
+                    prefix = t["fifo"][:counts[1]]
+                    lost = end_absent[side] - absent[side]
+                    retained = [(index, page) for index, page in enumerate(prefix) if page not in lost]
+                    print(suite, "side", side, "second file prefix retained (index, offset)",
+                          retained, "outside prefix", sorted(lost.difference(prefix)))
                 validate_active(t, counts, "second wave")
                 ia, fi, af, aa = counts
                 q, h = t["anon_queues"]
+                if tight:
+                    check(end_anon[side].isdisjoint(range(1024, 1280)), "additional reads lost")
                 for prior, final, picks in ((anon_delta[side], end_anon[side], q[:ia] + h[:aa]),
                                             (absent[side], end_absent[side], t["fifo"][:fi]),
                                             (demoted[side], end_demoted[side], t["active_fifo"][:af])):

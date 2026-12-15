@@ -1160,26 +1160,58 @@ static void remember_window(void)
 		}
 }
 
+/* The oldest observations are a preference. Fill any shortfall
+ * from the end of the offer so that a short FIFO prefix stays cold.
+ * Never add pages protected by the current or previous sample.
+ */
+struct history_spares {
+	uint64_t mask[4][UP_BATCH_WORDS];
+};
+
+static unsigned fill_history(struct up_batch_reply *first,
+			     const struct history_spares *spares, unsigned left)
+{
+	for (int k = 3; k >= 0 && left; k--)
+		for (int w = UP_BATCH_WORDS - 1; w >= 0 && left; w--) {
+			uint64_t bits = spares->mask[k][w];
+
+			while (bits && left) {
+				uint64_t pick = UINT64_C(1) << (63 - __builtin_clzll(bits));
+
+				first[k].mask[w] |= pick;
+				bits ^= pick;
+				left--;
+			}
+		}
+	return left;
+}
+
 static int select_anon(struct reply r)
 {
 	unsigned left = 0;
+	struct history_spares spares;
 
 	for (unsigned k = 0; k < 8; k++) {
 		struct up_batch_reply *m = &r.masks[k < 4 ? k : k+8];
 		unsigned picked = 0;
 
-		if (k % 4 == 0)
+		if (k % 4 == 0) {
+			memset(&spares, 0, sizeof(spares));
 			left = 1536;
+		}
 		memset(m->mask, 0, sizeof(m->mask));
 		for (unsigned j = k == 4 ? 64 : 0; j < 512 && picked < (pooled ? left : 384); j++) {
 			unsigned page = region_ids[k][j];
 
 			if (sample_young) {
-				if (range_epoch == 2 && ((previous_anon[page/8] |
-				    (use_older ? older_anon[page/8] : 0)) & (1U << (page%8))))
+				if (range_epoch == 2 && (previous_anon[page/8] & (1U << (page%8))))
 					continue;
 				if (young_masks[k][j/64] & (UINT64_C(1) << (j%64)))
 					continue;
+				if (use_older && (older_anon[page/8] & (1U << (page%8)))) {
+					spares.mask[k%4][j/64] |= UINT64_C(1) << (j%64);
+					continue;
+				}
 			} else if (!observe_bank && ((exclusions[2048 + 1024*anon_bank + page/8] |
 			     previous_anon[page/8] | older_anon[page/8]) & (1U << (page%8))))
 				continue;
@@ -1188,6 +1220,8 @@ static int select_anon(struct reply r)
 		}
 		if (pooled)
 			left -= picked;
+		if (pooled && use_older && k % 4 == 3 && left)
+			left = fill_history(m - 3, &spares, left);
 		if (pooled ? (k % 4 == 3 && left) : picked != 384)
 			return ENOSPC;
 	}
@@ -1247,13 +1281,16 @@ static unsigned heat_percent(unsigned marked)
 static int select_stride(int fd, int disk, const struct up_batch_offer *q, struct reply r)
 {
 	unsigned left = 0;
+	struct history_spares spares;
 
 	if (sample_file)
 		memset(exclusions, 0, sizeof(exclusions));
 	for (unsigned k = 0; k < (mapped_age ? 8U : 4U); k++) {
 		unsigned w = k + 4, selected = 0;
-		if (k % 4 == 0)
+		if (k % 4 == 0) {
+			memset(&spares, 0, sizeof(spares));
 			left = 1536;
+		}
 		unsigned target = pool_files ? left : pooled ? 384 : q[w].limit;
 		struct up_batch_reply *m = &r.masks[w];
 
@@ -1286,17 +1323,22 @@ static int select_stride(int fd, int disk, const struct up_batch_offer *q, struc
 		for (unsigned j = k == 4 ? 64 : 0; j < UP_BATCH_MAX && selected < target; j++) {
 			uint64_t page = file_ids[k][j];
 
-			if (range_epoch == 2 && ((previous_file[page/8] |
-			    (use_older ? older_file[page/8] : 0)) & (1U << (page%8))))
+			if (range_epoch == 2 && (previous_file[page/8] & (1U << (page%8))))
 				continue;
 			if ((sample_file || avoid_bitmap) ? (exclusions[page / 8] & (1U << (page % 8))) :
 			    !(page % avoid_every))
 				continue;
+			if (use_older && (older_file[page/8] & (1U << (page%8)))) {
+				spares.mask[k%4][j/64] |= UINT64_C(1) << (j%64);
+				continue;
+			}
 			m->mask[j / 64] |= UINT64_C(1) << (j % 64);
 			selected++;
 		}
 		if (pool_files)
 			left -= selected;
+		if (pool_files && use_older && k % 4 == 3 && left)
+			left = fill_history(m - 3, &spares, left);
 		if (pool_files ? (k % 4 == 3 && left) : selected != target)
 			return ENOSPC;
 	}

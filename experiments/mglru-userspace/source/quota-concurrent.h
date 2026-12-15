@@ -277,6 +277,8 @@ static void concurrent_report(const struct concurrent_pair *pair)
 {
 	const struct concurrent_write *r = pair->result;
 
+	if (tight_history && !pair->follow)
+		puts("MIX_PRIME sides=2 start=1024 pages=256");
 	if (four_cpus && !pair->follow)
 		printf("MIX_CPUS online=4 reader0=%u reader1=%u\n", readers[0].cpu, readers[1].cpu);
 	if (during && !pair->follow)

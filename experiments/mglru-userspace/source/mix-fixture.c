@@ -22,7 +22,7 @@ struct live_reader {
 };
 static struct live_reader *readers;
 static uint64_t stamp_ns(void);
-static int extend_history, second_wave, renewal, four_cpus, use_adaptive, normal_policy, choice_mode, cap_control, watch_pool, during, dense, pool_mode, revisit, keep_window, verify_restore, rearm, flush_epoch, renew, epoch_fd = -1, reset_refs, single_try, show_lane, meter_try, no_extra, miss_probe, delta_file, sample_file, sample_anon, trace_try, reserve_try, plain_writer, cool_anon, retain_anon, observe_anon, recent_anon, protect_anon, use_region, region_fds[2] = {-1, -1}, region_launch = -1;
+static int tight_history, extend_history, second_wave, renewal, four_cpus, use_adaptive, normal_policy, choice_mode, cap_control, watch_pool, during, dense, pool_mode, revisit, keep_window, verify_restore, rearm, flush_epoch, renew, epoch_fd = -1, reset_refs, single_try, show_lane, meter_try, no_extra, miss_probe, delta_file, sample_file, sample_anon, trace_try, reserve_try, plain_writer, cool_anon, retain_anon, observe_anon, recent_anon, protect_anon, use_region, region_fds[2] = {-1, -1}, region_launch = -1;
 static unsigned anon_pages = COLD;
 static int refresh_bg, remap_reuse, history_run;
 static unsigned prefix;
@@ -248,6 +248,10 @@ reload:
 		}
 		uint64_t until = stamp_ns() + UINT64_C(2000000000);
 
+		if (tight_history)
+			for (unsigned j = 1024; j < 1280; j++)
+				check(((volatile unsigned char *)anon)[j * PAGE] == tag(offset + j * PAGE),
+				      "additional anonymous reads");
 		signal_fd(ready);
 		for (;;) {
 			unsigned state = __atomic_load_n(&r->state, __ATOMIC_ACQUIRE);
@@ -598,8 +602,10 @@ int main(int argc, char **argv)
 				   !strcmp(argv[1], "qd-direct-miss1")));
 	flush_epoch = argc == 2 && (!strcmp(argv[1], "qd-direct-flush0") ||
 				    !strcmp(argv[1], "qd-direct-flush1"));
-	extend_history = argc == 2 && (!strcmp(argv[1], "qd-direct-extend0") ||
-				       !strcmp(argv[1], "qd-direct-extend1"));
+	tight_history = argc == 2 && (!strcmp(argv[1], "qd-direct-tight0") ||
+				      !strcmp(argv[1], "qd-direct-tight1"));
+	extend_history = tight_history || (argc == 2 && (!strcmp(argv[1], "qd-direct-extend0") ||
+				       !strcmp(argv[1], "qd-direct-extend1")));
 	second_wave = extend_history || (argc == 2 && (!strcmp(argv[1], "qd-direct-second0") ||
 				   !strcmp(argv[1], "qd-direct-second1")));
 	renewal = second_wave || (argc == 2 && (!strcmp(argv[1], "qd-direct-renewal0") ||

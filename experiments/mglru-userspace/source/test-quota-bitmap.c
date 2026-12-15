@@ -184,6 +184,50 @@ int main(void)
 	assert(picked == 1536);
 	previous_file[51] |= 4;
 	assert(select_stride(37, -1, q, r) == ENOSPC);
+	/* Only the oldest cohort may fill a shortfall. Deliberately
+	 * overlap it with both newer cohorts and the active guard.
+	 */
+	use_older = 1;
+	memset(older_file, 255, sizeof(older_file));
+	assert(select_stride(37, -1, q, r) == ENOSPC);
+	previous_file[51] = 3;
+	assert(!select_stride(37, -1, q, r));
+	for (unsigned k = 4; k < 12; k++) {
+		for (unsigned j = 0; j < 512; j++) {
+			unsigned page = (k-4)*512+j;
+			int chosen = (r.masks[k].mask[j/64] >> (j%64)) & 1;
+
+			if (k < 8)
+				assert(chosen == (page >= 410 && page % 16 != 1));
+			else
+				assert(chosen == (page >= 2458 && page % 16 != 1));
+		}
+	}
+	memset(older_anon, 255, sizeof(older_anon));
+	assert(select_anon(r) == ENOSPC);
+	young_masks[5][0] = 0;
+	assert(!select_anon(r));
+	for (unsigned k = 0; k < 8; k++)
+		for (unsigned w = 0; w < 8; w++)
+			assert(r.masks[k < 4 ? k : k+8].mask[w] ==
+			       (k % 4 ? UINT64_MAX : 0));
+	/* Exactly two spare pages are needed. Use the last two, even
+	 * when the candidates cross a word or a window boundary.
+	 */
+	memset(young_masks, 0, sizeof(young_masks));
+	memset(older_anon, 0, sizeof(older_anon));
+	memset(older_anon, 255, 64);
+	older_anon[512/8] = 1;
+	older_anon[2047/8] = 128;
+	assert(!select_anon(r));
+	for (unsigned w = 0; w < 8; w++)
+		assert(!r.masks[0].mask[w]);
+	assert((r.masks[1].mask[0] & 1) && (r.masks[3].mask[7] >> 63));
+	previous_anon[512/8] = 1;
+	young_masks[3][7] = UINT64_C(1) << 63;
+	assert(!select_anon(r));
+	assert(!(r.masks[1].mask[0] & 1) && !(r.masks[3].mask[7] >> 63));
+	assert(r.masks[0].mask[7] == (UINT64_C(3) << 62));
 	assert(!close(fd) && !unlink(name));
 	assert(read_exclusions(name) == ENOENT);
 	return 0;

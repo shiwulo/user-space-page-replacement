@@ -1,10 +1,31 @@
 """Check application reservations against the actual submitted mask."""
 import unittest
 
-from check_stride import read_absent, read_stride
+from check_stride import read_absent, read_stride, verify_history_queue
 
 
 class Stride(unittest.TestCase):
+    def test_history_capacity(self):
+        # Offer order is intentionally unrelated to offset order.
+        offer = [(31*i + 7) % 2048 for i in range(2048)]
+        for excess in (0, 1, 36, 64, 512, 1536):
+            older = set(offer[:512+excess])
+            expected = offer[512:]
+            self.assertEqual(verify_history_queue(offer, older, expected), excess)
+            for bad in (offer[:1536], expected[::-1], expected[:-1]):
+                with self.assertRaises(ValueError):
+                    verify_history_queue(offer, older, bad)
+        with self.assertRaises(ValueError):
+            verify_history_queue(offer[:1535], set(), offer[:1535])
+
+    def test_interleaved_history(self):
+        offer = list(range(2048))
+        older = set(offer[::2])
+        expected = [p for p in offer if p % 2 or p >= 1024]
+        self.assertEqual(verify_history_queue(offer, older, expected), 512)
+        with self.assertRaises(ValueError):
+            verify_history_queue(offer, older, offer[1::2]+offer[1024::2])
+
     def test_permutation(self):
         lines, picks, expected = [], [], []
         for w in range(4, 8):
