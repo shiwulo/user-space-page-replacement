@@ -279,6 +279,24 @@ struct up_bg_six_reply {
 	__u16 alt_file[2049];
 	__u16 reserved[3];
 };
+/* Each bit permits one later inactive-file visit after successful aging.
+ * Word 0 bit 0 denotes the first selected active-file slot, in offer order.
+ * The file ledger includes saved slots after its initial 2688 nominations.
+ */
+#define UP_PRE_BIND_BG_FOLLOW _IOW(0xb7, 105, __s32)
+#define UP_FOLLOW_WORDS 42
+struct up_bg_follow_reply {
+	struct up_bg_six_reply base;
+	__aligned_u64 allow[UP_FOLLOW_WORDS];
+	/* Per kswapd node-aging opportunity, 0 retains native aging. */
+	__u32 node_pages, reserved;
+};
+struct up_follow_info {
+	__aligned_u64 saved[UP_FOLLOW_WORDS];
+	__u32 calls;
+	struct up_age_row node;
+};
+#define UP_PRE_FOLLOW_INFO _IOR(0xb7, 106, struct up_follow_info)
 /* Read-only after retirement of a BG_DEEP ticket. Only the main scan
  * refusal which closed an idle, unexpired ticket is recorded. NONE
  * means no such event; it does not imply that every pass used a ticket.

@@ -26,7 +26,8 @@ swap-recycle swap-warm
 register('single', 2, 1, False, """
 age bulk busy charge controls file follow handoff hint hot-chain hot-daemon hot-empty hot-even
 hot-expire hot-fault hot-half hot-native hot-odd hot-paired hot-policy hot-zero kswapd
-kswapd-bg-six-split kswapd-bg-six kswapd-bg-alt kswapd-bg-compact kswapd-bg-continue kswapd-bg-deep kswapd-bg-endguard
+kswapd-bg-six-split kswapd-bg-follow kswapd-bg-follow-zero kswapd-bg-follow-even
+kswapd-bg-six kswapd-bg-alt kswapd-bg-compact kswapd-bg-continue kswapd-bg-deep kswapd-bg-endguard
 kswapd-bg-file kswapd-bg-historyguard kswapd-bg-keep-high kswapd-bg-keep-high-one
 kswapd-bg-keep-low kswapd-bg-keep-low-one kswapd-bg-lfu kswapd-bg-lfu-flip kswapd-bg-lfu-live
 kswapd-bg-lfu-two kswapd-bg-lfu-two-auto kswapd-bg-lfu-two-mirror kswapd-bg-lfu-two-pair
@@ -51,7 +52,7 @@ qd-balanced qd-bg-guard qd-blocked qd-budget-guard qd-burst-plan-anon qd-burst-p
 qd-burst-plan-file qd-burst-plan-only qd-burst-quad-full qd-burst-quad-half qd-burst-tail-full
 qd-burst-tail-half qd-burst-tri-early qd-burst-tri-full qd-burst-tri-half qd-burst-tri-light
 qd-burst-tri-slim qd-burst-tri-trim qd-burst-wide-anon qd-burst-wide-balanced qd-burst-wide-file
-qd-six-guard qd-deep-guard qd-early-guard qd-expire qd-file qd-file-guard qd-long-tail-half qd-long-tri-light
+qd-follow-guard qd-six-guard qd-deep-guard qd-early-guard qd-expire qd-file qd-file-guard qd-long-tail-half qd-long-tri-light
 qd-proactive-guard qd-proactive-half qd-quad-guard qd-restart qd-series-anon qd-series-balanced
 qd-series-file qd-series-plan-anon qd-series-plan-balanced qd-series-plan-file
 qd-series-plan-only qd-stall qd-tail-guard qd-tri-guard qd-wide-guard quota-anon quota-file

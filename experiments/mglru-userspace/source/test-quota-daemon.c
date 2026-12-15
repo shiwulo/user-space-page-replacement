@@ -344,6 +344,7 @@ static void sample(enum policy p, unsigned gen)
 	union wire_reply buf;
 	struct reply r = reply_for(&buf, p);
 	unsigned n = r.offers;
+	const int follow = p == BG_FOLLOW || p == BG_FOLLOW_ZERO || p == BG_FOLLOW_EVEN;
 	const int deep = p == BG_DEEP || p == BG_RESERVE || p == BG_ALT || six_mode(p);
 	unsigned limit = deep ? 448 : 384;
 	struct up_tail_result ledger = {};
@@ -352,7 +353,7 @@ static void sample(enum policy p, unsigned gen)
 
 	assert(n == (six_mode(p) ? 24 : (p == BG_COMPACT || p == BG_TRIM) ? 8 : p >= QUAD_FULL ? 16 : p >= TRI_FULL ? 12 : p >= WIDE_ANON ? 8 : 2));
 	assert(r.max_budget == (deep ? 2048 : p == BG_WIDE ? 1024 : 512));
-	assert(r.size == (six_mode(p) ? sizeof(buf.six) : (p == BG_COMPACT || p == BG_TRIM) ? sizeof(buf.compact) : p == BG_ALT ? sizeof(buf.alt) : deep ? sizeof(buf.deep) : p == BG_WIDE ? sizeof(buf.bg) : p >= QUAD_FULL ? sizeof(buf.quad) :
+	assert(r.size == (follow ? sizeof(buf.follow) : six_mode(p) ? sizeof(buf.six) : (p == BG_COMPACT || p == BG_TRIM) ? sizeof(buf.compact) : p == BG_ALT ? sizeof(buf.alt) : deep ? sizeof(buf.deep) : p == BG_WIDE ? sizeof(buf.bg) : p >= QUAD_FULL ? sizeof(buf.quad) :
 			  p >= TRI_FULL ? sizeof(buf.tri) : p >= WIDE_ANON ? sizeof(buf.wide) : sizeof(buf.quota)));
 	for (unsigned k = 0; k < n; k++) {
 		unsigned file = k >= r.windows && k < 3 * r.windows;
@@ -429,8 +430,10 @@ static void sample(enum policy p, unsigned gen)
 			unsigned total = p == TRI_TRIM ? b - b / 4 : p == TRI_SLIM ? b - b / 2 : b;
 			unsigned a = total < 2 ? 0 : total < 3 ? 1 : (total + 1) / 4;
 
+			if (follow && b > 512)
+				a = b / 3;
 			if (deep && b > 1024)
-				a = b - (p == BG_DEEP ? 576 : 384);
+				a = follow ? b / 2 : b - (p == BG_DEEP ? 576 : 384);
 			if (p == BG_TRIM)
 				a = 0;
 			assert(r.anon[b] == a && r.file[b] == total - a);
@@ -470,8 +473,8 @@ static void sample(enum policy p, unsigned gen)
 			assert(r.anon[b] + r.file[b] >= (b + 1) / 2 && r.anon[b] + r.file[b] <= b);
 		else
 			assert(r.anon[b] && r.file[b] && r.anon[b] + r.file[b] == b);
-		assert(r.anon[b] <= (deep ? (p == BG_DEEP ? 1472 : 1664) : 384));
-		assert(r.file[b] <= (p == BG_TRIM || p == BG_WIDE || deep ? 768 : 384));
+		assert(r.anon[b] <= (follow ? 1024 : deep ? (p == BG_DEEP ? 1472 : 1664) : 384));
+		assert(r.file[b] <= (follow ? 1024 : p == BG_TRIM || p == BG_WIDE || deep ? 768 : 384));
 	}
 	staged(gen, q, r, p);
 	if (gen == 2) {
@@ -527,15 +530,26 @@ static void sample(enum policy p, unsigned gen)
 		struct reply old = reply_for(&ref, twin);
 
 		if (deep) {
-			assert(r.size == (six_mode(p) ? 22224 : p == BG_ALT ? 21648 : 17544));
+			assert(r.size == (follow ? 22568 : six_mode(p) ? 22224 : p == BG_ALT ? 21648 : 17544));
 			if (six_mode(p)) {
-				assert(r.windows == 6 && r.alt_file == buf.six.alt_file);
+				const struct up_bg_six_reply *d = follow ? &buf.follow.base : &buf.six;
+
+				assert(r.windows == 6 && r.alt_file == d->alt_file);
 				for (unsigned j = 0; j < 3; j++)
-					assert(!buf.six.reserved[j]);
+					assert(!d->reserved[j]);
+			}
+			if (follow) {
+				_Static_assert(UP_FOLLOW_WORDS == 42, "compacted active-file mask");
+				_Static_assert(sizeof(struct up_follow_info) == 360, "follow info");
+				for (unsigned j = 0; j < r.windows * limit; j++) {
+					int allow = p == BG_FOLLOW || (p == BG_FOLLOW_EVEN && !(j & 1));
+
+					assert(((buf.follow.allow[j / 64] >> (j % 64)) & 1) == (unsigned)allow);
+				}
 			}
 			if (p == BG_ALT || six_mode(p))
 				for (unsigned j = 0; j <= 2048; j++)
-					assert(r.alt_file[j] == (j < 4 || j > (p == BG_SIX_SPLIT ? 1024 : 512) ? 0 : (2*j-1)/7+1));
+					assert(r.alt_file[j] == (j < 4 || j > (p == BG_SIX_SPLIT || follow ? 1024 : 512) ? 0 : (2*j-1)/7+1));
 			assert(prepare(q, old, twin, 0) == EPROTO);
 			for (unsigned k = 0; k < n; k++)
 				q[k].limit = 384;
@@ -551,14 +565,21 @@ static void sample(enum policy p, unsigned gen)
 		}
 		assert(!prepare(q, old, twin, 0));
 		if (deep) {
-			assert(!memcmp(r.anon, old.anon, sizeof(ref.bg.anon)));
-			assert(!memcmp(r.file, old.file, sizeof(ref.bg.file)));
+			size_t common = (follow ? 513 : 1025) * sizeof(*r.anon);
+
+			assert(!memcmp(r.anon, old.anon, common));
+			assert(!memcmp(r.file, old.file, common));
 			assert(!memcmp(r.age, old.age, sizeof(ref.bg.age)));
 			assert(!memcmp(r.age_anon, old.age_anon, sizeof(ref.bg.age_anon)));
 			unsigned file = p == BG_DEEP ? 576 : 384;
 
-			assert(r.anon[1025] == 1025 - file && r.file[1025] == file);
-			assert(r.anon[2048] == 2048 - file && r.file[2048] == file);
+			if (follow) {
+				assert(r.anon[1025] == 512 && r.file[1025] == 513);
+				assert(r.anon[2048] == 1024 && r.file[2048] == 1024);
+			} else {
+				assert(r.anon[1025] == 1025 - file && r.file[1025] == file);
+				assert(r.anon[2048] == 2048 - file && r.file[2048] == file);
+			}
 			assert(r.age[2048] == 1024 && r.age_anon[2048] == 1024);
 		} else if (p == BG_WIDE) {
 			assert(!memcmp(r.masks, old.masks, sizeof(ref.quad.masks)));

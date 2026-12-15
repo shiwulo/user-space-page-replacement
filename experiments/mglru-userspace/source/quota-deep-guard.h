@@ -564,3 +564,50 @@ static void six_guards(int ctl, int cg)
 	check(!close(fd), "close alt after six");
 	puts("MIX_SIX windows=24 limit=448 capacity=2688 rejects=7");
 }
+
+_Static_assert(sizeof(struct up_bg_follow_reply) == 22568, "follow reply size");
+_Static_assert(sizeof(struct up_follow_info) == 360, "follow result size");
+
+static void follow_guards(int ctl, int cg)
+{
+	struct up_bg_follow_reply q = {};
+	struct up_follow_info info, zero = {};
+	struct up_tail_result result;
+	struct pollfd ev = { .events = POLLPRI };
+	int fd = deep_masks(ctl, cg, UP_PRE_BIND_BG_SIX, q.base.masks, UP_BG_SIX_WINDOWS);
+
+	deep_rejected(fd, &q, sizeof(q), EMSGSIZE, "six rejects follow extension");
+	check(ioctl(fd, UP_PRE_FOLLOW_INFO, &info) == -1 && errno == EOPNOTSUPP, "no follow info on six");
+	check(!close(fd), "close six");
+	fd = deep_masks(ctl, cg, UP_PRE_BIND_BG_FOLLOW, q.base.masks, UP_BG_SIX_WINDOWS);
+	for (unsigned b = 1; b <= 2048; b++)
+		q.base.age[b] = q.base.age_anon[b] = (b + 1) / 2;
+	q.base.anon[2048] = q.base.file[2048] = 1024;
+	memset(q.allow, 0xff, sizeof(q.allow));
+	deep_rejected(fd, &q, sizeof(q.base), EMSGSIZE, "follow requires permission bitmap");
+	q.base.reserved[2] = 1;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "follow checks base");
+	q.base.reserved[2] = 0;
+	q.reserved = 1;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "follow reserved");
+	q.reserved = 0;
+	q.node_pages = 33;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "follow excessive node age");
+	q.node_pages = 32;
+	check(write(fd, &q, sizeof(q)) == sizeof(q), "commit follow");
+	check(ioctl(fd, UP_PRE_FOLLOW_INFO, &info) == -1 && errno == EAGAIN, "no early follow info");
+	ev.fd = fd;
+	check(poll(&ev, 1, 4000) == 1 && (ev.revents & POLLPRI), "idle follow expiry");
+	check(!ioctl(fd, UP_PRE_TAIL_RETIRE, &result), "expired follow retirement");
+	const struct up_pre_stats *stats[] = {
+		&result.quad.tri.base.anon, &result.quad.tri.base.file,
+		&result.quad.tri.active, &result.quad.active_anon
+	};
+
+	for (unsigned i = 0; i < 4; i++)
+		check(stats[i]->selected == 2688 && stats[i]->dropped == 2688 &&
+		      !stats[i]->taken && !stats[i]->queued, "expired follow balance");
+	check(!ioctl(fd, UP_PRE_FOLLOW_INFO, &info) && !memcmp(&info, &zero, sizeof(info)), "idle follow saved");
+	check(!close(fd), "close expired follow");
+	puts("MIX_FOLLOW capacity=2688 saved=0 expired=10752 rejects=7");
+}

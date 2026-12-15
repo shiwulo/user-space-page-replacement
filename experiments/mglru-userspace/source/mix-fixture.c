@@ -900,7 +900,10 @@ int main(int argc, char **argv)
 	int compact = pairguard || endguard || carry || (argc == 2 && !strcmp(argv[1], "kswapd-bg-compact"));
 	refresh_bg = argc == 2 && !strcmp(argv[1], "kswapd-bg-refresh");
 	int split = argc == 2 && !strcmp(argv[1], "kswapd-bg-six-split");
-	int six = split || (argc == 2 && !strcmp(argv[1], "kswapd-bg-six"));
+	int follow_bg = argc == 2 && (!strcmp(argv[1], "kswapd-bg-follow") ||
+				      !strcmp(argv[1], "kswapd-bg-follow-zero") ||
+				      !strcmp(argv[1], "kswapd-bg-follow-even"));
+	int six = follow_bg || split || (argc == 2 && !strcmp(argv[1], "kswapd-bg-six"));
 	int alt = six || refresh_bg || compact || (argc == 2 && !strcmp(argv[1], "kswapd-bg-alt"));
 	int reserve = alt || (argc == 2 && !strcmp(argv[1], "kswapd-bg-reserve"));
 	int deep = reserve || stop || (argc == 2 && !strcmp(argv[1], "kswapd-bg-deep"));
@@ -914,7 +917,8 @@ int main(int argc, char **argv)
 	int bg_guard = argc == 2 && !strcmp(argv[1], "qd-bg-guard");
 	int file_guard = argc == 2 && !strcmp(argv[1], "qd-file-guard");
 	int six_guard = argc == 2 && !strcmp(argv[1], "qd-six-guard");
-	int deep_guard = six_guard || file_guard || (argc == 2 && !strcmp(argv[1], "qd-deep-guard"));
+	int follow_guard = argc == 2 && !strcmp(argv[1], "qd-follow-guard");
+	int deep_guard = follow_guard || six_guard || file_guard || (argc == 2 && !strcmp(argv[1], "qd-deep-guard"));
 	int quad = deep_guard || proactive || bg_guard || background || stall || restart || long_tail || (argc == 2 && (!strcmp(argv[1], "qd-burst-tail-full") ||
 				 !strcmp(argv[1], "qd-burst-tail-half") ||
 				 !strcmp(argv[1], "qd-burst-quad-full") ||
@@ -960,7 +964,7 @@ int main(int argc, char **argv)
 	else if (reverse)
 		policy = "tail-half";
 	else if (deep)
-		policy = split ? "bg-six-split" : six ? "bg-six" : refresh_bg ? "bg-refresh" : alt ? "bg-alt" : reserve ? "bg-reserve" : stop ? "bg-stop" : "bg-deep";
+		policy = follow_bg ? argv[1] + strlen("kswapd-") : split ? "bg-six-split" : six ? "bg-six" : refresh_bg ? "bg-refresh" : alt ? "bg-alt" : reserve ? "bg-reserve" : stop ? "bg-stop" : "bg-deep";
 	else if (background || bg_guard)
 		policy = (bg_guard || bg_wide) ? "bg-wide" : "bg-half";
 	else if (restart || stall)
@@ -1032,6 +1036,8 @@ int main(int argc, char **argv)
 		deep_guards(ctl, cg);
 		alt_guards(ctl, cg);
 		trim_guards(ctl, cg);
+		if (follow_guard)
+			follow_guards(ctl, cg);
 		if (six_guard)
 			six_guards(ctl, cg);
 		if (file_guard)

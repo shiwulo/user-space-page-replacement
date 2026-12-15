@@ -6105,7 +6105,7 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 				if (mixed && mixed->quota && is_active_lru(lru) &&
 				    (sc->may_deactivate & (1 << is_file_lru(lru))) &&
 				    (is_file_lru(lru) ? mixed->quota->age : mixed->quota->age_anon)) {
-					ub_quota_age(mixed, lruvec, sc, lru, nr_to_scan, false);
+					ub_quota_age(mixed, lruvec, sc, lru, nr_to_scan, NULL);
 					continue;
 				}
 				if (mixed && !is_active_lru(lru)) {
@@ -6195,7 +6195,7 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 #if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
 		unsigned long ignored;
 
-		if (READ_ONCE(ub_live) && ub_quota_tail(lruvec, sc, weighted))
+		if (weighted && READ_ONCE(ub_live) && ub_quota_rebalance(lruvec, sc, false))
 			return;
 		if (ub_consume(lruvec, sc, LRU_ACTIVE_ANON, SWAP_CLUSTER_MAX, &ignored))
 			return;
@@ -7037,6 +7037,12 @@ static void kswapd_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 	memcg = mem_cgroup_iter(NULL, NULL, NULL);
 	do {
 		lruvec = mem_cgroup_lruvec(memcg, pgdat);
+#if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
+		if (READ_ONCE(ub_live) && ub_quota_rebalance(lruvec, sc, true)) {
+			memcg = mem_cgroup_iter(NULL, memcg, NULL);
+			continue;
+		}
+#endif
 		shrink_active_list(SWAP_CLUSTER_MAX, lruvec,
 				   sc, LRU_ACTIVE_ANON, NULL, NULL);
 		memcg = mem_cgroup_iter(NULL, memcg, NULL);

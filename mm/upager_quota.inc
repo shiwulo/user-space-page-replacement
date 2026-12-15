@@ -542,22 +542,42 @@ static unsigned long ub_quota_run(struct ub_ticket *t, struct lruvec *lv,
 /* The reserved ticket holds the pages through the block plug. */
 static noinline void ub_quota_age(struct ub_ticket *t, struct lruvec *lv,
 				  struct scan_control *sc, enum lru_list lru,
-				  unsigned long n, bool tail)
+				  unsigned long n, struct up_age_row *row)
 {
 	struct up_quad_result *q = &t->quota->result.quad;
 	struct up_tri_result *r = &q->tri;
 	bool file = is_file_lru(lru);
-	struct up_age_row *row = tail ? &t->quota->result.tail :
-				 ub_aging_row(t->quota, r->base.count, file);
 	struct up_pre_stats *active = file ? &r->active : &q->active_anon;
-	unsigned int offset = r->base.anon.selected + r->base.file.selected +
+	/* Follow tickets append to the file FIFO, reusing only vacated
+	 * active-file slots. Both initial file queues have equal length.
+	 */
+	unsigned int initial_file = t->quota->follow ? r->active.selected : r->base.file.selected;
+	unsigned int offset = r->base.anon.selected + initial_file +
 			      (file ? 0 : r->active.selected) + active->taken;
 	struct folio **pages = t->pages + offset;
 	unsigned int i, isolated = 0, aged = 0;
+	struct folio *hold[SWAP_CLUSTER_MAX];
+	unsigned int held = 0;
+	struct up_follow_info *follow = file ? t->quota->follow : NULL;
 
+	if (!row)
+		row = ub_aging_row(t->quota, r->base.count, file);
 	if (WARN_ON_ONCE(!n || n > active->queued || n > SWAP_CLUSTER_MAX ||
 			 row->taken + n > row->assigned))
 		return;
+	if (follow) {
+		const struct up_bg_follow_reply *req = (const void *)t->quota->table;
+
+		BUILD_BUG_ON(UP_FOLLOW_WORDS * 64 != UP_BG_SIX_WINDOWS / 4 * 448);
+		for (i = 0; i < n; i++) {
+			unsigned int slot = active->taken + i;
+
+			if (req->allow[slot / 64] & BIT_ULL(slot % 64)) {
+				folio_get(pages[i]);
+				hold[held++] = pages[i];
+			}
+		}
+	}
 	shrink_active_list(n, lv, sc, lru, pages, &aged);
 	for (i = 0; i < n; i++) {
 		if (pages[i]) {
@@ -565,6 +585,31 @@ static noinline void ub_quota_age(struct ub_ticket *t, struct lruvec *lv,
 			pages[i] = NULL;
 		} else {
 			isolated++;
+		}
+	}
+	if (held) {
+		struct up_pre_stats *inactive = &r->base.file;
+		unsigned int end = r->base.anon.selected + inactive->selected;
+		const struct up_bg_follow_reply *req = (const void *)t->quota->table;
+
+		/* The running owner has exclusive access until finish. A
+		 * partial cluster cannot identify which pages were rotated.
+		 * Reservation for a later row still checks the same deadline
+		 * and the inactive scan revalidates each folio under lru_lock.
+		 */
+		if (aged == n && isolated == n &&
+		    !WARN_ON_ONCE(end + held > offset + n)) {
+			memcpy(t->pages + end, hold, held * sizeof(*hold));
+			for (i = 0; i < n; i++) {
+				unsigned int slot = active->taken + i;
+
+				follow->saved[slot / 64] |= req->allow[slot / 64] & BIT_ULL(slot % 64);
+			}
+			inactive->selected += held;
+			inactive->queued += held;
+		} else {
+			for (i = 0; i < held; i++)
+				folio_put(hold[i]);
 		}
 	}
 	active->taken += n;
@@ -620,18 +665,18 @@ static void ub_quota_finish(struct ub_ticket *t, bool tail)
 /* No borrowed pointer survives the block plug. Acquire a fresh reference
  * for the native rebalance opportunity, even on passes with no scan row.
  */
-static noinline bool ub_quota_tail(struct lruvec *lv, struct scan_control *sc,
-				   bool weighted)
+static noinline bool ub_quota_rebalance(struct lruvec *lv, struct scan_control *sc,
+					bool node)
 {
 	struct mem_cgroup *memcg = lruvec_memcg(lv);
 	struct ub_ticket *t;
 	struct ub_quota *q;
+	struct up_age_row *row;
 	unsigned int n;
-
 	spinlock_t *lock = ub_route_lock(lv);
 
 	BUILD_BUG_ON(SWAP_CLUSTER_MAX > 512);
-	if (!weighted || !ub_mix_route(lv, sc, memcg) || !sc->may_swap ||
+	if (!ub_mix_route(lv, sc, memcg) || !sc->may_swap ||
 	    !sc->may_unmap || !sc->may_writepage || !(sc->gfp_mask & __GFP_IO) ||
 	    mem_cgroup_get_nr_swap_pages(memcg) <= 0)
 		return false;
@@ -648,7 +693,13 @@ static noinline bool ub_quota_tail(struct lruvec *lv, struct scan_control *sc,
 	q = t->quota;
 	if (q->running || q->closing)
 		goto skip;
-	if (q->extra) {
+	if (node) {
+		const struct up_bg_follow_reply *req = (const void *)q->table;
+
+		if (!q->follow)
+			goto skip;
+		n = req->node_pages;
+	} else if (q->extra) {
 		const struct up_direct_reply *d = (const void *)q->table;
 
 		n = d->tail_pages;
@@ -659,12 +710,18 @@ static noinline bool ub_quota_tail(struct lruvec *lv, struct scan_control *sc,
 		goto skip;
 	kref_get(&t->refs);
 	q->running = true;
-	q->result.calls++;
-	q->result.tail.before += SWAP_CLUSTER_MAX;
-	q->result.tail.assigned += n;
+	if (node) {
+		q->follow->calls++;
+		row = &q->follow->node;
+	} else {
+		q->result.calls++;
+		row = &q->result.tail;
+	}
+	row->before += SWAP_CLUSTER_MAX;
+	row->assigned += n;
 	spin_unlock(lock);
 
-	ub_quota_age(t, lv, sc, LRU_ACTIVE_ANON, n, true);
+	ub_quota_age(t, lv, sc, LRU_ACTIVE_ANON, n, row);
 	ub_quota_finish(t, true);
 	return true;
 skip:

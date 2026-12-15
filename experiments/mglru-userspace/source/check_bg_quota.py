@@ -1,6 +1,6 @@
 """Attribute one global reclaim wave to the target and its single working ticket."""
 from check_mix import PAGE, STATE, VM, tagged
-from check_quota_daemon import HISTORY, LIVE, TWO, JOINT, KEEP, LOG, LONG, PAIRED, verify_daemon
+from check_quota_daemon import FOLLOW, FOLLOW_BASE, HISTORY, LIVE, TWO, JOINT, KEEP, LOG, LONG, PAIRED, verify_daemon
 from check_repeat import check, fields
 
 
@@ -53,6 +53,28 @@ def read_probes(take, ids, saved, two=False):
         previous = m["ios1"], m["sectors1"]
 
 
+def verify_follow(policy, g, c):
+    from check_refresh import ticket_deactivated
+    check(g["node_age"]["calls"] > 0, g["node_age"])
+    a, f = g["anon"], g["file"]
+    extra = max(0, f["taken"] - FOLLOW_BASE)
+    aged = ticket_deactivated(g)
+    outside = (c["pgscan"] - a["taken"] - f["taken"],
+               c["pgsteal"] - a["reclaimed"] - f["reclaimed"],
+               c["pgrefill"] - g["active"]["taken"] - g["active_anon"]["taken"],
+               c["pgdeactivate"] - aged)
+    refusal = g["stop"]["reason"]
+    print("follow saved", g["follow"], "consumed", extra, "node calls", g["node_age"]["calls"],
+          "outside", outside, "refusal", refusal)
+    check(g["reason"] == ("pri" if refusal else "stop"), policy)
+    if policy == "bg-follow-zero":
+        check(not g["follow"] and not extra and refusal and outside[1] > 0, policy)
+    else:
+        check(0 < extra <= g["follow"] and f["reclaimed"] > FOLLOW_BASE, policy)
+        if policy == "bg-follow":
+            check(not refusal and not any(outside), (policy, refusal, outside))
+
+
 def verify_bg(take, suite):
     from check_refresh import NAMES, account, read_wave
     audit = suite in ("kswapd-bg-reuse-audit", "kswapd-bg-reuse-audit-map")
@@ -91,7 +113,8 @@ def verify_bg(take, suite):
     carry = guard or trim or suite == "kswapd-bg-continue"
     compact = carry or suite in ("kswapd-bg-pairguard", "kswapd-bg-reuseguard", "kswapd-bg-orderguard", "kswapd-bg-mapguard", "kswapd-bg-compact", "kswapd-bg-endguard", "kswapd-bg-offsetguard")
     split = suite == "kswapd-bg-six-split"
-    six = split or suite == "kswapd-bg-six"
+    follow = policy in FOLLOW
+    six = follow or split or suite == "kswapd-bg-six"
     alt = compact or six or suite == "kswapd-bg-alt"
     reserve = alt or suite == "kswapd-bg-reserve"
     stop = reserve or suite == "kswapd-bg-stop"
@@ -296,13 +319,16 @@ def verify_bg(take, suite):
               all(x[k]["queued"] == 1536 for x in gens for k in names), suite)
         return
     check(all(g[k]["isolated"] == g[k]["taken"] > 0 and not idle[k]["dropped"] for k in names), used)
-    if stop:
+    if follow:
+        check(not idle["stop"]["reason"] and not idle["node_age"]["calls"], suite)
+        verify_follow(policy, g, c)
+    elif stop:
         check(idle["stop"]["reason"] == 0 and g["stop"]["reason"] > 0, suite)
         print("background refusal", g["stop"])
     if alt:
         from check_quota_daemon import amounts
         changed = [r["idx"] for r in g["rows"] if r["assigned_file"] !=
-                   amounts("bg-alt", r["before_anon"] + r["before_file"])[1]]
+                   amounts(first_policy, r["before_anon"] + r["before_file"])[1]]
         if six:
             # The larger ticket may never need the alternate table. Require
             # actual consumption beyond the old four-window capacity instead.
@@ -314,7 +340,7 @@ def verify_bg(take, suite):
             check(changed, suite)
         print("alternate rows", changed)
     if deep:
-        check(g["reason"] == "pri" and all(not g[k]["dropped"] for k in names), suite)
+        check((follow or g["reason"] == "pri") and all(not g[k]["dropped"] for k in names), suite)
         def deep_row(i, r):
             if r["priority"] != 1 or r["before_anon"] + r["before_file"] <= 1024:
                 return False
@@ -325,4 +351,5 @@ def verify_bg(take, suite):
         check(any(deep_row(i, r) for i, r in enumerate(g["rows"])), suite)
     if wide:
         check(any(r["before_anon"] + r["before_file"] > 512 for r in g["rows"]), suite)
-    check(g["tail"]["calls"] > 0 and used[3] > g["tail"]["taken"], suite)
+    node_taken = g["node_age"]["taken"] if follow else 0
+    check(g["tail"]["calls"] > 0 and used[3] > g["tail"]["taken"] + node_taken, suite)

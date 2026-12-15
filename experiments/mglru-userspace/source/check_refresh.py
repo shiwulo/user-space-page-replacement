@@ -64,6 +64,11 @@ def read_wave(take, wave, *, previous=None, refresh=True):
     return ticket["staged"], a, v0, w, c, vm, cg
 
 
+def ticket_deactivated(g):
+    aged = sum(r["aged"] for r in g["aging"] + g["aging_anon"]) + g["tail"]["aged"]
+    return aged + (g["node_age"]["aged"] if "node_age" in g else 0)
+
+
 def account(suite, a, v0, z, v, w, c, g, *, paired=False, expired=False):
     check(v["refill"] - v0["refill"] == c["pgrefill"] and
           v["deact"] - v0["deact"] == c["pgdeactivate"], v)
@@ -89,7 +94,7 @@ def account(suite, a, v0, z, v, w, c, g, *, paired=False, expired=False):
     used = [g[k]["taken"] for k in names]
     scan = c["pgscan"] - sum(used[:2])
     steal = c["pgsteal"] - sum(g[k]["reclaimed"] for k in names[:2])
-    aged = sum(r["aged"] for r in g["aging"] + g["aging_anon"]) + g["tail"]["aged"]
+    aged = ticket_deactivated(g)
     refill = c["pgrefill"] - sum(used[2:])
     deact = c["pgdeactivate"] - aged
     print(f"{suite} rounds={g['count']} taken={used} tail={g['tail']['calls']} "

@@ -24,7 +24,9 @@ PLANS = ("plan-file", "plan-anon", "plan-balanced", "plan-only")
 WIDE = ("wide-anon", "wide-file", "wide-balanced")
 BUDGET = ("tri-trim", "tri-slim")
 EARLY = ("tri-early", "tri-light") + BUDGET
-SIX = ("bg-six", "bg-six-split")
+FOLLOW = ("bg-follow", "bg-follow-zero", "bg-follow-even")
+FOLLOW_BASE = 6 * 448
+SIX = ("bg-six", "bg-six-split") + FOLLOW
 ALTERNATE = ("bg-alt",) + SIX
 RESERVE = ("bg-reserve",) + ALTERNATE
 DEEP = ("bg-deep",) + RESERVE
@@ -65,6 +67,9 @@ def amounts(policy, b, percent=0, volume=0):
         return b, b
     if policy in SPAN + ("bg-file", "bg-trim"):
         return 0, 0 if policy == "bg-span-cap" and b > 512 else b
+    if policy in FOLLOW and b > 512:
+        anon = b // (3 if b <= 1024 else 2)
+        return anon, b - anon
     if policy in RESERVE and b > 1024:
         return b - 384, 384
     if policy == "bg-deep" and b > 1024:
@@ -148,7 +153,7 @@ def age_budget(policy, b):
 
 
 def alternate(b, conserve=False, policy="bg-alt"):
-    ceiling = 1024 if policy == "bg-six-split" else 512
+    ceiling = 1024 if policy in ("bg-six-split",) + FOLLOW else 512
     return ((b+4)//5 if conserve else (2*b + 6)//7) if 4 <= b <= ceiling else 0
 
 
@@ -167,6 +172,18 @@ def age_hash(policy, alt=False, conserve=False):
         for byte in (alternate(b, conserve, policy) if alt else age_budget(policy, b)).to_bytes(2, "little"):
             h = (h ^ byte) * 0x100000001b3 & U64
     return f"{h:016x}"
+
+
+def read_follow(line, gen, policy):
+    # Each word is printed MSB first, with the lowest numbered word first.
+    words = FOLLOW_BASE // 64
+    full = {"bg-follow": "f", "bg-follow-zero": "0", "bg-follow-even": "5"}[policy]
+    prefix = f"QD_FOLLOW gen={gen} allow={full * (words * 16)} saved="
+    bits = line[len(prefix):]
+    check(line.startswith(prefix) and len(bits) == words * 16 and
+          re.fullmatch("[0-9a-f]+", bits), "follow masks")
+    saved = sum(int(bits[i:i+16], 16) << (4 * i) for i in range(0, len(bits), 16))
+    return int(full * (words * 16), 16), saved
 
 
 def retained(ids, policy, history):
@@ -471,6 +488,14 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                                            promoted=refs["positive"] if rise and prev else 0),
                           decision)
                     print("file actions", stride, decision)
+        # The synthetic policy reporter has no kernel follow or stop records.
+        follow = stop and policy in FOLLOW
+        if follow:
+            allow, saved = read_follow(take("QD_FOLLOW "), gen, policy)
+            node = fields(take("QD_NODE_AGE "), "gen pages calls before assigned taken isolated aged")
+            check(node["gen"] == gen and node["pages"] == 32 and node["calls"] * 32 == node["before"] and
+                  node["calls"] * node["pages"] == node["assigned"] == node["taken"] ==
+                  node["isolated"] == node["aged"], node)
         clusters = []
         line = take("QD_") if timed else take("QD_RETIRE ")
         while timed and line.startswith("QD_CLUSTER "):
@@ -504,7 +529,8 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
         totals = {k: dict(taken=0, isolated=0, reclaimed=0) for k in names}
         for idx in range(entry["count"]):
             if not pair:
-                check(all(totals[k]["taken"] < capacity for k in names), totals)
+                check(all(totals[k]["taken"] < (capacities[k] if follow else capacity)
+                          for k in names), totals)
             row = fields(take("QD_ROW "), "gen " + ROW)
             check(row.pop("gen") == gen and row["idx"] == idx and max(row.values()) < 2**32, row)
             b = row["before_anon"] + row["before_file"]
@@ -519,7 +545,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             else:
                 check(sum(amounts(policy, b, percent, volume)) == scan_target(budget(policy, b), volume), row)
                 caps = [row["cap_" + k] for k in NAMES]
-                left = [capacity - totals[k]["taken"] for k in NAMES]
+                left = [capacities[k] - totals[k]["taken"] for k in NAMES]
                 assignment = amounts(policy, b, percent, volume) if percent else preferred(policy, b, caps, left, conserve)
                 if choice and b <= min(caps[1], left[1]):
                     assignment = (0, b)
@@ -552,6 +578,23 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                 active["taken"] += x["taken"]
                 active["isolated"] += x["isolated"]
                 entry["aging_anon" if aa else "aging"].append(x)
+            if follow:
+                # Reservation precedes aging. Only the NEXT row may use
+                # this row's authorized prefix of compacted active-file slots.
+                af = entry["aging"][-1]
+                check(af["aged"] == af["isolated"] == af["taken"], af)
+                prefix = (1 << totals["active"]["taken"]) - 1
+                capacities["file"] = capacity + (allow & prefix).bit_count()
+        if follow:
+            check(saved == allow & ((1 << totals["active"]["taken"]) - 1), "saved active-file slots")
+            entry["follow"] = saved.bit_count()
+            # Node aging shares this queue with scan rows and rebalance tails.
+            # Only aggregate node counts are available at retirement.
+            aa = totals["active_anon"]
+            check(node["taken"] <= capacities["active_anon"] - aa["taken"], node)
+            aa["taken"] += node["taken"]
+            aa["isolated"] += node["isolated"]
+            entry["node_age"] = node
         if files or policy in TAIL:
             x = fields(take("QD_TAIL "), "gen calls before assigned taken isolated aged reserved")
             aa = totals["active_anon"]

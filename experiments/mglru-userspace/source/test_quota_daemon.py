@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 import unittest
 
-from check_quota_daemon import HISTORY, LIVE, TWO, JOINT, KEEP, SPAN, POLICIES, PLANS, WIDE, TRI, verify_text
+from check_quota_daemon import FOLLOW, SIX, HISTORY, LIVE, TWO, JOINT, KEEP, SPAN, POLICIES, PLANS, WIDE, TRI, verify_text
 
 
 class TestQuotaDaemon(unittest.TestCase):
@@ -231,7 +231,7 @@ class TestQuotaDaemon(unittest.TestCase):
                 continue
             cases = verify_text(log, policy)
             self.assertEqual([e["count"] for e in cases], [0, 2, 0, 0])
-            self.assertEqual(cases[2]["anon"]["dropped"], 2688 if policy in ("bg-six", "bg-six-split") else 1792 if policy in ("bg-deep", "bg-reserve", "bg-alt") else 768 if policy in ("bg-compact", "bg-trim") else 1536 if policy in WIDE + TRI else 384)
+            self.assertEqual(cases[2]["anon"]["dropped"], 2688 if policy in SIX else 1792 if policy in ("bg-deep", "bg-reserve", "bg-alt") else 768 if policy in ("bg-compact", "bg-trim") else 1536 if policy in WIDE + TRI else 384)
             if policy in PLANS + WIDE + TRI:
                 row = cases[1]["rows"][0]
                 self.assertEqual((row["before_anon"], row["before_file"]), (0, 1))
@@ -241,6 +241,105 @@ class TestQuotaDaemon(unittest.TestCase):
                 continue
             self.assertEqual(cases[1]["rows"][0]["assigned_anon"],
                              {"anon": 5, "file": 1, "balanced": 3}[policy])
+
+    def test_follow_replay(self):
+        from check_bg_quota import verify_follow
+        from check_bg_stop import keys
+        from check_quota_daemon import amounts, verify_daemon
+
+        def replay(text, policy):
+            lines = iter(text.splitlines())
+            def take(prefix):
+                line = next(lines, "")
+                self.assertTrue(line.startswith(prefix), prefix)
+                return line
+            entry, = verify_daemon(take, policy, stop=True)
+            self.assertIsNone(next(lines, None))
+            return entry
+
+        # The eighth assignment needs 384 slots beyond the original file
+        # queue. The even mask supplies exactly 384 from rows 0 through 6.
+        for policy, digit, count in zip(FOLLOW, "f05", (800, 0, 400)):
+            self.assertEqual(amounts(policy, 802), (267, 535))
+            self.assertEqual(amounts(policy, 1025), (512, 513))
+            if not count:
+                continue
+            allow = digit * (42 * 16)
+            saved = digit * (12 * 16) + "00000000" + digit * 8 + "0" * (29 * 16)
+            prefix = self.logs[policy].partition("QD_RETIRE ")[0]
+            rows = [f"QD_FOLLOW gen=1 allow={allow} saved={saved}",
+                    "QD_NODE_AGE gen=1 pages=32 calls=3 before=96 assigned=96 taken=96 isolated=96 aged=96",
+                    "QD_RETIRE gen=1 reason=stop waits=0 count=8 overflow=0"]
+            for i, aged in enumerate((112, 112, 112, 112, 112, 112, 96, 32)):
+                rows += [
+                    f"QD_ROW gen=1 idx={i} before_anon=256 before_file=256 cap_anon=256 cap_file=384 "
+                    "priority=4 assigned_anon=128 assigned_file=384 taken_anon=128 taken_file=384 "
+                    "isolated_anon=128 isolated_file=384 reclaimed_anon=0 reclaimed_file=384 pageout=128",
+                    f"QD_AGE gen=1 idx={i} before={aged*2} assigned={aged} taken={aged} isolated={aged} aged={aged}",
+                    f"QD_AGE_ANON gen=1 idx={i} before=128 assigned=64 taken=64 isolated=64 aged=64",
+                ]
+            rows.append("QD_TAIL gen=1 calls=0 before=0 assigned=0 taken=0 isolated=0 aged=0 reserved=0")
+            for name, n in zip(("anon", "file", "active", "active_anon"), (1024, 3072, 800, 608)):
+                selected = 2688 + (count if name == "file" else 0)
+                rows.append(f"QD_CLASS gen=1 name={name} selected={selected} taken={n} queued={selected-n} "
+                            f"dropped=0 isolated={n} reclaimed={n if name == 'file' else 0} "
+                            f"direct=0 kswapd={n} fallback=0")
+            fields = "reason accepted priority age_mask " + keys("before") + " cap_anon cap_file " + keys("want") + " " + keys("left")
+            rows += ["QD_DONE gen=1 pageout=1024",
+                     "QD_BG_STOP gen=1 " + " ".join(k+"=0" for k in fields.split()),
+                     "QD_STOP staged=1 retired=1 retries=0"]
+            text = prefix + "\n".join(rows)
+            g = replay(text, policy)
+            self.assertEqual(g["follow"], count)
+            self.assertEqual(g["node_age"]["taken"], 96)
+            self.assertEqual(g["active_anon"]["taken"], 608)
+            c = dict(pgscan=4096, pgsteal=3072, pgrefill=1408, pgdeactivate=1408)
+            verify_follow(policy, g, c)
+            if policy == "bg-follow":
+                for k in c:
+                    with self.assertRaises(ValueError):
+                        verify_follow(policy, g, c | {k: c[k]+1})
+            else:
+                # Preserve final totals but move 32 slots to the eighth row.
+                # They cannot satisfy the reservation for that same row.
+                late = text.replace("before=224 assigned=112 taken=112 isolated=112 aged=112",
+                                    "before=160 assigned=80 taken=80 isolated=80 aged=80", 1)
+                late = late.replace("before=64 assigned=32 taken=32 isolated=32 aged=32",
+                                    "before=128 assigned=64 taken=64 isolated=64 aged=64")
+                with self.assertRaises(ValueError):
+                    replay(late, policy)
+            for old, new in (("allow="+digit, "allow=0"), ("saved="+digit, "saved=0"),
+                             ("saved="+saved, "saved="+saved[16:]+saved[:16]),
+                             ("aged=112", "aged=111"), ("QD_FOLLOW gen=1", "QD_FOLLOW gen=2"),
+                             ("QD_NODE_AGE gen=1", "QD_NODE_AGE gen=2"), ("pages=32", "pages=31"),
+                             ("calls=3", "calls=2"), ("before=96", "before=95"),
+                             ("assigned=96", "assigned=95"), ("taken=96", "taken=95"),
+                             ("isolated=96", "isolated=95"), ("aged=96", "aged=95"),
+                             ("taken=608 queued=2080", "taken=512 queued=2176"),
+                             ("file selected="+str(2688+count), "file selected=2688")):
+                self.assertIn(old, text)
+                with self.subTest(policy=policy, field=old[:10]), self.assertRaises(ValueError):
+                    replay(text.replace(old, new, 1), policy)
+
+    def test_follow_zero(self):
+        from check_bg_quota import verify_follow
+        from check_quota_daemon import read_follow
+        line = "QD_FOLLOW gen=1 allow=" + "0" * 672 + " saved=" + "0" * 672
+        self.assertEqual(read_follow(line, 1, "bg-follow-zero"), (0, 0))
+        with self.assertRaises(ValueError):
+            read_follow(line[:-1], 1, "bg-follow-zero")
+        g = dict(anon=dict(taken=1, reclaimed=0), file=dict(taken=2500, reclaimed=2500),
+                 active=dict(taken=1), active_anon=dict(taken=32), aging=[dict(aged=1)],
+                 node_age=dict(calls=1, aged=32),
+                 aging_anon=[], tail=dict(aged=0), follow=0, stop=dict(reason=11), reason="pri")
+        c = dict(pgscan=2502, pgsteal=2501, pgrefill=33, pgdeactivate=33)
+        with self.assertRaises(ValueError):
+            verify_follow("bg-follow-zero", g | dict(node_age=dict(calls=0, aged=0)), c)
+        verify_follow("bg-follow-zero", g, c)
+        with self.assertRaises(ValueError):
+            verify_follow("bg-follow-zero", g, c | dict(pgsteal=2500))
+        with self.assertRaises(ValueError):
+            verify_follow("bg-follow-zero", g | dict(stop=dict(reason=0), reason="stop"), c)
 
     def test_six_split(self):
         from check_quota_daemon import preferred, alternate

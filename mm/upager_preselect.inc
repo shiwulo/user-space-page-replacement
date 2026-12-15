@@ -30,6 +30,7 @@ struct ub_reuse {
 
 struct ub_quota {
 	struct ub_reuse *reuse;
+	struct up_follow_info *follow;
 	struct up_batch_reply *table;
 	const u16 *anon, *file, *age, *age_anon, *alt_file;
 	const struct up_direct_choice *choice;
@@ -293,6 +294,7 @@ static void ub_ticket_put(struct kref *ref)
 	mem_cgroup_put(t->memcg);
 	if (t->quota) {
 		kvfree(t->quota->reuse);
+		kfree(t->quota->follow);
 		kfree(t->quota->file_cap);
 		kfree(t->quota->times);
 		kfree(t->quota->more);
@@ -830,6 +832,7 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 		  span ? sizeof(struct up_bg_span_reply) :
 		  file_only ? sizeof(struct up_bg_file_reply) :
 		  compact ? sizeof(struct up_bg_compact_reply) :
+		  six && t->quota->follow ? sizeof(struct up_bg_follow_reply) :
 		  six ? sizeof(struct up_bg_six_reply) :
 		  deep && t->quota->alternate ? sizeof(struct up_bg_alt_reply) :
 		  deep ? sizeof(struct up_bg_deep_reply) :
@@ -945,6 +948,13 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 			age_anon = bg->age_anon;
 		} else if (six) {
 			struct up_bg_six_reply *bg = (void *)r;
+
+			if (t->quota->follow) {
+				const struct up_bg_follow_reply *req = (const void *)r;
+
+				if (req->reserved || req->node_pages > SWAP_CLUSTER_MAX)
+					goto invalid;
+			}
 
 			if (memchr_inv(bg->reserved, 0, sizeof(bg->reserved)))
 				goto invalid;
@@ -1389,6 +1399,18 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 					    sizeof(q->reuse->info)) ? -EFAULT : 0;
 		return copy_to_user((void __user *)arg, q->times, sizeof(*q->times)) ? -EFAULT : 0;
 	}
+	if (cmd == UP_PRE_FOLLOW_INFO) {
+		struct ub_quota *q = t->quota;
+
+		if (!q || !q->follow)
+			return -EOPNOTSUPP;
+		ub_registry_lock();
+		complete = t->retired && q->released;
+		ub_registry_unlock();
+		if (!complete)
+			return -EAGAIN;
+		return copy_to_user((void __user *)arg, q->follow, sizeof(*q->follow)) ? -EFAULT : 0;
+	}
 	if (cmd == UP_PRE_BG_STOP)
 		return ub_bg_read_stop(t, arg);
 
@@ -1595,7 +1617,8 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 	bool file_only = span || joint_cmd == UP_PRE_BIND_BG_FILE;
 	bool trim = joint_cmd == UP_PRE_BIND_BG_TRIM;
 	bool compact = trim || joint_cmd == UP_PRE_BIND_BG_COMPACT;
-	bool six = joint_cmd == UP_PRE_BIND_BG_SIX;
+	bool follow = joint_cmd == UP_PRE_BIND_BG_FOLLOW;
+	bool six = follow || joint_cmd == UP_PRE_BIND_BG_SIX;
 	bool alternate = six || joint_cmd == UP_PRE_BIND_BG_ALT;
 	bool deep = alternate || joint_cmd == UP_PRE_BIND_BG_DEEP;
 	bool extended = deep || joint_cmd == UP_PRE_BIND_BG_WIDE;
@@ -1699,6 +1722,14 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 				goto put_fd;
 			}
 		}
+		if (follow) {
+			t->quota->follow = kzalloc(sizeof(*t->quota->follow), GFP_KERNEL);
+			if (!t->quota->follow) {
+				fput(ticket);
+				rc = -ENOMEM;
+				goto put_fd;
+			}
+		}
 		t->quota->plan = true;
 		t->quota->trim = paired || trim || file_only;
 		t->quota->early = early;
@@ -1784,7 +1815,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    cmd != UP_PRE_BIND_BG_CLOCK && cmd != UP_PRE_BIND_BG_ORDER && cmd != UP_PRE_BIND_BG_AUDIT && cmd != UP_PRE_BIND_BG_REUSE &&
 	    cmd != UP_PRE_BIND_BG_LOG && cmd != UP_PRE_BIND_BG_LONG && cmd != UP_PRE_BIND_BG_PAIR && cmd != UP_PRE_BIND_BG_SPAN &&
 	    cmd != UP_PRE_BIND_BG_FILE && cmd != UP_PRE_BIND_BG_COMPACT && cmd != UP_PRE_BIND_BG_TRIM &&
-	    cmd != UP_PRE_BIND_BG_SIX &&
+	    cmd != UP_PRE_BIND_BG_FOLLOW && cmd != UP_PRE_BIND_BG_SIX &&
 	    cmd != UP_PRE_BIND_BG_ALT && cmd != UP_PRE_BIND_BG_DEEP && cmd != UP_PRE_BIND_PROACTIVE &&
 	    cmd != UP_PRE_BIND_DIRECT_POOL && cmd != UP_PRE_BIND_DIRECT_ONCE &&
 	    cmd != UP_PRE_BIND_DIRECT_TRY && cmd != UP_PRE_BIND_DIRECT_VOLUME && cmd != UP_PRE_BIND_DIRECT_LONG &&
@@ -1860,6 +1891,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	case UP_PRE_BIND_BG_PAIR:
 	case UP_PRE_BIND_BG_TRIM:
 	case UP_PRE_BIND_BG_COMPACT:
+	case UP_PRE_BIND_BG_FOLLOW:
 	case UP_PRE_BIND_BG_SIX:
 	case UP_PRE_BIND_BG_ALT:
 	case UP_PRE_BIND_BG_DEEP:
