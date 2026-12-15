@@ -16,12 +16,12 @@
 enum policy {
 	ANON, FILE_FIRST, BALANCED, PLAN_ANON, PLAN_FILE, PLAN_BALANCED, PLAN_ONLY,
 	WIDE_ANON, WIDE_FILE, WIDE_BALANCED, TRI_FULL, TRI_HALF, TRI_EARLY, TRI_LIGHT, TRI_TRIM, TRI_SLIM,
-	QUAD_FULL, QUAD_HALF, POLICY_COUNT
+	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, POLICY_COUNT
 };
 static const char *const policies[] = {
 	"anon", "file", "balanced", "plan-anon", "plan-file", "plan-balanced", "plan-only",
 	"wide-anon", "wide-file", "wide-balanced", "tri-full", "tri-half", "tri-early", "tri-light", "tri-trim", "tri-slim",
-	"quad-full", "quad-half"
+	"quad-full", "quad-half", "tail-full", "tail-half"
 };
 static const char *const names[] = {"anon", "file", "active", "active_anon"};
 
@@ -102,7 +102,7 @@ static int prepare(const struct up_batch_offer *q, struct reply r,
 	}
 	if (r.age_anon) {
 		for (unsigned b = 1; b <= 512; b++)
-			r.age_anon[b] = policy == QUAD_FULL ? b : (b + 1) / 2;
+			r.age_anon[b] = (policy == QUAD_FULL || policy == TAIL_FULL) ? b : (b + 1) / 2;
 		policy = TRI_LIGHT;
 	}
 	if (r.age) {
@@ -188,8 +188,9 @@ static void staged(uint64_t gen, const struct up_batch_offer *q, struct reply r,
 }
 
 static int report(uint64_t gen, const char *reason, unsigned waits,
-		  const struct up_quad_result *result, unsigned classes)
+		  const struct up_tail_result *ledger, unsigned classes, int tail)
 {
+	const struct up_quad_result *result = &ledger->quad;
 	const struct up_quota_result *q = &result->tri.base;
 	const struct up_pre_stats *stats[] = {
 		&q->anon, &q->file, &result->tri.active, &result->active_anon
@@ -216,6 +217,13 @@ static int report(uint64_t gen, const char *reason, unsigned waits,
 			       a->before, a->assigned, a->taken, a->isolated, a->aged);
 		}
 		out += r->pageout;
+	}
+	if (tail) {
+		const struct up_age_row *a = &ledger->tail;
+
+		printf("QD_TAIL gen=%" PRIu64 " calls=%u before=%u assigned=%u taken=%u "
+		       "isolated=%u aged=%u reserved=%u\n", gen, ledger->calls, a->before,
+		       a->assigned, a->taken, a->isolated, a->aged, ledger->reserved);
 	}
 	for (unsigned k = 0; k < classes; k++) {
 		const struct up_pre_stats *s = stats[k];
@@ -334,7 +342,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p)
 		union wire_reply buf;
 		struct reply r = reply_for(&buf, p);
 		size_t bytes = r.offers * sizeof(*q);
-		struct up_quad_result result = {};
+		struct up_tail_result result = {};
 		unsigned waits = 0;
 		int rc = wait_event(ep, sig, next, &why);
 
@@ -345,7 +353,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p)
 		int64_t start = now_ms();
 		if (start < 0)
 			return errno;
-		int fd = ioctl(ctl, r.age_anon ? UP_PRE_BIND_QUAD :
+		int fd = ioctl(ctl, p >= TAIL_FULL ? UP_PRE_BIND_TAIL :
+			       r.age_anon ? UP_PRE_BIND_QUAD :
 			       p >= TRI_TRIM ? UP_PRE_BIND_BUDGET :
 			       p >= TRI_EARLY ? UP_PRE_BIND_EARLY :
 			       r.age ? UP_PRE_BIND_TRI : p >= WIDE_ANON ? UP_PRE_BIND_WIDE :
@@ -381,16 +390,18 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p)
 		last = q[r.offers - 1].seq;
 		staged(++gen, q, r, p);
 		rc = wait_event(ep, sig, start + 1400, &why);
-		int err = r.age_anon ? retire_cmd(fd, UP_PRE_QUAD_RETIRE, &result, &waits) :
-			  r.age ? retire_cmd(fd, UP_PRE_TRI_RETIRE, &result.tri, &waits) :
-			  retire(fd, &result.tri.base, &waits);
+		int err = p >= TAIL_FULL ? retire_cmd(fd, UP_PRE_TAIL_RETIRE, &result, &waits) :
+			  r.age_anon ? retire_cmd(fd, UP_PRE_QUAD_RETIRE, &result.quad, &waits) :
+			  r.age ? retire_cmd(fd, UP_PRE_TRI_RETIRE, &result.quad.tri, &waits) :
+			  retire(fd, &result.quad.tri.base, &waits);
 		if (close(fd) && !rc)
 			rc = errno;
 		if (err)
 			return err;
 		if (rc)
 			return rc;
-		rc = report(gen, reasons[why], waits, &result, r.offers / r.windows);
+		rc = report(gen, reasons[why], waits, &result, r.offers / r.windows,
+			    p >= TAIL_FULL);
 		if (rc)
 			return rc;
 		if (why == STOP)
@@ -428,7 +439,7 @@ int main(int argc, char **argv)
 		;
 	if (argc != 5 || !path || !name || p >= POLICY_COUNT) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

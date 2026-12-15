@@ -9,11 +9,12 @@ def verify_guest(take, suite):
     tri_guard = budget_guard or suite in ("qd-tri-guard", "qd-early-guard")
     wide_guard = suite == "qd-wide-guard"
     blocked = wide_guard or suite == "qd-blocked"
-    quad_guard = suite == "qd-quad-guard"
-    quad = quad_guard or suite.startswith("qd-burst-quad-")
+    tail_guard = suite == "qd-tail-guard"
+    quad_guard = tail_guard or suite == "qd-quad-guard"
+    quad = quad_guard or suite.startswith(("qd-burst-quad-", "qd-burst-tail-"))
     a, v0 = baseline(take, quad)
     if quad_guard:
-        check(take("MIX_QUAD ") == "MIX_QUAD guards=6 dropped=6144", suite)
+        check(take("MIX_QUAD ") == f"MIX_QUAD guards={7 if tail_guard else 6} dropped=6144", suite)
     if tri_guard:
         check(take("MIX_TRI ") == f"MIX_TRI guards={10 if budget_guard else 7} unused=4608", suite)
     if wide_guard:
@@ -50,7 +51,7 @@ def verify_guest(take, suite):
     if tri_guard:
         policy = "tri-slim" if budget_guard else "tri-light" if suite == "qd-early-guard" else "tri-half"
     if quad_guard:
-        policy = "quad-half"
+        policy = "tail-half" if tail_guard else "quad-half"
     only = policy == "plan-only"
     gens = verify_daemon(take, policy)
     # The sleeping worker owns at most the initial anonymous mapping and 8192 file pages.
@@ -70,6 +71,8 @@ def verify_guest(take, suite):
     if burst:
         check(current == last, current)
     if tri_guard or quad_guard:
+        if tail_guard:
+            check(all(not g["tail"]["calls"] for g in gens), suite)
         if quad_guard:
             check(all(not g["active_anon"]["dropped"] for g in gens), suite)
         check(gens[1]["reason"] == "pri" and all(not g["count"] for g in gens), suite)
@@ -118,7 +121,14 @@ def verify_guest(take, suite):
         aa = {k: sum(x[k] for x in rows) for k in ("before", "assigned", "taken", "isolated", "aged")}
         check(all(not g["active_anon"]["dropped"] for g in gens), suite)
         check(aa["taken"] == aa["isolated"] == aa["aged"] > 0, aa)
-        if policy == "quad-half":
+        if policy.startswith("tail-"):
+            calls = sum(g["tail"]["calls"] for g in gens)
+            check(calls > 0, suite)
+            print(f"{suite} loop_anon={aa['taken']} rebalance_calls={calls}")
+            for k in aa:
+                aa[k] += sum(g["tail"][k] for g in gens)
+            check(aa["taken"] == aa["isolated"] == aa["aged"], aa)
+        if policy in ("quad-half", "tail-half"):
             check(aa["assigned"] < aa["before"], aa)
     if quad or policy.startswith("tri-"):
         rows = [x for g in gens for x in g["aging"]]

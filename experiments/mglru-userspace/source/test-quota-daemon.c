@@ -11,8 +11,9 @@ static void sample(enum policy p, unsigned gen)
 	union wire_reply buf;
 	struct reply r = reply_for(&buf, p);
 	unsigned n = r.offers;
-	struct up_quad_result result = {};
-	struct up_quota_result *z = &result.tri.base;
+	struct up_tail_result ledger = {};
+	struct up_quad_result *result = &ledger.quad;
+	struct up_quota_result *z = &result->tri.base;
 
 	assert(n == (p >= QUAD_FULL ? 16 : p >= TRI_FULL ? 12 : p >= WIDE_ANON ? 8 : 2));
 	assert(r.size == (p >= QUAD_FULL ? sizeof(buf.quad) :
@@ -98,7 +99,7 @@ static void sample(enum policy p, unsigned gen)
 			assert(!buf.quad.masks[12].mask[0]);
 			assert(buf.quad.masks[15].seq == q[15].seq);
 			for (unsigned b = 0; b <= 512; b++)
-				assert(buf.quad.age_anon[b] == (p == QUAD_FULL ? b : b - b / 2));
+				assert(buf.quad.age_anon[b] == ((p == QUAD_FULL || p == TAIL_FULL) ? b : b - b / 2));
 			for (unsigned k = 12; gen != 1 && k < 16; k++) {
 				for (unsigned j = k == 12; j < 8; j++)
 					assert((~r.masks[k].mask[j] & UINT64_C(0x5555555555555555)) == 0);
@@ -152,31 +153,53 @@ static void sample(enum policy p, unsigned gen)
 			z->file.isolated += row->isolated_file;
 			z->file.reclaimed += row->reclaimed_file;
 			if (r.age) {
-				struct up_age_row *a = &result.tri.aging[i];
+				struct up_age_row *a = &result->tri.aging[i];
 
 				a->before = i ? 512 : 3;
 				a->assigned = r.age[a->before];
 				a->taken = a->assigned - i;
 				a->isolated = a->taken - i;
 				a->aged = a->isolated - i;
-				result.tri.active.taken += a->taken;
-				result.tri.active.isolated += a->isolated;
+				result->tri.active.taken += a->taken;
+				result->tri.active.isolated += a->isolated;
 			}
 			if (r.age_anon) {
-				struct up_age_row *a = &result.aging_anon[i];
+				struct up_age_row *a = &result->aging_anon[i];
 
 				a->before = i ? 511 : 1;
 				a->assigned = r.age_anon[a->before];
 				a->taken = i ? 64 : a->assigned;
 				a->isolated = a->taken - i;
 				a->aged = a->isolated - i;
-				result.active_anon.taken += a->taken;
-				result.active_anon.isolated += a->isolated;
+				result->active_anon.taken += a->taken;
+				result->active_anon.isolated += a->isolated;
 			}
 			z->count++;
 		}
 	}
-	struct up_pre_stats *stats[] = { &z->anon, &z->file, &result.tri.active, &result.active_anon };
+	if (p >= TAIL_FULL) {
+		union wire_reply ref;
+		enum policy twin = p == TAIL_FULL ? QUAD_FULL : QUAD_HALF;
+		struct reply old = reply_for(&ref, twin);
+
+		assert(!prepare(q, old, twin, 0));
+		assert(r.size == sizeof(buf.quad) && !memcmp(&buf.quad, &ref.quad, r.size));
+		assert(r.age_anon[32] == (p == TAIL_FULL ? 32 : 16));
+		if (gen == 2) {
+			struct up_age_row *tail = &ledger.tail;
+
+			ledger.calls = 2;
+			tail->before = 32 * ledger.calls;
+			tail->assigned = r.age_anon[32] * ledger.calls;
+			tail->taken = tail->assigned;
+			tail->isolated = tail->taken - 1;
+			tail->aged = tail->isolated - 1;
+			result->active_anon.taken += tail->taken;
+			result->active_anon.isolated += tail->isolated;
+			assert(result->active_anon.taken == (p == TAIL_FULL ? 129 : 97));
+		}
+	}
+	struct up_pre_stats *stats[] = { &z->anon, &z->file, &result->tri.active, &result->active_anon };
 
 	for (unsigned k = 0; k < n / r.windows; k++) {
 		struct up_pre_stats *s = stats[k];
@@ -188,7 +211,8 @@ static void sample(enum policy p, unsigned gen)
 		else
 			s->queued = s->selected - s->taken;
 	}
-	assert(!report(gen, gen == 1 ? "timer" : gen == 4 ? "stop" : "pri", gen - 1, &result, n / r.windows));
+	assert(!report(gen, gen == 1 ? "timer" : gen == 4 ? "stop" : "pri", gen - 1, &ledger,
+		       n / r.windows, p >= TAIL_FULL));
 }
 
 int main(int argc, char **argv)

@@ -183,4 +183,15 @@ struct up_quad_result {
 	struct up_age_row aging_anon[64];
 };
 #define UP_PRE_QUAD_RETIRE _IOR(0xb7, 33, struct up_quad_result)
+/* Reuse QUAD offers and reply. The additional anonymous rebalance
+ * after a scan consults age_anon[SWAP_CLUSTER_MAX] independently.
+ * Its consumption is included in quad.active_anon, not in scan rows.
+ */
+#define UP_PRE_BIND_TAIL _IOW(0xb7, 34, __s32)
+struct up_tail_result {
+	struct up_quad_result quad;
+	struct up_age_row tail;
+	__u32 calls, reserved;
+};
+#define UP_PRE_TAIL_RETIRE _IOR(0xb7, 35, struct up_tail_result)
 #endif

@@ -291,12 +291,13 @@ static void tri_guards(int ctl, int cg, int early, int budget)
 	printf("MIX_TRI guards=%d unused=4608\n", budget ? 10 : 7);
 }
 
-static void quad_guards(int ctl, int cg)
+static void quad_guards(int ctl, int cg, int tail)
 {
 	struct up_batch_offer offers[UP_QUAD_WINDOWS];
 	struct up_quad_reply r = {};
-	struct up_quad_result result, again;
-	int fd = ioctl(ctl, UP_PRE_BIND_QUAD, &cg);
+	struct up_tail_result result = {}, again = {};
+	unsigned long retire = tail ? UP_PRE_TAIL_RETIRE : UP_PRE_QUAD_RETIRE;
+	int fd = ioctl(ctl, tail ? UP_PRE_BIND_TAIL : UP_PRE_BIND_QUAD, &cg);
 
 	check(fd >= 0 && read(fd, offers, sizeof(offers)) == sizeof(offers), "quad offers");
 	for (unsigned i = 0; i < UP_QUAD_WINDOWS; i++) {
@@ -320,12 +321,16 @@ static void quad_guards(int ctl, int cg)
 	check(write(fd, &r, sizeof(r)) < 0 && errno == EINVAL, "anon ceiling");
 	r.age_anon[33] = 17;
 	check(write(fd, &r, sizeof(r)) == sizeof(r), "quad commit");
-	check(ioctl(fd, UP_PRE_TRI_RETIRE, &result.tri) < 0 && errno == EOPNOTSUPP, "old retire");
+	check(ioctl(fd, UP_PRE_TRI_RETIRE, &result.quad.tri) < 0 && errno == EOPNOTSUPP, "old retire");
+	if (tail)
+		check(ioctl(fd, UP_PRE_QUAD_RETIRE, &result.quad) < 0 && errno == EOPNOTSUPP,
+		      "quad retire on tail");
 	usleep(2200000);
-	check(!ioctl(fd, UP_PRE_QUAD_RETIRE, &result) && !result.tri.base.count &&
-	      result.tri.base.anon.dropped == 1536 && result.tri.base.file.dropped == 1536 &&
-	      result.tri.active.dropped == 1536 && result.active_anon.dropped == 1536 &&
-	      !ioctl(fd, UP_PRE_QUAD_RETIRE, &again) && !memcmp(&result, &again, sizeof(result)) &&
+	check(!ioctl(fd, retire, &result) && !result.calls && !result.reserved &&
+	      !memcmp(&result.tail, &again.tail, sizeof(result.tail)) && !result.quad.tri.base.count &&
+	      result.quad.tri.base.anon.dropped == 1536 && result.quad.tri.base.file.dropped == 1536 &&
+	      result.quad.tri.active.dropped == 1536 && result.quad.active_anon.dropped == 1536 &&
+	      !ioctl(fd, retire, &again) && !memcmp(&result, &again, sizeof(result)) &&
 	      !close(fd), "quad expiry replay");
-	printf("MIX_QUAD guards=6 dropped=6144\n");
+	printf("MIX_QUAD guards=%d dropped=6144\n", tail ? 7 : 6);
 }

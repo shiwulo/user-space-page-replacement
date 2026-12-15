@@ -8,6 +8,16 @@ from check_quota_daemon import POLICIES, PLANS, WIDE, TRI, verify_text
 
 
 class TestQuotaDaemon(unittest.TestCase):
+    def test_tail_rows(self):
+        log = self.logs["tail-half"]
+        for old, new in (("calls=2 ", "calls=1 "), ("before=64 assigned=32", "before=64 assigned=64"),
+                         ("isolated=31 aged=30", "isolated=31 aged=32"), ("reserved=0", "reserved=1"),
+                         ("QD_TAIL gen=2", "QD_TAIL gen=3")):
+            with self.subTest(old=old):
+                self.assertIn(old, log)
+                with self.assertRaises(ValueError):
+                    verify_text(log.replace(old, new, 1), "tail-half")
+
     def test_quad_rows(self):
         log = self.logs["quad-half"]
         for old, new in (("seq_active_anon=13 ", "seq_active_anon=9 "),

@@ -12,7 +12,8 @@ PLANS = ("plan-file", "plan-anon", "plan-balanced", "plan-only")
 WIDE = ("wide-anon", "wide-file", "wide-balanced")
 BUDGET = ("tri-trim", "tri-slim")
 EARLY = ("tri-early", "tri-light") + BUDGET
-QUAD = ("quad-full", "quad-half")
+TAIL = ("tail-full", "tail-half")
+QUAD = ("quad-full", "quad-half") + TAIL
 TRI = ("tri-full", "tri-half") + EARLY + QUAD
 U64 = (1 << 64) - 1
 UINT = r"([0-9]{1,20})"
@@ -106,7 +107,7 @@ def verify_daemon(take, policy):
     names = NAMES + ("active",) if tri else NAMES
     if policy in QUAD:
         names += ("active_anon",)
-    anon_age = "tri-full" if policy == "quad-full" else "tri-half"
+    anon_age = "tri-full" if policy in ("quad-full", "tail-full") else "tri-half"
     width = 4 if policy in WIDE + TRI else 1
     capacity = width * 384
     digest = table_hash(policy)
@@ -179,6 +180,15 @@ def verify_daemon(take, policy):
                 active["taken"] += x["taken"]
                 active["isolated"] += x["isolated"]
                 entry["aging_anon" if aa else "aging"].append(x)
+        if policy in TAIL:
+            x = fields(take("QD_TAIL "), "gen calls before assigned taken isolated aged reserved")
+            aa = totals["active_anon"]
+            check(x["gen"] == gen and x["reserved"] == 0 and x["calls"] * 32 == x["before"] and
+                  x["calls"] * age_budget(anon_age, 32) == x["assigned"] == x["taken"] and
+                  x["aged"] <= x["isolated"] <= x["taken"] <= capacity - aa["taken"], x)
+            aa["taken"] += x["taken"]
+            aa["isolated"] += x["isolated"]
+            entry["tail"] = x
         for name in names:
             prefix = f"QD_CLASS gen={gen} name={name} "
             t = fields("CLASS " + take(prefix)[len(prefix):], CLASS)

@@ -5959,7 +5959,7 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 				if (mixed && mixed->quota && is_active_lru(lru) &&
 				    (sc->may_deactivate & (1 << is_file_lru(lru))) &&
 				    (is_file_lru(lru) ? mixed->quota->age : mixed->quota->age_anon)) {
-					ub_quota_age(mixed, lruvec, sc, lru, nr_to_scan);
+					ub_quota_age(mixed, lruvec, sc, lru, nr_to_scan, false);
 					continue;
 				}
 				if (mixed && !is_active_lru(lru)) {
@@ -6036,7 +6036,7 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	blk_finish_plug(&plug);
 #if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
 	if (mixed && mixed->quota)
-		ub_quota_finish(mixed);
+		ub_quota_finish(mixed, false);
 #endif
 	sc->nr_reclaimed += nr_reclaimed;
 
@@ -6049,6 +6049,8 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 #if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
 		unsigned long ignored;
 
+		if (READ_ONCE(ub_live) && ub_quota_tail(lruvec, sc, weighted))
+			return;
 		if (ub_consume(lruvec, sc, LRU_ACTIVE_ANON, SWAP_CLUSTER_MAX, &ignored))
 			return;
 #endif

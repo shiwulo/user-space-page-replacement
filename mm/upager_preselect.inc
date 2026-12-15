@@ -14,9 +14,9 @@ struct ub_chain {
 struct ub_quota {
 	struct up_batch_reply *table;
 	const u16 *anon, *file, *age, *age_anon;
-	struct up_quad_result ledger;
+	struct up_tail_result result;
 	struct up_quota_round row;
-	bool quad, flexible, early, plan, running, closing, releasing, released, late;
+	bool tail, quad, flexible, early, plan, running, closing, releasing, released, late;
 };
 
 /* Bounded selection for the guest pressure experiment. */
@@ -530,7 +530,7 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 		t->mix.file.queued = t->mix.file.selected;
 	}
 	if (t->quota) {
-		struct up_quota_result *result = &t->quota->ledger.tri.base;
+		struct up_quota_result *result = &t->quota->result.quad.tri.base;
 
 		t->quota->table = r;
 		t->quota->anon = anon;
@@ -538,13 +538,13 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 		result->anon.selected = result->anon.queued = first;
 		result->file.selected = result->file.queued = first;
 		if (quad) {
-			struct up_pre_stats *aa = &t->quota->ledger.active_anon;
+			struct up_pre_stats *aa = &t->quota->result.quad.active_anon;
 
 			t->quota->age_anon = age_anon;
 			aa->selected = aa->queued = first;
 		}
 		if (tri || quad) {
-			struct up_pre_stats *active = &t->quota->ledger.tri.active;
+			struct up_pre_stats *active = &t->quota->result.quad.tri.active;
 
 			t->quota->age = age;
 			active->selected = active->queued = first;
@@ -858,7 +858,7 @@ static const struct file_operations ub_bound_ops = {
 static int ub_install(struct mem_cgroup *memcg, struct ub_ticket *parent,
 		      enum lru_list lru, bool chain, bool background, unsigned int joint_cmd)
 {
-	bool quad = joint_cmd == UP_PRE_BIND_QUAD;
+	bool quad = joint_cmd == UP_PRE_BIND_QUAD || joint_cmd == UP_PRE_BIND_TAIL;
 	bool early = quad || joint_cmd == UP_PRE_BIND_EARLY || joint_cmd == UP_PRE_BIND_BUDGET;
 	bool tri = joint_cmd == UP_PRE_BIND_TRI || early;
 	struct file *ticket;
@@ -887,6 +887,7 @@ static int ub_install(struct mem_cgroup *memcg, struct ub_ticket *parent,
 
 		t->quota->plan = true;
 		t->quota->early = early;
+		t->quota->tail = joint_cmd == UP_PRE_BIND_TAIL;
 		t->quota->flexible = joint_cmd == UP_PRE_BIND_BUDGET;
 	}
 	fd_install(fd, ticket);
@@ -927,7 +928,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    cmd != UP_PRE_BIND_QUOTA && cmd != UP_PRE_BIND_PLAN &&
 	    cmd != UP_PRE_BIND_WIDE && cmd != UP_PRE_BIND_TRI &&
 	    cmd != UP_PRE_BIND_EARLY && cmd != UP_PRE_BIND_BUDGET &&
-	    cmd != UP_PRE_BIND_QUAD && cmd != UP_PRE_FILE_BUSY)
+	    cmd != UP_PRE_BIND_QUAD && cmd != UP_PRE_BIND_TAIL && cmd != UP_PRE_FILE_BUSY)
 		return -ENOTTY;
 	if (!(ctl->f_mode & FMODE_WRITE) || !capable(CAP_SYS_ADMIN))
 		return -EPERM;
@@ -948,6 +949,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 		goto put_css;
 	switch (cmd) {
 	case UP_PRE_BIND_MIX:
+	case UP_PRE_BIND_TAIL:
 	case UP_PRE_BIND_QUAD:
 	case UP_PRE_BIND_BUDGET:
 	case UP_PRE_BIND_EARLY:

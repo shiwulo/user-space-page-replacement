@@ -209,8 +209,11 @@ int main(int argc, char **argv)
 	int ready[2], resume[2];
 	int disk = open("/dev/vdb", O_RDONLY | O_CLOEXEC);
 	unsigned char *file = map_data(disk);
-	int quad_guard = argc == 2 && !strcmp(argv[1], "qd-quad-guard");
-	int quad = argc == 2 && (!strcmp(argv[1], "qd-burst-quad-full") ||
+	int tail_guard = argc == 2 && !strcmp(argv[1], "qd-tail-guard");
+	int quad_guard = tail_guard || (argc == 2 && !strcmp(argv[1], "qd-quad-guard"));
+	int quad = argc == 2 && (!strcmp(argv[1], "qd-burst-tail-full") ||
+				 !strcmp(argv[1], "qd-burst-tail-half") ||
+				 !strcmp(argv[1], "qd-burst-quad-full") ||
 				 !strcmp(argv[1], "qd-burst-quad-half"));
 
 	if (quad || quad_guard)
@@ -248,7 +251,7 @@ int main(int argc, char **argv)
 	const char *policy = NULL;
 
 	if (quad_guard)
-		policy = "quad-half";
+		policy = tail_guard ? "tail-half" : "quad-half";
 	else if (tri_guard)
 		policy = budget_guard ? "tri-slim" : early_guard ? "tri-light" : "tri-half";
 	else if (blocked)
@@ -293,7 +296,7 @@ int main(int argc, char **argv)
 	      a.aa == (anon_pages - COLD) * PAGE && a.ia == COLD_LEN && a.af == LEN - COLD_LEN && a.fi == COLD_LEN &&
 	      a.bytes > DROP, "baseline");
 	if (quad_guard)
-		quad_guards(ctl, cg);
+		quad_guards(ctl, cg, tail_guard);
 	if (tri_guard)
 		tri_guards(ctl, cg, early_guard, budget_guard);
 	if (wide_guard)

@@ -1441,3 +1441,30 @@ UP_PRE_BIND_BUDGET 在 EARLY 的同一格式允許每個非零原始額度 B 提
 - quota-off 符合序列 `a67421997ae2490bae5b885104ebbe8fbbf361746968c737dccc63ebf80aee89`
 - small 符合序列 `d61541b3e0f107465a3095e3db5eecd4510dbd8d71a3ff99e57d29f5e1ded24f`
 - swap-hot 符合序列 `a8eb1520d1b4f9642e9cea769c06e6c213cb8b6be721aa4c8b201a16f980c929`
+
+### 迴圈外活躍匿名降級（121–122）
+
+新增 TAIL 綁定及退役命令，沿用四類清單及使用者空間額度表。原生判斷需要平衡時，先前迴圈的引用已釋放，重新嘗試取得同一目標的有效票，使用索引 32 的活躍匿名額度。競爭、逾期或餘量不足沿用原生處理。每代另列呼叫次數、原額、分配、取用、隔離及降級合計，無法重建每次呼叫的時間順序。
+
+四次連降，全額與半額各三次均有 32 次平衡機會。全額迴圈內 341、外 1024，合計降級 1365。半額迴圈內 194、外 512，合計降級 706。兩者均降級 402 活躍檔案頁。全額匿名送出 192、檔案實收 577，半額分別為 185、554。匿名實收均零。檢查器要求隔離及降級與取用一致，整段 refill、deactivate、分型掃描和實收無額外差額。相同核心的 QUAD 對照各一次仍有 1024 頁額外匿名降級。
+
+兩次 TAIL 防護測試均拒收七種錯誤，含誤用 QUAD 退役命令。逾期時四類共釋放 6144 個未用候選，重讀一致。另一次提名後停用 swap，平衡呼叫與票內掃描均零，原生掃描及收回 191 頁檔案。這組診斷限單節點、單目標、直接壓力。短窗結果無法涵蓋換票空窗、背景回收或其他回收分支。
+
+- 121 映像 SHA-256 `40f598f0f472c3a8f34ee8c26ac4aac35cc66d978465eeeca6c72f7123336a58`
+- qd-burst-tail-full 符合序列 `233f871e2476019a433fc6f75d25ffcdd565d1324d568f2b055b1d8f9c25bd07`
+- qd-burst-tail-half 符合序列 `7f05f15bba6a0192799fc4c1f5cc9ed022f2f2dd53e529c7ecbf957808d928de`
+
+- 122 映像 SHA-256 `40f598f0f472c3a8f34ee8c26ac4aac35cc66d978465eeeca6c72f7123336a58`
+- qd-burst-quad-full 符合序列 `d11b2ac9caaeca52180c0c2a71f67723ce71ca420519f3ea5baeeb404d3c3221`
+- qd-burst-quad-half 符合序列 `bc06413a21688980396f3679a1b2c42a8613080b4ac4f4c472d7bfcfb1609d2b`
+- qd-burst-tail-full 符合序列 `df3cd6b44808edc10fc6fca27e752327bc359d935b88e5339b0542a5165c65d5`
+- qd-burst-tail-full 符合序列 `3d05626cae0a48ff52228ad2769df8acbdb149016fde0b6c903a6f72a416d9dd`
+- qd-burst-tail-half 符合序列 `3c08a5365a82130ccbe8594d416fa7f0f674333d8ee1e4c1e0bef4bd953700fa`
+- qd-burst-tail-half 符合序列 `bd8784d0ad0a5ac796560b7320fe53c465311ae1b6619fa8e69dccfab4a07bf2`
+- qd-burst-tri-light 符合序列 `5ccda41632e71c70ba7e49f40f995ae1b6b832580ed097756c531e45039049e1`
+- qd-quad-guard 符合序列 `857c1c8133f0b32333badfacf3641c7de2ae60cb814b33a1a661a5ff7885c6c1`
+- qd-tail-guard 符合序列 `585415a5ad45d8bc9b1dd3d0d4626f0a4de8cccec82da49419d5c199d3caf768`
+- qd-tail-guard 符合序列 `35bb841b28f561b75b4ba803c3a0d783edc5f682f253d272c23bbe3a1b77c62c`
+- quota-off 符合序列 `26b940249b529c033e1fdd980bc218c9daedbcbaca9483715a3f0b78fa37d75d`
+- small 符合序列 `53a0fc9726a7cc45816533f18d0c882ecfd3ca1f30d2a895b7ffd955f38a609d`
+- swap-hot 符合序列 `8fb0e5da00da528c7d6a63cbd4afd7226470653eaccaec75bd23b75d77636ad6`
