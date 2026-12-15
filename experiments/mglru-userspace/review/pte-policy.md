@@ -77,3 +77,17 @@ qd-direct-choice0、qd-direct-choice1 透過命令 98 使用較長的 up_direct_
 ```
 
 qd-direct-normal0、qd-direct-normal1 在雙 CPU 跑 file-first。四 vCPU 則用 qd-direct-four0、qd-direct-four1 與 qd-direct-spread0、qd-direct-spread1 對照。讀取程序在施壓前移到 CPU 2、3，配置程序留在 CPU 0、1。驗證兩側讀取區間重疊，未測核心函式同時執行時間。以四個輸出目錄執行 `python3 -B "$s/compare_choice.py" "$SPREAD0" "$FOUR0" "$SPREAD1" "$FOUR1"`。
+
+## 退役回饋與兩輪壓力
+
+上述命令亦可把 file-first 改成 `feedback` 或 `feedback-history`。兩者都保留檔案優先表。若前一票退役時確實回收檔案頁，備用表用完整掃描量，匿名比例由當代和前代的非活躍檔案標記數較大者決定。達到 96 頁時取 25%，其餘取 12%。前票無檔案回收時，僅用當代標記，高熱側掃描量回到 75%。熱度與頁面歷史各自依原始取樣更新。
+
+`feedback-history` 於前票有檔案回收時額外排除上上代觀察到的頁。歷史以映射內偏移記錄，不能推論從未進入候選的頁面。測試只涵蓋同一程序和固定映射。
+
+以相同核心、程式與資料跑 qd-direct-second0、qd-direct-extend0、qd-direct-second1、qd-direct-extend1。每份紀錄先用 check_batch_run.py 和 mutate_lock_lanes.py 檢查。audit_file_prefix.py 只適用單輪。四個輸出目錄再一起交給配對檢查器。
+
+```bash
+python3 -B "$s/compare_history.py" "$SECOND0" "$EXTEND0" "$SECOND1" "$EXTEND1"
+```
+
+配對要求兩輪交換與駐留差額、每代候選順序及取樣、前四票選擇與完整讀回缺頁數相同。第五票遮罩必須不同。若任一方向未對齊，即使單窗都通過也不合併為雙向比較。輸出依序列出第三代重讀與累積完整讀回的次要、主要缺頁數。

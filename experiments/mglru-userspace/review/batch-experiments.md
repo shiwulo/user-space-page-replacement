@@ -3394,3 +3394,21 @@ audit_file_prefix.py 另外列出配置差額，不會放寬完整檢查。六�
 - 357 映像 SHA-256 `3fee291a4d21ff16d3163a6e67ce6a0d14d622868c118d6dafefaa52f88c2f1c`
 - qd-direct-second0 符合序列 `1456076b67f0c932ea8491fdafa1db9ec5c914a3bcbd486f24fba311dec946be`
 - qd-direct-second1 符合序列 `038f65b5082e7c6cf713d43ee4ac62c65776e6583d96694fa3381bfa69cebe42`
+
+### 358–359 · 多留一代存取紀錄的代價
+
+依 [操作說明](pte-policy.md) 在使用者空間增加 feedback-history，僅於前票已回收檔案頁時額外保留上上代的觀察。每組四次開機，兩方向分別跑 feedback 與 feedback-history。每次都通過兩輪端點與逐頁核對。
+
+358 方向 0 首輪高熱側檔案回收分別 756、694 頁，配對檢查器拒絕整組。359 重新跑完四窗，核心、工作程序、daemon、資料各自相同。逐方向比對候選、取樣、前四票選擇與兩輪交換及回收差額，全部相符。第五票遮罩有變。第三代重讀的次要與主要缺頁，方向 0 從 17、43 降至 0、0，方向 1 從 17、42 降至 0、0。兩側完整讀回合計仍各為 530 次次要與 2764 次主要缺頁。這個策略改變缺頁發生在哪些頁面，沒有降低這次完整讀回的總量。未量測延遲、吞吐或整機效能。
+
+- 358 映像 SHA-256 `3fee291a4d21ff16d3163a6e67ce6a0d14d622868c118d6dafefaa52f88c2f1c`
+- qd-direct-extend0 符合序列 `7d633507ea38bd00352ed44a3a0213348c7b5eeede775e955d7234aa8d5385d4`
+- qd-direct-extend1 符合序列 `fabf987c41ddeb2722be2c6ae8c8f8a82a2b0071dfcbe1b40993daa9d11566c1`
+- qd-direct-second0 符合序列 `a6282053102044f80c01990e5ae340b739789b6ba23863f0d3f2c2ef3132a93c`
+- qd-direct-second1 符合序列 `88b010d53054b2536b3617a84680f12a95ae9fc58680741a8adc13f7f02b5e71`
+
+- 359 映像 SHA-256 `3fee291a4d21ff16d3163a6e67ce6a0d14d622868c118d6dafefaa52f88c2f1c`
+- qd-direct-extend0 符合序列 `0fad55b501b1dfc8ad5476cca84cda80a7ca96259be2394ed7f2e390e69e28f2`
+- qd-direct-extend1 符合序列 `918c8c06fc27c80971be4fd24bb042d687ff35f2f1597945001d0f876a828884`
+- qd-direct-second0 符合序列 `f6f96e6f9f766b8d39a93562c45a66d9df18b0903d34c9e3ad8b939dcc0b5b74`
+- qd-direct-second1 符合序列 `c6a98a70d61507bd481c7a5fc54825ae2f4a7f3e69e9c57e36669873b4334f13`

@@ -181,9 +181,10 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False, single_try=False, reset_refs=False, renew=False, flush_epoch=False, rearm=False, keep_window=False, pooled=False, dense=False, watch_pool=False, choice=False, normal=False, feedback=False, renewed=None):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False, single_try=False, reset_refs=False, renew=False, flush_epoch=False, rearm=False, keep_window=False, pooled=False, dense=False, watch_pool=False, choice=False, normal=False, feedback=False, extend=False, renewed=None):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
+    older_file, older_anon = set(), set()
     prior_marked = 0
     prior_file, prior_anon = (set(), set()) if keep_window else (None, None)
     previous_file = set()
@@ -370,6 +371,12 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                 check(take("QD_EPOCH ") == f"QD_EPOCH gen={gen} written=1", "worker epoch")
             if flush_epoch:
                 check(take("QD_FLUSH ") == f"QD_FLUSH gen={gen} ranges=2", "translation flush")
+            if extend:
+                last_file, last_anon = prior_file.copy(), prior_anon.copy()
+                if prev:
+                    prior_file.update(older_file)
+                    prior_anon.update(older_anon)
+                older_file, older_anon = last_file, last_anon
             fifo = read_stride(take, gen, stride, stride_masks, bitmap, phase_high if high is not None else None, mapped, protect and not sample, sample_file, delta_file, previous_file, prior_file, dense, renewed if gen == 5 else None)
             if mapped:
                 fifo, marked, active_fifo = fifo
@@ -392,6 +399,8 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             check(take("QD_PLAN ") == f"QD_PLAN gen={gen} tail={tail_pages}", policy)
         if high is not None:
             check(take("QD_HEAT ") == f"QD_HEAT gen={gen} marked={marked}", marked)
+            if extend:
+                check(take("QD_EXTEND ") == f"QD_EXTEND gen={gen} extra={int(bool(prev))}", gen)
             if feedback:
                 check(take("QD_FEEDBACK ") ==
                       f"QD_FEEDBACK gen={gen} prior_marked={prior_marked} prior_file={prev}", gen)
