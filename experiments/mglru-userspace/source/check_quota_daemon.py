@@ -12,7 +12,7 @@ PLANS = ("plan-file", "plan-anon", "plan-balanced", "plan-only")
 WIDE = ("wide-anon", "wide-file", "wide-balanced")
 BUDGET = ("tri-trim", "tri-slim")
 EARLY = ("tri-early", "tri-light") + BUDGET
-TAIL = ("tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75")
+TAIL = ("tail-full", "tail-half", "bg-half", "bg-wide", "bg-reserve", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75")
 QUAD = ("quad-full", "quad-half") + TAIL
 TRI = ("tri-full", "tri-half") + EARLY + QUAD
 U64 = (1 << 64) - 1
@@ -20,7 +20,7 @@ UINT = r"([0-9]{1,20})"
 
 
 def max_budget(policy):
-    return {"bg-deep": 2048, "bg-wide": 1024}.get(policy, 512)
+    return {"bg-reserve": 2048, "bg-deep": 2048, "bg-wide": 1024}.get(policy, 512)
 
 
 def budget(policy, b):
@@ -30,6 +30,8 @@ def budget(policy, b):
 
 
 def amounts(policy, b):
+    if policy == "bg-reserve" and b > 1024:
+        return b - 384, 384
     if policy == "bg-deep" and b > 1024:
         return b - 576, 576
     b = budget(policy, b)
@@ -118,11 +120,11 @@ def verify_daemon(take, policy, stop=False):
     anon_age = {
         "proactive-aa-75": "aa-75", "proactive-aa-full": "tri-full",
         "quad-full": "tri-full", "tail-full": "tri-full",
-        "bg-wide": "bg-wide", "bg-deep": "bg-deep",
+        "bg-wide": "bg-wide", "bg-deep": "bg-deep", "bg-reserve": "bg-deep",
     }.get(policy, "tri-half")
     width = 4 if policy in WIDE + TRI else 1
     maximum = max_budget(policy)
-    limit = 448 if policy == "bg-deep" else 384
+    limit = 448 if policy in ("bg-deep", "bg-reserve") else 384
     capacity = width * limit
     digest = table_hash(policy)
     while True:
@@ -217,7 +219,7 @@ def verify_daemon(take, policy, stop=False):
         check(take("QD_DONE ") == f"QD_DONE gen={gen} pageout={entry['pageout']}", gen)
         if stop:
             from check_bg_stop import read_stop
-            entry["stop"] = read_stop(take, entry)
+            entry["stop"] = read_stop(take, entry, policy)
         result.append(entry)
 
 

@@ -245,7 +245,8 @@ int main(int argc, char **argv)
 	int expired = argc == 2 && !strcmp(argv[1], "qd-expire");
 	int stall = expired || (argc == 2 && !strcmp(argv[1], "qd-stall"));
 	int stop = argc == 2 && !strcmp(argv[1], "kswapd-bg-stop");
-	int deep = stop || (argc == 2 && !strcmp(argv[1], "kswapd-bg-deep"));
+	int reserve = argc == 2 && !strcmp(argv[1], "kswapd-bg-reserve");
+	int deep = reserve || stop || (argc == 2 && !strcmp(argv[1], "kswapd-bg-deep"));
 	int bg_wide = argc == 2 && !strcmp(argv[1], "kswapd-bg-wide");
 	int reverse = argc == 2 && !strcmp(argv[1], "kswapd-direct-guard");
 	int background = deep || reverse || bg_wide || (argc == 2 && !strcmp(argv[1], "kswapd-tail-half"));
@@ -300,7 +301,7 @@ int main(int argc, char **argv)
 	else if (reverse)
 		policy = "tail-half";
 	else if (deep)
-		policy = stop ? "bg-stop" : "bg-deep";
+		policy = reserve ? "bg-reserve" : stop ? "bg-stop" : "bg-deep";
 	else if (background || bg_guard)
 		policy = (bg_guard || bg_wide) ? "bg-wide" : "bg-half";
 	else if (restart || stall)

@@ -11,14 +11,14 @@ static void sample(enum policy p, unsigned gen)
 	union wire_reply buf;
 	struct reply r = reply_for(&buf, p);
 	unsigned n = r.offers;
-	unsigned limit = p == BG_DEEP ? 448 : 384;
+	unsigned limit = (p == BG_DEEP || p == BG_RESERVE) ? 448 : 384;
 	struct up_tail_result ledger = {};
 	struct up_quad_result *result = &ledger.quad;
 	struct up_quota_result *z = &result->tri.base;
 
 	assert(n == (p >= QUAD_FULL ? 16 : p >= TRI_FULL ? 12 : p >= WIDE_ANON ? 8 : 2));
-	assert(r.max_budget == (p == BG_DEEP ? 2048 : p == BG_WIDE ? 1024 : 512));
-	assert(r.size == (p == BG_DEEP ? sizeof(buf.deep) : p == BG_WIDE ? sizeof(buf.bg) : p >= QUAD_FULL ? sizeof(buf.quad) :
+	assert(r.max_budget == ((p == BG_DEEP || p == BG_RESERVE) ? 2048 : p == BG_WIDE ? 1024 : 512));
+	assert(r.size == ((p == BG_DEEP || p == BG_RESERVE) ? sizeof(buf.deep) : p == BG_WIDE ? sizeof(buf.bg) : p >= QUAD_FULL ? sizeof(buf.quad) :
 			  p >= TRI_FULL ? sizeof(buf.tri) : p >= WIDE_ANON ? sizeof(buf.wide) : sizeof(buf.quota)));
 	for (unsigned k = 0; k < n; k++) {
 		unsigned file = k >= r.windows && k < 3 * r.windows;
@@ -95,8 +95,8 @@ static void sample(enum policy p, unsigned gen)
 			unsigned total = p == TRI_TRIM ? b - b / 4 : p == TRI_SLIM ? b - b / 2 : b;
 			unsigned a = total < 2 ? 0 : total < 3 ? 1 : (total + 1) / 4;
 
-			if (p == BG_DEEP && b > 1024)
-				a = b - 576;
+			if ((p == BG_DEEP || p == BG_RESERVE) && b > 1024)
+				a = b - (p == BG_RESERVE ? 384 : 576);
 			assert(r.anon[b] == a && r.file[b] == total - a);
 		}
 		if (p >= QUAD_FULL) {
@@ -132,19 +132,19 @@ static void sample(enum policy p, unsigned gen)
 			assert(r.anon[b] + r.file[b] >= (b + 1) / 2 && r.anon[b] + r.file[b] <= b);
 		else
 			assert(r.anon[b] && r.file[b] && r.anon[b] + r.file[b] == b);
-		assert(r.anon[b] <= (p == BG_DEEP ? 1472 : 384));
-		assert(r.file[b] <= (p == BG_WIDE || p == BG_DEEP ? 768 : 384));
+		assert(r.anon[b] <= ((p == BG_DEEP || p == BG_RESERVE) ? (p == BG_RESERVE ? 1664 : 1472) : 384));
+		assert(r.file[b] <= (p == BG_WIDE || (p == BG_DEEP || p == BG_RESERVE) ? 768 : 384));
 	}
 	staged(gen, q, r, p);
 	if (gen == 2) {
 		for (unsigned i = 0; i < 2; i++) {
 			struct up_quota_round *row = &z->rows[i];
-			unsigned b = i ? (p == BG_DEEP ? 2048 : p == BG_WIDE ? 1024 : 191) : p >= PLAN_ANON ? 1 : 6;
+			unsigned b = i ? ((p == BG_DEEP || p == BG_RESERVE) ? 2048 : p == BG_WIDE ? 1024 : 191) : p >= PLAN_ANON ? 1 : 6;
 
 			row->before_anon = b / 2;
 			row->before_file = b - row->before_anon;
 			row->cap_anon = row->cap_file = b;
-			row->priority = p == BG_DEEP && i ? 1 : 9;
+			row->priority = (p == BG_DEEP || p == BG_RESERVE) && i ? 1 : 9;
 			row->assigned_anon = r.anon[b];
 			row->assigned_file = r.file[b];
 			row->taken_anon = row->assigned_anon - (i && row->assigned_anon > 32);
@@ -185,10 +185,10 @@ static void sample(enum policy p, unsigned gen)
 	}
 	if (p >= TAIL_FULL) {
 		union wire_reply ref;
-		enum policy twin = p == BG_DEEP ? BG_WIDE : p == BG_WIDE ? BG_HALF : p == BG_HALF ? TAIL_HALF : (p == TAIL_FULL || p == PROACTIVE_AA_FULL) ? QUAD_FULL : QUAD_HALF;
+		enum policy twin = (p == BG_DEEP || p == BG_RESERVE) ? BG_WIDE : p == BG_WIDE ? BG_HALF : p == BG_HALF ? TAIL_HALF : (p == TAIL_FULL || p == PROACTIVE_AA_FULL) ? QUAD_FULL : QUAD_HALF;
 		struct reply old = reply_for(&ref, twin);
 
-		if (p == BG_DEEP) {
+		if ((p == BG_DEEP || p == BG_RESERVE)) {
 			assert(r.size == 17544);
 			assert(prepare(q, old, twin, 0) == EPROTO);
 			for (unsigned k = 0; k < n; k++)
@@ -196,13 +196,15 @@ static void sample(enum policy p, unsigned gen)
 			assert(prepare(q, r, p, 0) == EPROTO);
 		}
 		assert(!prepare(q, old, twin, 0));
-		if (p == BG_DEEP) {
+		if ((p == BG_DEEP || p == BG_RESERVE)) {
 			assert(!memcmp(r.anon, old.anon, sizeof(ref.bg.anon)));
 			assert(!memcmp(r.file, old.file, sizeof(ref.bg.file)));
 			assert(!memcmp(r.age, old.age, sizeof(ref.bg.age)));
 			assert(!memcmp(r.age_anon, old.age_anon, sizeof(ref.bg.age_anon)));
-			assert(r.anon[1025] == 449 && r.file[1025] == 576);
-			assert(r.anon[2048] == 1472 && r.file[2048] == 576);
+			unsigned file = p == BG_RESERVE ? 384 : 576;
+
+			assert(r.anon[1025] == 1025 - file && r.file[1025] == file);
+			assert(r.anon[2048] == 2048 - file && r.file[2048] == file);
 			assert(r.age[2048] == 1024 && r.age_anon[2048] == 1024);
 		} else if (p == BG_WIDE) {
 			assert(!memcmp(r.masks, old.masks, sizeof(ref.quad.masks)));
@@ -239,7 +241,7 @@ static void sample(enum policy p, unsigned gen)
 
 		if (p == PROACTIVE_HALF || p == PROACTIVE_AA_FULL || p == PROACTIVE_AA_75)
 			proactive[k] = s->taken;
-		else if (p == BG_HALF || p == BG_WIDE || p == BG_DEEP)
+		else if (p == BG_HALF || p == BG_WIDE || (p == BG_DEEP || p == BG_RESERVE))
 			s->kswapd = s->taken;
 		else
 			s->direct = s->taken;

@@ -1845,3 +1845,18 @@ CPU 0 發出一次 2 MiB memory.reclaim，各節點同屬一個 cgroup，依序�
 - qd-long-tail-half 符合序列 `a38142297a321b476e70aaae5625690969d96343b91cdf3ccd4929a32a204a5c`
 - qd-proactive-half 符合序列 `c8a3cfbaad5e37a3e2c4b3141ffd8479d4c94901de417bfbc8d19ab1d43c49e7`
 - small 符合序列 `4201ece4363b6dff6493cf7be4a5981d56e1fd4cf1a24bd445f400ea65b4ed77`
+
+### 大額列保留更多檔案候選
+
+164、165 的 bg-reserve 只改大於 1024 的列，當輪 IF 名額由 576 降至 384，餘額給 IA。三次均接手 17 輪，四類取用 1628、1727、1597、1078 頁。第 18 輪優先級 4，需求 IA 55、IF 167，剩餘 IA 164、IF 65。再次因 IF 不足拒絕。全窗原生實收仍有 3102 至 3370 頁。相較 bg-stop 延長三輪，但預選檔案實收從 1775 降至 1727 頁。延長輪數不等於提高實收。
+
+- 164 映像 SHA-256 `bb66154f4c9e2dfd2fa883a205119bc1a0e7b3a80864f2767c8778c792b1b684`
+- kswapd-bg-reserve 符合序列 `52cbe85ad75eb0aa5fd806374b9b35ede66edad9ebb711c8267a7d03dbe28f41`
+- kswapd-bg-reserve 符合序列 `4a8e697436bed159d53c0d1350c0eda0308d46a41d93ecfbc0cebdea3cf02042`
+- kswapd-bg-stop 符合序列 `c2463657c960b35c19a604acd2c00536b6b8212d0a02ecbb1be0dd7dbd164c6c`
+
+- 165 映像 SHA-256 `bb66154f4c9e2dfd2fa883a205119bc1a0e7b3a80864f2767c8778c792b1b684`
+- kswapd-bg-deep 符合序列 `94f17cdd1b19f37be5a93c9d626e25bae4482e09994ef5811196873872a81af7`
+- kswapd-bg-reserve 符合序列 `e8758f8d95525a071550b6c384b72532abedfaaac19b1a8fe58d3260a817fb1e`
+- kswapd-bg-wide 符合序列 `8feb793190e26718a748d922a89bf9e9b722cb4eb49e64570d0d172baf0ec3b6`
+- qd-deep-guard 符合序列 `0a97f1b19b9c79df8fbce092f4d68658273ebb7c37f052065a115c6713a847d9`

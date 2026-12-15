@@ -40,11 +40,12 @@ def verify_bg(take, suite):
         check(1024 <= c[k] == c[k+"_kswapd"] <= w[k+"_kswapd"], c)
     check(c["pgscan"] >= c["pgsteal"] and w["pgscan_kswapd"] >= w["pgsteal_kswapd"] ==
           w["pgsteal_file"] + w["pgsteal_anon"], w)
-    stop = suite == "kswapd-bg-stop"
+    reserve = suite == "kswapd-bg-reserve"
+    stop = reserve or suite == "kswapd-bg-stop"
     deep = stop or suite == "kswapd-bg-deep"
     wide = suite == "kswapd-bg-wide"
     reverse = suite == "kswapd-direct-guard"
-    gens = verify_daemon(take, "tail-half" if reverse else "bg-deep" if deep else "bg-wide" if wide else "bg-half", stop)
+    gens = verify_daemon(take, "tail-half" if reverse else "bg-reserve" if reserve else "bg-deep" if deep else "bg-wide" if wide else "bg-half", stop)
     check(len(gens) == 2, suite)
     idle, g = gens
     check(not idle["count"] and not idle["tail"]["calls"] and idle["reason"] == "timer", suite)

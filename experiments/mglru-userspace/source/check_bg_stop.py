@@ -9,7 +9,7 @@ def keys(prefix):
     return " ".join(prefix + "_" + name for name in NAMES)
 
 
-def read_stop(take, g):
+def read_stop(take, g, policy="bg-deep"):
     r = fields(take("QD_BG_STOP "), "gen reason accepted priority age_mask " +
                keys("before") + " cap_anon cap_file " + keys("want") + " " + keys("left"))
     check(r["gen"] == g["gen"], r)
@@ -21,7 +21,7 @@ def read_stop(take, g):
     left = [g[k]["queued"] for k in NAMES]
     check(left == [r["left_" + k] for k in NAMES], r)
     b = r["before_anon"] + r["before_file"]
-    a, f = amounts("bg-deep", b) if b <= 2048 else (0, 0)
+    a, f = amounts(policy, b) if b <= 2048 else (0, 0)
     af, aa = r["before_active"], r["before_active_anon"]
     mask = r["age_mask"]
     file_age = (af+1)//2 if mask & 1 and af <= 2048 else 0
