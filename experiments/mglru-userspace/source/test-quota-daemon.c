@@ -338,6 +338,113 @@ static void file_sample(enum policy policy, unsigned gen)
 		       4, policy, proactive, NULL, NULL, NULL, NULL));
 }
 
+/* A short last window and empty trailing windows in every class. */
+static void flex_sample(int probe)
+{
+	static const unsigned start[] = { 0, 12, 18, 24, 30 };
+	static const unsigned sizes[] = { 5100, 2180, 2333, 1801 };
+	static const unsigned expected[] = { 5100, 2180, 2077, 1737 };
+	struct up_batch_offer q[UP_FLEX_WINDOWS] = {};
+	union wire_reply buf;
+	struct reply r = reply_for(&buf, BG_FLEX);
+	struct up_bg_flex_reply *d = &buf.flex;
+
+	_Static_assert(UP_FLEX_WINDOWS == 30 && UP_FLEX_ANON_WINDOWS == 12, "flex widths");
+	_Static_assert(sizeof(struct up_bg_flex_reply) == 23768, "flex reply");
+	assert(r.size == sizeof(*d) && r.offers == 30 && r.windows == 6 && r.max_budget == 2048);
+	assert(d->node_pages == 32 && !d->reserved_node);
+	for (unsigned kind = 0; kind < 4; kind++) {
+		unsigned left = sizes[kind];
+
+		for (unsigned k = start[kind]; k < start[kind + 1]; k++) {
+			q[k].seq = 25 + k;
+			q[k].count = left > 512 ? 512 : left;
+			q[k].limit = kind == 2 && q[k].count > 448 ? 448 : q[k].count;
+			left -= q[k].count;
+			for (unsigned i = 0; i < q[k].count; i++) {
+				unsigned f = kind == 1 || kind == 2 ? UP_BATCH_FILE | (i & 1) :
+					     (i & 1) | ((i & 6) << 1);
+
+				q[k].flags[i] = f | (kind >= 2 ? UP_BATCH_ACTIVE : 0);
+			}
+		}
+		assert(!left);
+	}
+	assert(prepare_flex(q, d, 25) == EPROTO);
+	q[29].seq--;
+	assert(prepare_flex(q, d, 24) == EPROTO);
+	q[29].seq++;
+	q[10].count = q[10].limit = 1;
+	assert(prepare_flex(q, d, 24) == EPROTO);
+	q[10].count = q[10].limit = 0;
+	q[18].limit++;
+	assert(prepare_flex(q, d, 24) == EPROTO);
+	q[18].limit--;
+	q[12].flags[0] |= UP_BATCH_DIRTY;
+	assert(prepare_flex(q, d, 24) == EPROTO);
+	q[12].flags[0] &= ~UP_BATCH_DIRTY;
+	assert(!prepare_flex(q, d, 24));
+	for (unsigned kind = 0; kind < 4; kind++) {
+		unsigned picked = 0;
+
+		for (unsigned k = start[kind]; k < start[kind + 1]; k++) {
+			assert(d->masks[k].seq == q[k].seq);
+			for (unsigned i = 0; i < 512; i++) {
+				unsigned bit = d->masks[k].mask[i/64] >> (i%64) & 1;
+				int inside = i < q[k].count;
+
+				picked += bit;
+				if (kind != 2 || !inside || k == 18)
+					assert(bit == (unsigned)(inside && !(kind >= 2 && k == start[kind] && i < 64)));
+				if (!kind)
+					assert((d->first[k][i/64] >> (i%64) & 1) == (unsigned)(inside && (i & 6) == 4));
+			}
+		}
+		assert(picked == expected[kind]);
+	}
+	for (unsigned i = 0; i < 2688; i++)
+		assert((d->allow[i/64] >> (i%64) & 1) == (unsigned)(i < expected[2]));
+	for (unsigned b = 0; b <= 2048; b++) {
+		assert(d->anon[b] == (2*b+2)/3 && d->anon[b] + d->file[b] == b && !d->alt_file[b]);
+		assert(d->age[b] == (b+1)/2 && d->age_anon[b] == (b+1)/2);
+	}
+	if (probe) {
+		struct up_bg_flex_reply original = *d;
+
+		probe_first(d);
+		assert(!memcmp(&original, d, offsetof(struct up_bg_flex_reply, first)));
+		for (unsigned w = 0; w < UP_FLEX_ANON_WINDOWS; w++)
+			for (unsigned j = 0; j < UP_BATCH_WORDS; j++)
+				assert(d->first[w][j] == (w < 3 ? UINT64_MAX :
+					(w == 5 && !j) ? UINT64_C(0xffff) : 0));
+	}
+	staged(2, q, r, BG_FLEX);
+	report_first(2, d);
+	for (unsigned k = 24; k < 30; k++)
+		q[k].count = q[k].limit = 0;
+	assert(prepare_flex(q, d, 24) == EPROTO);
+	/* Short first active window may not skip its leading 64 slots. */
+	q[24].count = q[24].limit = 13;
+	assert(!prepare_flex(q, d, 24));
+	assert(d->masks[24].mask[0] == (1U << 13) - 1);
+	/* The positional control clips to a short or absent window. */
+	for (unsigned k = 6; k < 12; k++)
+		q[k].count = q[k].limit = 0;
+	q[5].count = q[5].limit = 7;
+	assert(!prepare_flex(q, d, 24));
+	probe_first(d);
+	assert(d->first[5][0] == 127);
+	for (unsigned k = 1; k < 6; k++)
+		q[k].count = q[k].limit = 0;
+	q[0].count = q[0].limit = 6;
+	assert(!prepare_flex(q, d, 24));
+	probe_first(d);
+	assert(d->first[0][0] == 63);
+	for (unsigned k = 1; k < 12; k++)
+		for (unsigned j = 0; j < 8; j++)
+			assert(!d->first[k][j]);
+}
+
 static void sample(enum policy p, unsigned gen)
 {
 	struct up_batch_offer q[UP_BG_SIX_WINDOWS] = {};
@@ -696,6 +803,10 @@ static void direct_sample(enum policy p)
 int main(int argc, char **argv)
 {
 	assert(argc == 2);
+	if (!strcmp(argv[1], "bg-flex") || !strcmp(argv[1], "bg-flex-probe")) {
+		flex_sample(!strcmp(argv[1], "bg-flex-probe"));
+		return 0;
+	}
 	if (!strcmp(argv[1], "direct-long")) {
 		direct_sample(TAIL_FULL);
 		direct_sample(TAIL_HALF);

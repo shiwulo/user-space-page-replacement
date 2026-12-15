@@ -81,6 +81,8 @@ class TestQuotaDaemon(unittest.TestCase):
                             "-I", str(root / "include"), "-idirafter", str(root / "../../../include/uapi"), str(root / "test-quota-daemon.c"),
                             "-o", str(exe)], check=True)
             cls.logs = {p: subprocess.check_output([exe, p], text=True) for p in POLICIES + PLANS + WIDE + TRI + SPAN + JOINT + ("bg-file",)}
+            cls.flex = subprocess.check_output([exe, "bg-flex"], text=True)
+            cls.flex_probe = subprocess.check_output([exe, "bg-flex-probe"], text=True)
 
     def test_history(self):
         from check_quota_daemon import retained
@@ -356,6 +358,102 @@ class TestQuotaDaemon(unittest.TestCase):
             verify_follow("bg-follow-zero", g, c | dict(pgsteal=2500))
         with self.assertRaises(ValueError):
             verify_follow("bg-follow-zero", g | dict(stop=dict(reason=0), reason="stop"), c)
+
+    def test_cycle(self):
+        from check_bg_stop import keys
+        from check_quota_daemon import amounts, verify_daemon
+
+        def replay(text, probe=False):
+            lines = iter(text.splitlines())
+            def take(prefix):
+                line = next(lines, "")
+                if not line.startswith(prefix):
+                    raise ValueError(prefix)
+                return line
+            result = verify_daemon(take, "bg-follow", stop=True, refresh=True, cycle=True, probe=probe)
+            self.assertIsNone(next(lines, None))
+            return result
+
+        def generation(gen, offers, sizes, a, f, cached=0):
+            reason = "timer" if gen == 1 else "stop"
+            allow = "".join(f"{((1 << sizes[2]) - 1) >> i & (2**64-1):016x}" for i in range(0, 2688, 64))
+            saved = "00000000ffffffff" + "0" * 656
+            rows = [f"QD_REFRESH gen={gen} again=0 busy=0 intr=0", offers.rstrip(),
+                    f"QD_FOLLOW gen={gen} allow={allow} saved={saved}",
+                    f"QD_NODE_AGE gen={gen} pages=32 calls=1 before=32 assigned=32 taken=32 isolated=32 aged=32",
+                    f"QD_RETIRE gen={gen} reason={reason} waits=0 count=1 overflow=0",
+                    f"QD_ROW gen={gen} idx=0 before_anon=64 before_file=32 cap_anon=96 cap_file=96 "
+                    f"priority=4 assigned_anon={a} assigned_file={f} taken_anon={a} taken_file={f} "
+                    f"isolated_anon={a} isolated_file={f} reclaimed_anon={cached} reclaimed_file={f} pageout={a-cached}"]
+            for age in ("QD_AGE", "QD_AGE_ANON"):
+                rows.append(f"{age} gen={gen} idx=0 before=64 assigned=32 taken=32 isolated=32 aged=32")
+            rows.append(f"QD_TAIL gen={gen} calls=1 before=32 assigned=16 taken=16 isolated=16 aged=16 reserved=0")
+            for name, n, selected in zip(("anon", "file", "active", "active_anon"), (a, f, 32, 80), sizes):
+                selected += 32 if name == "file" else 0
+                reclaimed = {"anon": cached, "file": f}.get(name, 0)
+                rows.append(f"QD_CLASS gen={gen} name={name} selected={selected} taken={n} queued={selected-n} "
+                            f"dropped=0 isolated={n} reclaimed={reclaimed} "
+                            f"direct=0 kswapd={n} fallback=0")
+            fields = "reason accepted priority age_mask " + keys("before") + " cap_anon cap_file " + keys("want") + " " + keys("left")
+            rows += [f"QD_DONE gen={gen} pageout={a-cached}",
+                     f"QD_BG_STOP gen={gen} " + " ".join(k+"=0" for k in fields.split())]
+            return "\n".join(rows)
+
+        first = generation(1, self.logs["bg-follow"].partition("QD_RETIRE ")[0], [2688]*4, 24, 72)
+        second = generation(2, self.flex, [5100, 2180, 2077, 1737], 64, 32, cached=64)
+        end = "QD_REFRESH gen=0 again=0 busy=0 intr=0\nQD_STOP staged=2 retired=2 retries=0"
+        one, two = replay("\n".join((first, second, end)))
+        self.assertEqual(one["offers"], [3072]*4)
+        self.assertEqual(two["policy"], "bg-flex")
+        self.assertEqual((two["anon"]["reclaimed"], two["pageout"]), (64, 0))
+        self.assertEqual(two["offers"], [5100, 2180, 2333, 1801])
+        self.assertEqual(two["anon_fifo"], [8, 9]*637 + [0, 1, 4, 5, 12, 13]*637 + [0, 1, 4, 5])
+        raw = [0, 1, 4, 5, 8, 9, 12, 13] * 637 + [0, 1, 4, 5]
+        self.assertEqual(one["anon_raw"], one["anon_fifo"])
+        self.assertEqual(two["anon_raw"], raw)
+        probe = generation(2, self.flex_probe, [5100, 2180, 2077, 1737], 64, 32, cached=16)
+        both = "\n".join((first, probe, end))
+        _, observed = replay(both, probe=True)
+        self.assertEqual(observed["anon_raw"], raw)
+        self.assertEqual(observed["anon_fifo"], raw[:1536] + raw[2560:2576] + raw[1536:2560] + raw[2576:])
+        with self.assertRaises(ValueError):
+            replay(both)
+        with self.assertRaises(ValueError):
+            replay("\n".join((first, second, end)), probe=True)
+        for old, new in (("window=2 mask=f", "window=2 mask=7"),
+                         ("window=3 mask=0", "window=3 mask=1"),
+                         ("window=5 mask=000000000000ffff", "window=5 mask=000000000001fffe")):
+            self.assertIn(old, both)
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                replay(both.replace(old, new, 1), probe=True)
+        self.assertEqual(amounts("bg-flex", 1), (1, 0))
+        self.assertEqual(amounts("bg-flex", 2048), (1366, 682))
+        for old, new in (("seq=25 ", "seq=24 "), ("seq_file=37 ", "seq_file=31 "),
+                         ("policy=bg-flex", "policy=bg-follow"), ("active=2077", "active=2333"),
+                         ("window=10 seq=35 flags= ", "window=10 seq=35 flags=0 "),
+                         ("window=5 seq=42 flags= mask=0", "window=5 seq=42 flags= mask=1"),
+                         ("QD_FIRST gen=2 window=0 mask=3", "QD_FIRST gen=2 window=0 mask=1"),
+                         ("QD_FIRST gen=2 window=11 mask=0", "QD_FIRST gen=2 window=11 mask=1"),
+                         ("assigned_anon=64", "assigned_anon=65"), ("allow=f", "allow=7"),
+                         ("file selected=2212", "file selected=2180")):
+            self.assertIn(old, second)
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                replay("\n".join((first, second.replace(old, new, 1), end)))
+
+    def test_cycle_probe_partial(self):
+        from check_quota_daemon import read_first, verify_daemon
+        with self.assertRaisesRegex(ValueError, "probe requires cycle"):
+            verify_daemon(None, "bg-follow", probe=True)
+        raw = [0] * 1536 + [1] * 1024 + [4] * 5
+        def take(_):
+            w = next(indices)
+            bits = "f" * 128 if w < 3 else "000000000000001f" + "0" * 112 if w == 5 else "0" * 128
+            return f"QD_FIRST gen=3 window={w} mask={bits}"
+        indices = iter(range(12))
+        self.assertEqual(read_first(take, 3, raw, True), [0]*1536 + [4]*5 + [1]*1024)
+        indices = iter(range(12))
+        with self.assertRaises(ValueError):
+            read_first(take, 3, raw[:-1], True)
 
     def test_six_split(self):
         from check_quota_daemon import preferred, alternate

@@ -509,6 +509,10 @@ def verify(path, suite):
             check(take("SERVICE_COMPLETE ") == "SERVICE_COMPLETE data_ok=1 oom=0", mode)
             check(take("END ") == "END service 0", mode)
             continue
+        if suite in ("kswapd-bg-cycle", "kswapd-bg-cycle-probe"):
+            from check_cycle import verify_cycle
+            verify_cycle(take, probe=suite.endswith("-probe"))
+            continue
         if suite == "kswapd-bg-refresh":
             from check_refresh import verify_refresh
             verify_refresh(take)
@@ -517,12 +521,14 @@ def verify(path, suite):
             from check_bg_quota import verify_bg
             verify_bg(take, suite)
             continue
-        if suite in ("qd-follow-guard", "qd-six-guard", "qd-deep-guard", "qd-file-guard"):
+        if suite in ("qd-flex-guard", "qd-follow-guard", "qd-six-guard", "qd-deep-guard", "qd-file-guard"):
             from check_mix import baseline
             baseline(take, True)
             check(take("MIX_DEEP ") == "MIX_DEEP windows=16 limit=448 budget=2048 capacity=1792 unused=7168", suite)
             check(take("MIX_ALT ") == "MIX_ALT windows=16 limit=448 budget=2048 capacity=1792 alt_file=256", suite)
             check(take("MIX_TRIM ") == "MIX_TRIM mixed=0 partial=0 repeat=0 budget=512", suite)
+            if suite == "qd-flex-guard":
+                check(take("MIX_FLEX ") == "MIX_FLEX windows=30 empty=6 selected=2,1,3,4 rejects=17 rebind=1", suite)
             if suite == "qd-follow-guard":
                 check(take("MIX_FOLLOW ") == "MIX_FOLLOW capacity=2688 saved=0 expired=10752 rejects=7", suite)
             if suite == "qd-six-guard":

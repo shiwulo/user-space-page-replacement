@@ -585,6 +585,40 @@ static pid_t start_live(const char *policy, int ready, int resume)
 #include "quota-scope.h"
 #include "quota-deep-guard.h"
 
+/* The timer can retire idle tickets during setup. Use a single log snapshot
+ * to identify the current live generation immediately before the trigger.
+ */
+static unsigned cycle_ready(void)
+{
+	for (unsigned i = 0; i < 500; i++) {
+		unsigned done, staged = refresh_generation(&done);
+
+		check(done <= staged && staged - done <= 1, "cycle generation");
+		if (done >= 2 && staged == done + 1)
+			return staged;
+		usleep(10000);
+	}
+	check(0, "cycle ticket");
+	return 0;
+}
+
+static void check_cycle(struct state a, struct state b, const struct quota_zone_point *start)
+{
+	struct quota_zone_point end;
+
+	quota_zone_sample(&end);
+	check(!memcmp(start->vm, end.vm, sizeof(end.vm)) &&
+	      !memcmp(start->cg, end.cg, sizeof(end.cg)) &&
+	      a.scan == b.scan && a.steal == b.steal && a.bg == b.bg &&
+	      a.scan_a == b.scan_a && a.scan_f == b.scan_f &&
+	      a.steal_a == b.steal_a && a.steal_f == b.steal_f &&
+	      a.refill == b.refill && a.deact == b.deact, "inter-wave reclaim");
+	check(a.aa == b.aa && a.ia == b.ia && a.af == b.af && a.fi == b.fi &&
+	      a.present == b.present && a.swapped == b.swapped && a.disk == b.disk &&
+	      a.swap == b.swap && a.cache == b.cache && a.out == b.out && a.in == b.in,
+	      "cycle state changed");
+}
+
 static void file_presence(unsigned char *file, unsigned point)
 {
 	unsigned char vec[PAGES];
@@ -900,7 +934,9 @@ int main(int argc, char **argv)
 	int compact = pairguard || endguard || carry || (argc == 2 && !strcmp(argv[1], "kswapd-bg-compact"));
 	refresh_bg = argc == 2 && !strcmp(argv[1], "kswapd-bg-refresh");
 	int split = argc == 2 && !strcmp(argv[1], "kswapd-bg-six-split");
-	int follow_bg = argc == 2 && (!strcmp(argv[1], "kswapd-bg-follow") ||
+	int cycle_bg = argc == 2 && (!strcmp(argv[1], "kswapd-bg-cycle") ||
+				    !strcmp(argv[1], "kswapd-bg-cycle-probe"));
+	int follow_bg = argc == 2 && (cycle_bg || !strcmp(argv[1], "kswapd-bg-follow") ||
 				      !strcmp(argv[1], "kswapd-bg-follow-native") ||
 				      !strcmp(argv[1], "kswapd-bg-follow-half") ||
 				      !strcmp(argv[1], "kswapd-bg-follow-zero") ||
@@ -920,7 +956,9 @@ int main(int argc, char **argv)
 	int file_guard = argc == 2 && !strcmp(argv[1], "qd-file-guard");
 	int six_guard = argc == 2 && !strcmp(argv[1], "qd-six-guard");
 	int follow_guard = argc == 2 && !strcmp(argv[1], "qd-follow-guard");
-	int deep_guard = follow_guard || six_guard || file_guard || (argc == 2 && !strcmp(argv[1], "qd-deep-guard"));
+	int flex_guard = argc == 2 && !strcmp(argv[1], "qd-flex-guard");
+	int deep_guard = flex_guard || follow_guard || six_guard || file_guard ||
+			 (argc == 2 && !strcmp(argv[1], "qd-deep-guard"));
 	int quad = deep_guard || proactive || bg_guard || background || stall || restart || long_tail || (argc == 2 && (!strcmp(argv[1], "qd-burst-tail-full") ||
 				 !strcmp(argv[1], "qd-burst-tail-half") ||
 				 !strcmp(argv[1], "qd-burst-quad-full") ||
@@ -1018,7 +1056,7 @@ int main(int argc, char **argv)
 	check(pm >= 0 && ctl >= 0 && cg >= 0, "control");
 	const char *boost = "/proc/sys/vm/watermark_boost_factor";
 	unsigned long old_boost = 0;
-	if (fixed) {
+	if (fixed || cycle_bg) {
 		old_boost = value(boost);
 		control(boost, "0");
 		check(!value(boost), "disable boost");
@@ -1038,6 +1076,8 @@ int main(int argc, char **argv)
 		deep_guards(ctl, cg);
 		alt_guards(ctl, cg);
 		trim_guards(ctl, cg);
+		if (flex_guard)
+			flex_guards(ctl, cg);
 		if (follow_guard)
 			follow_guards(ctl, cg);
 		if (six_guard)
@@ -1065,16 +1105,32 @@ int main(int argc, char **argv)
 	if (proactive)
 		return proactive_wave(pro_guard, daemon, pm, anon, file, a, resume[1], child);
 	if (background) {
-		if (refresh_bg) {
+		struct state mid;
+
+		if (refresh_bg || cycle_bg) {
 			check(wait_records("QD_DONE ", 1) == 1, "first idle only");
 			puts("MIX_WAVE wave=1 staged=2 retired=1");
 			zone_fire(1);
 			wait_idle();
-			struct state mid = snapshot("after1", pm, anon, file);
+			mid = snapshot("after1", pm, anon, file);
 
 			check(mid.scan == a.scan && mid.steal == a.steal && mid.bg > a.bg &&
 			      mid.disk < a.disk && mid.present + mid.swapped == anon_pages &&
 			      mid.swap == mid.swapped * PAGE && mid.in == a.in, "first wave");
+		}
+		if (cycle_bg) {
+			struct quota_zone_point start;
+
+			/* Leave the worker asleep and let the same daemon rebind. */
+			quota_zone_sample(&start);
+			wait_records("QD_BG_STOP ", 2);
+			zone_prepare(2);
+			a = snapshot("before2", pm, anon, file);
+			unsigned gen = cycle_ready();
+
+			check_cycle(mid, a, &start);
+			printf("MIX_WAVE wave=2 staged=%u retired=%u\n", gen, gen - 1);
+		} else if (refresh_bg) {
 			/* Require completed retirement before the worker resumes. */
 			wait_records("QD_BG_STOP ", 2);
 			if (mid.af < 2048 * PAGE) {
@@ -1110,7 +1166,7 @@ int main(int argc, char **argv)
 			      a.steal == mid.steal, "second baseline");
 			printf("MIX_WAVE wave=2 staged=%u retired=%u\n", gen, gen - 1);
 		}
-		zone_fire(refresh_bg ? 2 : 1);
+		zone_fire(refresh_bg || cycle_bg ? 2 : 1);
 		if (reverse)
 			check(wait_records("QD_DONE ", 2) == 2, "direct cancellation");
 		stop_quota(daemon, value(CG "memory.current"), 0);
@@ -1244,7 +1300,7 @@ int main(int argc, char **argv)
 			probe_extremes(file, probe_low || (lfu != flip), history_run, two);
 		signal_fd(resume[1]);
 		check(join(child), "background readback");
-		if (fixed) {
+		if (fixed || cycle_bg) {
 			char setting[32];
 
 			snprintf(setting, sizeof(setting), "%lu", old_boost);

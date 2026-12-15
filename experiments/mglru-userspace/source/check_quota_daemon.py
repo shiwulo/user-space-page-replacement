@@ -38,7 +38,7 @@ UINT = r"([0-9]{1,20})"
 
 
 def max_budget(policy):
-    if policy in SPAN + PAIRED + DEEP:
+    if policy in SPAN + PAIRED + DEEP + ("bg-flex",):
         return 2048
     return {"bg-file": 2048, "bg-wide": 1024}.get(policy, 512)
 
@@ -67,6 +67,8 @@ def amounts(policy, b, percent=0, volume=0):
         return b, b
     if policy in SPAN + ("bg-file", "bg-trim"):
         return 0, 0 if policy == "bg-span-cap" and b > 512 else b
+    if policy == "bg-flex":
+        return b - b // 3, b // 3
     if policy in FOLLOW and b > 512:
         anon = b // (3 if b <= 1024 else 2)
         return anon, b - anon
@@ -129,7 +131,7 @@ def pick(line, gen, name, window=None, limit=384, size=512, omit=None, stride_ma
     alphabet = "014589cd" if name == "anon" else "2367abef" if name == "active_anon" else "23" if name == "active" else "01"
     m = re.fullmatch(rf"QD_PICK gen={gen} name={name}{extra} seq={UINT} flags=([{alphabet}]{{{size}}}) "
                      r"mask=([0-9a-f]{128})", line)
-    start = 64 if name.startswith("active") and window == 0 else 0
+    start = 64 if name.startswith("active") and window == 0 and size == 512 else 0
     check(m and 0 < int(m[1]) <= U64, line)
     if stride_masks is not None:
         check(name in ("anon", "active_anon", "file", "active") and size == 512 and limit == 384 and omit is None, line)
@@ -153,6 +155,8 @@ def age_budget(policy, b):
 
 
 def alternate(b, conserve=False, policy="bg-alt"):
+    if policy == "bg-flex":
+        return 0
     ceiling = 1024 if policy in ("bg-six-split",) + FOLLOW else 512
     return ((b+4)//5 if conserve else (2*b + 6)//7) if 4 <= b <= ceiling else 0
 
@@ -174,16 +178,43 @@ def age_hash(policy, alt=False, conserve=False):
     return f"{h:016x}"
 
 
-def read_follow(line, gen, policy):
+def mask_words(mask, size):
     # Each word is printed MSB first, with the lowest numbered word first.
-    words = FOLLOW_BASE // 64
-    full = {"bg-follow": "f", "bg-follow-zero": "0", "bg-follow-even": "5"}[policy]
-    prefix = f"QD_FOLLOW gen={gen} allow={full * (words * 16)} saved="
+    return "".join(f"{mask >> i & U64:016x}" for i in range(0, size, 64))
+
+
+def read_follow(line, gen, policy, active=FOLLOW_BASE):
+    check(policy in FOLLOW + ("bg-flex",) and 0 < active <= FOLLOW_BASE, (policy, active))
+    allow = (1 << active) - 1
+    if policy == "bg-follow-zero":
+        allow = 0
+    elif policy == "bg-follow-even":
+        allow &= int("5" * (FOLLOW_BASE // 4), 16)
+    prefix = f"QD_FOLLOW gen={gen} allow={mask_words(allow, FOLLOW_BASE)} saved="
     bits = line[len(prefix):]
-    check(line.startswith(prefix) and len(bits) == words * 16 and
+    check(line.startswith(prefix) and len(bits) == FOLLOW_BASE // 4 and
           re.fullmatch("[0-9a-f]+", bits), "follow masks")
     saved = sum(int(bits[i:i+16], 16) << (4 * i) for i in range(0, len(bits), 16))
-    return int(full * (words * 16), 16), saved
+    return allow, saved
+
+
+def read_first(take, gen, selected, probe=False):
+    # Every IA offer is selected. Preserve the relative order within
+    # each of the two groups, including across 512-slot boundaries.
+    front, rest = [], []
+    for window in range(12):
+        base = window * 512
+        mask = 0
+        for i, flag in enumerate(selected[base:base + 512]):
+            first = (base + i < 1536 or 2560 <= base + i < 2576) if probe else (flag & 12) == 8
+            if first:
+                front.append(flag)
+                mask |= 1 << i
+            else:
+                rest.append(flag)
+        check(take("QD_FIRST ") ==
+              f"QD_FIRST gen={gen} window={window} mask={mask_words(mask, 512)}", ("first", gen, window))
+    return front + rest
 
 
 def retained(ids, policy, history):
@@ -203,9 +234,13 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False, single_try=False, reset_refs=False, renew=False, flush_epoch=False, rearm=False, keep_window=False, pooled=False, dense=False, watch_pool=False, choice=False, normal=False, feedback=False, extend=False, tight=False, late_ref=False, rise=False, actions=False, restart=False, renewed=None, trim_initial=False, inherited=None, start_percent=75, full_map=False, node_pages=32):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False, single_try=False, reset_refs=False, renew=False, flush_epoch=False, rearm=False, keep_window=False, pooled=False, dense=False, watch_pool=False, choice=False, normal=False, feedback=False, extend=False, tight=False, late_ref=False, rise=False, actions=False, restart=False, renewed=None, trim_initial=False, inherited=None, start_percent=75, full_map=False, node_pages=32, cycle=False, probe=False):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
+    check(not probe or cycle, "probe requires cycle")
+    check(not cycle or (policy == "bg-follow" and stop and refresh and node_pages == 32), policy)
+    flex = False
+    previous_windows = 0
     older_file, older_anon = set(), set()
     prior_marked = 0
     prior_file, prior_anon = (set(), set()) if keep_window else (None, None)
@@ -258,6 +293,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             check(not refresh or retries == end["retries"], end)
             return result
         gen = len(result) + 1
+        table = "bg-flex" if flex else policy
         indices = []
         history = []
         if policy in HISTORY:
@@ -299,12 +335,19 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
         if span or pair:
             capacity = 0
         offered = NAMES if pair else ("file",) if files else names
+        sizes_by_name = dict.fromkeys(offered, 0)
+        picked = dict.fromkeys(offered, 0)
         layout = [(kind, w) for kind in offered
-                  for w in range(6 if pair and kind == "file" else width)]
+                  for w in range(12 if flex and kind == "anon" else 6 if pair and kind == "file" else width)]
         for slot, (name, window) in enumerate(layout):
             if slot:
                 line = take("QD_PICK ")
             size = 512
+            if flex:
+                size = len(line.partition(" flags=")[2].partition(" ")[0])
+                check(size <= 512 and (not size or sizes_by_name[name] == window * 512),
+                      ("sparse offer", name, window, size))
+                limit = 448 if name == "active" else 512
             if span or pair:
                 if slot == len(layout) - 1:
                     size = len(line.partition(" flags=")[2].partition(" ")[0])
@@ -325,20 +368,28 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                 capacity -= 1 if isinstance(omit, int) else len(omit)
             seq, flags = pick(line, gen, name, window if width > 1 else None, limit, size, omit,
                               stride_masks if stride is not None and (name == "file" or (mapped and name == "active")) else anon_masks)
+            sizes_by_name[name] += size
+            picked[name] += len(flags)
             if region and name in ("anon", "active_anon"):
                 region_masks[slot] = line.rsplit("mask=", 1)[1]
             if slot == 0:
                 a = seq
-                check(not result or (result[-1]["first_seq"] + len(layout) <= a and
+                check(not result or (result[-1]["first_seq"] + previous_windows <= a and
                                      result[-1]["reason"] != "stop"), line)
             check(seq == a + slot, line)
             if name == "anon":
                 selected.extend(flags)
+        previous_windows = len(layout)
         first = a
-        a, f = (0, a) if files and not pair else (a, a + width)
-        anon_capacity = len(selected) if pair else 0 if files else capacity
-        capacities = {"anon": anon_capacity, "file": capacity,
-                      "active": 0 if files else capacity, "active_anon": 0 if files else capacity}
+        a, f = (0, a) if files and not pair else (a, a + (12 if flex else width))
+        if flex:
+            check(min(picked.values()) > 0, picked)
+            capacities = picked
+            capacity = capacities["file"]
+        else:
+            anon_capacity = len(selected) if pair else 0 if files else capacity
+            capacities = {"anon": anon_capacity, "file": capacity,
+                          "active": 0 if files else capacity, "active_anon": 0 if files else capacity}
         if high is not None:
             phase_high = 1 - high if (reset_refs or delta_file or not sample_file) and shift and gen > 1 and (2+shift-gen) % 2 else high
             if renewed and gen == 5:
@@ -354,15 +405,18 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             check(auto_volume and policy == "tail-half", policy)
             anon_age = "boost" if percent == 25 else "tri-half"
             file_age = "tri-half" if percent == 25 else "boost"
-        digest = table_hash(policy, percent, volume)
+        digest = table_hash(table, percent, volume)
         line = take("QD_STAGED ")
-        extra = f" seq_active={f+width} active={capacity} age_hash={age_hash(file_age)}" if tri and not files else ""
+        extra = f" seq_active={f+width} active={capacities['active']} age_hash={age_hash(file_age)}" if tri and not files else ""
         if policy in QUAD:
-            extra += f" seq_active_anon={f+2*width} active_anon={capacity} age_anon_hash={age_hash(anon_age)}"
+            extra += f" seq_active_anon={f+2*width} active_anon={capacities['active_anon']} age_anon_hash={age_hash(anon_age)}"
         if policy in ALTERNATE:
-            extra += f" alt_hash={age_hash(policy, True, conserve)}"
-        check(line == f"QD_STAGED gen={gen} policy={policy} seq_anon={a} seq_file={f} "
-              f"hash={digest} anon={anon_capacity} file={capacity}{extra}", line)
+            extra += f" alt_hash={age_hash(table, True, conserve)}"
+        check(line == f"QD_STAGED gen={gen} policy={table} seq_anon={a} seq_file={f} "
+              f"hash={digest} anon={capacities['anon']} file={capacity}{extra}", line)
+        anon_raw = selected
+        if flex:
+            selected = read_first(take, gen, anon_raw, probe)
         reuse = policy in REUSE
         if reuse and policy != "bg-reuse-zero":
             capacities["anon"] += 1024
@@ -491,7 +545,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
         # The synthetic policy reporter has no kernel follow or stop records.
         follow = stop and policy in FOLLOW
         if follow:
-            allow, saved = read_follow(take("QD_FOLLOW "), gen, policy)
+            allow, saved = read_follow(take("QD_FOLLOW "), gen, table, capacities["active"])
             node = fields(take("QD_NODE_AGE "), "gen pages calls before assigned taken isolated aged")
             check(node["gen"] == gen and node["pages"] == node_pages and node["calls"] * 32 == node["before"] and
                   node["calls"] * node["pages"] == node["assigned"] == node["taken"] ==
@@ -507,6 +561,10 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
         check(m and int(m[2]) <= 2000 and int(m[3]) <= (128 if long_direct else 96 if policy in LOG else 64), line)
         entry = dict(gen=gen, reason=m[1], waits=int(m[2]), count=int(m[3]), overflow=0,
                      slot=lane['slot'] if lanes else None, first_seq=first, seq_anon=a, seq_file=f, anon_fifo=selected, rows=[], aging=[], aging_anon=[], pageout=0)
+        if cycle:
+            entry["policy"] = table
+            entry["anon_raw"] = anon_raw
+            entry["offers"] = [sizes_by_name[k] for k in names]
         if policy in JOINT:
             entry["saved"] = extreme
             entry["retained"] = skipped
@@ -543,10 +601,10 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                 check(not row["before_anon"] or not row["cap_file"], row)
                 assignment = (row["before_anon"], row["before_file"])
             else:
-                check(sum(amounts(policy, b, percent, volume)) == scan_target(budget(policy, b), volume), row)
+                check(sum(amounts(table, b, percent, volume)) == scan_target(budget(table, b), volume), row)
                 caps = [row["cap_" + k] for k in NAMES]
                 left = [capacities[k] - totals[k]["taken"] for k in NAMES]
-                assignment = amounts(policy, b, percent, volume) if percent else preferred(policy, b, caps, left, conserve)
+                assignment = amounts(table, b, percent, volume) if percent else preferred(table, b, caps, left, conserve)
                 if choice and b <= min(caps[1], left[1]):
                     assignment = (0, b)
             for name, n in zip(NAMES, assignment):
@@ -630,8 +688,10 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             check(refusal.pop("gen") == gen and not any(refusal.values()), refusal)
         if stop or pair:
             from check_bg_stop import read_stop
-            entry["stop"] = read_stop(take, entry, policy, conserve)
-            if refresh and entry["reason"] == "pri":
+            entry["stop"] = read_stop(take, entry, table, conserve)
+            if cycle and entry["count"]:
+                flex = True
+            if refresh and not cycle and entry["reason"] == "pri":
                 conserve = entry["stop"]["left_file"] < entry["stop"]["left_anon"]
         if policy in WATCH:
             from check_reuse import read_misses

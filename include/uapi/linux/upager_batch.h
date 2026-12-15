@@ -297,6 +297,25 @@ struct up_follow_info {
 	struct up_age_row node;
 };
 #define UP_PRE_FOLLOW_INFO _IOR(0xb7, 106, struct up_follow_info)
+/* Fixed window positions, independent lengths. Inactive anon occupies
+ * 0..11, inactive file 12..17, active file 18..23 and active anon 24..29.
+ * Empty windows still have sequence numbers. Select at least one candidate
+ * per class. Within inactive anon visit first (a subset of masks) before
+ * the remaining nominations, preserving ascending slot order in each set.
+ * allow indexes only the compacted active file selection as in BG_FOLLOW.
+ */
+#define UP_PRE_BIND_BG_FLEX _IOW(0xb7, 107, __s32)
+#define UP_FLEX_ANON_WINDOWS 12
+#define UP_FLEX_CLASS_WINDOWS 6
+#define UP_FLEX_WINDOWS (UP_FLEX_ANON_WINDOWS + 3 * UP_FLEX_CLASS_WINDOWS)
+struct up_bg_flex_reply {
+	struct up_batch_reply masks[UP_FLEX_WINDOWS];
+	__u16 anon[2049], file[2049], age[2049], age_anon[2049], alt_file[2049];
+	__u16 reserved[3];
+	__aligned_u64 allow[UP_FOLLOW_WORDS];
+	__u32 node_pages, reserved_node;
+	__aligned_u64 first[UP_FLEX_ANON_WINDOWS][UP_BATCH_WORDS];
+};
 /* Read-only after retirement of a BG_DEEP ticket. Only the main scan
  * refusal which closed an idle, unexpired ticket is recorded. NONE
  * means no such event; it does not imply that every pass used a ticket.

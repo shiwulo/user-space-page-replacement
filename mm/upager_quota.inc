@@ -548,11 +548,8 @@ static noinline void ub_quota_age(struct ub_ticket *t, struct lruvec *lv,
 	struct up_tri_result *r = &q->tri;
 	bool file = is_file_lru(lru);
 	struct up_pre_stats *active = file ? &r->active : &q->active_anon;
-	/* Follow tickets append to the file FIFO, reusing only vacated
-	 * active-file slots. Both initial file queues have equal length.
-	 */
-	unsigned int initial_file = t->quota->follow ? r->active.selected : r->base.file.selected;
-	unsigned int offset = r->base.anon.selected + initial_file +
+	/* Appending to the file FIFO never shifts the active queues. */
+	unsigned int offset = r->base.anon.selected + t->quota->initial_file +
 			      (file ? 0 : r->active.selected) + active->taken;
 	struct folio **pages = t->pages + offset;
 	unsigned int i, isolated = 0, aged = 0;
@@ -566,13 +563,12 @@ static noinline void ub_quota_age(struct ub_ticket *t, struct lruvec *lv,
 			 row->taken + n > row->assigned))
 		return;
 	if (follow) {
-		const struct up_bg_follow_reply *req = (const void *)t->quota->table;
 
 		BUILD_BUG_ON(UP_FOLLOW_WORDS * 64 != UP_BG_SIX_WINDOWS / 4 * 448);
 		for (i = 0; i < n; i++) {
 			unsigned int slot = active->taken + i;
 
-			if (req->allow[slot / 64] & BIT_ULL(slot % 64)) {
+			if (t->quota->follow_allow[slot / 64] & BIT_ULL(slot % 64)) {
 				folio_get(pages[i]);
 				hold[held++] = pages[i];
 			}
@@ -590,7 +586,6 @@ static noinline void ub_quota_age(struct ub_ticket *t, struct lruvec *lv,
 	if (held) {
 		struct up_pre_stats *inactive = &r->base.file;
 		unsigned int end = r->base.anon.selected + inactive->selected;
-		const struct up_bg_follow_reply *req = (const void *)t->quota->table;
 
 		/* The running owner has exclusive access until finish. A
 		 * partial cluster cannot identify which pages were rotated.
@@ -603,7 +598,7 @@ static noinline void ub_quota_age(struct ub_ticket *t, struct lruvec *lv,
 			for (i = 0; i < n; i++) {
 				unsigned int slot = active->taken + i;
 
-				follow->saved[slot / 64] |= req->allow[slot / 64] & BIT_ULL(slot % 64);
+				follow->saved[slot / 64] |= t->quota->follow_allow[slot / 64] & BIT_ULL(slot % 64);
 			}
 			inactive->selected += held;
 			inactive->queued += held;
@@ -694,11 +689,9 @@ static noinline bool ub_quota_rebalance(struct lruvec *lv, struct scan_control *
 	if (q->running || q->closing)
 		goto skip;
 	if (node) {
-		const struct up_bg_follow_reply *req = (const void *)q->table;
-
 		if (!q->follow)
 			goto skip;
-		n = req->node_pages;
+		n = q->node_pages;
 	} else if (q->extra) {
 		const struct up_direct_reply *d = (const void *)q->table;
 

@@ -10,13 +10,18 @@ def state(take, phase):
     return tagged(take, "MIX_STATE phase=" + phase, STATE), tagged(take, "MIX_VM phase=" + phase, VM)
 
 
-def read_wave(take, wave, *, previous=None, refresh=True):
+def read_wave(take, wave, *, previous=None, refresh=True, continued=None):
     suite = f"refresh wave={wave}"
     check(take("ZONE_PCP ") == f"ZONE_PCP wave={wave} fraction=512", suite)
     check(take("ZONE_POLICY ") == "ZONE_POLICY swappiness=100", suite)
     pre = fields(take("PRE "), "free min low high managed bg direct used")
     if previous is not None:
         a, v0 = previous
+    elif continued is not None:
+        check(wave == 2, wave)
+        a, v0 = state(take, "before2")
+        check(v0 == continued[1] and all(a[k] == continued[0][k] for k in a if k != "bytes"),
+              "workload changed between pressure waves")
     elif wave == 1:
         a, v0 = baseline(take, True)
     else:
@@ -69,7 +74,7 @@ def ticket_deactivated(g):
     return aged + (g["node_age"]["aged"] if "node_age" in g else 0)
 
 
-def account(suite, a, v0, z, v, w, c, g, *, paired=False, expired=False):
+def account(suite, a, v0, z, v, w, c, g, *, paired=False, expired=False, flex=False):
     check(v["refill"] - v0["refill"] == c["pgrefill"] and
           v["deact"] - v0["deact"] == c["pgdeactivate"], v)
     check(v["scan"] == v0["scan"] and v["steal"] == v0["steal"] and
@@ -80,7 +85,10 @@ def account(suite, a, v0, z, v, w, c, g, *, paired=False, expired=False):
     check(z["present"] + z["swapped"] == a["present"] + a["swapped"] and z["in"] == a["in"] and
           z["swap"] == z["swapped"] * PAGE == z["cached"] + anon * PAGE + a["swap"] - a["cached"], z)
     check(z["out"] - a["out"] == z["swapped"] - a["swapped"] >= g["pageout"], z)
-    if paired:
+    if flex:
+        check(g["anon"]["taken"] == g["pageout"] + g["anon"]["reclaimed"] and
+              g["file"]["taken"] == g["file"]["reclaimed"], suite)
+    elif paired:
         from check_quota_guest import totals
         used_pair, sent = totals([g], allow_cache=True, expired=expired)
         retry = g.get("reuse", {}).get("reclaimed", 0)

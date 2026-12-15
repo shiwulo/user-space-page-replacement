@@ -20,12 +20,12 @@
 enum policy {
 	ANON, FILE_FIRST, BALANCED, PLAN_ANON, PLAN_FILE, PLAN_BALANCED, PLAN_ONLY,
 	WIDE_ANON, WIDE_FILE, WIDE_BALANCED, TRI_FULL, TRI_HALF, TRI_EARLY, TRI_LIGHT, TRI_TRIM, TRI_SLIM,
-	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, BG_WIDE, PROACTIVE_HALF, BG_DEEP, PROACTIVE_AA_FULL, PROACTIVE_AA_75, BG_RESERVE, BG_ALT, BG_SIX, BG_SIX_SPLIT, BG_FOLLOW, BG_FOLLOW_ZERO, BG_FOLLOW_EVEN, BG_COMPACT, BG_TRIM, BG_FILE, BG_SPAN, BG_SPAN_HALF, BG_SPAN_CAP, BG_SPAN_FIRST, BG_SPAN_LAST, BG_PAIR, BG_LONG, BG_LOG, BG_REUSE, BG_REUSE_ZERO, BG_REUSE_NEW, BG_REUSE_AUDIT, BG_ORDER_CACHE, BG_ORDER_WRITE, BG_WATCH_CACHE, BG_WATCH_WRITE, BG_WATCH_SPLIT, BG_KEEP_LOW, BG_KEEP_HIGH, BG_LFU, BG_LRU, BG_LFU_LIVE, BG_LRU_LIVE, BG_LFU_TWO, BG_LRU_TWO, POLICY_COUNT
+	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, BG_WIDE, PROACTIVE_HALF, BG_DEEP, PROACTIVE_AA_FULL, PROACTIVE_AA_75, BG_RESERVE, BG_ALT, BG_SIX, BG_SIX_SPLIT, BG_FOLLOW, BG_FOLLOW_ZERO, BG_FOLLOW_EVEN, BG_FLEX, BG_COMPACT, BG_TRIM, BG_FILE, BG_SPAN, BG_SPAN_HALF, BG_SPAN_CAP, BG_SPAN_FIRST, BG_SPAN_LAST, BG_PAIR, BG_LONG, BG_LOG, BG_REUSE, BG_REUSE_ZERO, BG_REUSE_NEW, BG_REUSE_AUDIT, BG_ORDER_CACHE, BG_ORDER_WRITE, BG_WATCH_CACHE, BG_WATCH_WRITE, BG_WATCH_SPLIT, BG_KEEP_LOW, BG_KEEP_HIGH, BG_LFU, BG_LRU, BG_LFU_LIVE, BG_LRU_LIVE, BG_LFU_TWO, BG_LRU_TWO, POLICY_COUNT
 };
 static const char *const policies[] = {
 	"anon", "file", "balanced", "plan-anon", "plan-file", "plan-balanced", "plan-only",
 	"wide-anon", "wide-file", "wide-balanced", "tri-full", "tri-half", "tri-early", "tri-light", "tri-trim", "tri-slim",
-	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75", "bg-reserve", "bg-alt", "bg-six", "bg-six-split", "bg-follow", "bg-follow-zero", "bg-follow-even", "bg-compact", "bg-trim", "bg-file", "bg-span", "bg-span-half", "bg-span-cap", "bg-span-first", "bg-span-last", "bg-pair", "bg-long", "bg-log", "bg-reuse", "bg-reuse-zero", "bg-reuse-new", "bg-reuse-audit", "bg-order-cache", "bg-order-write", "bg-watch-cache", "bg-watch-write", "bg-watch-split", "bg-keep-low", "bg-keep-high", "bg-lfu", "bg-lru", "bg-lfu-live", "bg-lru-live", "bg-lfu-two", "bg-lru-two"
+	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75", "bg-reserve", "bg-alt", "bg-six", "bg-six-split", "bg-follow", "bg-follow-zero", "bg-follow-even", "bg-flex", "bg-compact", "bg-trim", "bg-file", "bg-span", "bg-span-half", "bg-span-cap", "bg-span-first", "bg-span-last", "bg-pair", "bg-long", "bg-log", "bg-reuse", "bg-reuse-zero", "bg-reuse-new", "bg-reuse-audit", "bg-order-cache", "bg-order-write", "bg-watch-cache", "bg-watch-write", "bg-watch-split", "bg-keep-low", "bg-keep-high", "bg-lfu", "bg-lru", "bg-lfu-live", "bg-lru-live", "bg-lfu-two", "bg-lru-two"
 };
 static const char *const names[] = {"anon", "file", "active", "active_anon"};
 
@@ -51,6 +51,7 @@ union wire_reply {
 	struct up_bg_alt_reply alt;
 	struct up_bg_six_reply six;
 	struct up_bg_follow_reply follow;
+	struct up_bg_flex_reply flex;
 	struct up_bg_compact_reply compact;
 	struct up_bg_file_reply files;
 	struct up_bg_span_reply span;
@@ -247,7 +248,7 @@ static int node_pages = -1;
 
 static int follow_mode(enum policy p)
 {
-	return p == BG_FOLLOW || p == BG_FOLLOW_ZERO || p == BG_FOLLOW_EVEN;
+	return p == BG_FOLLOW || p == BG_FOLLOW_ZERO || p == BG_FOLLOW_EVEN || p == BG_FLEX;
 }
 
 static int six_mode(enum policy p)
@@ -309,6 +310,13 @@ static struct reply reply_for(union wire_reply *buf, enum policy p)
 		return (struct reply){ buf->compact.masks, buf->compact.anon, buf->compact.file,
 				       sizeof(buf->compact), 2, UP_COMPACT_WINDOWS, 512,
 				       buf->compact.age, buf->compact.age_anon, NULL };
+	if (p == BG_FLEX) {
+		struct up_bg_flex_reply *d = &buf->flex;
+
+		d->node_pages = 32;
+		return (struct reply){ d->masks, d->anon, d->file, sizeof(*d),
+				       6, UP_FLEX_WINDOWS, 2048, d->age, d->age_anon, d->alt_file };
+	}
 	if (six_mode(p)) {
 		struct up_bg_six_reply *d = follow_mode(p) ? &buf->follow.base : &buf->six;
 
@@ -371,6 +379,82 @@ static unsigned file_picks(enum policy p, unsigned n)
 static int pooled, pool_files, watch_pool, cap_control, dual_choice;
 static const char *pool_policy;
 static int file_refs, file_actions;
+
+/* Flex doubles the IA width and lets each class end independently. */
+static unsigned flex_class(unsigned k)
+{
+	return k < UP_FLEX_ANON_WINDOWS ? 0 : 1 + (k - UP_FLEX_ANON_WINDOWS) / 6;
+}
+
+static unsigned flex_start(unsigned kind)
+{
+	return kind ? UP_FLEX_ANON_WINDOWS + (kind - 1) * 6 : 0;
+}
+
+static int prepare_flex(const struct up_batch_offer *q, struct up_bg_flex_reply *d, uint64_t last)
+{
+	unsigned active = 0;
+
+	_Static_assert(UP_FLEX_WINDOWS == UP_FLEX_ANON_WINDOWS + 3 * 6, "flex classes");
+	_Static_assert(UP_FOLLOW_WORDS * 64 == 6 * 448, "follow slots");
+	if (q[0].seq <= last || q[0].seq > UINT64_MAX - (UP_FLEX_WINDOWS - 1))
+		return EPROTO;
+	memset(d->first, 0, sizeof(d->first));
+	memset(d->allow, 0, sizeof(d->allow));
+	for (unsigned k = 0; k < UP_FLEX_WINDOWS; k++) {
+		unsigned kind = flex_class(k), window = k - flex_start(kind);
+		unsigned file = kind == 1 || kind == 2;
+		unsigned required = (file ? UP_BATCH_FILE : 0) | (kind >= 2 ? UP_BATCH_ACTIVE : 0);
+		unsigned allowed = UP_BATCH_REFERENCED |
+			(file ? 0 : UP_BATCH_DIRTY | UP_BATCH_UNMAPPED_SWAP);
+		unsigned count = q[k].count, limit = kind == 2 && count > 448 ? 448 : count;
+		unsigned skip = kind >= 2 && !window && count == UP_BATCH_MAX ? 64 : 0;
+		uint64_t mask[UP_BATCH_WORDS];
+
+		if (q[k].seq != q[0].seq + k || count > UP_BATCH_MAX || q[k].limit != limit ||
+		    (!window && !count) || (window && count && q[k-1].count != UP_BATCH_MAX))
+			return EPROTO;
+		for (unsigned i = 0; i < count; i++) {
+			unsigned f = q[k].flags[i];
+
+			if ((f & ~allowed) != required)
+				return EPROTO;
+			if (!kind && (f & (UP_BATCH_DIRTY | UP_BATCH_UNMAPPED_SWAP)) == UP_BATCH_UNMAPPED_SWAP)
+				d->first[k][i / 64] |= UINT64_C(1) << (i % 64);
+		}
+		if (up_select_batch(q[k].flags + skip, count - skip, limit, UP_POLICY_COLD_FIRST,
+				    UINT64_C(927351) + q[k].seq, mask))
+			return EPROTO;
+		if (skip) {
+			memmove(mask + 1, mask, (UP_BATCH_WORDS - 1) * sizeof(*mask));
+			mask[0] = 0;
+		}
+		d->masks[k].seq = q[k].seq;
+		memcpy(d->masks[k].mask, mask, sizeof(mask));
+		if (kind == 2)
+			for (unsigned i = 0; i < UP_BATCH_WORDS; i++)
+				active += __builtin_popcountll(mask[i]);
+	}
+	for (unsigned i = 0; i < active; i++)
+		d->allow[i / 64] |= UINT64_C(1) << (i % 64);
+	for (unsigned b = 1; b <= 2048; b++) {
+		d->file[b] = b / 3;
+		d->anon[b] = b - d->file[b];
+		d->age[b] = d->age_anon[b] = (b + 1) / 2;
+	}
+	return 0;
+}
+
+/* Positional control. Keep every selected page and budget unchanged,
+ * moving up to 16 window-five pages behind the first three windows.
+ */
+static void probe_first(struct up_bg_flex_reply *d)
+{
+	memset(d->first, 0, sizeof(d->first));
+	for (unsigned i = 0; i < 3; i++)
+		memcpy(d->first[i], d->masks[i].mask, sizeof(d->first[i]));
+	d->first[5][0] = d->masks[5].mask[0] & UINT64_C(0xffff);
+}
 
 static int prepare(const struct up_batch_offer *q, struct reply r,
 		   enum policy policy, uint64_t last)
@@ -515,12 +599,17 @@ static void staged(uint64_t gen, const struct up_batch_offer *q, struct reply r,
 		for (unsigned j = 0; j < 32; j += 8)
 			hash = (hash ^ ((pair >> j) & 255)) * UINT64_C(1099511628211);
 	}
-	unsigned capacity = 0, pair_file = 0;
+	unsigned capacity = 0, pair_file = 0, flex[4] = {};
 	int file_only = p >= BG_FILE && p < BG_PAIR;
 	for (unsigned k = 0; k < r.offers; k++) {
 		unsigned kind = file_only ? 1 : k / r.windows, window = k % r.windows;
 
-		if (k < r.windows)
+		if (p == BG_FLEX) {
+			kind = flex_class(k);
+			window = k - flex_start(kind);
+			for (unsigned i = 0; i < UP_BATCH_WORDS; i++)
+				flex[kind] += __builtin_popcountll(r.masks[k].mask[i]);
+		} else if (k < r.windows)
 			capacity += p >= BG_SPAN ? file_picks(p, q[k].count) : picks_per_window(p);
 		else if (p >= BG_PAIR) {
 			kind = 1;
@@ -541,21 +630,35 @@ static void staged(uint64_t gen, const struct up_batch_offer *q, struct reply r,
 	}
 	if (p == BG_SPAN_FIRST || p == BG_SPAN_LAST)
 		capacity--;
+	unsigned file_start = p == BG_FLEX ? flex_start(1) : file_only ? 0 : r.windows;
+	unsigned active = picks_per_window(p) * r.windows;
+
 	printf("QD_STAGED gen=%" PRIu64 " policy=%s seq_anon=%llu seq_file=%llu hash=%016" PRIx64
-	       " anon=%u file=%u", gen, policies[p], file_only ? 0ULL : q[0].seq, q[file_only ? 0 : r.windows].seq,
-	       hash, file_only ? 0 : capacity, p >= BG_PAIR ? pair_file : capacity);
+	       " anon=%u file=%u", gen, policies[p], file_only ? 0ULL : q[0].seq, q[file_start].seq,
+	       hash, p == BG_FLEX ? flex[0] : file_only ? 0 : capacity,
+	       p == BG_FLEX ? flex[1] : p >= BG_PAIR ? pair_file : capacity);
 	if (r.age)
 		printf(" seq_active=%llu active=%u age_hash=%016" PRIx64,
-		       q[2 * r.windows].seq, picks_per_window(p) * r.windows, age_hash(r.age, r.max_budget));
+		       q[file_start + r.windows].seq, p == BG_FLEX ? flex[2] : active, age_hash(r.age, r.max_budget));
 	if (r.age_anon)
 		printf(" seq_active_anon=%llu active_anon=%u age_anon_hash=%016" PRIx64,
-		       q[3 * r.windows].seq, picks_per_window(p) * r.windows, age_hash(r.age_anon, r.max_budget));
+		       q[file_start + 2 * r.windows].seq, p == BG_FLEX ? flex[3] : active, age_hash(r.age_anon, r.max_budget));
 	if (r.alt_file)
 		printf(" alt_hash=%016" PRIx64, age_hash(r.alt_file, r.max_budget));
 	putchar('\n');
 }
 
-static int report_follow(int fd, uint64_t gen, const struct up_bg_follow_reply *wire)
+static void report_first(uint64_t gen, const struct up_bg_flex_reply *wire)
+{
+	for (unsigned w = 0; w < UP_FLEX_ANON_WINDOWS; w++) {
+		printf("QD_FIRST gen=%" PRIu64 " window=%u mask=", gen, w);
+		for (unsigned i = 0; i < UP_BATCH_WORDS; i++)
+			printf("%016llx", (unsigned long long)wire->first[w][i]);
+		putchar('\n');
+	}
+}
+
+static int report_follow(int fd, uint64_t gen, const __u64 *allow, unsigned pages)
 {
 	struct up_follow_info info, again;
 
@@ -564,17 +667,17 @@ static int report_follow(int fd, uint64_t gen, const struct up_bg_follow_reply *
 	if (memcmp(&info, &again, sizeof(info)))
 		return EPROTO;
 	for (unsigned i = 0; i < UP_FOLLOW_WORDS; i++)
-		if (info.saved[i] & ~wire->allow[i])
+		if (info.saved[i] & ~allow[i])
 			return EPROTO;
 	printf("QD_FOLLOW gen=%" PRIu64 " allow=", gen);
 	for (unsigned i = 0; i < UP_FOLLOW_WORDS; i++)
-		printf("%016llx", (unsigned long long)wire->allow[i]);
+		printf("%016llx", (unsigned long long)allow[i]);
 	printf(" saved=");
 	for (unsigned i = 0; i < UP_FOLLOW_WORDS; i++)
 		printf("%016llx", (unsigned long long)info.saved[i]);
 	putchar('\n');
 	printf("QD_NODE_AGE gen=%" PRIu64 " pages=%u calls=%u before=%u assigned=%u "
-	       "taken=%u isolated=%u aged=%u\n", gen, wire->node_pages, info.calls,
+	       "taken=%u isolated=%u aged=%u\n", gen, pages, info.calls,
 	       info.node.before, info.node.assigned, info.node.taken, info.node.isolated, info.node.aged);
 	return ferror(stdout) ? EIO : 0;
 }
@@ -1478,9 +1581,10 @@ static void log_stride(uint64_t gen, struct reply r)
 	}
 }
 
-static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, int nid, int scope, int show_stop, int refresh, int disk)
+static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, int nid, int scope, int show_stop, int refresh, int probe, int disk)
 {
 	static const char *const reasons[] = {"timer", "stop", "pri"};
+	const int cycle = refresh && p == BG_FOLLOW;
 	int conserve_file = 0;
 	uint64_t errors[3] = {};
 	uint64_t gen = 0, last = 0, retries = 0;
@@ -1497,7 +1601,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 	if (load_heat >= 0 && transfer_heat(load_heat, 1, nid, group.st_ino))
 		return EINVAL;
 	for (;;) {
-		struct up_batch_offer q[UP_BG_SIX_WINDOWS];
+		struct up_batch_offer q[UP_FLEX_WINDOWS];
 		union wire_reply buf;
 		struct reply r = scope == 5 ? direct_reply_for(&buf, p) : reply_for(&buf, p);
 		uint64_t best = UINT64_MAX;
@@ -1548,6 +1652,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			       p == BG_FILE ? UP_PRE_BIND_BG_FILE :
 			       p == BG_TRIM ? UP_PRE_BIND_BG_TRIM :
 			       p == BG_COMPACT ? UP_PRE_BIND_BG_COMPACT :
+			       p == BG_FLEX ? UP_PRE_BIND_BG_FLEX :
 			       follow_mode(p) ? UP_PRE_BIND_BG_FOLLOW :
 			       six_mode(p) ? UP_PRE_BIND_BG_SIX :
 			       p == BG_ALT ? UP_PRE_BIND_BG_ALT :
@@ -1641,7 +1746,9 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		if (n < 0 || (size_t)n != bytes)
 			rc = n < 0 ? errno : EPROTO;
 		if (!rc)
-			rc = prepare(q, r, p, last);
+			rc = p == BG_FLEX ? prepare_flex(q, &buf.flex, last) : prepare(q, r, p, last);
+		if (!rc && probe && p == BG_FLEX)
+			probe_first(&buf.flex);
 		if (!rc && order_mode(p))
 			order_anon(&buf.ordered, q, p);
 		if (!rc && mirror_retry) {
@@ -1802,6 +1909,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		if (refresh)
 			refresh_log(gen + 1, errors);
 		staged(++gen, q, r, p);
+		if (p == BG_FLEX)
+			report_first(gen, &buf.flex);
 		if (range_epoch)
 			printf("QD_REARM gen=%" PRIu64 " anon=%u file=%u young_anon=%u young_file=%u\n",
 			       gen, epoch.present[0], epoch.present[1], epoch.young[0], epoch.young[1]);
@@ -1909,7 +2018,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 				err = EPROTO;
 		}
 		if (!err && follow_mode(p))
-			err = report_follow(fd, gen, &buf.follow);
+			err = p == BG_FLEX ? report_follow(fd, gen, buf.flex.allow, buf.flex.node_pages) :
+				report_follow(fd, gen, buf.follow.allow, buf.follow.node_pages);
 		if (!err && show_stop) {
 			if (ioctl(fd, UP_PRE_BG_STOP, &stop) || ioctl(fd, UP_PRE_BG_STOP, &repeat))
 				err = errno;
@@ -2000,7 +2110,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			report_order(gen, &buf.ordered);
 		rc = report(gen, reasons[why], waits,
 			    scope == 5 ? &direct.base : p >= BG_LOG ? &log.base : &result.base,
-			    p >= BG_FILE ? 4 : r.offers / r.windows, p, result.proactive,
+			    p >= BG_FILE || p == BG_FLEX ? 4 : r.offers / r.windows, p, result.proactive,
 			    p >= BG_LOG ? log.more : NULL, scope == 5 ? &direct.extra : NULL,
 			    reuse_mode(p) ? reuse_wire(&buf, p) : NULL,
 			    reuse_mode(p) ? &reuse : NULL);
@@ -2022,8 +2132,10 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			if (rc)
 				return rc;
 		}
-		/* Carry the relative shortage across idle generations. */
-		if (refresh && why == PRI)
+		/* Only a completed main scan changes the next cycle's layout. */
+		if (cycle && result.base.quad.tri.base.count)
+			p = BG_FLEX;
+		if (refresh && !cycle && why == PRI)
 			conserve_file = stop.left[1] < stop.left[0];
 		if (why == STOP)
 			break;
@@ -2232,9 +2344,11 @@ int main(int argc, char **argv)
 		pooled = pool_files = watch_pool = 1;
 		dual_choice = strcmp(pool_policy, "adaptive") != 0;
 	}
-	int refresh = name && !strcmp(name, "bg-refresh");
+	int probe = name && !strcmp(name, "bg-cycle-probe");
+	int cycle = probe || (name && !strcmp(name, "bg-cycle"));
+	int refresh = cycle || (name && !strcmp(name, "bg-refresh"));
 	if (refresh)
-		name = "bg-alt";
+		name = cycle ? "bg-follow" : "bg-alt";
 	int show_stop = name && !strcmp(name, "bg-stop");
 	if (show_stop)
 		name = "bg-deep";
@@ -2244,7 +2358,8 @@ int main(int argc, char **argv)
 	}
 	for (p = ANON; p < POLICY_COUNT && name && strcmp(name, policies[p]); p++)
 		;
-	if ((node_pages >= 0 && !follow_mode(p)) ||
+	if (p == BG_FLEX || (cycle && node_pages >= 0 && node_pages != 32) ||
+	    (node_pages >= 0 && !follow_mode(p)) ||
 	    (retry_clock && !watch_mode(p)) || (warm_best && !two_mode(p)) || (history_fd >= 0) != live_mode(p) || !!events != history_mode(p) || (events && parse_history(events)) ||
 	    (pooled && lock_tries != 0) || (range_epoch && (epoch_fd >= 0 || !sample_file || delta_file)) || (flush_epoch && epoch_fd < 0) || (epoch_fd >= 0 && (!sample_file || delta_file || epoch_fd == region_fd)) ||
 	    (sample_young && (region_fd < 0 || anon_bank >= 0)) || (try_report && lock_tries < 0) || (lock_tries >= 0 && !auto_volume) || (anon_bank >= 0 && region_fd < 0) || (region_fd >= 0 && !mapped_age) || (adaptive_age && (!auto_volume || p != TAIL_HALF)) || (auto_volume && !auto_percent) || (scan_percent && !anon_percent && !auto_percent) ||
@@ -2254,7 +2369,7 @@ int main(int argc, char **argv)
 	    (refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (scope >= 3 ? (p != TAIL_HALF && p != TAIL_FULL) : nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-six|bg-six-split|bg-follow|bg-follow-zero|bg-follow-even|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node-pages 0..32 (follow policies only, 0 uses native node aging)] [--node N | --scope N | --timed-scope N | --lane-scope N (proactive policies only) | --direct-scope N | --direct-audit N | --direct-long N (requires bitmap) (tail policies only)] [--mapping PATH (file retention)] [--region-fd FD (requires mapped)] [--sample-file 1 --sample-young 1 --lock-tries 0 --range-epoch 2 --pool-policy adaptive|file-first|feedback|feedback-history|feedback-start] [--start-percent 50..100] [--save-heat FD | --save-file-map FD | --load-heat FD] [--file-refs 1|promote (promote requires feedback, feedback-history or feedback-start)] [--file-actions 1 (requires file-refs)] [--anon-bank or --recent-bank 0|1 (requires region fd and 4096-byte bitmap)] [--age auto|mapped (requires tail-half and automatic scan)] [--scan-percent 50..100|auto (auto requires --anon-percent auto)] [--anon-percent auto|1..99 (direct-long only)] [--avoid-every N | --avoid-bitmap PATH (direct audit)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)] [--retry-clock | --retry-pair | --retry-mirror]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-six|bg-six-split|bg-follow|bg-follow-zero|bg-follow-even|bg-cycle|bg-cycle-probe|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node-pages 0..32 (follow policies only, 0 uses native node aging)] [--node N | --scope N | --timed-scope N | --lane-scope N (proactive policies only) | --direct-scope N | --direct-audit N | --direct-long N (requires bitmap) (tail policies only)] [--mapping PATH (file retention)] [--region-fd FD (requires mapped)] [--sample-file 1 --sample-young 1 --lock-tries 0 --range-epoch 2 --pool-policy adaptive|file-first|feedback|feedback-history|feedback-start] [--start-percent 50..100] [--save-heat FD | --save-file-map FD | --load-heat FD] [--file-refs 1|promote (promote requires feedback, feedback-history or feedback-start)] [--file-actions 1 (requires file-refs)] [--anon-bank or --recent-bank 0|1 (requires region fd and 4096-byte bitmap)] [--age auto|mapped (requires tail-half and automatic scan)] [--scan-percent 50..100|auto (auto requires --anon-percent auto)] [--anon-percent auto|1..99 (direct-long only)] [--avoid-every N | --avoid-bitmap PATH (direct audit)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)] [--retry-clock | --retry-pair | --retry-mirror]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -2275,7 +2390,7 @@ int main(int argc, char **argv)
 		goto fail;
 	int rc = watch(ep, sig, EPOLLIN);
 	if (!rc)
-		rc = serve(ctl, cg, ep, sig, p, single, nid, scope, watch_pool || show_stop || p >= BG_FILE || p == BG_TRIM || p == BG_RESERVE || p == BG_ALT || six_mode(p), refresh, disk);
+		rc = serve(ctl, cg, ep, sig, p, single, nid, scope, watch_pool || show_stop || p >= BG_FILE || p == BG_TRIM || p == BG_RESERVE || p == BG_ALT || six_mode(p), refresh, probe, disk);
 	if (disk >= 0)
 		close(disk);
 	close(ctl);

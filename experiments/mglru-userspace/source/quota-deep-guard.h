@@ -611,3 +611,129 @@ static void follow_guards(int ctl, int cg)
 	check(!close(fd), "close expired follow");
 	puts("MIX_FOLLOW capacity=2688 saved=0 expired=10752 rejects=7");
 }
+
+_Static_assert(_IOC_NR(UP_PRE_BIND_BG_FLEX) == 107, "flex command");
+_Static_assert(sizeof(struct up_bg_flex_reply) == 23768, "flex reply size");
+
+static int flex_open(int ctl, int cg, struct up_bg_flex_reply *q)
+{
+	struct up_batch_offer offers[UP_FLEX_WINDOWS];
+	int fd = ioctl(ctl, UP_PRE_BIND_BG_FLEX, &cg);
+
+	check(fd >= 0 && read(fd, offers, sizeof(offers)) == sizeof(offers), "flex offers");
+	/* The baseline has 3072 inactive pages of each type. Only inactive
+	 * anon has room for more than six windows. Its unused tail still
+	 * participates in the sequence check.
+	 */
+	for (unsigned i = 0; i < UP_FLEX_WINDOWS; i++) {
+		unsigned file = i >= 12 && i < 24;
+		unsigned type = (file ? UP_BATCH_FILE : 0) | (i >= 18 ? UP_BATCH_ACTIVE : 0);
+		unsigned allowed = UP_BATCH_REFERENCED |
+				   (file ? 0 : UP_BATCH_DIRTY | UP_BATCH_UNMAPPED_SWAP);
+		unsigned count = i >= COLD / UP_BATCH_MAX && i < UP_FLEX_ANON_WINDOWS ? 0 : UP_BATCH_MAX;
+		unsigned limit = i >= 18 && i < 24 ? 448 : count;
+
+		check(offers[0].seq && offers[i].seq == offers[0].seq + i &&
+		      offers[i].count == count && offers[i].limit == limit, "flex layout");
+		for (unsigned j = 0; j < count; j++)
+			check((offers[i].flags[j] & ~allowed) == type, "flex class flags");
+		q->masks[i].seq = offers[i].seq;
+	}
+	return fd;
+}
+
+static void flex_retire(int fd)
+{
+	struct up_tail_result a, b;
+	struct up_follow_info info, zero = {};
+	const struct up_pre_stats *stats[] = {
+		&a.quad.tri.base.anon, &a.quad.tri.base.file,
+		&a.quad.tri.active, &a.quad.active_anon
+	};
+	const unsigned selected[] = {2, 1, 3, 4};
+
+	check(ioctl(fd, UP_PRE_FOLLOW_INFO, &info) == -1 && errno == EAGAIN, "early flex info");
+	check(!ioctl(fd, UP_PRE_TAIL_RETIRE, &a) && !ioctl(fd, UP_PRE_TAIL_RETIRE, &b) &&
+	      !memcmp(&a, &b, sizeof(a)) && !a.calls && !a.reserved &&
+	      !a.quad.tri.base.count && !a.quad.tri.base.overflow, "idle flex retirement");
+	for (unsigned i = 0; i < 4; i++) {
+		struct up_pre_stats want = { .selected = selected[i], .queued = selected[i] };
+
+		check(!memcmp(stats[i], &want, sizeof(want)), "flex class balance");
+	}
+	check(!ioctl(fd, UP_PRE_FOLLOW_INFO, &info) && !memcmp(&info, &zero, sizeof(info)),
+	      "idle flex saved");
+	check(!close(fd), "close flex");
+}
+
+static void flex_guards(int ctl, int cg)
+{
+	struct up_bg_flex_reply q = {}, bad;
+	const unsigned slot[] = {0, 12, 18, 29};
+	int fd = flex_open(ctl, cg, &q);
+
+	for (unsigned b = 1; b <= 2048; b++)
+		q.age[b] = q.age_anon[b] = (b + 1) / 2;
+	q.anon[2] = q.file[2] = 1;
+	q.node_pages = 32;
+	q.masks[0].mask[0] = 3;
+	q.first[0][0] = 2;
+	q.masks[12].mask[0] = 1;
+	q.masks[18].mask[0] = 0x92;
+	q.allow[0] = 5; /* Compacted AF positions 0 and 2, raw slots 1 and 7. */
+	q.masks[29].mask[0] = 15;
+
+	deep_rejected(fd, &q, sizeof(q) - 1, EMSGSIZE, "flex truncated reply");
+	bad = q;
+	bad.masks[29].seq--;
+	deep_rejected(fd, &bad, sizeof(bad), ESTALE, "flex stale last sequence");
+	bad = q;
+	bad.masks[11].mask[0] = 1;
+	deep_rejected(fd, &bad, sizeof(bad), EINVAL, "flex empty window");
+	bad = q;
+	for (unsigned i = 0; i < 7; i++)
+		bad.masks[18].mask[i] = UINT64_MAX;
+	bad.masks[18].mask[7] = 1;
+	deep_rejected(fd, &bad, sizeof(bad), EINVAL, "flex 449 active file");
+	bad = q;
+	bad.anon[2]++;
+	deep_rejected(fd, &bad, sizeof(bad), EINVAL, "flex invalid budget");
+	bad = q;
+	bad.reserved[2] = 1;
+	deep_rejected(fd, &bad, sizeof(bad), EINVAL, "flex reserved");
+	bad = q;
+	bad.alt_file[2] = 1;
+	deep_rejected(fd, &bad, sizeof(bad), EINVAL, "flex alternate");
+	bad = q;
+	bad.reserved_node = 1;
+	deep_rejected(fd, &bad, sizeof(bad), EINVAL, "flex reserved node");
+	bad = q;
+	bad.node_pages++;
+	deep_rejected(fd, &bad, sizeof(bad), EINVAL, "flex excessive node age");
+	for (unsigned i = 0; i < 4; i++) {
+		bad = q;
+		bad.masks[slot[i]].mask[0] = 0;
+		if (i == 0)
+			bad.first[0][0] = 0;
+		if (i == 2)
+			bad.allow[0] = 0;
+		deep_rejected(fd, &bad, sizeof(bad), EINVAL, "flex missing class");
+	}
+	bad = q;
+	bad.first[0][0] |= 4;
+	deep_rejected(fd, &bad, sizeof(bad), EINVAL, "flex priority outside selection");
+	bad = q;
+	bad.allow[0] |= 8;
+	deep_rejected(fd, &bad, sizeof(bad), EINVAL, "flex padded follow permission");
+	check(write(fd, &q, sizeof(q)) == sizeof(q), "commit flex");
+	deep_rejected(fd, &q, sizeof(q), ESTALE, "flex double commit");
+	flex_retire(fd);
+
+	bad = q;
+	fd = flex_open(ctl, cg, &q);
+	check(q.masks[0].seq > bad.masks[29].seq, "fresh flex sequences");
+	deep_rejected(fd, &bad, sizeof(bad), ESTALE, "flex old binding");
+	check(write(fd, &q, sizeof(q)) == sizeof(q), "recommit flex");
+	flex_retire(fd);
+	puts("MIX_FLEX windows=30 empty=6 selected=2,1,3,4 rejects=17 rebind=1");
+}
