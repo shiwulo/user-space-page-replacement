@@ -9,7 +9,9 @@ seed=${UPAGER_TIE_SEED:-12345}
 [[ $# == 1 && ( $mode == regular-scope || $mode == regular-cold[01] ||
     $mode == regular-rejoin || $mode == regular-rejoin-off ||
     $mode == regular-rejoin-close || $mode == regular-rejoin-quiet ||
-    $mode == regular-live[01] || $mode == regular-off[01] ) ]] || exit 2
+    $mode == regular-live[01] || $mode == regular-off[01] ||
+    $mode == regular-late[01] || $mode == regular-flip[01] ||
+    $mode == regular-renew[01] || $mode == regular-empty[01] ) ]] || exit 2
 [[ $seed =~ ^(0|[1-9][0-9]{0,9})$ && $seed -le 4294967295 ]] || exit 2
 run=$(mktemp -d "$PWD/regular-run.XXXXXXXX")
 echo "$run"
@@ -37,6 +39,10 @@ else
         "${cc[@]}" "$src/mglru-ringd-fixture.c" -o root/bin/mglru-ringd-fixture
     else
         "${cc[@]}" "$src/regular-live.c" -o root/bin/regular-live
+        if [[ $mode == regular-late* || $mode == regular-flip* ||
+              $mode == regular-renew* || $mode == regular-empty* ]]; then
+            extra=" upager_charge_trace=1"
+        fi
     fi
     "${cc[@]}" "$src/upager-ringd.c" "$src/upager_ring.c" "$src/upager_mglru.c" \
         -o root/bin/upager-ringd
@@ -62,6 +68,7 @@ timeout -k 5 90 "${QEMU:-qemu-system-x86_64}" \
 sha256sum serial.raw kernel.dump >manifest.after
 case "$mode" in
     regular-rejoin*) exec python3 -B "$src/check_regular_rejoin.py" . ;;
-    regular-live*|regular-off*) exec python3 -B "$src/check_regular_live.py" . ;;
+    regular-live*|regular-off*|regular-late*|regular-flip*|regular-renew*|regular-empty*)
+        exec python3 -B "$src/check_regular_live.py" . ;;
     *) exec python3 -B "$src/check_regular.py" . ;;
 esac

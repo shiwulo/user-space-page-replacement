@@ -5,7 +5,7 @@ import io
 from unittest import TestCase, main
 
 from check_access_path import PREFIX, DIRECT, RETURN, verify_dump
-from check_regular_live import fallback, matrix
+from check_regular_live import decision_matrix, fallback, matrix
 from test_access_path import fixture
 
 
@@ -65,6 +65,24 @@ class LiveTest(TestCase):
             bad[i] = tuple(changed)
             with self.subTest(i=i, column=column), self.assertRaises(ValueError):
                 matrix(bad)
+
+
+    def test_decision_matrix(self):
+        modes = ("late0", "renew0", "flip0", "empty0", "late1", "renew1", "flip1", "empty1",
+                 "renew0", "renew0")
+        masks = (3, 7, 3, 3, 3, 7 << 128, 3, 3, 7, 14)
+        cases = [("regular-" + mode, "build", i, int(i == 9), masks[i])
+                 for i, mode in enumerate(modes)]
+        with contextlib.redirect_stdout(io.StringIO()):
+            decision_matrix(cases)
+        for i, col, value in ((0, 0, "regular-renew0"), (2, 1, "different"), (3, 2, 4),
+                              (1, 3, 1), (9, 3, 0), (5, 4, 7), (8, 4, 14), (9, 4, 7)):
+            bad = list(cases)
+            row = list(bad[i])
+            row[col] = value
+            bad[i] = tuple(row)
+            with self.subTest(i=i, col=col), self.assertRaises(ValueError):
+                decision_matrix(bad)
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@
 #define CG ROOT "pagerlab/"
 #define MS UINT64_C(1000000)
 enum { PAGE = 4096, PAGES = 256, LEN = PAGES * PAGE, CAP = 128, HEADROOM = 16,
-       STEP_MS = 10, DELAY_MS = 1200 };
+       STEP_MS = 10, EXTRA_MS = 900, DELAY_MS = 1200 };
 
 #define CHECK(x) do { \
 	if (!(x)) { \
@@ -107,7 +107,7 @@ static int verify(const volatile unsigned char *file)
 	return 1;
 }
 
-static pid_t launch(int ring, const char *seed)
+static pid_t launch(int ring, const char *seed, int renew)
 {
 	pid_t owner = getpid(), pid = fork();
 
@@ -122,6 +122,13 @@ static pid_t launch(int ring, const char *seed)
 	CHECK(freopen("/dev/null", "r", stdin));
 	CHECK(freopen("/daemon.out", "w", stdout));
 	CHECK(freopen("/daemon.err", "w", stderr));
+	if (renew) {
+		execl("/bin/upager-ringd", "upager-ringd", "--ring-fd", "3",
+		      "--interval-ms", "250", "--hold-ms", "500", "--swappiness", "0",
+		      "--batch", "32", "--max-samples", "4", "--renew-on-timeout", "1",
+		      "--tie-seed", seed, (char *)NULL);
+		_exit(127);
+	}
 	execl("/bin/upager-ringd", "upager-ringd", "--ring-fd", "3",
 	      "--interval-ms", "250", "--hold-ms", "3000", "--swappiness", "0",
 	      "--batch", "32", "--max-dones", "1", "--tie-seed", seed, (char *)NULL);
@@ -130,7 +137,14 @@ static pid_t launch(int ring, const char *seed)
 
 static int worker(int rx, int tx, const char *mode, int cold, const char *seed)
 {
-	int live = !strcmp(mode, "live");
+	int live = strcmp(mode, "off") != 0;
+	unsigned offset = cold ? PAGES / 2 : 0;
+	int renew = !strcmp(mode, "renew") || !strcmp(mode, "empty");
+	unsigned extra = (!strcmp(mode, "late") || !strcmp(mode, "renew")) ? PAGES / 4 :
+			 (!strcmp(mode, "flip") || !strcmp(mode, "empty")) ? PAGES / 2 : 0;
+	unsigned extra_touches = 0;
+	uint64_t cgid = 0, extra_start = 0;
+	char marker[96];
 	cpu_set_t cpus;
 	struct stat st;
 	uint64_t mask[4], scratch[4];
@@ -159,10 +173,19 @@ static int worker(int rx, int tx, const char *mode, int cold, const char *seed)
 	CHECK(resident(file, scratch) == PAGES && !madvise(pressure, PAGE, MADV_COLD));
 	int ring = upager_file_ring(file, PAGES, 0);
 	CHECK(ring >= 0);
+	if (extra) {
+		CHECK(!stat(CG, &st) && st.st_ino);
+		cgid = st.st_ino;
+		int n = snprintf(marker, sizeof(marker),
+				 "<6>UP_DECISION mode=%s cold=%d cgid=%" PRIu64 " tid=%ld\n",
+				 mode, cold, cgid, (long)getpid());
+
+		CHECK(n > 0 && (size_t)n < sizeof(marker));
+	}
 
 	/* No readiness handshake. The first touch is at t=0. */
 	uint64_t start = now();
-	pid_t daemon = live ? launch(ring, seed) : -1;
+	pid_t daemon = live ? launch(ring, seed, renew) : -1;
 	unsigned touches = 0;
 	for (unsigned ms = 0; ms < DELAY_MS; ms += STEP_MS) {
 		until(start + ms * MS);
@@ -172,6 +195,18 @@ static int worker(int rx, int tx, const char *mode, int cold, const char *seed)
 			(void)((volatile unsigned char *)file)[p * PAGE];
 		}
 		touches++;
+		/* Keep reading the original hot half. Mark the first extra
+		 * pass for a later comparison with ARM in the kernel log.
+		 */
+		if (extra && ms >= EXTRA_MS) {
+			if (!extra_touches) {
+				CHECK(!control("/dev/kmsg", marker));
+				extra_start = now() - start;
+			}
+			for (unsigned i = offset; i < offset + extra; i++)
+				(void)((volatile unsigned char *)file)[i * PAGE];
+			extra_touches++;
+		}
 	}
 	until(start + DELAY_MS * MS);
 	uint64_t delay = now() - start;
@@ -202,6 +237,10 @@ static int worker(int rx, int tx, const char *mode, int cold, const char *seed)
 	       " after=%u data_ok=%d pressure_ok=%d post=%u daemon_rc=%d\n",
 	       mode, cold, touches, delay, t - start, elapsed, written, before, PAGES - after,
 	       mask[3], mask[2], mask[1], mask[0], after, data_ok, pressure_ok, post, rc);
+	if (extra)
+		printf("REGULAR_LIVE_TOUCH mode=%s cold=%d offset=%u pages=%u touches=%u"
+		       " start_ns=%" PRIu64 " cgid=%" PRIu64 "\n",
+		       mode, cold, offset, extra, extra_touches, extra_start, cgid);
 	return !(before == PAGES && written && after < before && data_ok && pressure_ok &&
 		 post == PAGES && (!live || !rc));
 }
@@ -287,11 +326,13 @@ int main(int argc, char **argv)
 	int request[2], reply[2];
 	char *end;
 
-	if (argc != 4 || (strcmp(argv[1], "live") && strcmp(argv[1], "off")) ||
+	if (argc != 4 || (strcmp(argv[1], "live") && strcmp(argv[1], "off") &&
+			  strcmp(argv[1], "late") && strcmp(argv[1], "flip") &&
+			  strcmp(argv[1], "renew") && strcmp(argv[1], "empty")) ||
 	    (strcmp(argv[2], "0") && strcmp(argv[2], "1")) ||
 	    argv[3][0] < '0' || argv[3][0] > '9' ||
 	    strtoull(argv[3], &end, 10) > UINT32_MAX || *end) {
-		fprintf(stderr, "usage: regular-live live|off 0|1 SEED\n");
+		fprintf(stderr, "usage: regular-live live|off|late|flip|renew|empty 0|1 SEED\n");
 		return 2;
 	}
 	CHECK(!control(ROOT "cgroup.procs", "0"));

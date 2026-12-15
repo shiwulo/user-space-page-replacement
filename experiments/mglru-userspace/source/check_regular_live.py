@@ -44,39 +44,87 @@ def fallback(dump):
     return attempts, int(charge[1])
 
 
-def selected(lines, cold, seed):
+def nominations(lines, mode, cold, seed):
+    """Reproduce the two draws from observations, including the canceled batch."""
+    renew = mode in ("renew", "empty")
+    all_hot = mode in ("flip", "empty")
+    hold = 500 if renew else 3000
     first = SLOT + 128 * cold
-    slots = draw(range(first, first + 128), seed, 32)
-    ids = csv(slots)
-    expected = []
-    for epoch in (1, 2, 3):
-        young, fresh, eligible = (256, 256, 0) if epoch == 1 else (128, 0, 128)
-        expected.append(f"ACCESS_SAMPLE source=pte epoch={epoch} young={young} unknown=0 "
-                        f"fresh={fresh} available={eligible} missed=0 gap=0 overflows=0 refaults=0")
-    expected.extend([
-        f"ACCESS_TIE source=pte epoch=3 seed={seed} type=1 generation=0 scanned=128 "
-        "tie=128 drawn=32 nominated=32 budget=32",
-        "READY status=ok window=4 ring_fd=3 interval_ms=250 hold_ms=3000 "
-        "swappiness=0 batch=32 slots=16384",
-    ])
-    for epoch in (1, 2, 3):
-        tail = f"32 slots={ids} upm=ok" if epoch == 3 else "0 slots=- upm=warmup"
-        expected.append(f"SAMPLE status=ok errno=0 sample={epoch} epoch={epoch} nid=0 "
-                        f"full={int(epoch == 1)} anon_pages=0 file_pages=256 anon_present=0 "
-                        f"file_present=256 young={256 if epoch == 1 else 128} invalidated=0 "
-                        "tracked=256 gap=0 aged=0 max_seq=3 min_anon=0 min_file=0 nr_gens=4 "
-                        f"picks={tail}")
-    expected.extend([
-        f"ARMED status=ok errno=0 epoch=3 count=32 slots={ids} hold_ms=3000",
-        f"DONE status=ok code=0 epoch=3 count=32 slots={ids} isolated=0xffffffff "
-        "pageout=0x00000000 reclaimed=0xffffffff recent=0x00000000 confirmed=32 "
-        "rejected=0 reason=charge",
-    ])
-    require(lines[:-1] == expected, "PTE windows, tie replay or completion")
-    require(re.fullmatch(r"EXIT status=ok reason=max_dones samples=3 armed=1 dones=1 canceled=0 "
-                         r"confirmed=32 rejected=0 resets=0 resyncs=0 empty_wakeups=\d+",
+    initial = draw(range(first, first + 128), seed, 32)
+    selected = initial
+    samples, output = [], []
+    recent = freed = mask = 0
+    confirmed = rejected = batches = 0
+    output.append("READY status=ok window=4 ring_fd=3 interval_ms=250 "
+                  f"hold_ms={hold} swappiness=0 batch=32 slots=16384" +
+                  (" renew_on_timeout=1" if renew else ""))
+    for epoch in range(1, 5 if renew else 4):
+        young = 256 if epoch == 1 else 128
+        if epoch == 4:
+            young = 256 if all_hot else 192
+            selected = [] if all_hot else draw(range(first+64, first+128), seed+1, 32)
+        available = 256 - young
+        samples.append(f"ACCESS_SAMPLE source=pte epoch={epoch} young={young} unknown=0 "
+                       f"fresh={256 if epoch == 1 else 0} available={available} missed=0 "
+                       "gap=0 overflows=0 refaults=0")
+        empty = epoch == 4 and all_hot
+        picks = selected if epoch >= 3 else []
+        ids = csv(picks) if picks else "-"
+        state = "warmup" if epoch < 3 else "need_aging" if empty else "ok"
+        output.append(f"SAMPLE status=ok errno=0 sample={epoch} epoch={epoch} nid=0 "
+                      f"full={int(epoch == 1)} anon_pages=0 file_pages=256 anon_present=0 "
+                      f"file_present=256 young={young} invalidated=0 tracked=256 gap=0 aged=0 "
+                      f"max_seq=3 min_anon=0 min_file={2 if empty else 0} nr_gens={2 if empty else 4} "
+                      f"picks={len(picks)} slots={ids} upm={state}")
+        if not picks:
+            continue
+        samples.append(f"ACCESS_TIE source=pte epoch={epoch} seed={seed+batches} type=1 generation=0 "
+                       f"scanned={available} tie={available} drawn=32 nominated=32 budget=32")
+        batches += 1
+        output.append(f"ARMED status=ok errno=0 epoch={epoch} count=32 slots={ids} hold_ms={hold}")
+        if renew and epoch == 3:
+            output.append(f"DONE status=canceled code=-125 epoch=3 count=32 slots={ids} "
+                          "isolated=0x00000000 pageout=0x00000000 reclaimed=0x00000000 "
+                          "recent=0x00000000 confirmed=0 rejected=32 reason=timeout_cancel")
+            rejected += 32
+            continue
+        # recency is indexed by nomination position, residency by logical file page.
+        width = 128 if all_hot else 64 if mode == "late" else 0
+        recent = sum(1 << i for i, slot in enumerate(picks) if slot < first + width)
+        freed = 0xffffffff ^ recent
+        confirmed = freed.bit_count()
+        rejected += 32 - confirmed
+        mask = sum(1 << (slot-SLOT) for i, slot in enumerate(picks) if freed >> i & 1)
+        output.append(f"DONE status=ok code=0 epoch={epoch} count=32 slots={ids} "
+                      f"isolated=0x{freed:08x} pageout=0x00000000 reclaimed=0x{freed:08x} "
+                      f"recent=0x{recent:08x} confirmed={confirmed} rejected={32-confirmed} reason=charge")
+    require(lines[:-1] == samples + output, "PTE windows, tie replay or completion")
+    reason = "max_samples" if renew else "max_dones"
+    require(re.fullmatch(rf"EXIT status=ok reason={reason} samples={4 if renew else 3} "
+                         rf"armed={batches} dones={batches} canceled={int(renew)} "
+                         rf"confirmed={confirmed} rejected={rejected} resets=0 resyncs=0 empty_wakeups=\d+",
                          lines[-1]), "daemon did not settle")
-    return sum(1 << (i - SLOT) for i in slots)
+    return recent, freed, mask
+
+
+def late_access(lines, dump, mode, cold, seed, scan, steal, mask, delay):
+    from check_charge_decision import verify_charge
+
+    width = 128 if mode in ("flip", "empty") else 64
+    touch = re.fullmatch(rf"REGULAR_LIVE_TOUCH mode={mode} cold={cold} offset={128*cold} "
+                         rf"pages={width} touches=30 start_ns=(\d+) cgid=([1-9]\d*)", lines[2])
+    require(touch and 900_000_000 <= int(touch[1]) < min(delay, 1_000_000_000) and
+            1 < int(touch[2]) < 1 << 64, "late access timing or cgroup")
+    recent, freed, user = nominations(lines[4:-1], mode, cold, seed)
+    detail = verify_charge(dump, mode, cold, int(touch[2]), recent, freed, scan, steal)
+    require(user & mask == user and user.bit_count() == freed.bit_count()
+            and (mask ^ user).bit_count() == detail["native_steal"], "victim identities or ledger")
+    hot = ((1 << width) - 1) << (128 * cold)
+    hot |= ((1 << 128) - 1) << (128 * (1 - cold))
+    require(not user & hot, "user reclaimed late access")
+    if mode == "renew":
+        require(mask == user and not detail["native_scan"], "renew failed to cover pressure")
+    return detail, (hot & mask).bit_count()
 
 
 def check(run):
@@ -84,10 +132,11 @@ def check(run):
         digest(run, name)
     common = tuple(digest(run, name) for name in ("root/init", "bzImage", "root/bin/busybox",
                    "root/bin/regular-live", "root/bin/upager-ringd", "volume/pages.bin"))
-    case = re.fullmatch(r"regular-(live|off)([01]) (0|[1-9][0-9]{0,9})\n",
+    case = re.fullmatch(r"regular-(live|off|late|flip|renew|empty)([01]) (0|[1-9][0-9]{0,9})\n",
                         (run / "root/run-case").read_text("ascii"))
     require(case and int(case[3]) < 2**32, "invalid case")
     mode, cold, seed = case[1], int(case[2]), int(case[3])
+    change = mode not in ("live", "off")
     name = f"regular-{mode}{cold}"
     serial_hash = digest(run, "serial.raw", "manifest.after")
     digest(run, "kernel.dump", "manifest.after")
@@ -110,14 +159,23 @@ def check(run):
             "timing or residency mismatch")
     ledger = re.fullmatch(r"REGULAR_LIVE_MEMCG current=(\d+) limit=(\d+) setup_max=0 setup_steal=0 "
         r"max=(\d+) oom=0 oom_kill=0 pgscan=(\d+) pgsteal=(\d+) pgscan_direct=(\d+) "
-        r"pgsteal_direct=(\d+)", lines[2])
+        r"pgsteal_direct=(\d+)", lines[3 if change else 2])
     require(ledger, "missing memory controller record")
     current, limit, events, scan, steal, direct, reclaimed = map(int, ledger.groups())
     require(limit == current + 16 * 4096 and current and events > 0 and scan == direct
             and scan >= steal == reclaimed >= missing, "inconsistent pressure totals")
-    if mode == "live":
+    hot = (mask & (((1 << 128) - 1) << (128 * (1 - cold)))).bit_count()
+    extra = ""
+    if change:
+        require(result[8] == "0" and missing == steal and events == 1, "not a single file charge")
+        detail, hot = late_access(lines, dump, mode, cold, seed, scan, steal, mask, delay)
+        attempts, returned = detail["misses"], steal
+        extra = (f" user={steal-detail['native_steal']} native={detail['native_steal']} "
+                 f"native_scan={detail['native_scan']} margin={detail['margin']} "
+                 f"retry={detail['outcome']}")
+    elif mode == "live":
         require(result[8] == "0" and missing == steal == 32, "user batch incomplete")
-        expected = selected(lines[3:-1], cold, seed)
+        _, _, expected = nominations(lines[3:-1], mode, cold, seed)
         require(mask == expected, "observed eviction differs from daemon victims")
         verify_dump(["MGLRU_RINGD_" + x if x.startswith("DONE ") else x
                      for x in serial], dump, waves=1)
@@ -126,8 +184,7 @@ def check(run):
         require(result[8] == "-1" and len(lines) == 4, "unexpected daemon in control")
         attempts, returned = fallback(dump)
         require(returned >= steal, "native progress does not cover observed steals")
-    hot = (mask & (((1 << 128) - 1) << (128 * (1 - cold)))).bit_count()
-    print(f"{name} seed={seed} begin_ns={begin} missing={missing} hot={hot} empty_checks={attempts} "
+    print(f"{name} seed={seed} begin_ns={begin} missing={missing} hot={hot}{extra} empty_checks={attempts} "
           f"charge_returned={returned} direct_steals={steal} pressure_ns={pressure} sha256={serial_hash}")
     return name, common, boot, seed, mask
 
@@ -143,11 +200,25 @@ def matrix(cases):
     print("fixed_time=verified native_fallback=verified userspace_victims=128 hot=0")
 
 
+def decision_matrix(cases):
+    names, common, boots, seeds, masks = zip(*cases)
+    order = tuple("regular-" + case + side for side in ("0", "1")
+                  for case in ("late", "renew", "flip", "empty"))
+    require(names == order + ("regular-renew0", "regular-renew0"), "decision case order")
+    require(len(set(boots)) == 10 and len(set(common)) == 1, "boot or build mismatch")
+    require(len(set(seeds[:9])) == 1 and seeds[9] != seeds[0], "expected repeat and reseed")
+    require(masks[1] == masks[8] != masks[9] and masks[1] << 128 == masks[5],
+            "renewed masks did not replay, reverse or change seed")
+    print("decision=verified paired_boots=8 repeat=1 reseed=1 renewed_cold_victims=128")
+
+
 if __name__ == "__main__":
     try:
-        require(len(sys.argv) in (2, 7), "expected one run or six matched runs")
+        require(len(sys.argv) in (2, 7, 11), "expected one run, six live or ten decision runs")
         cases = [check(Path(d)) for d in sys.argv[1:]]
         if len(cases) == 6:
             matrix(cases)
+        if len(cases) == 10:
+            decision_matrix(cases)
     except (ValueError, OSError) as exc:
         sys.exit(f"live verification failed: {exc}")
