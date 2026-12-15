@@ -35,6 +35,7 @@ struct up_ring_client {
 	bool discard_pending;
 	enum up_arm_flavor arm_flavor;
 	uint32_t run_count, run_index;
+	bool run_replaced, cool_requested;
 	/* ARM releases SQ storage before the corresponding DONEs arrive. */
 	struct up_mglru_apply armed_req[UP_RING_FILE_RUN_MAX];
 	size_t page_sz, cq_map_len, sq_map_len;
@@ -1396,6 +1397,7 @@ int up_ring_arm_file_run(struct up_ring_client *r,
 		r->sq->cmd[(head + i) & (UP_RING_SQ_SIZE - 1U)] = commands[i];
 	r->run_count = nr;
 	r->run_index = 0;
+	r->run_replaced = r->cool_requested = false;
 	r->sq_tail += nr;
 	store_rel_u32(&r->sq->tail, r->sq_tail);
 	r->st.sq_queued += nr;
@@ -1519,6 +1521,7 @@ static int replace_run(struct up_ring_client *r, const struct up_mglru_apply *re
 	if (rc)
 		return rc < 0 ? rc : -EPROTO;
 	memcpy(r->armed_req + index, next.cmd + index, nr * sizeof(*reqs));
+	r->run_replaced = !trim;
 	return 0;
 }
 
@@ -1532,6 +1535,58 @@ int up_ring_replace_trim(struct up_ring_client *r,
 			 const struct up_mglru_apply *reqs, uint32_t nr)
 {
 	return replace_run(r, reqs, nr, true);
+}
+
+int up_ring_cool_run(struct up_ring_client *r, struct up_ring_run_cool *out)
+{
+	struct up_ring_run_cool cool = { 0 };
+	uint32_t i, n, pages;
+	int rc = pending_file_run(r);
+
+	if (rc)
+		return rc;
+	if (!out || !r->run_replaced || r->run_count - r->run_index < 2)
+		return -EINVAL;
+	if (r->cool_requested)
+		return -EALREADY;
+	for (n = r->run_index; n < r->run_count; n++)
+		if (r->armed_req[n].count != UP_MGLRU_BATCH)
+			return -EINVAL;
+	if (r->custom_ops && !r->ops.cool_run)
+		return -ENOTTY;
+	cool.index = r->run_index;
+	cool.batches = r->run_count;
+	cool.seq = r->epoch.seq;
+	r->cool_requested = true;
+	if (r->custom_ops) {
+		rc = r->ops.cool_run(r->ops.priv, &cool);
+	} else {
+		rc = ioctl(r->fd, UP_RING_COOL_RUN, &cool);
+		if (rc < 0)
+			return neg_errno();
+	}
+	if (rc < 0)
+		return rc;
+	if (rc || cool.index != r->run_index || cool.batches != r->run_count ||
+	    cool.seq != r->epoch.seq)
+		return -EPROTO;
+	pages = r->epoch.pages[1];
+	for (i = pages / 64; i < UP_MGLRU_PAGES / 64; i++)
+		if (cool.marked[i] >> (i == pages / 64 ? pages % 64 : 0))
+			return -EPROTO;
+	/* Also exclude skipped nominations in the settled prefix. */
+	for (n = 0; n < r->run_count; n++) {
+		const struct up_mglru_apply *req = &r->armed_req[n];
+
+		for (i = 0; i < req->count; i++) {
+			uint32_t bit = req->slot[i] - UP_MGLRU_PAGES;
+
+			if (cool.marked[bit / 64] & (UINT64_C(1) << (bit % 64)))
+				return -EPROTO;
+		}
+	}
+	*out = cool;
+	return 0;
 }
 
 int up_ring_arm_swap(struct up_ring_client *r, const struct up_mglru_apply *req)
@@ -1583,8 +1638,11 @@ static int try_consume_armed_done(struct up_ring_client *r,
 		return rc;
 	flavor = r->arm_flavor;
 	*got_done_out = true;
-	if (flavor == UPR_ARM_FILE_RUN && ++r->run_index < r->run_count)
-		return 0;
+	if (flavor == UPR_ARM_FILE_RUN) {
+		r->run_replaced = r->cool_requested = false;
+		if (++r->run_index < r->run_count)
+			return 0;
+	}
 	r->armed = false;
 	r->arm_flavor = UPR_ARM_NONE;
 	r->can_drain = ((flavor == UPR_ARM_SWAP || flavor == UPR_ARM_BG_SWAP) &&

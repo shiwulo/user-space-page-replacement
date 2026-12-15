@@ -229,6 +229,21 @@ struct upm_vec *upm_replace_file_trim(const struct upm_vec *v, const struct upm_
 				      uint32_t batches, const uint64_t *cold, uint32_t words,
 				      uint64_t seed, struct upm_pick *next,
 				      struct upm_select_info *info);
+/*
+ * Like trim, but append up to 31 cooled pages to a nonempty short final
+ * draw. The caller certifies that each cooled bit refers to the same
+ * previously eligible page excluded solely for a young PTE and observed
+ * over a distinct interval. Exclude all settled commands from both maps.
+ * Only previously ineligible resident pages in cold & cooled can supplement
+ * the original pool. The final seed ranks this group separately. Its tie
+ * fields describe that draw, picked includes any additions, and scanned
+ * continues to describe the original pool. Only admitted pages regain
+ * eligibility in the staged vector.
+ */
+struct upm_vec *upm_replace_file_cooled(const struct upm_vec *v, const struct upm_pick *old,
+					uint32_t batches, const uint64_t *cold,
+					const uint64_t *cooled, uint32_t words, uint64_t seed,
+					struct upm_pick *next, struct upm_select_info *info);
 /* Single-batch form of upm_replace_file_run(). */
 struct upm_vec *upm_replace_file(const struct upm_vec *v,
 				 const struct upm_pick old[UPM_REPLACE_PAGES],

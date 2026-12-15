@@ -940,20 +940,23 @@ int upm_select_seeded(struct upm_vec *v, uint32_t sw, uint64_t nr_to_scan,
 	return select_batch(v, sw, nr_to_scan, picks, cap, info, &seed);
 }
 
+enum replace_mode { REPLACE_FULL, REPLACE_TRIM, REPLACE_COOLED };
+
 static struct upm_vec *replace_file_run(const struct upm_vec *v, const struct upm_pick *old,
-					uint32_t batches, const uint64_t *cold, uint32_t words,
-					uint64_t seed, struct upm_pick *next,
-					struct upm_select_info *info, bool trim)
+					uint32_t batches, const uint64_t *cold,
+					const uint64_t *cooled, uint32_t words, uint64_t seed,
+					struct upm_pick *next, struct upm_select_info *info,
+					enum replace_mode mode)
 {
 	struct upm_vec *copy;
-	uint32_t i, batch, count, n = 0;
+	uint32_t i, batch, count, n = 0, extra = 0;
 	uint64_t seq;
 
 	if (!info)
 		return NULL;
 	*info = (struct upm_select_info){ .type = UPM_FILE, .status = UPM_E_INVAL };
 	if (!v || !old || !cold || !words || !next || v->large_folios ||
-	    !batches || batches > UPM_REPLACE_BATCHES)
+	    !batches || batches > UPM_REPLACE_BATCHES || (mode == REPLACE_COOLED && !cooled))
 		return NULL;
 	count = batches * UPM_REPLACE_PAGES;
 	if (v->nselected != count) {
@@ -978,7 +981,7 @@ static struct upm_vec *replace_file_run(const struct upm_vec *v, const struct up
 		struct entry *e = &copy->e[i];
 		uint64_t word = e->cookie / 64;
 
-		if (e->state == ST_FREE || e->type != UPM_FILE || !e->eligible)
+		if (e->state == ST_FREE || e->type != UPM_FILE)
 			continue;
 		if (word >= words || !(cold[word] & (UINT64_C(1) << (e->cookie % 64)))) {
 			e->eligible = 0;
@@ -987,7 +990,14 @@ static struct upm_vec *replace_file_run(const struct upm_vec *v, const struct up
 		if ((e->state == ST_SELECTED ? e->seq : eff_seq(copy, e)) != seq ||
 		    e->tier > info->tier || refs_of(e) + e->ws == UPM_REFS_MAX + 1)
 			continue;
-		copy->scratch[n++] = e;
+		/* Each entry belongs to at most one group. Collect the second
+		 * group from the far end before withdrawing current nominations.
+		 */
+		if (e->eligible)
+			copy->scratch[n++] = e;
+		else if (cooled && e->state == ST_RESIDENT &&
+			 (cooled[word] & (UINT64_C(1) << (e->cookie % 64))))
+			copy->scratch[copy->cfg.capacity - ++extra] = e;
 	}
 	/* Withdrawing each pick also catches duplicates. Only the staged
 	 * vector accounts the superseded batches and retains the cold filter.
@@ -1013,7 +1023,7 @@ static struct upm_vec *replace_file_run(const struct upm_vec *v, const struct up
 	/* Check the whole suffix before publishing any picks. Even a trimmed
 	 * replacement must keep every command nonempty.
 	 */
-	if (n < count && (!trim || n <= count - UPM_REPLACE_PAGES)) {
+	if (n < count && (mode == REPLACE_FULL || n <= count - UPM_REPLACE_PAGES)) {
 		info->scanned = n;
 		info->status = UPM_NO_CANDIDATE;
 		goto discard;
@@ -1040,6 +1050,24 @@ static struct upm_vec *replace_file_run(const struct upm_vec *v, const struct up
 			nominate(copy, copy->scratch[i], seq, &next[i]);
 		draw->status = UPM_OK;
 	}
+	if (n < count && extra) {
+		struct upm_select_info *last = &info[batches - 1];
+		struct entry **items = copy->scratch + (copy->cfg.capacity - extra);
+		uint32_t take = count - n;
+
+		if (extra > UPM_MAX_BATCH) {
+			qsort(items, extra, sizeof(*items), cmp_pos);
+			extra = UPM_MAX_BATCH;
+		}
+		if (take > extra)
+			take = extra;
+		order_candidates(items, extra, take, seed + (batches - 1), last);
+		for (i = 0; i < take; i++) {
+			items[i]->eligible = 1;
+			nominate(copy, items[i], seq, &next[n + i]);
+		}
+		last->picked += take;
+	}
 	return copy;
 discard:
 	upm_destroy(copy);
@@ -1051,7 +1079,7 @@ struct upm_vec *upm_replace_file_run(const struct upm_vec *v, const struct upm_p
 				     uint64_t seed, struct upm_pick *next,
 				     struct upm_select_info *info)
 {
-	return replace_file_run(v, old, batches, cold, words, seed, next, info, false);
+	return replace_file_run(v, old, batches, cold, NULL, words, seed, next, info, REPLACE_FULL);
 }
 
 struct upm_vec *upm_replace_file_trim(const struct upm_vec *v, const struct upm_pick *old,
@@ -1059,7 +1087,15 @@ struct upm_vec *upm_replace_file_trim(const struct upm_vec *v, const struct upm_
 				      uint64_t seed, struct upm_pick *next,
 				      struct upm_select_info *info)
 {
-	return replace_file_run(v, old, batches, cold, words, seed, next, info, true);
+	return replace_file_run(v, old, batches, cold, NULL, words, seed, next, info, REPLACE_TRIM);
+}
+
+struct upm_vec *upm_replace_file_cooled(const struct upm_vec *v, const struct upm_pick *old,
+					uint32_t batches, const uint64_t *cold,
+					const uint64_t *cooled, uint32_t words, uint64_t seed,
+					struct upm_pick *next, struct upm_select_info *info)
+{
+	return replace_file_run(v, old, batches, cold, cooled, words, seed, next, info, REPLACE_COOLED);
 }
 
 struct upm_vec *upm_replace_file(const struct upm_vec *v,

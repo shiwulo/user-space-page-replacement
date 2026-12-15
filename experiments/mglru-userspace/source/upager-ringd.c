@@ -18,6 +18,8 @@
  * more attempts after new DONEs. The original deadline is fixed.
  * With --trim-last 1, only the final command may shrink if cold pages
  * cannot fill the entire suffix. A shortened run is never revised again.
+ * --cool-ms starts an optional PTE observation after the first replacement.
+ * A later PEEK can supply cooled alternatives strictly for the missing tail.
  * No stdin prompt.  Attaches to an inherited ring_fd opened by the non-root
  * memcg owner after ENABLE.  Uses timerfd + select() to refresh delta state,
  * feeds anon & file observations into user-space MGLRU (window=4), pre-arms
@@ -89,6 +91,7 @@ struct rd_cfg {
 	bool renew_on_timeout;
 	uint32_t replace_ms;
 	uint32_t replace_rounds;
+	uint32_t cool_ms;
 	bool trim_last;
 	uint32_t tie_seed;
 	uint32_t offer_ms;
@@ -127,6 +130,9 @@ struct rd_ctx {
 	uint64_t replace_at_ns;
 	uint64_t next_replace_ns;
 	uint32_t replace_attempts;
+	uint32_t cool_index;
+	uint64_t cool_start_ns;
+	uint64_t cool_eligible[RD_SLOTS / 64];
 	uint64_t armed_seq;
 	uint32_t npicks;
 	/* FIFO of still-selected cookies. A file run shares one deadline. */
@@ -265,6 +271,9 @@ static int set_timer_ms(int tfd, uint64_t first_ns, uint32_t period_ms)
 
 static bool rd_grid_valid(const struct rd_cfg *cfg)
 {
+	if (cfg->cool_ms && (!cfg->trim_last || cfg->replace_rounds != 2 ||
+	    cfg->cool_ms < cfg->interval_ms || cfg->cool_ms > cfg->replace_ms))
+		return false;
 	if (cfg->trim_last && (!cfg->replace_ms || cfg->file_batches < 2))
 		return false;
 	if (cfg->replace_rounds && (!cfg->replace_ms || cfg->replace_rounds < 2 ||
@@ -906,6 +915,7 @@ static int rd_submit_picks(struct rd_ctx *c, FILE *out)
 		c->replace_at_ns = 0;
 		c->next_replace_ns = 0;
 		c->replace_attempts = 0;
+		c->cool_start_ns = 0;
 		if (c->cfg.replace_ms && c->npicks == UP_MGLRU_BATCH * c->run_count)
 			c->replace_at_ns = c->arm_deadline_ns -
 				(uint64_t)(c->cfg.hold_ms - c->cfg.replace_ms) * 1000000ULL;
@@ -1070,6 +1080,8 @@ static int rd_process_epoch(struct rd_ctx *c, FILE *out, struct ap_report *repor
 	c->sampling_gap = false;
 	c->last_seq = e->seq;
 	c->last_nid = e->nid;
+	if (c->cfg.cool_ms)
+		memset(c->cool_eligible, 0, sizeof(c->cool_eligible));
 
 	for (kind = 0; kind < 2U; kind++) {
 		for (i = 0; i < e->pages[kind]; i++) {
@@ -1119,6 +1131,8 @@ static int rd_process_epoch(struct rd_ctx *c, FILE *out, struct ap_report *repor
 				used += sampled;
 				extra += sampled && !yg;
 				elig = elig && !yg && !sampled && since && since < e->seq && known;
+				if (c->cfg.cool_ms && elig && kind == UPM_FILE)
+					c->cool_eligible[slot / 64] |= UINT64_C(1) << (slot % 64);
 				available += elig && kind == rd_target_type(c);
 			}
 			if (!pres) {
@@ -1382,6 +1396,50 @@ static const char *rd_done_reason(const struct rd_ctx *c, int code, bool shutdow
 	return c->priority_pending ? "stale_cancel" : "timeout_cancel";
 }
 
+/* File-relative masks only. No address or frame information. */
+static void rd_cool_mask(struct rd_ctx *c, FILE *out, const uint64_t *bits)
+{
+	uint32_t words = (c->ep->pages[UPM_FILE] + 63) / 64;
+
+	fputs(" mask=", out);
+	while (words)
+		fprintf(out, "%016" PRIx64, bits[UP_MGLRU_PAGES / 64 + --words]);
+}
+
+static void rd_cool_start(struct rd_ctx *c, FILE *out, const uint64_t *cold)
+{
+	struct up_ring_run_cool q;
+	unsigned marked = 0;
+	int rc = up_ring_cool_run(c->ring, &q);
+
+	/* The window starts only after the TLB flush and result copy. Require
+	 * original eligibility, loss of cold status at the first PEEK, and
+	 * a positive young observation. A failed mark yields no candidates.
+	 */
+	c->cool_start_ns = rc ? 0 : mono_ns();
+	c->cool_index = c->run_index;
+	if (!rc) {
+		uint64_t earliest = c->cool_start_ns + (uint64_t)c->cfg.cool_ms * 1000000ULL;
+
+		/* REPLACE and the TLB flush consumed part of the timer interval.
+		 * Preserve the original deadline. If too little time remains,
+		 * the regular attempt may still trim without using this sample.
+		 */
+		if (earliest > c->next_replace_ns && earliest < c->arm_deadline_ns)
+			c->next_replace_ns = earliest;
+	}
+	for (uint32_t i = 0; i < UP_MGLRU_PAGES / 64; i++) {
+		uint32_t word = UP_MGLRU_PAGES / 64 + i;
+
+		c->cool_eligible[word] &= rc ? 0 : q.marked[i] & ~cold[word];
+		marked += __builtin_popcountll(c->cool_eligible[word]);
+	}
+	fprintf(out, "COOL seq=%" PRIu64 " index=%u rc=%d marked=%u",
+		c->armed_seq, c->run_index, rc, marked);
+	rd_cool_mask(c, out, c->cool_eligible);
+	fputc('\n', out);
+}
+
 /* Stage policy changes separately. A racing claim may already have
  * published a DONE on return from either ioctl, even on success.
  */
@@ -1394,6 +1452,9 @@ static void rd_replace(struct rd_ctx *c, FILE *out)
 	uint32_t pending = c->run_count - c->run_index;
 	uint32_t selected = 0;
 	uint64_t cold[RD_SLOTS / 64] = { 0 };
+	uint64_t cooled[RD_SLOTS / 64] = { 0 };
+	uint64_t window_ns = 0;
+	uint32_t available = 0, added = 0;
 	uint64_t seed = (uint64_t)c->cfg.tie_seed + c->draws;
 	uint32_t count = 0;
 	struct upm_vec *copy;
@@ -1410,6 +1471,12 @@ static void rd_replace(struct rd_ctx *c, FILE *out)
 		if (due < c->arm_deadline_ns)
 			c->next_replace_ns = due;
 	}
+	if (c->cfg.cool_ms && c->cool_start_ns && c->run_index > c->cool_index) {
+		uint64_t now = mono_ns();
+
+		if (now > c->cool_start_ns)
+			window_ns = now - c->cool_start_ns;
+	}
 	rc = rd_file_run(c) ? up_ring_peek_run(c->ring, &query) :
 			     up_ring_peek(c->ring, &query.view);
 	if (rc)
@@ -1424,7 +1491,14 @@ static void rd_replace(struct rd_ctx *c, FILE *out)
 		cold[UP_MGLRU_PAGES / 64 + i] = query.view.cold[i];
 		count += __builtin_popcountll(query.view.cold[i]);
 	}
-	if (c->cfg.trim_last)
+	if (c->cfg.cool_ms && window_ns >= (uint64_t)c->cfg.cool_ms * 1000000ULL) {
+		for (uint32_t i = UP_MGLRU_PAGES / 64; i < RD_SLOTS / 64; i++) {
+			cooled[i] = c->cool_eligible[i] & cold[i];
+			available += __builtin_popcountll(cooled[i]);
+		}
+		copy = upm_replace_file_cooled(c->v, c->picks, pending, cold, cooled,
+					       RD_SLOTS / 64, seed, next, si);
+	} else if (c->cfg.trim_last)
 		copy = upm_replace_file_trim(c->v, c->picks, pending, cold,
 					     RD_SLOTS / 64, seed, next, si);
 	else
@@ -1454,6 +1528,8 @@ static void rd_replace(struct rd_ctx *c, FILE *out)
 	if (!rc) {
 		upm_destroy(c->v);
 		c->v = copy;
+		if (selected > si[0].scanned)
+			added = selected - si[0].scanned;
 		if (selected < c->npicks) {
 			c->trimmed_total += c->npicks - selected;
 			c->run_size[c->run_count - 1] = req[pending - 1].count;
@@ -1470,7 +1546,15 @@ report:
 		c->armed_seq, count, si[0].scanned, seed, rc, !rc, slots);
 	if (rd_file_run(c))
 		fprintf(out, " index=%u batches=%u", c->run_index, c->run_count);
+	if (c->cfg.cool_ms && c->replace_attempts == 2) {
+		fprintf(out, " window_ns=%" PRIu64 " cooled=%u added=%u", window_ns,
+			available, added);
+		rd_cool_mask(c, out, cooled);
+	}
 	fputc('\n', out);
+	if (!rc && c->cfg.cool_ms && c->replace_attempts == 1 && c->next_replace_ns &&
+	    mono_ns() < c->arm_deadline_ns)
+		rd_cool_start(c, out, cold);
 	fflush(out);
 }
 
@@ -1606,6 +1690,8 @@ static int rd_run_loop(struct rd_ctx *c, FILE *out)
 			fprintf(out, " replace_rounds=%u", c->cfg.replace_rounds);
 		if (c->cfg.trim_last)
 			fputs(" trim_last=1", out);
+		if (c->cfg.cool_ms)
+			fprintf(out, " cool_ms=%u", c->cfg.cool_ms);
 		fputc('\n', out);
 	} else {
 		fprintf(out, "READY status=ok window=%u ring_fd=%d interval_ms=%u hold_ms=%u "
@@ -1852,6 +1938,9 @@ static int rd_parse_cli(int argc, const char *const *argv, struct rd_cfg *cfg_ou
 		} else if (!strcmp(argv[i], "--replace-rounds")) {
 			if (cfg.replace_rounds ||
 			    parse_u32(argv[i + 1], 2, UP_RING_FILE_RUN_MAX, &cfg.replace_rounds))
+				return usage_err(out);
+		} else if (!strcmp(argv[i], "--cool-ms")) {
+			if (cfg.cool_ms || parse_u32(argv[i + 1], 1, 8999, &cfg.cool_ms))
 				return usage_err(out);
 		} else if (!strcmp(argv[i], "--trim-last")) {
 			if (cfg.trim_last || strcmp(argv[i + 1], "1"))

@@ -60,6 +60,7 @@ struct up_ring_ops {
 	int (*peek_run)(void *priv, struct up_ring_run_peek *out);
 	int (*replace_run)(void *priv, const struct up_ring_run_replace *req);
 	int (*replace_trim)(void *priv, const struct up_ring_run_replace *req);
+	int (*cool_run)(void *priv, struct up_ring_run_cool *out);
 };
 
 struct up_ring_stats {
@@ -209,6 +210,13 @@ int up_ring_replace_run(struct up_ring_client *r,
  * Success retains one DONE per command, with its new slot count. */
 int up_ring_replace_trim(struct up_ring_client *r,
 			 const struct up_mglru_apply *reqs, uint32_t nr);
+
+/* After successful replace_run, start one observation at the same cursor
+ * with at least two full commands pending. Only unselected file slots
+ * can be marked. A dispatched ioctl may have cleared young bits even on
+ * error, so do not retry at this cursor. Errors leave out and DONE order
+ * unchanged. */
+int up_ring_cool_run(struct up_ring_client *r, struct up_ring_run_cool *out);
 
 /* Stage one homogeneous anon-only up_mglru_apply (slots 0..8191) into SQ and
  * issue UP_RING_ARM_SWAP(0) for owner memory.max anonymous swap reclaim.

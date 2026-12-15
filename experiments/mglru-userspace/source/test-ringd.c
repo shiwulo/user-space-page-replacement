@@ -80,6 +80,10 @@ struct sim_kernel {
 	uint32_t poll_calls_while_armed;
 	uint32_t peeks, replacements, trims;
 	int peek_rc, replace_rc;
+	uint32_t cools, cool_bit;
+	int cool_rc;
+	bool cool_hot;
+	uint64_t cool_return_ns, cool_peek_ns;
 	bool insufficient, defer_claim;
 	uint32_t refreshes_while_drain_avail;
 	uint32_t delayed_idx;
@@ -854,14 +858,37 @@ static int sim_peek_run(void *priv, struct up_ring_run_peek *query)
 	struct sim_kernel *k = priv;
 	bool seen[UP_MGLRU_PAGES] = { false };
 
+	if (k->cools)
+		k->cool_peek_ns = mono_ns();
 	k->peeks++;
 	CHECK(k->job_phase == 1 && query->view.seq == k->seq);
 	CHECK(query->index == k->run_index && query->batches == k->run_count);
 	sim_run_excluded(k, seen);
 	for (uint32_t i = 32; i < k->pages[1]; i++)
-		if (!seen[i])
+		if (!seen[i] && !(k->cools && k->cool_hot && i == k->cool_bit))
 			query->view.cold[i / 64] |= UINT64_C(1) << (i % 64);
 	return k->peek_rc;
+}
+
+static int sim_cool_run(void *priv, struct up_ring_run_cool *query)
+{
+	struct sim_kernel *k = priv;
+	bool seen[UP_MGLRU_PAGES] = { false };
+
+	k->cools++;
+	CHECK(k->job_phase == 1 && k->run_index == 1 && k->run_count == 4);
+	CHECK(k->peeks == 1 && k->replacements == 1 && !k->trims);
+	CHECK(query->index == k->run_index && query->batches == k->run_count && query->seq == k->seq);
+	sim_run_excluded(k, seen);
+	CHECK(k->cool_bit >= 32 && k->cool_bit < k->pages[1] && !seen[k->cool_bit]);
+	query->marked[k->cool_bit / 64] = UINT64_C(1) << (k->cool_bit % 64);
+	/* Publish a real DONE at the new cursor before userspace gets the
+	 * stale return. The partially assembled observation is unusable.
+	 */
+	if (k->cool_rc == -ESTALE)
+		sim_finish_run(k, 0);
+	k->cool_return_ns = mono_ns();
+	return k->cool_rc;
 }
 
 static int sim_replace_suffix(struct sim_kernel *k, const struct up_ring_run_replace *next,
@@ -933,6 +960,7 @@ static struct up_ring_client *sim_client(struct sim_kernel *k)
 		.peek_run = sim_peek_run,
 		.replace_run = sim_replace_run,
 		.replace_trim = sim_replace_trim,
+		.cool_run = sim_cool_run,
 	};
 	int err = -1;
 	struct up_ring_client *r = up_ring_open_custom(k->pfd[0], k->cq, k->sq, &ops, &err);
@@ -3157,9 +3185,200 @@ static void test_replace_rounds(bool stale)
 	fclose(out);
 }
 
+static void test_cool_cli(void)
+{
+	int fd = open("/dev/null", O_RDONLY), err;
+	char number[16];
+	const char *argv[] = {
+		"upager-ringd", "--ring-fd", number, "--batch", "32", "--interval-ms", "100",
+		"--swappiness", "0", "--tie-seed", "71", "--replace-ms", "500",
+		"--hold-ms", "2000", "--file-batches", "4", "--trim-last", "1",
+		"--replace-rounds", "2", "--cool-ms", "250", "--cool-ms", "250",
+	};
+	struct rd_cfg cfg, good;
+	struct sim_kernel k;
+	struct rd_ctx c;
+	struct up_ring_client *r;
+	char *buf = NULL;
+	size_t len = 0;
+	FILE *out = open_memstream(&buf, &len);
+
+	CHECK(fd >= 0 && out);
+	snprintf(number, sizeof(number), "%d", fd);
+	CHECK(!rd_parse_cli(21, argv, &cfg, out) && !cfg.cool_ms);
+	CHECK(!rd_parse_cli(23, argv, &good, out) && good.cool_ms == 250);
+	CHECK(rd_parse_cli(25, argv, &cfg, out) == 2);
+	argv[22] = "0";
+	CHECK(rd_parse_cli(23, argv, &cfg, out) == 2);
+	argv[22] = "99";
+	CHECK(rd_parse_cli(23, argv, &cfg, out) == 2);
+	argv[22] = "100";
+	CHECK(!rd_parse_cli(23, argv, &cfg, out));
+	argv[22] = "500";
+	CHECK(!rd_parse_cli(23, argv, &cfg, out));
+	argv[22] = "501";
+	CHECK(rd_parse_cli(23, argv, &cfg, out) == 2);
+	argv[22] = "250";
+	argv[20] = "3";
+	CHECK(rd_parse_cli(23, argv, &cfg, out) == 2);
+	argv[19] = "--max-dones";
+	CHECK(rd_parse_cli(23, argv, &cfg, out) == 2);
+	argv[19] = "--replace-rounds";
+	argv[20] = "2";
+	argv[17] = "--max-dones";
+	CHECK(rd_parse_cli(23, argv, &cfg, out) == 2);
+	good.max_samples = 1;
+	sim_init(&k, CHG_NONE_TIMEOUT);
+	r = sim_client(&k);
+	CHECK(!rd_init(&c, &good, r, k.sig_pfd[0], &err));
+	CHECK(!rd_run_loop(&c, out) && !k.cools);
+	fclose(out);
+	CHECK(strstr(buf, " replace_rounds=2 trim_last=1 cool_ms=250\n"));
+	rd_free(&c);
+	up_ring_close(r);
+	sim_free(&k);
+	close(fd);
+	free(buf);
+}
+
+enum cool_test { COOL_OK, COOL_SHORT, COOL_FAULT, COOL_HOT, COOL_RACE, COOL_EQUAL };
+
+/* Independently check the fixed-width, high-word-first file mask. */
+static bool cool_mask_matches(const char *line, unsigned pages, unsigned bit, bool set)
+{
+	const char *mask = line ? strstr(line, " mask=") : NULL;
+	unsigned digits = 16 * ((pages + 63) / 64);
+
+	if (!mask || mask >= line + strcspn(line, "\n") || bit >= pages)
+		return false;
+	mask += 6;
+	if (strcspn(mask, "\n") != digits)
+		return false;
+	for (unsigned i = 0; i < digits; i++) {
+		char digit = set && i == bit / 4 ? "1248"[bit % 4] : '0';
+
+		if (mask[digits - 1 - i] != digit)
+			return false;
+	}
+	return true;
+}
+
+static void test_cool_window(enum cool_test which)
+{
+	struct rd_cfg cfg = {
+		.ring_fd = 3, .interval_ms = 100, .hold_ms = 5000, .batch = 32,
+		.file_batches = 4, .replace_ms = 1200, .replace_rounds = 2,
+		.trim_last = true, .cool_ms = 250, .random_ties = true, .tie_seed = 71,
+	};
+	struct sim_kernel k;
+	struct rd_ctx c;
+	struct up_ring_client *r;
+	struct upm_page_info page;
+	char *buf = NULL;
+	size_t len = 0;
+	FILE *out = open_memstream(&buf, &len);
+	uint64_t end, start, before;
+	uint16_t candidate;
+	unsigned added = which == COOL_OK || which == COOL_EQUAL;
+	bool failed = which == COOL_FAULT || which == COOL_RACE;
+	int err;
+
+	if (which == COOL_EQUAL)
+		cfg.replace_ms = cfg.cool_ms;
+	/* 128 original nominees. The first new suffix takes 96 of the
+	 * 159 alternatives. Only 63 ordinary candidates remain at index 2. */
+	sim_init(&k, CHG_NONE_TIMEOUT);
+	k.pages[1] = 32 + 128 + 96 + 63;
+	for (unsigned i = 64; i < k.pages[1]; i++) {
+		k.live_state[1][i] = UP_MGLRU_PRESENT | UP_MGLRU_YOUNG | UP_MGLRU_ELIGIBLE;
+		k.live_pa[UP_MGLRU_PAGES + i] = sim_pa(1000U + i);
+	}
+	r = sim_client(&k);
+	CHECK(!rd_init(&c, &cfg, r, k.sig_pfd[0], &err));
+	for (unsigned i = 0; i < 3; i++)
+		CHECK(!rd_step_unarmed(&c, false, out));
+	CHECK(c.armed && c.npicks == 128 && k.run_count == 4 && c.armed_seq == 3);
+	end = c.arm_deadline_ns;
+	candidate = k.run[1].slot[0];
+	k.cool_bit = candidate - UP_MGLRU_PAGES;
+	k.cool_rc = which == COOL_FAULT ? -EFAULT : which == COOL_RACE ? -ESTALE : 0;
+	k.cool_hot = which == COOL_HOT;
+	k.defer_claim = true;
+	sim_finish_run(&k, 0);
+	c.replace_at_ns = 1;
+	CHECK(!rd_step_armed(&c, true, true, out));
+	if (which != COOL_RACE)
+		CHECK(c.run_index == 1 && c.npicks == 96 && c.confirmed_total == 32);
+	CHECK(k.peeks == 1 && k.replacements == 1 && !k.trims && k.cools == 1);
+	CHECK(!upm_page_info(c.v, candidate, &page) && !page.selected && !page.eligible);
+	CHECK(c.arm_deadline_ns == end);
+	if (!failed)
+		CHECK(c.cool_start_ns >= k.cool_return_ns && c.cool_start_ns <= mono_ns());
+	if (which != COOL_RACE) {
+		CHECK(!c.replace_at_ns);
+		sim_finish_run(&k, 0);
+		CHECK(!rd_step_armed(&c, true, false, out));
+	}
+	CHECK(c.run_index == 2 && c.npicks == 64 && c.replace_at_ns && c.confirmed_total == 64);
+	if (which == COOL_EQUAL)
+		CHECK(c.replace_at_ns == c.cool_start_ns + UINT64_C(250000000));
+	/* Advance just the observation clock in this offline simulation.
+	 * The ioctl failure and the short observation must never add a slot. */
+	if (!failed)
+		c.cool_start_ns = mono_ns() - (which == COOL_SHORT ? 0 : UINT64_C(250000000));
+	start = c.cool_start_ns;
+	c.replace_at_ns = 1;
+	before = mono_ns();
+	CHECK(!rd_step_armed(&c, false, true, out));
+	CHECK(k.peeks == 2 && k.replacements == 2 && k.cools == 1);
+	CHECK(k.trims == 1 - added && c.trimmed_total == 1 - added);
+	CHECK(c.arm_deadline_ns == end && c.npicks == 63 + added && !c.replace_at_ns);
+	CHECK(c.run_size[3] == 31 + added && k.run[3].count == c.run_size[3]);
+	for (unsigned i = 0; i < c.npicks; i++)
+		CHECK((c.picks[i].cookie == candidate) == (added && i == 63));
+	CHECK(!upm_page_info(c.v, candidate, &page) && page.selected == added);
+	while (k.run_count)
+		sim_finish_run(&k, 0);
+	CHECK(!rd_step_armed(&c, true, false, out));
+	CHECK(!c.armed && c.dones == 4 && c.confirmed_total == 127 + added && !c.rejected_total);
+	CHECK(!c.confirm_errors && !upm_selfcheck(c.v) && !upm_selected_count(c.v));
+	CHECK((up_ring_slot_since(r, k.seq, candidate) == 0) == added);
+	fclose(out);
+	const char *cool = strstr(buf, "COOL seq=3 index=1 ");
+	const char *first = strstr(buf, "HANDOFF ");
+	const char *second = first ? strstr(first + 1, "HANDOFF ") : NULL;
+	const char *window = second ? strstr(second, " window_ns=") : NULL;
+	uint64_t elapsed = 0;
+	unsigned cooled, logged;
+	int rc;
+
+	CHECK(first && cool && second && first < cool && cool < second && !strstr(second + 1, "HANDOFF "));
+	CHECK(cool && sscanf(cool, "COOL seq=3 index=1 rc=%d marked=%u", &rc, &logged) == 2 &&
+	      rc == k.cool_rc && logged == !failed);
+	CHECK(window && sscanf(window, " window_ns=%" SCNu64 " cooled=%u added=%u",
+			       &elapsed, &cooled, &logged) == 3 && logged == added && cooled == added);
+	CHECK(cool_mask_matches(cool, k.pages[1], k.cool_bit, !failed));
+	CHECK(cool_mask_matches(window, k.pages[1], k.cool_bit, added));
+	if (!failed)
+		CHECK(elapsed >= before - start && elapsed <= k.cool_peek_ns - start);
+	else
+		CHECK(!start && !elapsed);
+	rd_free(&c);
+	up_ring_close(r);
+	sim_free(&k);
+	free(buf);
+}
+
 int main(void)
 {
 	test_replace();
+	test_cool_cli();
+	test_cool_window(COOL_OK);
+	test_cool_window(COOL_SHORT);
+	test_cool_window(COOL_FAULT);
+	test_cool_window(COOL_HOT);
+	test_cool_window(COOL_RACE);
+	test_cool_window(COOL_EQUAL);
 	test_replace_rounds(false);
 	test_replace_rounds(true);
 	test_trim_timeout();

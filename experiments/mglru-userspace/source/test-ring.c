@@ -48,9 +48,9 @@ struct fake_kernel {
 	bool bad_ack;
 	bool resync_busy;
 	int force_arm_rc;
-	unsigned polls, peeks, replaces, trims;
+	unsigned polls, peeks, replaces, trims, cools;
 	unsigned bad_cursor;
-	bool no_cold;
+	bool no_cold, cool_fixture;
 	bool bad_peek_seq;
 	int handoff_rc;
 	bool drain_avail, drain_expired;
@@ -576,6 +576,13 @@ static int fk_peek_run(void *priv, struct up_ring_run_peek *out)
 		/* The fixture has 128 eligible pages. Exclude all earlier
 		 * nominations, even those skipped during reclaim. */
 		out->view.cold[0] = out->view.cold[1] = UINT64_MAX;
+		if (k->cool_fixture && k->run_index == 1) {
+			/* Cold at REFRESH, now young, so excluded from PEEK. */
+			out->view.cold[0] &= ~(UINT64_C(1) << 63);
+			out->view.cold[1] &= ~(UINT64_C(1) << 62);
+		}
+		if (k->pages[1] == 127)
+			out->view.cold[1] &= ~(UINT64_C(1) << 63);
 		for (unsigned n = 0; n < k->run_index; n++)
 			for (unsigned i = 0; i < k->run[n].count; i++) {
 				unsigned bit = k->run[n].slot[i] - UP_MGLRU_PAGES;
@@ -627,6 +634,36 @@ static int fk_replace_trim(void *priv, const struct up_ring_run_replace *req)
 	return fk_replace_suffix(priv, req, true);
 }
 
+static int fk_cool_run(void *priv, struct up_ring_run_cool *out)
+{
+	struct fake_kernel *k = priv;
+	struct up_ring_run_cool expected = {
+		.index = k->run_index, .batches = k->run_count, .seq = k->seq,
+	};
+	int rc = fk_pending_run(k, out->index, out->batches);
+
+	k->cools++;
+	CHECK(!memcmp(out, &expected, sizeof(expected)));
+	if (rc)
+		return rc;
+	/* Slot 63 was superseded. Slot 126 is the last valid offset. */
+	out->marked[0] = UINT64_C(1) << 63;
+	out->marked[1] = UINT64_C(1) << 62;
+	switch (k->bad_cursor) {
+	case 1: out->index++; break;
+	case 2: out->batches--; break;
+	case 3: out->seq++; break;
+	case 4: out->marked[0] |= 1; break; /* skipped in prefix */
+	case 5: out->marked[1] |= UINT64_C(1) << 32; break; /* now selected */
+	case 6: out->marked[1] |= UINT64_C(1) << 63; break;
+	case 7: out->marked[2] = 1; break;
+	case 8: out->marked[127] = UINT64_C(1) << 63; break;
+	case 9: return -EFAULT; /* cannot infer whether young was cleared */
+	case 10: return 1;
+	}
+	return 0;
+}
+
 static struct up_ring_client *fk_client(struct fake_kernel *k)
 {
 	struct up_ring_ops ops = {
@@ -645,6 +682,7 @@ static struct up_ring_client *fk_client(struct fake_kernel *k)
 		.peek_run = fk_peek_run,
 		.replace_run = fk_replace_run,
 		.replace_trim = fk_replace_trim,
+		.cool_run = fk_cool_run,
 	};
 	int err = -1;
 	struct up_ring_client *r = up_ring_open_custom(k->pfd[0], k->cq, k->sq, &ops, &err);
@@ -1199,6 +1237,7 @@ static void test_arm_cancel_and_attach(void)
 	CHECK(up_ring_peek_run(r, &(struct up_ring_run_peek){ 0 }) == -EOPNOTSUPP);
 	CHECK(up_ring_replace_run(r, &req, 1) == -EOPNOTSUPP);
 	CHECK(up_ring_replace_trim(r, &req, 1) == -EOPNOTSUPP);
+	CHECK(up_ring_cool_run(r, &(struct up_ring_run_cool){ 0 }) == -EOPNOTSUPP);
 	CHECK(up_ring_refresh(r, ep) == -EBUSY);
 	CHECK(up_ring_resync(r, ep) == -EBUSY);
 	CHECK(up_ring_arm(r, &req) == -EBUSY);
@@ -1928,6 +1967,7 @@ static void test_run_handoff(void)
 	req[0].slot[0] = UP_MGLRU_PAGES + 127;
 	req[0].slot[31] = UP_MGLRU_PAGES + 126;
 	CHECK(up_ring_replace_run(r, req, 3) == 0 && k.replaces == 1);
+	CHECK(up_ring_cool_run(r, &(struct up_ring_run_cool){ 0 }) == -EINVAL && !k.cools);
 	CHECK(!memcmp(req, k.run, 3 * sizeof(*req)));
 	fk_finish_run(&k, 0);
 	CHECK(up_ring_poll_armed(r, &res, &status, &got) == 0 && got && !status);
@@ -2096,6 +2136,7 @@ static void test_trim_suffix(unsigned last, bool race)
 		CHECK(!memcmp(req, k.run, 3 * sizeof(*req)));
 	} else {
 		CHECK(up_ring_replace_trim(r, next, 2) == 0 && k.trims == 1);
+		CHECK(up_ring_cool_run(r, &(struct up_ring_run_cool){ 0 }) == -EINVAL && !k.cools);
 		CHECK(!memcmp(k.run + 1, next, sizeof(next)));
 		fk_finish_run(&k, 0);
 	}
@@ -2122,6 +2163,89 @@ static void test_trim_suffix(unsigned last, bool race)
 	CHECK(!up_ring_slot_since(r, k.seq, k.run[2].slot[accepted - 1]));
 	CHECK(up_ring_slot_since(r, k.seq, race ? next[1].slot[last - 1] : req[2].slot[31]) == k.seq);
 	CHECK(!up_ring_is_armed(r) && up_ring_get_stats(r)->ev_done == 3);
+	up_ring_close(r);
+	fk_free(&k);
+}
+
+static void test_cool_run(void)
+{
+	struct fake_kernel k;
+	struct up_ring_client *r;
+	struct up_mglru_apply req[3];
+	struct up_ring_run_peek peek;
+	struct up_ring_run_cool sentinel = { .seq = 999, .marked = { 17 } };
+	struct up_mglru_result res;
+	int status;
+	bool got;
+
+	fk_init(&k);
+	k.pages[1] = 127;
+	k.cool_fixture = true;
+	for (unsigned i = 0; i < k.pages[1]; i++) {
+		k.live_state[1][i] = UP_MGLRU_PRESENT | UP_MGLRU_ELIGIBLE;
+		k.live_pa[UP_MGLRU_PAGES + i] = synth_pa(i + 1);
+	}
+	r = fk_client(&k);
+	for (unsigned which = 0; which <= 12; which++) {
+		struct up_ring_run_cool out = sentinel;
+		struct up_ring_sq sq;
+		unsigned calls = k.cools, polls;
+		int expected = !which ? 0 : which == 9 ? -EFAULT : which == 11 ? -EBUSY : -EPROTO;
+
+		if (which == 12) {
+			k.pages[1] = UP_MGLRU_PAGES;
+			k.live_state[1][UP_MGLRU_PAGES - 1] = UP_MGLRU_PRESENT | UP_MGLRU_ELIGIBLE;
+			k.live_pa[UPR_SLOTS - 1] = synth_pa(UP_MGLRU_PAGES);
+			expected = 0;
+		}
+		CHECK(up_ring_refresh(r, NULL) == 0);
+		for (unsigned n = 0; n < 3; n++) {
+			req[n] = (struct up_mglru_apply){ .seq = k.seq, .count = 32 };
+			for (unsigned i = 0; i < 32; i++)
+				req[n].slot[i] = UP_MGLRU_PAGES + n * 32 + i;
+		}
+		CHECK(up_ring_arm_file_run(r, req, 3) == 0);
+		CHECK(up_ring_cool_run(r, &out) == -EINVAL && k.cools == calls);
+		if (!which) {
+			CHECK(!up_ring_peek_run(r, &peek));
+			CHECK(!up_ring_replace_run(r, req, 3));
+		}
+		fk_finish_run(&k, 0);
+		CHECK(!up_ring_poll_armed(r, &res, &status, &got) && got && !status);
+		CHECK(!up_ring_peek_run(r, &peek) && peek.index == 1);
+		req[1].slot[31] = UP_MGLRU_PAGES + 96;
+		k.handoff_rc = -ESTALE;
+		CHECK(up_ring_replace_run(r, req + 1, 2) == -ESTALE);
+		CHECK(up_ring_cool_run(r, &out) == -EINVAL && k.cools == calls);
+		k.handoff_rc = 0;
+		CHECK(!up_ring_replace_run(r, req + 1, 2));
+		sq = *k.sq;
+		polls = k.polls;
+		k.bad_cursor = which == 12 ? 8 : which;
+		if (which == 11)
+			k.job_phase = 2;
+		CHECK(up_ring_cool_run(r, NULL) == -EINVAL);
+		CHECK(up_ring_cool_run(r, &out) == expected && k.cools == calls + 1);
+		if (expected)
+			CHECK(!memcmp(&out, &sentinel, sizeof(out)));
+		else {
+			CHECK(out.seq == k.seq && out.index == 1 && out.batches == 3);
+			CHECK(out.marked[0] == (UINT64_C(1) << 63) && out.marked[1] == (UINT64_C(1) << 62));
+			CHECK((out.marked[127] >> 63) == (which == 12));
+		}
+		CHECK(up_ring_cool_run(r, &out) == -EALREADY && k.cools == calls + 1);
+		CHECK(!memcmp(k.sq, &sq, sizeof(sq)) && k.polls == polls);
+		k.bad_cursor = 0;
+		k.job_phase = 1;
+		fk_finish_run(&k, 0);
+		CHECK(!up_ring_poll_armed(r, &res, &status, &got) && got && !status);
+		CHECK(!up_ring_slot_since(r, k.seq, req[1].slot[31]));
+		CHECK(up_ring_slot_since(r, k.seq, UP_MGLRU_PAGES + 63));
+		CHECK(!up_ring_peek_run(r, &peek) && !up_ring_replace_run(r, req + 2, 1));
+		CHECK(up_ring_cool_run(r, &out) == -EINVAL && k.cools == calls + 1);
+		CHECK(!up_ring_cancel(r, &res, &status) && status == -ECANCELED);
+		CHECK(!up_ring_is_armed(r));
+	}
 	up_ring_close(r);
 	fk_free(&k);
 }
@@ -2198,6 +2322,7 @@ int main(void)
 	test_trim_suffix(31, false);
 	test_trim_suffix(32, false);
 	test_trim_suffix(7, true);
+	test_cool_run();
 	test_file_run_protocol();
 	printf("test-ring: %d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;

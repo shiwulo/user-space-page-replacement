@@ -900,6 +900,220 @@ static void test_trim_last_page(void)
 	upm_destroy(v);
 }
 
+/* Replay a run after two claims and two disjoint observation intervals.
+ * Only the daemon can certify which slots were excluded for young PTEs.
+ */
+static void test_replace_file_cooled(void)
+{
+	enum { base = 8192, words = (base + 256) / 64 };
+	struct upm_vec *v = mk(4, 256, 128), *stage, *trim, *copy;
+	struct upm_pick old[128] = { 0 }, first[96], ordinary[64], next[64];
+	struct upm_select_info si[4];
+	struct upm_page_info pi;
+	uint64_t cold[words] = { [130] = UINT64_MAX, [131] = UINT64_MAX };
+	uint64_t cooled[words] = { 0 };
+	uint32_t i;
+
+	for (i = base; i < base + 256; i++)
+		CHECK(add_old(v, i, UPM_FILE, 0, 0) == UPM_OK);
+	for (i = 0; i < 4; i++)
+		CHECK(upm_select_seeded(v, 0, UPM_MAX_BATCH, old + 32 * i, 32, si, 15 + i) == UPM_OK);
+	for (i = 0; i < 32; i++) {
+		uint64_t slot = old[i].cookie;
+
+		CHECK(upm_confirm(v, slot) == UPM_OK);
+		cold[slot / 64] &= ~(UINT64_C(1) << (slot % 64));
+	}
+	stage = upm_replace_file_run(v, old + 32, 3, cold, words, 19, first, si);
+	upm_destroy(v);
+	CHECK(stage && si[0].scanned == 108);
+	if (!stage)
+		return;
+	/* The first 128 slots cooled. Slots 128..143 are now hot. */
+	cold[128] = cold[129] = UINT64_MAX;
+	cold[130] &= ~UINT64_C(0xffff);
+	for (i = 0; i < 32; i++) {
+		uint64_t a = old[i].cookie, b = first[i].cookie;
+
+		CHECK(upm_confirm(stage, b) == UPM_OK);
+		cold[a / 64] &= ~(UINT64_C(1) << (a % 64));
+		cold[b / 64] &= ~(UINT64_C(1) << (b % 64));
+	}
+	cooled[128] = cold[128];
+	cooled[129] = cold[129];
+	trim = upm_replace_file_trim(stage, first + 32, 2, cold, words, 22, ordinary, si);
+	CHECK(trim && si[0].scanned == 63 && si[1].picked == 31);
+	copy = upm_replace_file_cooled(stage, first + 32, 2, cold, cooled, words, 22, next, si);
+	CHECK(copy && si[0].scanned == 63 && si[0].picked == 32 && si[0].tie_size == 63 &&
+	      si[1].scanned == 31 && si[1].picked == 32 && si[1].tie_size == 116 && si[1].tie_drawn == 1);
+	if (copy && trim) {
+		const struct upm_stats *st = upm_get_stats(copy);
+
+		for (i = 0; i < 63; i++)
+			CHECK(next[i].cookie == ordinary[i].cookie);
+		/* Independent SplitMix64 replay of the 116-way tie at seed 23. */
+		CHECK(next[63].cookie == base + 24 && next[63].seq == 0);
+		for (i = base; i < base + 128; i++) {
+			if (!(cooled[i / 64] & (UINT64_C(1) << (i % 64))))
+				continue;
+			CHECK(upm_page_info(copy, i, &pi) == UPM_OK && pi.eligible == (i == base + 24) &&
+			      pi.selected == pi.eligible && !pi.refs && !pi.tier);
+			CHECK(upm_page_info(stage, i, &pi) == UPM_OK && !pi.selected && !pi.eligible);
+		}
+		CHECK(st->rejected[UPM_REJ_KEEP] == 160 && st->selected == 288 && st->reclaimed == 64 &&
+		      !st->aged && !st->observed && !st->refault_hits && upm_selected_count(copy) == 64);
+		for (i = 0; i < 64; i++)
+			CHECK(upm_confirm(copy, next[i].cookie) == UPM_OK);
+		CHECK(upm_hist_evicted(copy, 0, UPM_FILE, 0) == 128 && upm_selfcheck(copy) == 0);
+		CHECK(add_old(copy, old[0].cookie, UPM_FILE, 0, UPM_F_REFAULT) == UPM_OK &&
+		      st->refault_hits == 1);
+	}
+	upm_destroy(copy);
+	/* Guest workload: stop touching offsets 0..15 only. Offset 5 was
+	 * already reclaimed by the prefix. Of 116 previously young slots,
+	 * precisely 15 now pass the independent cold probe.
+	 */
+	cold[128] &= UINT64_C(0xffff);
+	cold[129] = 0;
+	CHECK(cold[128] == UINT64_C(0xffdf));
+	copy = upm_replace_file_cooled(stage, first + 32, 2, cold, cooled, words, 22, next, si);
+	CHECK(copy && si[0].scanned == 63 && si[1].scanned == 31 && si[1].picked == 32 &&
+	      si[1].tie_size == 15 && si[1].tie_drawn == 1 && next[63].cookie == base + 1);
+	if (copy && trim) {
+		for (i = 0; i < 63; i++)
+			CHECK(next[i].cookie == ordinary[i].cookie);
+		CHECK(upm_page_info(copy, base + 1, &pi) == UPM_OK && pi.eligible && pi.selected);
+		CHECK(upm_page_info(copy, base + 24, &pi) == UPM_OK && !pi.eligible && !pi.selected);
+		CHECK(upm_page_info(copy, base + 5, &pi) == UPM_E_NOENT);
+		CHECK(upm_selfcheck(copy) == 0);
+	}
+	upm_destroy(copy);
+	/* Slot 2 was nominated in the initial run but superseded before
+	 * claim. A later observation can admit it, unlike a consumed slot.
+	 */
+	for (i = 32; i < 128 && old[i].cookie != base + 2; i++)
+		;
+	CHECK(i < 128);
+	cooled[128] = UINT64_C(1) << 2;
+	copy = upm_replace_file_cooled(stage, first + 32, 2, cold, cooled, words, 22, next, si);
+	CHECK(copy && si[1].picked == 32 && !si[1].tie_drawn && next[63].cookie == base + 2);
+	upm_destroy(copy);
+	upm_destroy(trim);
+	CHECK(upm_selected_count(stage) == 64 && upm_hist_evicted(stage, 0, UPM_FILE, 0) == 64 &&
+	      upm_selfcheck(stage) == 0);
+	upm_destroy(stage);
+}
+
+static void test_cooled_bounds(void)
+{
+	struct upm_vec *v = mk(4, 128, 0), *ref = mk(4, 64, 0), *copy;
+	struct upm_pick old[64] = { 0 }, next[64], expected[32];
+	struct upm_select_info si[2], draw;
+	struct upm_page_info pi;
+	uint64_t cold[2] = { UINT64_MAX, UINT64_MAX }, cooled[2] = { UINT64_MAX, UINT64_MAX };
+	uint32_t i;
+
+	/* The extra pool outranks every original pick on refs, but may only
+	 * fill a shortfall. Put a cost boundary inside the extra pool.
+	 */
+	for (i = 0; i < 64; i++)
+		CHECK(add_old(v, i, UPM_FILE, 3, 0) == UPM_OK);
+	for (i = 64; i < 128; i++) {
+		uint32_t cost = (i > 64) + (i == 127);
+
+		CHECK(addp(v, i, UPM_FILE, 0, 0) == UPM_OK && upm_set_cost(v, i, cost) == UPM_OK);
+		CHECK(add_old(ref, i, UPM_FILE, 0, 0) == UPM_OK && upm_set_cost(ref, i, cost) == UPM_OK);
+	}
+	for (i = 0; i < 2; i++)
+		CHECK(sel(v, 0, old + 32 * i, 32, si) == UPM_OK && si->picked == 32);
+	CHECK(!upm_replace_file_cooled(v, old, 2, cold, NULL, 2, 51, next, si) && si->status == UPM_E_INVAL);
+	copy = upm_replace_file_cooled(v, old, 2, cold, cooled, 2, 51, next, si);
+	CHECK(copy && si[0].scanned == 64 && si[1].picked == 32 && !si[1].tie_drawn);
+	if (copy) {
+		for (i = 0; i < 64; i++)
+			CHECK(next[i].cookie < 64);
+		CHECK(upm_page_info(copy, 64, &pi) == UPM_OK && !pi.eligible && !pi.selected);
+		upm_destroy(copy);
+	}
+	cold[0] = UINT32_MAX;
+	next[0].cookie = 999;
+	CHECK(!upm_replace_file_cooled(v, old, 2, cold, cooled, 2, 51, next, si));
+	CHECK(si->status == UPM_NO_CANDIDATE && si->scanned == 32 && !si->picked && next[0].cookie == 999);
+	cold[0] |= UINT64_C(1) << 32;
+	CHECK(upm_select_seeded(ref, 0, UPM_MAX_BATCH, expected, 31, &draw, 52) == UPM_OK);
+	copy = upm_replace_file_cooled(v, old, 2, cold, cooled, 2, 51, next, si);
+	CHECK(copy && si[0].scanned == 33 && si[1].scanned == 1 && si[1].picked == 32 &&
+	      si[1].tie_size == 62 && si[1].tie_drawn == 30);
+	if (copy) {
+		for (i = 0; i < 33; i++)
+			CHECK(next[i].cookie < 33);
+		for (i = 0; i < 31; i++)
+			CHECK(next[33 + i].cookie == expected[i].cookie);
+		CHECK(upm_selfcheck(copy) == 0);
+		upm_destroy(copy);
+	}
+	cooled[1] = 3;
+	next[35].cookie = 999;
+	copy = upm_replace_file_cooled(v, old, 2, cold, cooled, 2, 51, next, si);
+	CHECK(copy && si[1].picked == 3 && !si[1].tie_drawn && next[33].cookie == 64 &&
+	      next[34].cookie == 65 && next[35].cookie == 999 && upm_selected_count(copy) == 35);
+	upm_destroy(copy);
+	CHECK(upm_selected_count(v) == 64 && !upm_get_stats(v)->rejected_pages && !upm_selfcheck(v));
+	upm_destroy(v);
+	upm_destroy(ref);
+}
+
+static void test_cooled_guards(void)
+{
+	struct upm_vec *v = mk(4, 256, 256), *copy;
+	struct upm_pick old[32] = { 0 }, next[32];
+	struct upm_select_info si;
+	uint64_t cold = UINT64_MAX ^ UINT64_C(0xf0000000), cooled = UINT64_MAX;
+	uint32_t i;
+
+	evict_refault(v, UPM_FILE, 100, 0, 0);
+	evict_refault(v, UPM_FILE, 100, 2, 100);
+	CHECK(upm_get_tier_idx(v, UPM_FILE) == 0);
+	for (i = 0; i < 32; i++)
+		CHECK(add_old(v, i, UPM_FILE, 0, 0) == UPM_OK);
+	CHECK(addp(v, 32, UPM_FILE, 2, 0) == UPM_OK); /* protected tier */
+	CHECK(addp(v, 33, UPM_ANON, 0, UPM_F_SWAPCACHE) == UPM_OK);
+	CHECK(addp(v, 34, UPM_FILE, 0, UPM_F_ACTIVE) == UPM_OK);
+	CHECK(addp(v, UINT64_MAX, UPM_FILE, 0, 0) == UPM_OK);
+	CHECK(addp(v, 35, UPM_FILE, 0, 0) == UPM_OK);
+	CHECK(sel(v, 0, old, 32, &si) == UPM_OK && si.picked == 32);
+	copy = upm_replace_file_cooled(v, old, 1, &cold, &cooled, 1, 19, next, &si);
+	CHECK(copy && si.scanned == 28 && si.picked == 29 && next[28].cookie == 35);
+	upm_destroy(copy);
+	CHECK(upm_selected_count(v) == 32 && !upm_selfcheck(v));
+	upm_destroy(v);
+}
+
+static void test_cooled_window(void)
+{
+	enum { limit = UPM_MAX_BATCH + 32, words = limit / 64 + 1 };
+	struct upm_vec *v = mk(4, limit + 1, 0), *copy;
+	struct upm_pick old[32] = { 0 }, next[32];
+	struct upm_select_info si;
+	uint64_t cold[words], cooled[words];
+	uint32_t i;
+
+	for (i = 0; i < 32; i++)
+		CHECK(add_old(v, i, UPM_FILE, 0, 0) == UPM_OK);
+	/* The sole zero-ref supplement would win outside the scan bound. */
+	for (i = 32; i <= limit; i++)
+		CHECK(addp(v, i, UPM_FILE, i != limit, 0) == UPM_OK);
+	CHECK(sel(v, 0, old, 32, &si) == UPM_OK && si.picked == 32);
+	memset(cold, 0xff, sizeof(cold));
+	memset(cooled, 0xff, sizeof(cooled));
+	cold[0] &= ~(UINT64_C(1) << 31);
+	copy = upm_replace_file_cooled(v, old, 1, cold, cooled, words, 42, next, &si);
+	CHECK(copy && si.scanned == 31 && si.picked == 32 && si.tie_size == UPM_MAX_BATCH &&
+	      si.tie_drawn == 1 && next[31].cookie >= 32 && next[31].cookie < limit);
+	upm_destroy(copy);
+	upm_destroy(v);
+}
+
 static void test_errors_and_bounds(void)
 {
 	struct upm_cfg bad = { .window = 5, .capacity = 4 };
@@ -1088,6 +1302,10 @@ int main(void)
 	test_replace_file_run_window();
 	test_replace_file_trim();
 	test_trim_last_page();
+	test_replace_file_cooled();
+	test_cooled_bounds();
+	test_cooled_guards();
+	test_cooled_window();
 	test_errors_and_bounds();
 	test_never_nominate_hot();
 	test_aging_need_and_order();
