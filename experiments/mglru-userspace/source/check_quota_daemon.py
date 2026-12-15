@@ -9,6 +9,7 @@ from check_repeat import fields, check
 
 POLICIES = ("anon", "file", "balanced")
 PLANS = ("plan-file", "plan-anon", "plan-balanced", "plan-only")
+WIDE = ("wide-anon", "wide-file", "wide-balanced")
 U64 = (1 << 64) - 1
 UINT = r"([0-9]{1,20})"
 
@@ -16,7 +17,7 @@ UINT = r"([0-9]{1,20})"
 def amounts(policy, b):
     if policy == "plan-only":
         return (0, b) if b <= 384 else (0, 0)
-    if policy in PLANS:
+    if policy in PLANS + WIDE:
         policy = policy[5:]
         if b == 1:
             return (0, 1) if policy == "file" else (1, 0)
@@ -63,9 +64,10 @@ def cold_mask(flags, seq):
     return "".join(f"{mask >> i & U64:016x}" for i in range(0, 512, 64))
 
 
-def pick(line, gen, name):
+def pick(line, gen, name, window=None):
+    extra = "" if window is None else f" window={window}"
     alphabet = "014589cd" if name == "anon" else "01"
-    m = re.fullmatch(rf"QD_PICK gen={gen} name={name} seq={UINT} flags=([{alphabet}]{{512}}) "
+    m = re.fullmatch(rf"QD_PICK gen={gen} name={name}{extra} seq={UINT} flags=([{alphabet}]{{512}}) "
                      r"mask=([0-9a-f]{128})", line)
     check(m and 0 < int(m[1]) <= U64 and m[3] == cold_mask(m[2], int(m[1])), line)
     mask = sum(int(m[3][j:j+16], 16) << (4*j) for j in range(0, 128, 16))
@@ -74,8 +76,10 @@ def pick(line, gen, name):
 
 def verify_daemon(take, policy):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
-    check(policy in POLICIES + PLANS, policy)
+    check(policy in POLICIES + PLANS + WIDE, policy)
     result = []
+    width = 4 if policy in WIDE else 1
+    capacity = width * 384
     digest = table_hash(policy)
     while True:
         line = take("QD_")
@@ -84,13 +88,23 @@ def verify_daemon(take, policy):
             check(end["staged"] == end["retired"] == len(result), end)
             return result
         gen = len(result) + 1
-        a, selected = pick(line, gen, "anon")
-        f, _ = pick(take("QD_PICK "), gen, "file")
-        check(a + 1 == f and (not result or result[-1]["seq_file"] < a and
-                               result[-1]["reason"] != "stop"), line)
+        selected = []
+        for slot in range(width * 2):
+            if slot:
+                line = take("QD_PICK ")
+            name = "anon" if slot < width else "file"
+            seq, flags = pick(line, gen, name, slot % width if width > 1 else None)
+            if slot == 0:
+                a = seq
+                check(not result or (result[-1]["seq_file"] + width <= a and
+                                     result[-1]["reason"] != "stop"), line)
+            check(seq == a + slot, line)
+            if slot < width:
+                selected.extend(flags)
+        f = a + width
         line = take("QD_STAGED ")
         check(line == f"QD_STAGED gen={gen} policy={policy} seq_anon={a} seq_file={f} "
-              f"hash={digest} anon=384 file=384", line)
+              f"hash={digest} anon={capacity} file={capacity}", line)
         line = take("QD_RETIRE ")
         m = re.fullmatch(rf"QD_RETIRE gen={gen} reason=(pri|timer|stop) waits={UINT} "
                          rf"count={UINT} overflow=0", line)
@@ -102,14 +116,14 @@ def verify_daemon(take, policy):
             row = fields(take("QD_ROW "), "gen " + ROW)
             check(row.pop("gen") == gen and row["idx"] == idx and max(row.values()) < 2**32, row)
             b = row["before_anon"] + row["before_file"]
-            check((1 if policy in PLANS else 2) <= b <= 512 and 1 <= row["priority"] <= 12, row)
+            check((1 if policy in PLANS + WIDE else 2) <= b <= 512 and 1 <= row["priority"] <= 12, row)
             check(sum(amounts(policy, b)) == b, row)
             for name, n in zip(NAMES, amounts(policy, b)):
                 t = totals[name]
                 cap = row["cap_" + name]
-                check(cap > 0 and (0 if policy in PLANS else 1) <= row["before_" + name] <= cap
+                check(cap > 0 and (0 if policy in PLANS + WIDE else 1) <= row["before_" + name] <= cap
                       and row["assigned_" + name] == n
-                      <= min(cap, 384 - t["taken"]), row)
+                      <= min(cap, capacity - t["taken"]), row)
                 check(row["reclaimed_" + name] <= row["isolated_" + name]
                       <= row["taken_" + name] <= n, row)
                 for key in t:
@@ -120,7 +134,7 @@ def verify_daemon(take, policy):
         for name in NAMES:
             prefix = f"QD_CLASS gen={gen} name={name} "
             t = fields("CLASS " + take(prefix)[len(prefix):], CLASS)
-            check(t["selected"] == 384 == t["taken"] + t["queued"] + t["dropped"] and
+            check(t["selected"] == capacity == t["taken"] + t["queued"] + t["dropped"] and
                   t["direct"] == t["taken"] and t["kswapd"] == t["fallback"] == 0 and
                   all(t[k] == v for k, v in totals[name].items()), t)
             entry[name] = t
@@ -144,7 +158,7 @@ def verify_text(text, policy):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in POLICIES + PLANS:
+    if len(sys.argv) != 3 or sys.argv[1] not in POLICIES + PLANS + WIDE:
         sys.exit("usage: check_quota_daemon.py POLICY daemon.log")
     logs = verify_text(Path(sys.argv[2]).read_text(), sys.argv[1])
     print(f"generations={len(logs)} rounds={sum(e['count'] for e in logs)}")

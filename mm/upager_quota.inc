@@ -73,16 +73,16 @@ static long ub_quota_retire(struct ub_ticket *t, unsigned int cmd, unsigned long
 	return copy_to_user((void __user *)arg, &q->result, sizeof(q->result)) ? -EFAULT : 0;
 }
 
-static bool ub_quota_valid(const struct up_quota_reply *r, bool plan)
+static bool ub_quota_valid(const u16 *anon, const u16 *file, bool plan, unsigned int limit)
 {
 	unsigned int b;
 
 	for (b = 0; b <= 512; b++) {
-		unsigned int a = r->anon[b], f = r->file[b];
+		unsigned int a = anon[b], f = file[b];
 
 		if (!a && !f)
 			continue;
-		if ((!plan && (!a || !f)) || a + f != b || a > 384 || f > 384)
+		if ((!plan && (!a || !f)) || a + f != b || a > limit || f > limit)
 			return false;
 	}
 	return true;
@@ -95,7 +95,7 @@ static bool ub_quota_take(struct ub_ticket *t, struct scan_control *sc,
 	struct ub_quota *q = t->quota;
 	struct up_quota_result *r = &q->result;
 	unsigned int b = nr[LRU_INACTIVE_ANON] + nr[LRU_INACTIVE_FILE];
-	unsigned int a = q->table->anon[b], f = q->table->file[b];
+	unsigned int a = q->anon[b], f = q->file[b];
 
 	lockdep_assert_held(&ub_ticket_lock);
 	if (q->running || (!a && !f) || a > caps[0] || f > caps[1] ||

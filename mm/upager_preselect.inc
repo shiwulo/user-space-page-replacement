@@ -12,7 +12,8 @@ struct ub_chain {
 };
 
 struct ub_quota {
-	struct up_quota_reply *table;
+	struct up_batch_reply *table;
+	const u16 *anon, *file;
 	struct up_quota_result result;
 	struct up_quota_round row;
 	bool plan, running, closing, releasing, released, late;
@@ -196,7 +197,7 @@ static int ub_pre_snapshot(struct file *file, unsigned int windows, bool backgro
 			goto out;
 		}
 	}
-	if (target && windows == 2) {
+	if (target && (windows == 2 || windows == UP_WIDE_WINDOWS)) {
 		t->quota = kzalloc(sizeof(*t->quota), GFP_KERNEL);
 		if (!t->quota) {
 			rc = -ENOMEM;
@@ -227,7 +228,7 @@ static int ub_pre_snapshot(struct file *file, unsigned int windows, bool backgro
 		rc = -ENOSPC;
 		goto out;
 	}
-	/* Joint bindings use one shared window or one per class. */
+	/* Joint bindings use one shared window or equal windows per class. */
 	t->mixed = target && windows == 1;
 	t->lru = lru;
 	t->windows = windows;
@@ -381,8 +382,10 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 	DECLARE_BITMAP(allowed, UP_BG_WINDOWS * 256);
 	unsigned int authorized = 0, first = 0;
 	bool empty_table = false, release = false;
+	bool wide = t->quota && t->windows == UP_WIDE_WINDOWS;
+	const u16 *anon = NULL, *file_budget = NULL;
 
-	if (n != (t->quota ? sizeof(struct up_quota_reply) :
+	if (n != (wide ? sizeof(struct up_wide_reply) : t->quota ? sizeof(struct up_quota_reply) :
 		  sizeof(r[0]) * t->windows * (t->chain ? 2 : 1)))
 		return -EMSGSIZE;
 	r = memdup_user(buf, n);
@@ -414,12 +417,21 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 		}
 	}
 	if (t->quota) {
-		struct up_quota_reply *table = (struct up_quota_reply *)r;
+		if (wide) {
+			struct up_wide_reply *w = (struct up_wide_reply *)r;
 
-		if (!ub_quota_valid(table, t->quota->plan))
+			anon = w->anon;
+			file_budget = w->file;
+		} else {
+			struct up_quota_reply *q = (struct up_quota_reply *)r;
+
+			anon = q->anon;
+			file_budget = q->file;
+		}
+		if (!ub_quota_valid(anon, file_budget, t->quota->plan, t->windows / 2 * 384))
 			goto invalid;
-		empty_table = !memchr_inv(table->anon, 0, sizeof(table->anon)) &&
-			      !memchr_inv(table->file, 0, sizeof(table->file));
+		empty_table = !memchr_inv(anon, 0, 513 * sizeof(*anon)) &&
+			      !memchr_inv(file_budget, 0, 513 * sizeof(*file_budget));
 	}
 	if (t->mixed && (hweight64(r->mask[0]) != 32 ||
 			 !lower_32_bits(r->mask[0]) || !upper_32_bits(r->mask[0])))
@@ -445,14 +457,15 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 					authorized++;
 				}
 				picks[keep++] = f;
-				if (!i)
+				if (i < t->windows / 2)
 					first++;
 			}
 		}
 	}
 	spin_lock(&ub_ticket_lock);
 	t->writing = false;
-	if (t->quota && (first != 384 || keep != 768)) {
+	/* Each mask has already been bounded by its individual limit. */
+	if (t->quota && (first != t->windows / 2 * 384 || keep != t->windows * 384)) {
 		rc = -EINVAL;
 		goto fail;
 	}
@@ -475,7 +488,9 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 	if (t->quota) {
 		struct up_quota_result *result = &t->quota->result;
 
-		t->quota->table = (struct up_quota_reply *)r;
+		t->quota->table = r;
+		t->quota->anon = anon;
+		t->quota->file = file_budget;
 		result->anon.selected = result->anon.queued = first;
 		result->file.selected = result->file.queued = keep - first;
 	}
@@ -798,7 +813,8 @@ static int ub_install(struct mem_cgroup *memcg, struct ub_ticket *parent,
 		rc = PTR_ERR(ticket);
 		goto put_fd;
 	}
-	rc = ub_create(ticket, joint_cmd ? (joint_cmd == UP_PRE_BIND_MIX ? 1 : 2) :
+	rc = ub_create(ticket, joint_cmd == UP_PRE_BIND_WIDE ? UP_WIDE_WINDOWS :
+		       joint_cmd ? (joint_cmd == UP_PRE_BIND_MIX ? 1 : 2) :
 		       (background || is_active_lru(lru)) ? UP_BG_WINDOWS : UP_PRE_WINDOWS,
 		       background, memcg, parent, lru, chain);
 	if (rc) {
@@ -806,7 +822,7 @@ static int ub_install(struct mem_cgroup *memcg, struct ub_ticket *parent,
 		goto put_fd;
 	}
 	/* Only the ioctl caller can commit, after fd_install. */
-	if (joint_cmd == UP_PRE_BIND_PLAN) {
+	if (joint_cmd == UP_PRE_BIND_PLAN || joint_cmd == UP_PRE_BIND_WIDE) {
 		struct ub_ticket *t = ticket->private_data;
 
 		t->quota->plan = true;
@@ -846,7 +862,8 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	if (cmd != UP_PRE_BIND && cmd != UP_PRE_BIND_ANON && cmd != UP_PRE_BIND_AGE_FILE &&
 	    cmd != UP_PRE_BIND_CHAIN && cmd != UP_PRE_BIND_CHAIN_ANON &&
 	    cmd != UP_PRE_BIND_BACKGROUND && cmd != UP_PRE_BIND_MIX &&
-	    cmd != UP_PRE_BIND_QUOTA && cmd != UP_PRE_BIND_PLAN && cmd != UP_PRE_FILE_BUSY)
+	    cmd != UP_PRE_BIND_QUOTA && cmd != UP_PRE_BIND_PLAN &&
+	    cmd != UP_PRE_BIND_WIDE && cmd != UP_PRE_FILE_BUSY)
 		return -ENOTTY;
 	if (!(ctl->f_mode & FMODE_WRITE) || !capable(CAP_SYS_ADMIN))
 		return -EPERM;
@@ -867,6 +884,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 		goto put_css;
 	switch (cmd) {
 	case UP_PRE_BIND_MIX:
+	case UP_PRE_BIND_WIDE:
 	case UP_PRE_BIND_PLAN:
 	case UP_PRE_BIND_QUOTA:
 		rc = ub_install(memcg, NULL, LRU_INACTIVE_ANON, false, false, cmd);

@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 import unittest
 
-from check_quota_daemon import POLICIES, PLANS, verify_text
+from check_quota_daemon import POLICIES, PLANS, WIDE, verify_text
 
 
 class TestQuotaDaemon(unittest.TestCase):
@@ -16,22 +16,31 @@ class TestQuotaDaemon(unittest.TestCase):
             subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                             "-I", str(root / "include"), "-idirafter", str(root / "../../../include/uapi"), str(root / "test-quota-daemon.c"),
                             "-o", str(exe)], check=True)
-            cls.logs = {p: subprocess.check_output([exe, p], text=True) for p in POLICIES + PLANS}
+            cls.logs = {p: subprocess.check_output([exe, p], text=True) for p in POLICIES + PLANS + WIDE}
 
     def test_policies(self):
         for policy, log in self.logs.items():
             cases = verify_text(log, policy)
             self.assertEqual([e["count"] for e in cases], [0, 2, 0, 0])
-            self.assertEqual(cases[2]["anon"]["dropped"], 384)
-            if policy in PLANS:
+            self.assertEqual(cases[2]["anon"]["dropped"], 1536 if policy in WIDE else 384)
+            if policy in PLANS + WIDE:
                 row = cases[1]["rows"][0]
                 self.assertEqual((row["before_anon"], row["before_file"]), (0, 1))
-                self.assertEqual(row["assigned_anon"], int(policy in ("plan-anon", "plan-balanced")))
+                self.assertEqual(row["assigned_anon"], int(policy[5:] in ("anon", "balanced")))
                 with self.assertRaises(ValueError):
                     verify_text(log.replace("cap_anon=1 ", "cap_anon=0 ", 1), policy)
                 continue
             self.assertEqual(cases[1]["rows"][0]["assigned_anon"],
                              {"anon": 5, "file": 1, "balanced": 3}[policy])
+
+    def test_wide_shape(self):
+        log = self.logs["wide-file"]
+        for old, replacement in (("window=3 seq=8 ", "window=3 seq=7 "),
+                                 ("window=2 seq=3 ", "window=1 seq=3 "),
+                                 ("seq_file=5 ", "seq_file=2 "),
+                                 ("selected=1536 ", "selected=384 ")):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                verify_text(log.replace(old, replacement, 1), "wide-file")
 
     def test_corruption(self):
         log = self.logs["anon"]

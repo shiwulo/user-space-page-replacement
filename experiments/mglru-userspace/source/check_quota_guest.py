@@ -5,8 +5,11 @@ from check_repeat import check, fields
 
 
 def verify_guest(take, suite):
-    blocked = suite == "qd-blocked"
+    wide_guard = suite == "qd-wide-guard"
+    blocked = wide_guard or suite == "qd-blocked"
     a, v0 = baseline(take)
+    if wide_guard:
+        check(take("MIX_WIDE ") == "MIX_WIDE guards=26 unused=3072", suite)
     limit = fields(take("MIX_LIMIT "), "bytes noswap swappiness")
     check(limit == dict(bytes=(a["bytes"] // PAGE - 128) * PAGE,
                         noswap=0, swappiness=200 if blocked else 100), limit)
@@ -33,7 +36,7 @@ def verify_guest(take, suite):
         check(w["first"] == (waves[-1][0]["last"] + 1 if waves else 2)
               and w["last"] >= w["first"], w)
         waves.append((w, z, v))
-    policy = "plan-file" if blocked else suite[10:] if series else suite[3:]
+    policy = "wide-file" if wide_guard else "plan-file" if blocked else suite[10:] if series else suite[3:]
     if burst:
         policy = suite[9:]
     only = policy == "plan-only"

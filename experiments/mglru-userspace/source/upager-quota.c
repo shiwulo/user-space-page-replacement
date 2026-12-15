@@ -13,9 +13,13 @@
 #include <unistd.h>
 #include "upager_select_batch.h"
 
-enum policy { ANON, FILE_FIRST, BALANCED, PLAN_ANON, PLAN_FILE, PLAN_BALANCED, PLAN_ONLY };
+enum policy {
+	ANON, FILE_FIRST, BALANCED, PLAN_ANON, PLAN_FILE, PLAN_BALANCED, PLAN_ONLY,
+	WIDE_ANON, WIDE_FILE, WIDE_BALANCED, POLICY_COUNT
+};
 static const char *const policies[] = {
-	"anon", "file", "balanced", "plan-anon", "plan-file", "plan-balanced", "plan-only"
+	"anon", "file", "balanced", "plan-anon", "plan-file", "plan-balanced", "plan-only",
+	"wide-anon", "wide-file", "wide-balanced"
 };
 static const char *const names[] = {"anon", "file"};
 
@@ -28,74 +32,99 @@ static int64_t now_ms(void)
 	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-static int prepare(const struct up_batch_offer q[2], struct up_quota_reply *r,
+union wire_reply {
+	struct up_quota_reply quota;
+	struct up_wide_reply wide;
+};
+
+struct reply {
+	struct up_batch_reply *masks;
+	__u16 *anon, *file;
+	size_t size;
+	unsigned windows; /* per class */
+};
+
+static struct reply reply_for(union wire_reply *buf, enum policy p)
+{
+	memset(buf, 0, sizeof(*buf));
+	if (p >= WIDE_ANON)
+		return (struct reply){ buf->wide.masks, buf->wide.anon, buf->wide.file,
+				       sizeof(buf->wide), 4 };
+	return (struct reply){ buf->quota.masks, buf->quota.anon, buf->quota.file,
+			       sizeof(buf->quota), 1 };
+}
+
+static int prepare(const struct up_batch_offer *q, struct reply r,
 		   enum policy policy, uint64_t last)
 {
-	memset(r, 0, sizeof(*r));
-	if (q[0].seq <= last || !q[1].seq || q[1].seq != q[0].seq + 1)
+	if (q[0].seq <= last || q[0].seq > UINT64_MAX - (2 * r.windows - 1))
 		return EPROTO;
-	for (unsigned k = 0; k < 2; k++) {
+	for (unsigned k = 0; k < 2 * r.windows; k++) {
+		unsigned file = k >= r.windows;
 		uint64_t mask[8];
 
-		if (q[k].count != 512 || q[k].limit != 384)
+		if (q[k].seq != q[0].seq + k || q[k].count != 512 || q[k].limit != 384)
 			return EPROTO;
 		for (unsigned i = 0; i < 512; i++) {
 			unsigned f = q[k].flags[i];
 			unsigned allowed = UP_BATCH_REFERENCED |
-				(k ? UP_BATCH_FILE : UP_BATCH_DIRTY | UP_BATCH_UNMAPPED_SWAP);
+				(file ? UP_BATCH_FILE : UP_BATCH_DIRTY | UP_BATCH_UNMAPPED_SWAP);
 
-			if (!!(f & UP_BATCH_FILE) != k || (f & ~allowed))
+			if (!!(f & UP_BATCH_FILE) != file || (f & ~allowed))
 				return EPROTO;
 		}
 		if (up_select_batch(q[k].flags, 512, 384, UP_POLICY_COLD_FIRST,
 				    UINT64_C(927351) + q[k].seq, mask))
 			return EPROTO;
-		r->masks[k].seq = q[k].seq;
-		memcpy(r->masks[k].mask, mask, sizeof(mask));
+		r.masks[k].seq = q[k].seq;
+		memcpy(r.masks[k].mask, mask, sizeof(mask));
 	}
 	if (policy == PLAN_ONLY) {
 		for (unsigned b = 1; b <= 384; b++)
-			r->file[b] = b;
+			r.file[b] = b;
 		return 0;
 	}
 	if (policy >= PLAN_ANON) {
-		policy -= PLAN_ANON;
-		r->anon[1] = policy != FILE_FIRST;
-		r->file[1] = policy == FILE_FIRST;
+		policy -= policy >= WIDE_ANON ? WIDE_ANON : PLAN_ANON;
+		r.anon[1] = policy != FILE_FIRST;
+		r.file[1] = policy == FILE_FIRST;
 	}
 	for (unsigned b = 2; b <= 512; b++) {
 		unsigned h = (3 * b + 2) / 4;
 
 		if (h >= b)
 			h = b - 1;
-		r->anon[b] = policy == BALANCED ? (b + 1) / 2 : policy == ANON ? h : b - h;
-		r->file[b] = b - r->anon[b];
+		r.anon[b] = policy == BALANCED ? (b + 1) / 2 : policy == ANON ? h : b - h;
+		r.file[b] = b - r.anon[b];
 	}
 	return 0;
 }
 
-static void staged(uint64_t gen, const struct up_batch_offer q[2],
-		   const struct up_quota_reply *r, enum policy p)
+static void staged(uint64_t gen, const struct up_batch_offer *q, struct reply r, enum policy p)
 {
 	uint64_t hash = UINT64_C(14695981039346656037);
 
 	for (unsigned i = 0; i <= 512; i++) {
-		uint32_t pair = r->anon[i] | ((uint32_t)r->file[i] << 16);
+		uint32_t pair = r.anon[i] | ((uint32_t)r.file[i] << 16);
 
 		for (unsigned j = 0; j < 32; j += 8)
 			hash = (hash ^ ((pair >> j) & 255)) * UINT64_C(1099511628211);
 	}
-	for (unsigned k = 0; k < 2; k++) {
-		printf("QD_PICK gen=%" PRIu64 " name=%s seq=%llu flags=", gen, names[k], q[k].seq);
+	for (unsigned k = 0; k < 2 * r.windows; k++) {
+		printf("QD_PICK gen=%" PRIu64 " name=%s", gen, names[k / r.windows]);
+		if (r.windows > 1)
+			printf(" window=%u", k % r.windows);
+		printf(" seq=%llu flags=", q[k].seq);
 		for (unsigned i = 0; i < 512; i++)
 			putchar("0123456789abcdef"[q[k].flags[i] & 15]);
 		printf(" mask=");
 		for (unsigned i = 0; i < 8; i++)
-			printf("%016llx", r->masks[k].mask[i]);
+			printf("%016llx", r.masks[k].mask[i]);
 		putchar('\n');
 	}
 	printf("QD_STAGED gen=%" PRIu64 " policy=%s seq_anon=%llu seq_file=%llu hash=%016" PRIx64
-	       " anon=384 file=384\n", gen, policies[p], q[0].seq, q[1].seq, hash);
+	       " anon=%u file=%u\n", gen, policies[p], q[0].seq, q[r.windows].seq,
+	       hash, 384 * r.windows, 384 * r.windows);
 }
 
 static int report(uint64_t gen, const char *reason, unsigned waits, const struct up_quota_result *q)
@@ -224,8 +253,10 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p)
 	enum event why;
 
 	for (;;) {
-		struct up_batch_offer q[2];
-		struct up_quota_reply r;
+		struct up_batch_offer q[8];
+		union wire_reply buf;
+		struct reply r = reply_for(&buf, p);
+		size_t bytes = 2 * r.windows * sizeof(*q);
 		struct up_quota_result result = {};
 		unsigned waits = 0;
 		int rc = wait_event(ep, sig, next, &why);
@@ -237,7 +268,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p)
 		int64_t start = now_ms();
 		if (start < 0)
 			return errno;
-		int fd = ioctl(ctl, p >= PLAN_ANON ? UP_PRE_BIND_PLAN : UP_PRE_BIND_QUOTA, &cg);
+		int fd = ioctl(ctl, p >= WIDE_ANON ? UP_PRE_BIND_WIDE :
+			       p >= PLAN_ANON ? UP_PRE_BIND_PLAN : UP_PRE_BIND_QUOTA, &cg);
 		if (fd < 0) {
 			if (errno != EAGAIN && errno != EBUSY && errno != EINTR)
 				return errno;
@@ -245,18 +277,18 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p)
 			next = start + 50;
 			continue;
 		}
-		ssize_t n = read(fd, q, sizeof(q));
-		if (n != sizeof(q))
+		ssize_t n = read(fd, q, bytes);
+		if (n < 0 || (size_t)n != bytes)
 			rc = n < 0 ? errno : EPROTO;
 		if (!rc)
-			rc = prepare(q, &r, p, last);
+			rc = prepare(q, r, p, last);
 		if (!rc)
 			rc = watch(ep, fd, EPOLLPRI);
 		if (!rc)
 			rc = wait_event(ep, sig, 0, &why);
 		if (!rc && why != STOP) {
-			n = write(fd, &r, sizeof(r));
-			if (n != sizeof(r))
+			n = write(fd, &buf, r.size);
+			if (n < 0 || (size_t)n != r.size)
 				rc = n < 0 ? errno : EPROTO;
 		}
 		if (rc || why == STOP) {
@@ -266,8 +298,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p)
 				return rc;
 			break;
 		}
-		last = q[1].seq;
-		staged(++gen, q, &r, p);
+		last = q[2 * r.windows - 1].seq;
+		staged(++gen, q, r, p);
 		rc = wait_event(ep, sig, start + 1400, &why);
 		int err = retire(fd, &result, &waits);
 		if (close(fd) && !rc)
@@ -310,11 +342,11 @@ int main(int argc, char **argv)
 		else
 			break;
 	}
-	for (p = ANON; p <= PLAN_ONLY && name && strcmp(name, policies[p]); p++)
+	for (p = ANON; p < POLICY_COUNT && name && strcmp(name, policies[p]); p++)
 		;
-	if (argc != 5 || !path || !name || p > PLAN_ONLY) {
+	if (argc != 5 || !path || !name || p >= POLICY_COUNT) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

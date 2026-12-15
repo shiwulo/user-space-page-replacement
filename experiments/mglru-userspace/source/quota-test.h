@@ -198,3 +198,41 @@ static void quota_guards(int ctl, int cg)
 		       r.anon.queued + r.file.queued, r.anon.dropped + r.file.dropped);
 	}
 }
+
+static void wide_guards(int ctl, int cg)
+{
+	struct up_batch_offer offers[UP_WIDE_WINDOWS];
+	struct up_wide_reply r = {};
+	struct up_quota_result result;
+	int fd = ioctl(ctl, UP_PRE_BIND_WIDE, &cg);
+	struct pollfd p = { .fd = fd, .events = POLLPRI };
+
+	check(fd >= 0 && read(fd, offers, sizeof(offers)) == sizeof(offers), "wide offers");
+	for (unsigned i = 0; i < UP_WIDE_WINDOWS; i++) {
+		check(offers[i].count == 512 && offers[i].limit == 384, "wide size");
+		r.masks[i].seq = offers[i].seq;
+		for (unsigned j = 0; j < 6; j++)
+			r.masks[i].mask[j] = UINT64_MAX;
+	}
+	check(write(fd, &r, sizeof(struct up_quota_reply)) < 0 && errno == EMSGSIZE, "short wide");
+	for (unsigned i = 0; i < UP_WIDE_WINDOWS; i++) {
+		r.masks[i].seq++;
+		check(write(fd, &r, sizeof(r)) < 0 && errno == ESTALE, "wide sequence");
+		r.masks[i].seq--;
+		r.masks[i].mask[0]--;
+		check(write(fd, &r, sizeof(r)) < 0 && errno == EINVAL, "wide missing");
+		r.masks[i].mask[0]++;
+		r.masks[i].mask[6] = 1;
+		check(write(fd, &r, sizeof(r)) < 0 && errno == EINVAL, "wide excess");
+		r.masks[i].mask[6] = 0;
+	}
+	r.file[512] = 511;
+	check(write(fd, &r, sizeof(r)) < 0 && errno == EINVAL, "wide sum");
+	r.file[512] = 0;
+	check(write(fd, &r, sizeof(r)) == sizeof(r) && poll(&p, 1, 0) == 1 &&
+	      p.revents == POLLPRI, "empty wide");
+	check(!ioctl(fd, UP_PRE_QUOTA_RETIRE, &result) && !result.count && !result.overflow &&
+	      result.anon.queued == 1536 && result.file.queued == 1536 && !close(fd),
+	      "wide retire");
+	printf("MIX_WIDE guards=26 unused=3072\n");
+}

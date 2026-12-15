@@ -1272,3 +1272,41 @@ daemon 收到 PLAN 退役通知並記帳後，以可被停機訊號中斷的 50 
 - qd-burst-plan-file 符合序列 `badb06c9c637d9c184724282a843a9d4d7ee2d589c95110e8890e44902e4b7de`
 - qd-burst-plan-only 符合序列 `9b290b51fafc40d48485fb5bbc86b0c61f0bff18f858426ada5c799804c474c7`
 - qd-burst-plan-only 符合序列 `6df4bef59b8fd8d5dabd2a8e454f908fb5ad7441fae40e397b30d0d8373c9f35`
+
+### 同核心擴大預選清單（110–111）
+
+UP_PRE_BIND_WIDE 每類給四個 512 槽候選窗，各窗按冷頁優先獨立選 384 頁。逐窗核對序號、旗標與遮罩，各類按窗及槽位順序合併。每類最多 1536 個已選引用，仍限制 512 頁總額與 64 輪。單次綁定暫持最多 4096 個候選引用，增大清單也增加鎖內走訪及未使用引用，未量測這項成本。
+
+110 三策略初測均通過。111 同一核心以正反次序交錯測三策略兩種容量，每次獨立開機連降四次。下表為每次開機整段頁數。各容量的降限從各自當下用量計算，總掃描量可不同。
+
+| 策略 | 每類 384 頁額外掃描 | 每類 1536 頁額外掃描 | 擴大後預選匿名送出 | 擴大後預選檔案實收 |
+|---|---:|---:|---:|---:|
+| 偏檔案 | 286 | 0 | 189 | 554 |
+| 平分 | 543–545 | 0 | 807 | 789 |
+| 偏匿名 | 738–804 | 384 | 1420 | 472 |
+
+兩次寬清單負對照各拒絕 26 次錯誤寫入，含短回覆、各窗錯序與少選或多選、額度和錯誤。全零回覆立即釋放，退役未用 3072。檔案權重為零時未接管。即使無額外 inactive 掃描，活躍頁降級仍由核心決定。
+
+- 110 映像 SHA-256 `b801b0cddc3a9b8abaf4319ffbd017a84bd2f199d407e337fabfdb208a96d173`
+- qd-burst-wide-anon 符合序列 `7b4e51537d23543d3cdaac341b4fe72e032d8aaa4a1592442b3b0b90922582a2`
+- qd-burst-wide-balanced 符合序列 `fa15d794e6fa75d9c49949165e203b0c9f7eab97f2dc48177c4b22fea3438429`
+- qd-burst-wide-file 符合序列 `68ef41e4d53075ac284afc618b713c53cc9f87af73a48c17c11f768e9ba271a6`
+
+- 111 映像 SHA-256 `b801b0cddc3a9b8abaf4319ffbd017a84bd2f199d407e337fabfdb208a96d173`
+- mix-file 符合序列 `80a98778438c7d4543eb923fdb4ebdaed02b3830550bab050dfcce899464eca9`
+- qd-burst-plan-anon 符合序列 `05a430345321a28c3bb650fbe61ac9ae93016dfcbf497ea12c6444a3ed31fe7d`
+- qd-burst-plan-anon 符合序列 `8c5414484b50b4a015afee5999b6ea60040d0f692bc9c25060abeebf84ed97bb`
+- qd-burst-plan-balanced 符合序列 `5bdd1b184e495dd9077c03b3b63eb8fcee11cd3d65bd4084607dade2fb8b244f`
+- qd-burst-plan-balanced 符合序列 `ce36fc72f08c1e6ce2ad6ef7d2b496dd0b41394b5c921d1173f1dc7277972060`
+- qd-burst-plan-file 符合序列 `8d273fd1931be3aac35bf96c8b3f97f709904654b66d37abfeb80965c754a30a`
+- qd-burst-plan-file 符合序列 `8cf0e9d8ff1ef992a7ccb328ac4926e0397fe35fdab12343b127ab238dc64b1e`
+- qd-burst-wide-anon 符合序列 `dc8c7960f959227701829b30b3f0b7340eb309a5977eb49f60b25193225dbaaa`
+- qd-burst-wide-anon 符合序列 `e26cb6408f3a077f106bafad120fb696c6bd6d73d9951941268caa2cd4337b39`
+- qd-burst-wide-balanced 符合序列 `4cd4fc3015679279d721d3fd433424224aa109b7d9ac8e9018d79e456006d0da`
+- qd-burst-wide-balanced 符合序列 `fb057493f2f8e9786da8bd7906d6c33e22e1dcce19fdd90ce83795d48ce124fe`
+- qd-burst-wide-file 符合序列 `ba0e1085bc1f784fb3a23bea96701e9e029aaf08716c439c668a4b8a6d238175`
+- qd-burst-wide-file 符合序列 `50327d0478416fae92f9ca4a7c5b4466a7321a04bcacc720fd1a5fb3b68ef0fd`
+- qd-wide-guard 符合序列 `38ff684ce007dd5a38616ecb3515a0719998b936759a8b872e881debbf1b01d7`
+- qd-wide-guard 符合序列 `fa00037b9a0c0fe9a12bf6d106980c481c9994fd014bec0d18f5028fe84540e5`
+- quota-off 符合序列 `7727bee6db0db7553086623d700a4e7fdf353299f83b19b73c4dc84e329a6f2f`
+- small 符合序列 `18470dd74d663bfa48b8c98ccd7520b0bc21dd3ccd402c3a76edca64315d9bfb`

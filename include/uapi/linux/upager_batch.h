@@ -117,6 +117,17 @@ struct up_quota_reply {
 	__u16 anon[513], file[513];
 };
 
+/* WIDE uses PLAN rules, four 512-slot offers per class. The first
+ * four offers cover anonymous pages. Select 384 from each offer.
+ * The per-pass budget stays at most 512, across 64 recorded passes.
+ */
+#define UP_PRE_BIND_WIDE _IOW(0xb7, 27, __s32)
+#define UP_WIDE_WINDOWS 8
+struct up_wide_reply {
+	struct up_batch_reply masks[UP_WIDE_WINDOWS];
+	__u16 anon[513], file[513];
+};
+
 struct up_quota_round {
 	__u32 before_anon, before_file, cap_anon, cap_file, priority;
 	__u32 assigned_anon, assigned_file, taken_anon, taken_file;
