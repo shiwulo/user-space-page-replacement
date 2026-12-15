@@ -148,7 +148,7 @@ static int monitor(int fd, int interval, int64_t created)
 			   (b.taken && b.queued < 384 && now - changed >= 50))) {
 			break;
 		}
-		if (recycle || cascade) {
+		if (recycle || cascade || (!anonymous && !aging)) {
 			struct pollfd pfd = { .fd = fd, .events = POLLPRI };
 			int rc = poll(&pfd, 1, 25);
 

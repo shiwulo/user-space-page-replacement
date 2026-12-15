@@ -59,6 +59,8 @@ struct up_pre_chain {
 };
 #define UP_PRE_CHAIN _IOR(0xb7, 14, struct up_pre_chain)
 #define UP_PRE_BIND_CHAIN_ANON _IOW(0xb7, 15, __s32)
+/* Guest-wide failed ticket trylocks for memcg direct inactive file. */
+#define UP_PRE_FILE_BUSY _IOR(0xb7, 17, __u64)
 
 struct up_batch_offer {
 	__aligned_u64 seq;

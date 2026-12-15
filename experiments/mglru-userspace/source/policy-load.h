@@ -3,6 +3,7 @@
 #define UP_POLICY_LOAD_H
 #include "batch-test.h"
 #include <sys/prctl.h>
+#include <sched.h>
 
 enum { PHASES = 3, PAGES = 8192, LEN = PAGES * PAGE };
 
@@ -26,8 +27,15 @@ static unsigned char *map_data(int fd)
 static inline int workload(int ready, int resume)
 {
 	prctl(PR_SET_NAME, "page-load");
-	control(CG "cgroup.procs", "0");
 	unsigned char *p = map_data(open("/dev/vdb", O_RDONLY));
+	cpu_set_t cpus;
+
+	CPU_ZERO(&cpus);
+	CPU_SET(1, &cpus);
+	check(!sched_setaffinity(0, sizeof(cpus), &cpus), "load CPU");
+	/* Fault the mincore result buffer before entering the measured group. */
+	(void)resident(p, PAGES);
+	control(CG "cgroup.procs", "0");
 
 	for (int phase = 0; phase <= PHASES; phase++) {
 		for (unsigned i = 0; i < LEN; i++)

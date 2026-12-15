@@ -58,9 +58,60 @@ static unsigned finish(int fd, unsigned slot, const unsigned char *vec, unsigned
 	return b.taken;
 }
 
-int main(void)
+static void pin(unsigned cpu)
+{
+	cpu_set_t cpus;
+
+	CPU_ZERO(&cpus);
+	CPU_SET(cpu, &cpus);
+	check(!sched_setaffinity(0, sizeof(cpus), &cpus), "pin");
+}
+
+static unsigned contend(int ctl, int fd, unsigned char *p, int phase)
+{
+	int sync[2];
+	__u64 before, after;
+	struct up_pre_stats b;
+	unsigned *done = mmap(NULL, PAGE, PROT_READ | PROT_WRITE,
+			      MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+
+	check(done != MAP_FAILED && !pipe(sync), "observer");
+	pin(0);
+	pid_t child = fork();
+	check(child >= 0, "reader");
+	if (!child) {
+		close(sync[0]);
+		pin(1);
+		alarm(3);
+		for (unsigned i = 0; !__atomic_load_n(done, __ATOMIC_ACQUIRE); i++) {
+			check(!ioctl(fd, UP_PRE_STATS, &b), "poll stats");
+			if (i == 100)
+				signal_fd(sync[1]);
+		}
+		_exit(0);
+	}
+	close(sync[1]);
+	await_fd(sync[0]);
+	close(sync[0]);
+	check(!ioctl(ctl, UP_PRE_FILE_BUSY, &before), "before");
+	control(CG "memory.max", "31457280");
+	control(CG "memory.max", "max");
+	__atomic_store_n(done, 1, __ATOMIC_RELEASE);
+	check(join(child) && !munmap(done, PAGE), "observer exit");
+	check(!ioctl(ctl, UP_PRE_FILE_BUSY, &after) && after >= before, "after");
+	check(!ioctl(fd, UP_PRE_RETIRE, &b) && !close(fd), "retire busy");
+	unsigned absent = PAGES - resident(p, PAGES);
+	printf("BUSY phase=%d misses=%llu taken=%u isolated=%u reclaimed=%u fallback=%llu absent=%u\n",
+	       phase, after - before, b.taken, b.isolated, b.reclaimed, b.fallback, absent);
+	check(!b.dropped && b.selected == 1024 && b.taken + b.queued == 1024 &&
+	      b.taken == b.direct && b.reclaimed <= absent, "busy totals");
+	return absent;
+}
+
+int main(int argc, char **argv)
 {
 	int ready[2], resume[2];
+	int busy = argc == 2 && !strcmp(argv[1], "busy");
 
 	check(!pipe(ready) && !pipe(resume), "pipes");
 	pid_t load = fork();
@@ -89,6 +140,11 @@ int main(void)
 		int a = ioctl(ctl, UP_PRE_BIND, &cg);
 		check(a >= 0 && ioctl(a, UP_PRE_NEXT) == -1 && errno == EBUSY, "early");
 		submit(a, disk, 0);
+		if (busy) {
+			total += contend(ctl, a, p, phase);
+			signal_fd(resume[1]);
+			continue;
+		}
 		int tmp = ioctl(a, UP_PRE_NEXT);
 		check(tmp >= 0 && !close(tmp), "discard");
 		if (phase == 2)

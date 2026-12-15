@@ -157,6 +157,7 @@ int main(void)
 	readiness = POLLHUP;
 	assert(retire(3, &final) == EIO && retires == 2 && !sleeps);
 	chain = 2;
+	aging = 1;
 	recycle = stopping = retires = 0;
 	for (int fail = 0; fail <= 1; fail++) {
 		polls = sleeps = 0;

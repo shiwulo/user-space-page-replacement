@@ -239,10 +239,11 @@ def verify_swap(take, mode):
 
 def verify_stream(take, mode):
     stall = mode == "stream-stall"
-    if stall:
-        check(take("PAUSED ") == "PAUSED after=2", mode)
     missing = 0
     for phase in range(3):
+        check(take("COLD ") == f"COLD phase={phase} active=0 inactive=33554432 anon=0 refill=0", mode)
+        if stall and not phase:
+            check(take("PAUSED ") == "PAUSED after=2", mode)
         line = take("WAVE ")
         gen = 0 if phase else 2
         m = re.fullmatch(rf"WAVE phase={phase} generation={gen} absent=(\d+)", line)
@@ -275,6 +276,7 @@ def verify_stream(take, mode):
         fallbacks += calls
     check(retired == len(staged) >= 2 and reclaimed <= missing, staged)
     check(line == f"STOP generations={retired} taken={taken} reclaimed={reclaimed} error=0", line)
+    check(take("CONTENTION ") == "CONTENTION file_busy=0", mode)
     line = take("DIRECT ")
     m = re.fullmatch(r"DIRECT scan=(\d+) steal=(\d+) anon=0 out=0 refill=(\d+)", line)
     check(m and int(m[2]) == missing and int(m[1]) >= max(missing, taken) and int(m[3]) == 0, line)
@@ -306,13 +308,13 @@ def verify(path, suite):
         cases = [suite]
     if suite == "controls":
         cases = ["bulk-late", "bulk-expire", "bulk-exhaust", "bulk-stale", "bulk-locked"]
-    if suite.startswith(("hot-", "swap-")) or suite in ("service", "handoff", "stream", "stream-stall"):
+    if suite.startswith(("hot-", "swap-")) or suite in ("service", "busy", "handoff", "stream", "stream-stall"):
         cases = [suite]
     if suite.startswith("policyd"):
         cases = ["random" if suite == "policyd-random" else "cold"]
     lines = path.read_text(errors="replace").splitlines()
     check(not any(re.search(r"BUG:|WARNING:|Kernel panic|Oops:", s) for s in lines), path)
-    records = iter(s for s in lines if s.startswith(("ANON_", "EXPIRED ", "FOLLOW ", "CHAIN ", "DEACTIVATE ", "HOT", "AGED ", "WAITS ", "RESELECT ", "SWAP", "ACCOUNT ", "PAGEOUT ", "POINT ", "PAUSED ", "DIRECT ", "HANDOFF", "WAVE ", "POLICY ", "STAGED ", "RETIRED ", "STOP ", "BATCH", "READY ", "SERVICE", "PRE ", "ZONE", "PRESS ", "START ", "END ", "DAEMON ")))
+    records = iter(s for s in lines if s.startswith(("BUSY ", "CONTENTION ", "COLD ", "ANON_", "EXPIRED ", "FOLLOW ", "CHAIN ", "DEACTIVATE ", "HOT", "AGED ", "WAITS ", "RESELECT ", "SWAP", "ACCOUNT ", "PAGEOUT ", "POINT ", "PAUSED ", "DIRECT ", "HANDOFF", "WAVE ", "POLICY ", "STAGED ", "RETIRED ", "STOP ", "BATCH", "READY ", "SERVICE", "PRE ", "ZONE", "PRESS ", "START ", "END ", "DAEMON ")))
 
     def take(prefix):
         line = next(records, "")
@@ -344,6 +346,26 @@ def verify(path, suite):
             continue
         if suite.startswith("stream"):
             verify_stream(take, mode)
+            continue
+        if suite == "busy":
+            total = policy = misses = 0
+            for phase in range(3):
+                line = take("BUSY ")
+                m = re.fullmatch(rf"BUSY phase={phase} misses=(\d+) taken=(\d+) isolated=(\d+) "
+                                 r"reclaimed=(\d+) fallback=0 absent=(\d+)", line)
+                check(m, line)
+                lost, n, isolated, got, absent = map(int, m.groups())
+                check(n == isolated == got <= min(absent, 1024) and 0 < absent <= 8192, line)
+                check(lost or got == absent, line)
+                total += absent
+                policy += got
+                misses += lost
+            line = take("HANDOFF_COMPLETE ")
+            m = re.fullmatch(rf"HANDOFF_COMPLETE total={total} scan=(\d+) steal={total} "
+                             rf"direct_scan=(\d+) direct_steal={total}", line)
+            check(m and int(m[1]) == int(m[2]) >= total > policy and misses > 0, line)
+            check(take("END ") == "END busy 0", mode)
+            print(f"trylock_failures={misses} other_scan={int(m[1])-policy} other_steal={total-policy}")
             continue
         if suite == "handoff":
             total = 0
@@ -513,6 +535,6 @@ def verify(path, suite):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk", "charge", "kswapd", "kswapd-native", "kswapd-empty", "kswapd-expire", "controls", "hot-expire", "hot-fault", "hot-paired", "hot-chain", "hot-half", "hot-zero", "hot-daemon", "hot-policy", "hot-native", "hot-empty", "hot-even", "hot-odd", "swap-cascade", "swap-hot", "swap-warm", "swap-recycle", "swap-native", "swap-policy", "swap-drain", "stream", "stream-stall", "handoff", "service", "policyd", "policyd-random"):
-        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd[-native|-empty|-expire]|controls|hot-{expire,fault,paired,chain,half,zero,daemon,policy,native,empty,even,odd}|swap-{cascade,hot,warm,native,policy,drain,recycle}|stream[-stall]|handoff|service|policyd[-random] serial.raw")
+    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk", "charge", "kswapd", "kswapd-native", "kswapd-empty", "kswapd-expire", "controls", "hot-expire", "hot-fault", "hot-paired", "hot-chain", "hot-half", "hot-zero", "hot-daemon", "hot-policy", "hot-native", "hot-empty", "hot-even", "hot-odd", "swap-cascade", "swap-hot", "swap-warm", "swap-recycle", "swap-native", "swap-policy", "swap-drain", "stream", "stream-stall", "busy", "handoff", "service", "policyd", "policyd-random"):
+        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd[-native|-empty|-expire]|controls|hot-{expire,fault,paired,chain,half,zero,daemon,policy,native,empty,even,odd}|swap-{cascade,hot,warm,native,policy,drain,recycle}|stream[-stall]|busy|handoff|service|policyd[-random] serial.raw")
     verify(Path(sys.argv[2]), sys.argv[1])

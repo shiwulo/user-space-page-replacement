@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 #define _GNU_SOURCE
 #include "policy-load.h"
+#include <linux/upager_batch.h>
+#include <sys/ioctl.h>
 
 static unsigned stages(void)
 {
@@ -18,7 +20,8 @@ static unsigned stages(void)
 
 int main(int argc, char **argv)
 {
-	int ready[2], resume[2];
+	int ready[2], resume[2], ctl = -1;
+	__u64 start = 0, end;
 
 	check(argc == 2 && !pipe2(ready, O_CLOEXEC) && !pipe2(resume, O_CLOEXEC), "pipes");
 	int stall = !strcmp(argv[1], "stream-stall");
@@ -38,6 +41,8 @@ int main(int argc, char **argv)
 	unsigned long anon = counter("/proc/vmstat", "pgsteal_anon");
 	unsigned long bg = counter("/proc/vmstat", "pgscan_kswapd");
 	if (stream) {
+		ctl = open("/sys/kernel/debug/upager_policy", O_RDWR | O_CLOEXEC);
+		check(ctl >= 0 && !ioctl(ctl, UP_PRE_FILE_BUSY, &start), "busy start");
 		await_fd(ready[0]);
 		check(resident(p, PAGES) == PAGES, "initial load");
 	}
@@ -61,6 +66,12 @@ int main(int argc, char **argv)
 			usleep(10000);
 		unsigned gen = stream && i ? 0 : stages();
 		check(gen >= goal && resident(p, PAGES) == PAGES, "idle refresh");
+		if (stream) {
+			printf("COLD phase=%d active=%lu inactive=%lu anon=%lu refill=%lu\n", i,
+			       counter(CG "memory.stat", "active_file"), counter(CG "memory.stat", "inactive_file"),
+			       counter(CG "memory.stat", "anon"), counter(CG "memory.stat", "pgrefill"));
+			fflush(stdout);
+		}
 		if (stall && !i) {
 			int status;
 
@@ -86,12 +97,16 @@ int main(int argc, char **argv)
 	while (fgets(line, sizeof(line), f))
 		fputs(line, stdout);
 	fclose(f);
-	if (stream)
+	if (stream) {
+		check(!ioctl(ctl, UP_PRE_FILE_BUSY, &end) && end >= start, "busy end");
+		close(ctl);
+		printf("CONTENTION file_busy=%llu\n", end - start);
 		printf("DIRECT scan=%lu steal=%lu anon=%lu out=%lu refill=%lu\n",
 		       counter(CG "memory.stat", "pgscan_direct"),
 		       counter(CG "memory.stat", "pgsteal_direct"),
 		       counter("/proc/vmstat", "pgsteal_anon") - anon,
 		       counter(CG "memory.stat", "pswpout"), counter(CG "memory.stat", "pgrefill"));
+	}
 	printf("POLICY scan=%lu steal=%lu bg=%lu data_ok=1 oom=0\n",
 	       counter(CG "memory.stat", "pgscan"), counter(CG "memory.stat", "pgsteal"),
 	       counter("/proc/vmstat", "pgscan_kswapd") - bg);

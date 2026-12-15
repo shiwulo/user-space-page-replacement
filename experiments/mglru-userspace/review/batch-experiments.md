@@ -653,3 +653,41 @@ pgrefill 和 pgdeactivate 各為 4130，另有 34 頁原生降級。
 - swap-policy 序列 `bc1f7baa57454b9849b3d449e8613f181205ee048ae37ab30e3a272620bd027b`
 - swap-recycle 序列 `fb37a2b7ae4ef5819d0075e158f41ecefa0372ab23931ba418919695c4f8de23`
 - swap-warm 序列 `54d4c8bc8f872e3928a1fba58760a09f1ebe93b01d902872d84d413e6b3019e3`
+
+### P9 檔案頁壓力窗的取鎖失敗對照
+
+先把讀取執行緒固定在 CPU 1，於移入群組前觸及 mincore 緩衝區，
+三次降限前都要求 active_file、anon、pgrefill 為零，inactive_file 為
+32 MiB。調整前後的降限實收基數不同，不作配對效能比較。
+
+兩個額外掃描 32 頁的失敗窗均保留。第一次原生實收 32 頁，序列
+`a52a6ba6fca4691fdd8f11b043ce1deafa7171aca061099422264e0caab338d3`。
+改以 poll 等待檔案票耗盡、保留 25 ms 定時檢查後，八次中一次仍有
+原生實收 15 頁，序列
+`64f37a9675324490291262a3b9f78bc38c8c6788a3588a9a4766a87d5b011d2b`。
+兩次 fallback 皆零，沒有取鎖紀錄，不能追認原因。
+
+UP_PRE_FILE_BUSY 累計 guest 內非主動 memcg 直接回收 inactive file 時，
+已有 live 指標、但未取得票鎖的次數。失敗分支不解參考票，不等待、不重試。
+這是全機計次，不能推算單票或頁數。busy 對照將降限與連續 STATS 查詢
+分綁兩個 vCPU，每輪降限 30 MiB，三輪核對缺頁、直接掃描和直接實收。
+三次探索開機各記到 27、28、43 次取鎖失敗，仍有原生實收，fallback 皆零。
+一般 stream 另跑八窗全部零差額及零取鎖失敗，停用補水的對照仍可量得原生實收。
+
+本輪回歸 14 次開機、26 案通過，busy 對照另記到 32 次取鎖失敗、原生實收 897 頁。
+
+- 映像 SHA-256 `6740c6933bd9d3eb6be2b512709cb497bca3b78e6a2a001de70f575320ec6068`
+- busy 序列 `5e1c6be4893d28ea0885a01f1ffc7c27994e02449cdd39aa55ebb411f0610937`
+- controls 序列 `1b46f2c19abdd152f57841f50c5693aba1b8cf53eac9ce3324d9e5ce3cec0efc`
+- handoff 序列 `c39f60f20860e532601d61b86412c6efc09df3df76993989eda747417743beb4`
+- hot-chain 序列 `c48f1c4db02c5414f2746f05921d4695c8dd59cae258ad5dda8eef74027e16d8`
+- hot-paired 序列 `f1d8cc4c160557f6f960c2dc03d59c6ed076b4cb39596db8006264377886caba`
+- policyd-random 序列 `895b1305d50a1a840c35e20b29149cbb05616dc4e633cabbe0cdb895b4723df2`
+- policyd 序列 `3e2afa5cbd35e93e1d27c2b2908a28ded0b7dccb93a3abee7b97d542355ff766`
+- service 序列 `673ea9410c0718bcac49b731ccf6f9aee080fe25d8b30ffab165f36b272f0c33`
+- small 序列 `0e03e355bbb5338ade1a58ba5dce0a432d877e124a0d6e725800ff0602eeebdb`
+- stream-stall 序列 `8f03955111278d9e815569cb9e2bc48e6a45607564d0fc3e3f5df8fe1b22283f`
+- stream 序列 `349c1ba9ce1d97e09b4eed86e900245b58c857599be4ec82ca2c6b288e7e55b2`
+- swap-cascade 序列 `ef75cfba6d1eb17cfe70422bf0319a6492952ea234505662f7bb45f39923e7c2`
+- swap-hot 序列 `99a14a44b07d13fa6fa76b78947a5341a8a71acf35cd27626d621001fd3f2ed3`
+- swap-recycle 序列 `3059750aa32a2bbf48a1be16a6e27e1a94fc7b98bd53362defc82156bb1e1852`

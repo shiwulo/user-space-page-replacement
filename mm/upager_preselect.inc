@@ -41,6 +41,7 @@ static DEFINE_SPINLOCK(ub_ticket_lock);
 static DEFINE_MUTEX(ub_build_lock);
 static struct ub_ticket *ub_live, *ub_next;
 static unsigned int ub_count;
+static atomic64_t ub_file_busy = ATOMIC64_INIT(0);
 
 static void ub_advance(struct ub_ticket *t)
 {
@@ -652,10 +653,13 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	int cgfd, rc;
 
 	if (cmd != UP_PRE_BIND && cmd != UP_PRE_BIND_ANON && cmd != UP_PRE_BIND_AGE_FILE &&
-	    cmd != UP_PRE_BIND_CHAIN && cmd != UP_PRE_BIND_CHAIN_ANON)
+	    cmd != UP_PRE_BIND_CHAIN && cmd != UP_PRE_BIND_CHAIN_ANON &&
+	    cmd != UP_PRE_FILE_BUSY)
 		return -ENOTTY;
 	if (!(ctl->f_mode & FMODE_WRITE) || !capable(CAP_SYS_ADMIN))
 		return -EPERM;
+	if (cmd == UP_PRE_FILE_BUSY)
+		return put_user((u64)atomic64_read(&ub_file_busy), (u64 __user *)arg);
 	if (get_user(cgfd, (int __user *)arg))
 		return -EFAULT;
 	cg = cgroup_get_from_fd(cgfd);
@@ -716,8 +720,11 @@ static noinline bool ub_consume(struct lruvec *lv, struct scan_control *sc,
 	     !(sc->gfp_mask & __GFP_IO) || sc->target_mem_cgroup != lruvec_memcg(lv) ||
 	     mem_cgroup_get_nr_swap_pages(lruvec_memcg(lv)) <= 0))
 		return false;
-	if (!spin_trylock(&ub_ticket_lock))
+	if (!spin_trylock(&ub_ticket_lock)) {
+		if (lru == LRU_INACTIVE_FILE && !current_is_kswapd() && cgroup_reclaim(sc))
+			atomic64_inc(&ub_file_busy);
 		return false;
+	}
 	t = ub_live;
 	if (!t || t->retired || !t->committed || t->memcg != lruvec_memcg(lv) ||
 	    css_is_dying(&t->memcg->css) ||
