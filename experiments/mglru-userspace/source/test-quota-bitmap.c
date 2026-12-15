@@ -78,6 +78,23 @@ int main(void)
 	assert(select_stride(37, 22, q, r) == ERANGE);
 	short_result = 1;
 	assert(select_stride(37, 22, q, r) == EPROTO);
+	anon_bank = 1;
+	assert(read_exclusions(name) == EINVAL);
+	assert(!ftruncate(fd, 4096) && !read_exclusions(name));
+	memset(exclusions, 0, sizeof(exclusions));
+	for (unsigned k = 0; k < 8; k++)
+		for (unsigned i = 0; i < 512; i++)
+			region_ids[k][i] = 512*k + i + (k >= 4 ? 1024 : 0);
+	exclusions[2048] = 1; /* sibling only */
+	exclusions[3072] = 2;
+	previous_anon[0] = 4;
+	assert(!select_anon(r));
+	assert((r.masks[0].mask[0] & 7) == 1);
+	assert(!r.masks[12].mask[0] && r.masks[12].mask[1] == UINT64_MAX);
+	memset(previous_anon, 255, 16);
+	assert(!select_anon(r));
+	exclusions[3072 + 16] = 1;
+	assert(select_anon(r) == ENOSPC);
 	assert(!close(fd) && !unlink(name));
 	assert(read_exclusions(name) == ENOENT);
 	return 0;

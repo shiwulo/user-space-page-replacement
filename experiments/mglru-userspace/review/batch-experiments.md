@@ -2998,3 +2998,25 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - qd-direct-region0 符合序列 `b820495d67e8dc3f3dd2a0ecccea8a4d041e3071633f24ebe8c4db258d07d852`
 - qd-direct-region1 符合序列 `e57011704dbdf5cf9d6926ca38962fbf9817923183b6095e5d371e6a3b2efd09`
 - qd-direct-volume0 符合序列 `8171d90c5dab49cea56a136f19c02607509310687d4b813db7cd6a627298056b`
+
+### P10 第 301–303 組　匿名讀取與上一代位圖
+
+兩個工作程序各在第二、三代讀取不同的 256 頁匿名資料，每代含原非活躍頁 96 頁與活躍頁 160 頁。位圖在檔案區後各用 1024 位元組。daemon 依相對位置跳過標記，第一個活躍窗另保留前 64 格，每窗仍選 384 頁。歷史位圖只在提交成功後更新。
+
+301 的兩個方向及 303 的單代重跑均失敗。高、低兩側分別隔離 230、107 頁，端點只見 222、103 頁換出。缺少的 8、4 頁全在上一代讀取位置，當代標記未見換出或降級。這是位置吻合，單憑端點無法確認各頁未換出的原因。
+
+302、303 兩代排除的四窗均過，四類頁的端點集合都符合指定前綴。這裡總共只有兩代非空位圖，尚未驗證舊標記退出後的行為。
+
+- 301 映像 SHA-256 `4ac67060bb840eccda1d58109b4e48c5790a8f62aacc8ed29852a5acad52ba62`
+- qd-direct-protect0 失敗序列 `3522cc4b99cdc236e8d3728a9f25c564b54670d4862bb3e2b1d261baf778bcf5`
+- qd-direct-protect1 失敗序列 `29037b8dcbbce4af40b883a110ff2e05f6b539f00191d607ee440403cfd6e882`
+
+- 302 映像 SHA-256 `4ac67060bb840eccda1d58109b4e48c5790a8f62aacc8ed29852a5acad52ba62`
+- qd-direct-history0 符合序列 `9d3a52659ff31f43b729613f751aa13bc082b534c909338348cffc559c2976f3`
+- qd-direct-history1 符合序列 `7cfe41b05d5a13c1c9a194985244216a8acdcb945dfc6945d00e79e683c907e9`
+
+- 303 映像 SHA-256 `4ac67060bb840eccda1d58109b4e48c5790a8f62aacc8ed29852a5acad52ba62`
+- qd-direct-history0 符合序列 `12e1de12a9616ea1f6fda88f5d80d6fc47c658de0953e2998b2e9ff4ae18b0c8`
+- qd-direct-history1 符合序列 `f4780d5642e3ba8798e3ee139083b7275c197970df880652ad4c79ddc9c2c5ad`
+- qd-direct-protect1 失敗序列 `ae2365180dcdc71991056e1686f79a9e29a3f29193b8df2fe492a9c8befaf9e9`
+- qd-direct-region0 符合序列 `449cfb4d4836a8acd0748a6c6f547e1925c9604d40b1d95fd88244cc20f68e85`

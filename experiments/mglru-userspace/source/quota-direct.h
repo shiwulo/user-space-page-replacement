@@ -110,9 +110,10 @@ static void direct_guards(int ctl, const int cg[2])
 
 static void publish_exclusions(void)
 {
+	int len = protect_anon ? 4096 : 2048;
 	int fd = open("/exclusions.tmp", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
 
-	check(fd >= 0 && write(fd, application_bits, 2048) == 2048 && !close(fd) &&
+	check(fd >= 0 && write(fd, application_bits, len) == len && !close(fd) &&
 	      !rename("/exclusions.tmp", "/exclusions"), "publish exclusions");
 }
 
@@ -186,7 +187,7 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 		}
 	}
 	for (unsigned phase = 0; application_bits && phase <= (unsigned)shift_heat; phase++) {
-		memset(application_bits, 0, 2048);
+		memset(application_bits, 0, protect_anon ? 4096 : 2048);
 		for (unsigned i = 0; i < 2; i++) {
 			if (!both_readers && i != full)
 				continue;
