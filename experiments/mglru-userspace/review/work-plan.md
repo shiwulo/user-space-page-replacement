@@ -56,7 +56,7 @@ D1–D4 是後續 /dev/upager 提案，不追加至 M1 門檻。各批次依證�
 
 ## 獨立 userspace 策略原型
 
-在 [userspace-policy 的 P1–P10 工作計畫](https://github.com/shiwulo/user-space-page-replacement/blob/1e5eabcc92f827252e546649482161b90fc72670/experiments/mglru-userspace/review/work-plan.md) 分別追蹤批次排序、active 降級、相鄰兩輪身分對應、匿名與檔案比例及壓力前預選。每次 guest 測量的適用範圍、失敗窗與摘要指紋收錄於[批次實驗紀錄](https://github.com/shiwulo/user-space-page-replacement/blob/1e5eabcc92f827252e546649482161b90fc72670/experiments/mglru-userspace/review/batch-experiments.md)。
+在 [userspace-policy 的 P1–P10 工作計畫](https://github.com/shiwulo/user-space-page-replacement/blob/f46144c0e3e76c06b0618bbb8c625fd3d71cce96/experiments/mglru-userspace/review/work-plan.md) 分別追蹤批次排序、active 降級、相鄰兩輪身分對應、匿名與檔案比例及壓力前預選。每次 guest 測量的適用範圍、失敗窗與摘要指紋收錄於[批次實驗紀錄](https://github.com/shiwulo/user-space-page-replacement/blob/f46144c0e3e76c06b0618bbb8c625fd3d71cce96/experiments/mglru-userspace/review/batch-experiments.md)。
 
 截至該版本，非 root cgroup 的指定 writer 可讓 daemon 選匿名與乾淨檔案基頁。單節點、MGLRU 關閉的獨立 guest 另外測了降低 memory.max、配置觸頂及 kswapd 的乾淨檔案頁預選，逐頁對照偏移與駐留。清單用完時仍由核心維持進展。一般系統壓力、長時間運作、多節點、髒頁與大頁的替換政策仍待驗證。
 
@@ -64,6 +64,8 @@ D1–D4 是後續 /dev/upager 提案，不追加至 M1 門檻。各批次依證�
 
 後續雙槽交接與匿名頁試驗另用獨立映像。乾淨檔案頁三輪降限時，暫停 daemon 可量出 2,484 頁原生實收。匿名頁則分列換出提交與真正實收，單次降限內由 daemon 再選乾淨 swap cache。退役完成通知版本八窗各實收 576–585 頁，皆與預選實收一致，其中一窗仍另有 32 頁原生掃描。這些數字僅適用該單節點 guest。
 
-同窗檔案頁試驗以兩份遮罩預先指定降級及可回收的子集。全選與交錯半選分別轉交 1536 與 768 頁，各實收 267 頁。兩組的缺頁位置均吻合第二份清單的前 267 項。此結果依賴單節點傳統 LRU、乾淨檔案頁與預先授權。活躍匿名頁八個策略窗各送出 4096 頁，其中 3552 頁留在 swap cache，實收 544 頁皆來自原生路徑。待驗同窗再選。
+同窗檔案頁試驗以兩份遮罩預先指定降級及可回收的子集。全選與交錯半選分別轉交 1536 與 768 頁，各實收 267 頁。兩組的缺頁位置均吻合第二份清單的前 267 項。此結果依賴單節點傳統 LRU、乾淨檔案頁與預先授權。活躍匿名頁八個策略窗各送出 4096 頁，其中 3552 頁留在 swap cache，實收 544 頁皆來自原生路徑。改為首輪 1024 頁、同窗再選乾淨 swap cache 後，八窗策略實收 480–557 頁，原生實收 32–96 頁。
+
+檔案頁高頻查詢的三組對照中，讀完整統計各有 24、25、38 次取鎖失敗，改讀剩餘數量後三次均為零。另跑八個一般持續施壓窗，預選實收皆與直接實收一致。相同映像的背景提名仍有六窗中兩窗只實收 976 頁，低於 1024 頁門檻。下一步驗外部背景 daemon 與匿名頁提早交接。
 
 這些結果不修改 M0–M4 門檻。正式 B 仍未驗收，不把獨立映像結果拼入正式測量。
