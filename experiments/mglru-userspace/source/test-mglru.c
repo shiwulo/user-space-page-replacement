@@ -431,6 +431,156 @@ static void test_withdraw_tie_replay(void)
 	upm_destroy(v);
 }
 
+static void test_replace_file(void)
+{
+	enum { base = 8192, words = 131 };
+	struct upm_vec *v = mk(4, 140, 4), *copy, *ref = mk(4, 64, 0);
+	struct upm_pick old[32] = { 0 }, next[32], expected[32];
+	struct upm_stats original;
+	struct upm_page_info pi;
+	struct upm_select_info si;
+	uint64_t cold[words] = { [0] = UINT64_MAX, [128] = UINT64_MAX,
+				 [129] = UINT64_MAX, [130] = UINT64_MAX };
+	uint32_t i;
+
+	/* Keep a real shadow and a mixture of types, generations and costs. */
+	CHECK(add_old(v, base - 1, UPM_FILE, 0, 0) == UPM_OK);
+	for (i = 0; i < 128; i++) {
+		CHECK(add_old(v, base + i, UPM_FILE, 2, 0) == UPM_OK);
+		CHECK(upm_set_cost(v, base + i, i >= 112) == UPM_OK);
+		if (i >= 64) {
+			CHECK(add_old(ref, base + i, UPM_FILE, 2, 0) == UPM_OK);
+			CHECK(upm_set_cost(ref, base + i, i >= 112) == UPM_OK);
+		}
+	}
+	CHECK(add_old(v, 0, UPM_ANON, 1, 0) == UPM_OK);
+	CHECK(add_old(v, base + 128, UPM_FILE, 0, UPM_F_ACTIVE) == UPM_OK);
+	CHECK(addp(v, base + 129, UPM_FILE, 0, 0) == UPM_OK);
+	CHECK(add_old(v, UINT64_MAX, UPM_FILE, 2, 0) == UPM_OK);
+	CHECK(upm_set_cost(v, UINT64_MAX, 8) == UPM_OK);
+	CHECK(sel(v, 0, old, 1, &si) == UPM_OK && old[0].cookie == base - 1);
+	CHECK(upm_confirm(v, base - 1) == UPM_OK);
+	CHECK(upm_select_seeded(v, 0, 4096, old, 32, &si, 1234) == UPM_OK && si.picked == 32);
+	memcpy(&original, upm_get_stats(v), sizeof(original));
+
+	/* Same seed and tie group replay the armed picks, including all old
+	 * cookies. A change in the staged shadow map must not reach v.
+	 */
+	copy = upm_replace_file(v, old, cold, words, 1234, next, &si);
+	CHECK(copy && copy != v && si.status == UPM_OK && si.picked == 32 &&
+	      si.scanned == 128 && si.tie_size == 112 && si.tie_drawn == 32);
+	if (copy) {
+		for (i = 0; i < 32; i++)
+			CHECK(next[i].cookie == old[i].cookie);
+		CHECK(add_old(copy, base - 1, UPM_FILE, 0, UPM_F_REFAULT) == UPM_OK);
+		CHECK(upm_get_stats(copy)->refault_hits == 1);
+		CHECK(upm_confirm(copy, next[0].cookie) == UPM_OK);
+		CHECK(upm_selfcheck(copy) == 0);
+		upm_destroy(copy);
+	}
+	CHECK(upm_page_info(v, base - 1, &pi) == UPM_E_NOENT);
+	CHECK(upm_page_info(v, UINT64_MAX, &pi) == UPM_OK && pi.eligible);
+	for (i = 0; i < 32; i++)
+		CHECK(upm_page_info(v, old[i].cookie, &pi) == UPM_OK && pi.selected && pi.eligible);
+	CHECK(!memcmp(&original, upm_get_stats(v), sizeof(original)) && upm_selfcheck(v) == 0);
+
+	/* Narrow to the upper half. Compare against the seeded selector on
+	 * exactly those 64 original candidates with the same costs and refs.
+	 */
+	cold[128] = 0;
+	CHECK(upm_select_seeded(ref, 0, 4096, expected, 32, &si, 4321) == UPM_OK);
+	copy = upm_replace_file(v, old, cold, words, 4321, next, &si);
+	CHECK(copy && si.type == UPM_FILE && si.scanned == 64 && si.picked == 32 &&
+	      si.tie_size == 48 && si.tie_drawn == 32);
+	if (copy) {
+		const struct upm_stats *st = upm_get_stats(copy);
+
+		CHECK(st->observed == original.observed && st->aged == original.aged &&
+		      st->refault_hits == original.refault_hits && st->reclaimed == original.reclaimed &&
+		      st->young_promoted == original.young_promoted && st->ineligible_moves == original.ineligible_moves);
+		CHECK(st->selected == original.selected + 32 && st->rejected[UPM_REJ_KEEP] == 32 &&
+		      st->rejected_pages == 32 && upm_selected_count(copy) == 32);
+		CHECK(upm_min_seq(copy, UPM_FILE) == upm_min_seq(v, UPM_FILE) &&
+		      upm_max_seq(copy) == upm_max_seq(v));
+		CHECK(upm_page_info(copy, 0, &pi) == UPM_OK && pi.type == UPM_ANON && pi.eligible);
+		CHECK(upm_page_info(copy, UINT64_MAX, &pi) == UPM_OK && !pi.eligible);
+		CHECK(upm_page_info(copy, base + 129, &pi) == UPM_OK && !pi.eligible);
+		for (i = 0; i < 64; i++)
+			CHECK(upm_page_info(copy, base + i, &pi) == UPM_OK && !pi.selected &&
+			      !pi.eligible && pi.refs == 2 && pi.tier == 1 && pi.seq == 0);
+		for (i = 0; i < 32; i++)
+			CHECK(next[i].cookie == expected[i].cookie && next[i].seq == old[0].seq &&
+			      next[i].tier == 1 && next[i].type == UPM_FILE && next[i].nr_pages == 1);
+		CHECK(!memcmp(&original, upm_get_stats(v), sizeof(original)) && upm_selfcheck(v) == 0);
+		upm_destroy(v);
+		v = NULL;
+		/* Adopted storage survives destruction of the original. */
+		CHECK(add_old(copy, base - 1, UPM_FILE, 0, UPM_F_REFAULT) == UPM_OK);
+		CHECK(st->refault_hits == 1);
+		for (i = 0; i < 32; i++)
+			CHECK(upm_confirm(copy, next[i].cookie) == UPM_OK);
+		CHECK(!upm_selected_count(copy) && upm_selfcheck(copy) == 0);
+		upm_destroy(copy);
+	}
+	upm_destroy(v);
+	upm_destroy(ref);
+}
+
+static void test_replace_file_bounds(void)
+{
+	struct upm_vec *v = mk(4, 64, 0);
+	struct upm_pick old[32] = { 0 }, bad[32], next[32], sentinel[32];
+	struct upm_select_info si;
+	struct upm_stats original;
+	uint64_t cold = UINT64_MAX;
+	uint32_t i;
+
+	CHECK(!upm_replace_file(NULL, old, &cold, 1, 42, next, &si) && si.status == UPM_E_INVAL);
+	CHECK(!upm_replace_file(v, old, &cold, 1, 42, next, &si) && si.status == UPM_E_STATE);
+	for (i = 0; i < 64; i++)
+		CHECK(add_old(v, i, UPM_FILE, 0, i < 32 ? 0 : UPM_F_ACTIVE) == UPM_OK);
+	CHECK(upm_select_seeded(v, 0, 4096, old, 32, &si, 42) == UPM_OK && si.picked == 32);
+	CHECK(upm_min_seq(v, UPM_FILE) > old[0].seq);
+	memcpy(&original, upm_get_stats(v), sizeof(original));
+	memset(sentinel, 0xa5, sizeof(sentinel));
+	memcpy(next, sentinel, sizeof(next));
+	CHECK(!upm_replace_file(v, old, &cold, 0, 42, next, &si) && si.status == UPM_E_INVAL);
+	CHECK(!upm_replace_file(v, old, NULL, 1, 42, next, &si) && si.status == UPM_E_INVAL);
+	CHECK(!upm_replace_file(v, old, &cold, 1, 42, old, &si) && si.status == UPM_E_INVAL);
+	memcpy(bad, old, sizeof(bad));
+	bad[31] = old[0];
+	CHECK(!upm_replace_file(v, bad, &cold, 1, 42, next, &si) && si.status == UPM_E_STATE);
+	bad[31] = old[31];
+	bad[31].seq++;
+	CHECK(!upm_replace_file(v, bad, &cold, 1, 42, next, &si) && si.status == UPM_E_STATE);
+	bad[31] = old[31];
+	bad[31].cookie = UINT64_MAX;
+	CHECK(!upm_replace_file(v, bad, &cold, 1, 42, next, &si) && si.status == UPM_E_STATE);
+	bad[31] = old[31];
+	bad[31].type = UPM_ANON;
+	CHECK(!upm_replace_file(v, bad, &cold, 1, 42, next, &si) && si.status == UPM_E_STATE);
+	/* Even though min_seq moved, never borrow from the 32 younger pages. */
+	cold &= ~UINT64_C(1);
+	CHECK(!upm_replace_file(v, old, &cold, 1, 42, next, &si) &&
+	      si.status == UPM_NO_CANDIDATE && si.scanned == 31 && !si.picked);
+	cold = 0;
+	CHECK(!upm_replace_file(v, old, &cold, 1, 42, next, &si) &&
+	      si.status == UPM_NO_CANDIDATE && !si.scanned && !si.picked);
+	CHECK(!memcmp(next, sentinel, sizeof(next)));
+	cold = UINT64_MAX;
+	struct upm_vec *copy = upm_replace_file(v, old, &cold, 1, 42, next, &si);
+	CHECK(copy && si.scanned == 32 && si.picked == 32 && !si.tie_size && !si.tie_drawn);
+	if (copy) {
+		for (i = 0; i < 32; i++)
+			CHECK(next[i].seq == old[0].seq && next[i].cookie == old[i].cookie);
+		CHECK(upm_selfcheck(copy) == 0);
+		upm_destroy(copy);
+	}
+	CHECK(upm_selected_count(v) == 32 && !memcmp(&original, upm_get_stats(v), sizeof(original)));
+	CHECK(upm_selfcheck(v) == 0);
+	upm_destroy(v);
+}
+
 static void test_errors_and_bounds(void)
 {
 	struct upm_cfg bad = { .window = 5, .capacity = 4 };
@@ -612,6 +762,8 @@ int main(void)
 	test_withdraw();
 	test_withdraw_after_aging();
 	test_withdraw_tie_replay();
+	test_replace_file();
+	test_replace_file_bounds();
 	test_errors_and_bounds();
 	test_never_nominate_hot();
 	test_aging_need_and_order();

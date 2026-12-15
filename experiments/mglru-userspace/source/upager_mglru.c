@@ -332,6 +332,41 @@ void upm_destroy(struct upm_vec *v)
 	free(v);
 }
 
+static void copy_map(struct hmap *dst, const struct hmap *src)
+{
+	size_t size = src->mask + 1;
+
+	memcpy(dst->key, src->key, size * sizeof(*src->key));
+	memcpy(dst->val, src->val, size * sizeof(*src->val));
+}
+
+static struct upm_vec *clone_vec(const struct upm_vec *src)
+{
+	struct upm_vec *dst = upm_create(&src->cfg, NULL);
+	struct upm_vec state = *src;
+
+	if (!dst)
+		return NULL;
+	/* Keep every allocation private. Scratch pointers are transient and
+	 * must never refer into the original vector.
+	 */
+	state.e = dst->e;
+	state.freelist = dst->freelist;
+	state.map = dst->map;
+	state.sh = dst->sh;
+	state.shmap = dst->shmap;
+	state.scratch = dst->scratch;
+	*dst = state;
+	memcpy(dst->e, src->e, src->cfg.capacity * sizeof(*src->e));
+	memcpy(dst->freelist, src->freelist, src->cfg.capacity * sizeof(*src->freelist));
+	copy_map(&dst->map, &src->map);
+	if (src->sh) {
+		memcpy(dst->sh, src->sh, src->cfg.shadow_capacity * sizeof(*src->sh));
+		copy_map(&dst->shmap, &src->shmap);
+	}
+	return dst;
+}
+
 /* ------------------------------------------------------------- input */
 
 static int fail(struct upm_vec *v, int rc)
@@ -758,15 +793,17 @@ static void order_candidates(struct entry **items, uint32_t n, uint32_t take,
 	}
 }
 
-static void nominate(struct upm_vec *v, struct entry *e, struct upm_pick *pick)
+static void nominate(struct upm_vec *v, struct entry *e, uint64_t seq, struct upm_pick *pick)
 {
+	/* Preserve the effective generation at isolation even if min_seq moves. */
+	e->seq = seq;
 	e->state = ST_SELECTED;
 	v->nselected++;
 	pick->cookie = e->cookie;
 	pick->type = e->type;
 	pick->tier = e->tier;
 	pick->nr_pages = e->nr_pages;
-	pick->seq = v->min_seq[e->type];
+	pick->seq = seq;
 	v->st.selected++;
 	v->st.selected_pages += e->nr_pages;
 }
@@ -816,7 +853,7 @@ static uint64_t scan_type(struct upm_vec *v, uint64_t nr_to_scan, uint32_t type,
 			/* Compact the visited prefix without touching the unscanned tail. */
 			v->scratch[candidates++] = e;
 		} else {
-			nominate(v, e, &picks[(*npicks)++]);
+			nominate(v, e, old, &picks[(*npicks)++]);
 			isolated += e->nr_pages;
 		}
 		remaining--;
@@ -832,7 +869,7 @@ static uint64_t scan_type(struct upm_vec *v, uint64_t nr_to_scan, uint32_t type,
 		if (take) {
 			order_candidates(v->scratch, candidates, take, *seed, info);
 			for (i = 0; i < take; i++)
-				nominate(v, v->scratch[i], &picks[(*npicks)++]);
+				nominate(v, v->scratch[i], old, &picks[(*npicks)++]);
 			isolated = take;
 		}
 	}
@@ -901,6 +938,88 @@ int upm_select_seeded(struct upm_vec *v, uint32_t sw, uint64_t nr_to_scan,
 		      uint64_t seed)
 {
 	return select_batch(v, sw, nr_to_scan, picks, cap, info, &seed);
+}
+
+struct upm_vec *upm_replace_file(const struct upm_vec *v,
+				 const struct upm_pick old[UPM_REPLACE_PAGES],
+				 const uint64_t *cold, uint32_t words, uint64_t seed,
+				 struct upm_pick next[UPM_REPLACE_PAGES],
+				 struct upm_select_info *info)
+{
+	struct upm_vec *copy;
+	uint32_t i, n = 0;
+	uint64_t seq;
+
+	if (!info)
+		return NULL;
+	*info = (struct upm_select_info){ .type = UPM_FILE, .status = UPM_E_INVAL };
+	if (!v || !old || !cold || !words || !next || old == next || v->large_folios)
+		return NULL;
+	if (v->nselected != UPM_REPLACE_PAGES) {
+		info->status = UPM_E_STATE;
+		return NULL;
+	}
+	copy = clone_vec(v);
+	if (!copy) {
+		info->status = UPM_E_NOMEM;
+		return NULL;
+	}
+
+	seq = old[0].seq;
+	info->tier = upm_get_tier_idx(copy, UPM_FILE);
+	/* Collect before withdrawing. If the first draw exhausted this
+	 * generation, min_seq may now point at younger resident pages.
+	 */
+	for (i = 0; i < copy->cfg.capacity; i++) {
+		struct entry *e = &copy->e[i];
+		uint64_t word = e->cookie / 64;
+
+		if (e->state == ST_FREE || e->type != UPM_FILE || !e->eligible)
+			continue;
+		if (word >= words || !(cold[word] & (UINT64_C(1) << (e->cookie % 64)))) {
+			e->eligible = 0;
+			continue;
+		}
+		if ((e->state == ST_SELECTED ? e->seq : eff_seq(copy, e)) != seq ||
+		    e->tier > info->tier || refs_of(e) + e->ws == UPM_REFS_MAX + 1)
+			continue;
+		copy->scratch[n++] = e;
+	}
+	/* Withdrawing each pick also catches duplicates. Only the staged
+	 * vector accounts the superseded batch and retains the cold filter.
+	 */
+	for (i = 0; i < UPM_REPLACE_PAGES; i++) {
+		const struct upm_pick *p = &old[i];
+		int32_t idx = hmap_get(&copy->map, p->cookie);
+		struct entry *e;
+		bool eligible;
+
+		info->status = UPM_E_STATE;
+		if (idx < 0)
+			goto discard;
+		e = &copy->e[idx];
+		if (p->type != UPM_FILE || e->type != p->type || p->nr_pages != 1 ||
+		    p->tier != e->tier || p->seq != seq || e->seq != seq)
+			goto discard;
+		eligible = e->eligible;
+		if (upm_withdraw(copy, p->cookie) != UPM_OK)
+			goto discard;
+		e->eligible = eligible;
+	}
+	info->scanned = n;
+	if (n < UPM_REPLACE_PAGES) {
+		info->status = UPM_NO_CANDIDATE;
+		goto discard;
+	}
+	order_candidates(copy->scratch, n, UPM_REPLACE_PAGES, seed, info);
+	for (i = 0; i < UPM_REPLACE_PAGES; i++)
+		nominate(copy, copy->scratch[i], seq, &next[i]);
+	info->picked = UPM_REPLACE_PAGES;
+	info->status = UPM_OK;
+	return copy;
+discard:
+	upm_destroy(copy);
+	return NULL;
 }
 
 /* --------------------------------------------------------- feedback */

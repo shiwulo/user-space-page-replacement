@@ -1280,6 +1280,77 @@ static int validate_file_run(const struct up_ring_client *r,
 	return 0;
 }
 
+/* The kernel serializes this decision against claim. Even a queued DONE
+ * must be left in place until the caller explicitly polls or cancels. */
+static int direct_file_arm(const struct up_ring_client *r)
+{
+	if (!r || !r->armed)
+		return -EINVAL;
+	if (r->arm_flavor != UPR_ARM_FILE)
+		return -EOPNOTSUPP;
+	if (r->revoked || !r->armed_req[0].seq ||
+	    (r->have_epoch && r->armed_req[0].seq != r->epoch.seq))
+		return -ESTALE;
+	if (load_acq_u32(&r->cq->flags) & UP_RING_OVERFLOW)
+		return -ENOSPC;
+	return 0;
+}
+
+int up_ring_peek(struct up_ring_client *r, struct up_ring_peek *out)
+{
+	struct up_ring_peek peek = { 0 };
+	int rc = direct_file_arm(r);
+
+	if (rc || !out)
+		return rc ? rc : -EINVAL;
+	peek.seq = r->armed_req[0].seq;
+	if (r->custom_ops) {
+		if (!r->ops.peek)
+			return -ENOTTY;
+		rc = r->ops.peek(r->ops.priv, &peek);
+	} else {
+		rc = ioctl(r->fd, UP_RING_PEEK, &peek);
+		if (rc < 0)
+			return neg_errno();
+	}
+	if (rc < 0)
+		return rc;
+	if (rc || peek.seq != r->armed_req[0].seq)
+		return -EPROTO;
+	*out = peek;
+	return 0;
+}
+
+int up_ring_replace(struct up_ring_client *r, const struct up_mglru_apply *req)
+{
+	struct up_mglru_apply next;
+	int rc = direct_file_arm(r);
+
+	if (rc || !req)
+		return rc ? rc : -EINVAL;
+	next = *req;
+	if (next.seq != r->armed_req[0].seq)
+		return -ESTALE;
+	if (next.count != r->armed_req[0].count)
+		return -EINVAL;
+	rc = r->have_epoch ? validate_file_run(r, &next, 1) : validate_apply_class(&next, false);
+	if (rc)
+		return rc;
+	if (r->custom_ops) {
+		if (!r->ops.replace)
+			return -ENOTTY;
+		rc = r->ops.replace(r->ops.priv, &next);
+	} else {
+		rc = ioctl(r->fd, UP_RING_REPLACE, &next);
+		if (rc < 0)
+			return neg_errno();
+	}
+	if (rc)
+		return rc < 0 ? rc : -EPROTO;
+	r->armed_req[0] = next;
+	return 0;
+}
+
 int up_ring_arm_file_run(struct up_ring_client *r,
 			 const struct up_mglru_apply *reqs, uint32_t nr)
 {

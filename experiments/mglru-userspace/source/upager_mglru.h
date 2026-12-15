@@ -47,6 +47,7 @@ extern "C" {
 #define UPM_SWAPPINESS_ANON_ONLY 201U
 #define UPM_MIN_BATCH		64U	/* MIN_LRU_BATCH, BITS_PER_LONG */
 #define UPM_MAX_BATCH		4096U	/* MAX_LRU_BATCH */
+#define UPM_REPLACE_PAGES	32U	/* one armed file batch */
 
 /* upm_page.flags */
 #define UPM_F_WORKINGSET	0x01U	/* PG_workingset */
@@ -194,11 +195,32 @@ int upm_select_seeded(struct upm_vec *v, uint32_t swappiness, uint64_t nr_to_sca
 		      struct upm_pick *picks, uint32_t cap, struct upm_select_info *info,
 		      uint64_t seed);
 
+/*
+ * Stage a replacement for the sole armed file batch in the same epoch.
+ * Bit cookie % 64 of cold[cookie / 64] may retain existing eligibility.
+ * Missing bits (including out of range) exclude a file page. Rank the
+ * original generation again, including still-cold old picks, without a
+ * second observation, promotion or aging pass. Use distinct pick arrays.
+ *
+ * On success, next and the returned independent vector hold 32 new picks.
+ * Adopt both only after the kernel accepts the replacement. Destroy the
+ * unused vector with upm_destroy(). On NULL, next is untouched and the
+ * required info->status is UPM_NO_CANDIDATE for fewer than 32 eligible
+ * pages or a negative error code. info->scanned counts eligible candidates.
+ */
+struct upm_vec *upm_replace_file(const struct upm_vec *v,
+				 const struct upm_pick old[UPM_REPLACE_PAGES],
+				 const uint64_t *cold, uint32_t words, uint64_t seed,
+				 struct upm_pick next[UPM_REPLACE_PAGES],
+				 struct upm_select_info *info);
+
 /* Feedback: the page was really evicted / was not. */
 int upm_confirm(struct upm_vec *v, uint64_t cookie);
 int upm_reject(struct upm_vec *v, uint64_t cookie, enum upm_reject_reason why);
 /*
- * Only after the kernel has confirmed -ECANCELED for an unclaimed nomination.
+ * On the live vector, only after the kernel confirmed -ECANCELED for an
+ * unclaimed nomination. upm_replace_file() also uses this on a private
+ * copy, whose filtered eligibility is committed only on REPLACE success.
  * Restore the scan position and heat, clamping the generation to the live
  * window. Eligibility is cleared. Supply a complete new observation before
  * selecting again. Count the withdrawal in rejected[UPM_REJ_KEEP] and

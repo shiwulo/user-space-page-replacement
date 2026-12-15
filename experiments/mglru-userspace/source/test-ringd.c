@@ -78,6 +78,9 @@ struct sim_kernel {
 	int bg_swap_rc;
 	uint32_t cancels, cancel_ebusy, finish_after_ebusy;
 	uint32_t poll_calls_while_armed;
+	uint32_t peeks, replacements;
+	int peek_rc, replace_rc;
+	bool insufficient;
 	uint32_t refreshes_while_drain_avail;
 	uint32_t delayed_idx;
 	int delayed_codes[4];
@@ -321,7 +324,7 @@ static int sim_arm(void *priv)
 	for (i = 0; i < k->armed_req.count; i++) {
 		uint16_t sl = k->armed_req.slot[i];
 
-		if (sl < UP_MGLRU_PAGES + 32U || sl >= UP_MGLRU_PAGES + 64U)
+		if (sl < UP_MGLRU_PAGES + 32U || sl >= UP_MGLRU_PAGES + k->pages[1])
 			k->non_cold_nominated_bug = true;
 	}
 	k->ready = 0;
@@ -800,6 +803,43 @@ static void sim_free(struct sim_kernel *k)
 	free(k->sq);
 }
 
+static int sim_peek(void *priv, struct up_ring_peek *view)
+{
+	struct sim_kernel *k = priv;
+
+	k->peeks++;
+	CHECK(k->job_phase == 1 && view->seq == k->armed_req.seq);
+	/* Old nominees just got hot. Only the complementary set is cold. */
+	for (uint32_t i = 32, n = 0; i < k->pages[1]; i++) {
+		bool selected = false;
+
+		for (uint32_t j = 0; j < k->armed_req.count; j++)
+			selected |= k->armed_req.slot[j] == UP_MGLRU_PAGES + i;
+		if (!selected && (!k->insufficient || n < 31)) {
+			view->cold[i / 64] |= UINT64_C(1) << (i % 64);
+			n++;
+		}
+	}
+	return k->peek_rc;
+}
+
+static int sim_replace(void *priv, const struct up_mglru_apply *next)
+{
+	struct sim_kernel *k = priv;
+
+	k->replacements++;
+	CHECK(k->job_phase == 1 && k->armed_req.seq == next->seq);
+	CHECK(next->count == 32 && k->armed_req.count == next->count);
+	if (!k->replace_rc)
+		k->armed_req = *next;
+	/* DONE can arrive while the ioctl is returning, in either order. */
+	if (!k->replace_rc || k->replace_rc == -ENOENT)
+		sim_complete_charge(k, 0, 1U, 0, 1U, 0);
+	if (k->replace_rc == -EBUSY)
+		k->job_phase = 2;
+	return k->replace_rc;
+}
+
 static struct up_ring_client *sim_client(struct sim_kernel *k)
 {
 	struct up_ring_ops ops = {
@@ -814,6 +854,8 @@ static struct up_ring_client *sim_client(struct sim_kernel *k)
 		.drain = sim_drain,
 		.arm_file_run = sim_arm_file_run,
 		.arm_bg_swap = sim_arm_bg_swap,
+		.peek = sim_peek,
+		.replace = sim_replace,
 	};
 	int err = -1;
 	struct up_ring_client *r = up_ring_open_custom(k->pfd[0], k->cq, k->sq, &ops, &err);
@@ -2663,8 +2705,100 @@ static void test_renewal(void)
 	fclose(out);
 }
 
+static void test_replace(void)
+{
+	int fd = open("/dev/null", O_RDONLY), err;
+	char number[16];
+	const char *argv[] = {
+		"upager-ringd", "--ring-fd", number, "--batch", "32", "--interval-ms", "100",
+		"--swappiness", "0", "--tie-seed", "71", "--replace-ms", "100",
+		"--hold-ms", "2000", "--renew-on-timeout", "1",
+	};
+	FILE *out = tmpfile();
+	struct rd_cfg cfg, good;
+
+	CHECK(out && fd >= 0);
+	snprintf(number, sizeof(number), "%d", fd);
+	CHECK(!rd_parse_cli(15, argv, &good, out) && good.replace_ms == 100);
+	CHECK(rd_parse_cli(17, argv, &cfg, out) == 2);
+	argv[15] = "--replace-ms";
+	argv[16] = "110";
+	CHECK(rd_parse_cli(17, argv, &cfg, out) == 2);
+	argv[12] = "99";
+	CHECK(rd_parse_cli(15, argv, &cfg, out) == 2);
+	argv[12] = "2000";
+	CHECK(rd_parse_cli(15, argv, &cfg, out) == 2);
+	close(fd);
+	cfg = good;
+	cfg.batch = 31;
+	CHECK(!rd_grid_valid(&cfg));
+	cfg = good;
+	cfg.mode = RD_MODE_BG;
+	CHECK(!rd_grid_valid(&cfg));
+	cfg = good;
+	cfg.feed_mode = "host-protect";
+	CHECK(!rd_grid_valid(&cfg));
+	cfg = good;
+	cfg.file_batches = 2;
+	CHECK(!rd_grid_valid(&cfg));
+
+	for (unsigned which = 0; which < 8; which++) {
+		struct sim_kernel k;
+		struct rd_ctx c;
+		struct upm_page_info page;
+
+		sim_init(&k, which == 6 ? CHG_IMMEDIATE_OK : CHG_NONE_TIMEOUT);
+		k.pages[1] = 96;
+		for (unsigned i = 64; i < k.pages[1]; i++) {
+			k.live_state[1][i] = UP_MGLRU_PRESENT | UP_MGLRU_YOUNG | UP_MGLRU_ELIGIBLE;
+			k.live_pa[UP_MGLRU_PAGES + i] = sim_pa(1000U + i);
+		}
+		struct up_ring_client *r = sim_client(&k);
+		k.replace_rc = which == 1 ? -ENOENT : which == 2 ? -EBUSY :
+			       which == 3 ? -ESTALE : 0;
+		k.insufficient = which == 4;
+		k.peek_rc = which == 5 ? -EAGAIN : 0;
+		CHECK(!rd_init(&c, &good, r, k.sig_pfd[0], &err));
+		for (unsigned i = 0; i < 3; i++)
+			CHECK(!rd_step_unarmed(&c, false, out));
+		CHECK(c.armed && c.npicks == 32 && upm_selected_count(c.v) == 32);
+		uint64_t end = c.arm_deadline_ns;
+		uint16_t first = k.armed_req.slot[0];
+
+		CHECK(end - c.replace_at_ns == 1900000000ULL);
+		c.replace_at_ns = 1;
+		c.priority_pending = which == 7;
+		CHECK(!rd_step_armed(&c, false, true, out));
+		CHECK(k.peeks == (which < 6) && k.replacements == (which < 4));
+		CHECK(c.arm_deadline_ns == end && k.arms == 1 && k.refreshes == 3);
+		CHECK(c.draws == (which < 4 ? 2U : 1U));
+		CHECK((k.armed_req.slot[0] != first) == (which == 0));
+		if (which >= 2 && which <= 5) {
+			CHECK(c.armed && !c.replace_at_ns && c.picks[0].cookie == first);
+			CHECK(!rd_step_armed(&c, false, true, out));
+			CHECK(k.peeks == 1 && !k.cancels && !c.dones);
+			sim_complete_charge(&k, 0, 1, 0, 1, 0);
+			CHECK(!rd_step_armed(&c, true, false, out));
+		}
+		CHECK(!c.armed && !upm_selected_count(c.v) && !c.confirm_errors);
+		CHECK(c.armed_total == 1 && c.dones == 1 && k.cancels == (which == 7));
+		CHECK(!k.hot_reclaimed_bug && !k.non_cold_nominated_bug);
+		CHECK(c.confirmed_total == (which == 6 ? 32U : which == 7 ? 0U : 1U));
+		CHECK(c.confirmed_total + c.rejected_total == 32);
+		if (which < 6)
+			CHECK(upm_page_info(c.v, k.armed_req.slot[0], &page) == UPM_E_NOENT);
+		if (!which)
+			CHECK(!upm_page_info(c.v, first, &page) && !page.selected);
+		rd_free(&c);
+		up_ring_close(r);
+		sim_free(&k);
+	}
+	fclose(out);
+}
+
 int main(void)
 {
+	test_replace();
 	test_renewal();
 	test_grid_cli();
 	test_grid_init();

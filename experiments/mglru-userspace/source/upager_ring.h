@@ -55,6 +55,8 @@ struct up_ring_ops {
 	int (*drain)(void *priv);
 	int (*arm_bg_swap)(void *priv);
 	int (*arm_file_run)(void *priv);
+	int (*peek)(void *priv, struct up_ring_peek *out);
+	int (*replace)(void *priv, const struct up_mglru_apply *req);
 };
 
 struct up_ring_stats {
@@ -161,9 +163,21 @@ int up_ring_apply(struct up_ring_client *r, const struct up_mglru_apply *req,
 
 /* Stage one file-only up_mglru_apply into SQ and issue UP_RING_ARM(0).
  * Success advances sq_head by 1 without emitting DONE yet and marks the client
- * armed (only poll_armed / cancel are allowed until DONE is consumed).
+ * armed until DONE is consumed. A direct file ARM can also be inspected
+ * and replaced while still unclaimed.
  * On failure, cleans up the unconsumed SQ entry via RESYNC and returns -errno. */
 int up_ring_arm(struct up_ring_client *r, const struct up_mglru_apply *req);
+
+/* Query cold file offsets for an outstanding direct file ARM. Input seq
+ * comes from the accepted ARM. Output is untouched on error. The bitmap
+ * is advisory and does not prevent a concurrent claim. */
+int up_ring_peek(struct up_ring_client *r, struct up_ring_peek *out);
+
+/* Replace the whole direct file ARM using its existing sequence and count.
+ * Only success changes the slot order used to decode the single DONE.
+ * Neither PEEK nor REPLACE polls, advances SQ/CQ or cancels the ARM.
+ * After any error keep settling the outstanding batch normally. */
+int up_ring_replace(struct up_ring_client *r, const struct up_mglru_apply *req);
 
 /* Submit 1..4 disjoint file batches from the current inventory as one run.
  * Each poll_armed/cancel returns at most one DONE, in command order. Keep

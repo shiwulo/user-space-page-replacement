@@ -13,6 +13,8 @@
  * origin. The workload never supplies the hot half or a list of victims.
  * --renew-on-timeout 1 is for a single seeded PTE file batch. It requests
  * a new inventory right after a canceled hold, subject to stop limits.
+ * --replace-ms instead tries one in-place update of a pending 32-page
+ * direct file list using a read-only PTE snapshot. The deadline is fixed.
  * No stdin prompt.  Attaches to an inherited ring_fd opened by the non-root
  * memcg owner after ENABLE.  Uses timerfd + select() to refresh delta state,
  * feeds anon & file observations into user-space MGLRU (window=4), pre-arms
@@ -82,6 +84,7 @@ struct rd_cfg {
 	uint32_t drain_ms;
 	bool random_ties;
 	bool renew_on_timeout;
+	uint32_t replace_ms;
 	uint32_t tie_seed;
 	uint32_t offer_ms;
 	uint64_t start_ns;
@@ -116,6 +119,7 @@ struct rd_ctx {
 	bool priority_pending;
 	bool unsettled_reported;
 	uint64_t arm_deadline_ns;
+	uint64_t replace_at_ns;
 	uint64_t armed_seq;
 	uint32_t npicks;
 	/* FIFO of still-selected cookies. A file run shares one deadline. */
@@ -253,9 +257,12 @@ static int set_timer_ms(int tfd, uint64_t first_ns, uint32_t period_ms)
 
 static bool rd_grid_valid(const struct rd_cfg *cfg)
 {
-	if (cfg->renew_on_timeout) {
+	if (cfg->renew_on_timeout || cfg->replace_ms) {
 		uint32_t hold = cfg->hold_ms ? cfg->hold_ms : RD_DEFAULT_HOLD_MS;
 
+		if (cfg->replace_ms && (cfg->renew_on_timeout || cfg->batch != UP_MGLRU_BATCH ||
+		    cfg->replace_ms < cfg->interval_ms || cfg->replace_ms >= hold))
+			return false;
 		/* Reuse the full observation interval since the last PTE walk.
 		 * No hardware window, second outstanding batch or DRAIN here.
 		 */
@@ -846,6 +853,8 @@ static const char *rd_select_picks(struct rd_ctx *c, uint32_t pol_sw)
 	return status;
 }
 
+static int schedule_armed_slice(struct rd_ctx *c);
+
 static int rd_submit_picks(struct rd_ctx *c, FILE *out)
 {
 	struct up_mglru_apply req[UP_RING_FILE_RUN_MAX] = { 0 };
@@ -875,6 +884,10 @@ static int rd_submit_picks(struct rd_ctx *c, FILE *out)
 		c->revoke_pending = c->priority_pending = false;
 		c->cancel_busy_retries = 0;
 		c->arm_deadline_ns = mono_ns() + (uint64_t)c->cfg.hold_ms * 1000000ULL;
+		c->replace_at_ns = 0;
+		if (c->cfg.replace_ms && c->npicks == UP_MGLRU_BATCH)
+			c->replace_at_ns = c->arm_deadline_ns -
+				(uint64_t)(c->cfg.hold_ms - c->cfg.replace_ms) * 1000000ULL;
 		c->armed_total += c->run_count;
 		if (c->cfg.offer_ms)
 			fprintf(stderr, "PACE_ARM epoch=%" PRIu64 " at_ns=%" PRIu64 "\n",
@@ -894,12 +907,8 @@ static int rd_submit_picks(struct rd_ctx *c, FILE *out)
 		offset += req[n].count;
 	}
 	fflush(out);
-	if (!rc) {
-		uint64_t now = mono_ns();
-
-		return set_timer_ms(c->timer_fd,
-				    now < c->arm_deadline_ns ? c->arm_deadline_ns - now : 0, 0);
-	}
+	if (!rc)
+		return schedule_armed_slice(c);
 	if (up_ring_is_armed(c->ring)) {
 		c->armed = true;
 		rd_fail_unsettled(c, rc, "arm_ack", out);
@@ -1281,7 +1290,8 @@ static int rearm_periodic_timer(struct rd_ctx *c)
 static int schedule_armed_slice(struct rd_ctx *c)
 {
 	uint64_t now = mono_ns();
-	uint64_t rem = c->arm_deadline_ns > now ? c->arm_deadline_ns - now : 1000ULL;
+	uint64_t due = c->replace_at_ns ? c->replace_at_ns : c->arm_deadline_ns;
+	uint64_t rem = due > now ? due - now : 1000ULL;
 	uint64_t slice = (uint64_t)RD_MUTE_SLICE_MS * 1000000ULL;
 
 	if (c->ring_poll_muted && rem > slice)
@@ -1351,6 +1361,56 @@ static const char *rd_done_reason(const struct rd_ctx *c, int code, bool shutdow
 	return c->priority_pending ? "stale_cancel" : "timeout_cancel";
 }
 
+/* Stage policy changes separately. A racing claim may already have
+ * published a DONE on return from either ioctl, even on success.
+ */
+static void rd_replace(struct rd_ctx *c, FILE *out)
+{
+	struct up_mglru_apply req = { .seq = c->armed_seq, .count = UP_MGLRU_BATCH };
+	struct up_ring_peek view;
+	struct upm_pick next[UP_MGLRU_BATCH];
+	struct upm_select_info si = { 0 };
+	uint64_t cold[RD_SLOTS / 64] = { 0 };
+	uint64_t seed = (uint64_t)c->cfg.tie_seed + c->draws;
+	uint32_t count = 0;
+	struct upm_vec *copy;
+	char slots[512] = "-";
+	int rc;
+
+	_Static_assert(UPM_REPLACE_PAGES == UP_MGLRU_BATCH, "replacement size");
+	c->replace_at_ns = 0;
+	rc = up_ring_peek(c->ring, &view);
+	if (rc)
+		goto report;
+	for (uint32_t i = 0; i < UP_MGLRU_PAGES / 64; i++) {
+		cold[UP_MGLRU_PAGES / 64 + i] = view.cold[i];
+		count += __builtin_popcountll(view.cold[i]);
+	}
+	copy = upm_replace_file(c->v, c->picks, cold, RD_SLOTS / 64, seed, next, &si);
+	if (!copy) {
+		rc = si.status == UPM_NO_CANDIDATE ? -ENODATA :
+		     si.status == UPM_E_NOMEM ? -ENOMEM : -EINVAL;
+		goto report;
+	}
+	c->draws++;
+	for (uint32_t i = 0; i < req.count; i++)
+		req.slot[i] = (uint16_t)next[i].cookie;
+	fmt_slots(slots, sizeof(slots), next, req.count);
+	rc = mono_ns() >= c->arm_deadline_ns ? -ETIMEDOUT : up_ring_replace(c->ring, &req);
+	if (!rc) {
+		upm_destroy(c->v);
+		c->v = copy;
+		memcpy(c->picks, next, sizeof(next));
+	} else {
+		upm_destroy(copy);
+	}
+report:
+	fprintf(out, "HANDOFF seq=%" PRIu64 " cold=%u pool=%" PRIu64 " seed=%" PRIu64
+		" rc=%d adopted=%u slots=%s\n",
+		c->armed_seq, count, si.scanned, seed, rc, !rc, slots);
+	fflush(out);
+}
+
 /* Handle ring_fd or timer_fd wakeup while ARMED. Drain every currently
  * published result before trying CANCEL. No deadline extension per DONE. */
 static int rd_step_armed(struct rd_ctx *c, bool ring_ready, bool timer_ready, FILE *out)
@@ -1371,6 +1431,11 @@ static int rd_step_armed(struct rd_ctx *c, bool ring_ready, bool timer_ready, FI
 		if (!got) {
 			if (!c->revoke_pending && !c->priority_pending &&
 			    mono_ns() < c->arm_deadline_ns) {
+				if (c->replace_at_ns && mono_ns() >= c->replace_at_ns) {
+					rd_replace(c, out);
+					timer_ready = true;
+					continue; /* Recheck DONE before sleeping or canceling. */
+				}
 				/* Avoid spinning on an empty level-triggered wakeup. */
 				if (ring_ready && !progressed && !c->ring_poll_muted) {
 					c->ring_poll_muted = true;
@@ -1471,6 +1536,8 @@ static int rd_run_loop(struct rd_ctx *c, FILE *out)
 			fprintf(out, " file_batches=%u", c->cfg.file_batches);
 		if (c->cfg.renew_on_timeout)
 			fputs(" renew_on_timeout=1", out);
+		if (c->cfg.replace_ms)
+			fprintf(out, " replace_ms=%u", c->cfg.replace_ms);
 		fputc('\n', out);
 	} else {
 		fprintf(out, "READY status=ok window=%u ring_fd=%d interval_ms=%u hold_ms=%u "
@@ -1531,7 +1598,7 @@ static int rd_run_loop(struct rd_ctx *c, FILE *out)
 		FD_SET(c->timer_fd, &rfds);
 		if (watch_ring && rd_fd_selectable(rfd)) {
 			FD_SET(rfd, &rfds);
-			if (rd_file_run(c) && c->armed)
+			if ((rd_file_run(c) || c->cfg.replace_ms) && c->armed)
 				FD_SET(rfd, &xfds);
 			if (rfd > max_fd)
 				max_fd = rfd;
@@ -1659,7 +1726,7 @@ static int usage_err(FILE *out)
 		"--batch 1..32 --swappiness 0..201 [--hold-ms 5..9000] [--max-samples K] "
 		"[--max-dones K] [--mode file|anon|bg|bg-anon] [--drain-ms 0..9000] "
 		"[--file-batches 1..4] [--tie-seed 0..4294967295] [--renew-on-timeout 1] "
-		"[--offer-ms 8000..60000 --start-ns N] "
+		"[--replace-ms 1..8999] [--offer-ms 8000..60000 --start-ns N] "
 		"[--access-feed disabled|auto|all-loads|host-linux|host-shadow|host-protect]\n");
 	fflush(out);
 	return 2;
@@ -1708,6 +1775,9 @@ static int rd_parse_cli(int argc, const char *const *argv, struct rd_cfg *cfg_ou
 			if (cfg.renew_on_timeout || strcmp(argv[i + 1], "1"))
 				return usage_err(out);
 			cfg.renew_on_timeout = true;
+		} else if (!strcmp(argv[i], "--replace-ms")) {
+			if (cfg.replace_ms || parse_u32(argv[i + 1], 1, 8999, &cfg.replace_ms))
+				return usage_err(out);
 		} else if (!strcmp(argv[i], "--offer-ms")) {
 			if (cfg.offer_ms || parse_u32(argv[i + 1], 8000, 60000, &cfg.offer_ms) ||
 			    cfg.offer_ms % 1000)
