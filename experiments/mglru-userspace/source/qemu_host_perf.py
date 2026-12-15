@@ -132,7 +132,7 @@ def session(machine, conn, helper):
                  passes=2, stable=True, linear=True, vcpu=0), sort_keys=True) + "\n", encoding="ascii")
 
 
-def main(argv):
+def main(argv, run_session=session):
     require(not Path.cwd().stat().st_mode & 0o077, "private run directory required")
     require(argv.count("-serial") == 1 and argv[argv.index("-serial") + 1] == "stdio",
             "dedicated second serial port required")
@@ -154,7 +154,7 @@ def main(argv):
                 try:
                     machine = Qmp(p)
                     with server.accept()[0] as peer:
-                        session(machine, peer, helper)
+                        run_session(machine, peer, helper)
                     require(p.wait(25) == 0, "guest failed")
                 finally:
                     if p.poll() is None:

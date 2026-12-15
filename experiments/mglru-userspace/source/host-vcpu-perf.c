@@ -18,6 +18,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #define RAM_BYTES (UINT64_C(2) << 30)
@@ -26,6 +27,11 @@
 #define RING_BYTES (256U << 10)
 #define MAP_BYTES (PAGE_BYTES + RING_BYTES)
 #define MAX_PAGES 32
+#ifdef UPAGER_BYTE_AUDIT
+#define WINDOWS 9
+#else
+#define WINDOWS 2
+#endif
 #ifdef UPAGER_TCG_CONTROL
 #define VCPU_NAME "CPU 0/TCG\n"
 #define SAMPLE_PERIOD 8191
@@ -47,6 +53,9 @@ struct window {
 	uint64_t samples, exact, nonzero, ram, lost, guest_cycles;
 	unsigned overflow;
 	unsigned n, pages[MAX_PAGES];
+#ifdef UPAGER_BYTE_AUDIT
+	uint64_t private_hva[RING_BYTES / 24];
+#endif
 };
 
 static bool decimal(char **in, char sep, uint64_t *out)
@@ -77,7 +86,7 @@ static bool setup(struct target *t)
 	t->tgid = tgid;
 	t->tid = tid;
 	snprintf(path, sizeof(path), "/proc/%d", t->tid);
-	/* Keep the original proc directory across both opens and both windows.
+	/* Keep the original proc directory across both opens and all windows.
 	 * If the thread exits, openat cannot follow a recycled numeric TID.
 	 */
 	t->proc = open(path, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
@@ -205,8 +214,8 @@ struct sample {
 };
 _Static_assert(sizeof(struct sample) == 24, "TID + ADDR layout");
 
-/* The launcher checks the flat view and RAMBlock before arming. Only guest
- * page numbers cross the private port. No host pointer leaves the helper.
+/* Only guest page numbers may cross the private guest port. In audit
+ * builds the host controller also checks each HVA privately over a pipe.
  */
 static void record_ram(struct window *w, const struct target *t, uint64_t hva)
 {
@@ -218,6 +227,9 @@ static void record_ram(struct window *w, const struct target *t, uint64_t hva)
 	gpa = hva - t->base;
 	if (gpa < RAM_SKIP || gpa >= RAM_BYTES)
 		return;
+#ifdef UPAGER_BYTE_AUDIT
+	w->private_hva[w->ram] = hva;
+#endif
 	w->ram++;
 	page = gpa / PAGE_BYTES;
 	for (unsigned i = 0; i < w->n; i++)
@@ -363,6 +375,17 @@ static bool command(const char *word, unsigned index)
 	return fgets(line, sizeof(line), stdin) && !strcmp(line, expected);
 }
 
+#ifdef UPAGER_BYTE_AUDIT
+static uint64_t monotonic_ns(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts))
+		exit(2);
+	return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + ts.tv_nsec;
+}
+#endif
+
 int main(int argc, char **argv)
 {
 	struct target t;
@@ -370,7 +393,7 @@ int main(int argc, char **argv)
 	(void)argv;
 	if (argc != 1 || !setup(&t))
 		return 2;
-	for (unsigned i = 1; i <= 2; i++) {
+	for (unsigned i = 1; i <= WINDOWS; i++) {
 		struct window w = { .pebs = -1, .cycles = -1, .meta = MAP_FAILED };
 
 		prepare(&w, &t);
@@ -383,8 +406,14 @@ int main(int argc, char **argv)
 		if (!command("START", i))
 			return 2;
 		start(&w, &t);
+#ifdef UPAGER_BYTE_AUDIT
+		uint64_t enabled_ns = monotonic_ns();
+#endif
 		if (printf("STARTED %u\n", i) < 0 || fflush(stdout) || !command("STOP", i))
 			return 2;
+#ifdef UPAGER_BYTE_AUDIT
+		uint64_t stopping_ns = monotonic_ns();
+#endif
 		stop(&w, &t);
 		if (w.meta != MAP_FAILED)
 			munmap(w.meta, MAP_BYTES);
@@ -394,6 +423,13 @@ int main(int argc, char **argv)
 			close(w.cycles);
 		if (w.err || w.lost || w.overflow || w.exact != w.samples || w.cycles_err)
 			w.n = 0;
+#ifdef UPAGER_BYTE_AUDIT
+		printf("TIMES %" PRIu64 " %" PRIu64 "\n", enabled_ns, stopping_ns);
+		printf("AUDIT");
+		for (uint64_t j = 0; j < w.ram; j++)
+			printf(" %016" PRIx64, w.private_hva[j]);
+		putchar('\n');
+#endif
 		if (printf("RESULT %u samples=%" PRIu64 " exact=%" PRIu64
 			   " nonzero=%" PRIu64 " ram=%" PRIu64 " lost=%" PRIu64
 			   " overflow=%u err=%d cycles=%" PRIu64 " cycles_err=%d sent=%u pages=",

@@ -4,8 +4,13 @@ Pristine tarball SHA-256: fc43404bae2f9ef4e4be5c772128f7995c7643014d7ae361ceaa94
 The repository already contains the guest modifications. Do not reapply the historical patches.
 Existing guest regression: valid reply, invalid reply, and absent daemon pass with data readback.
 M0 inventory remains under review. M1 and formal B retain separate acceptance criteria.
-The isolated Intel guest delivered [precise PEBS records](review/qemu-pebs.md).
-All recorded data addresses were zero, so the daemon still uses PTE young.
+The Intel KVM guest delivered [precise PEBS records](review/qemu-pebs.md)
+with zero data addresses. The [daemon](review/daemon-access-feed.md) uses
+PTE young and randomizes ties. Separate [host Linux PEBS measurements](review/qemu-host-pebs.md)
+identified hot pages in TCG. The [three-minute test](review/qemu-pebs-minute.md)
+checks page identity and byte offsets as the guest switches hot pages every minute.
+The [native MGLRU trace](review/native-scan-observation.md) documents which
+kernel decisions require immediate return values.
 No guest images, runtime binaries, raw host logs or credentials are included. Lab runners require the original runtime layout.
 
 ## Build the isolated ring guest
