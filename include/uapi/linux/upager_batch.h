@@ -639,6 +639,72 @@ struct up_mglru_result {
 #define UP_PRE_MGLRU_APPLY _IOW(0xb7, 112, struct up_mglru_apply)
 #define UP_PRE_MGLRU_RESULT _IOR(0xb7, 113, struct up_mglru_result)
 
+/* Optional privileged inventory for perf address correlation. A region
+ * owner opens one ring after ENABLE. Map CQ shared read-only at offset 0
+ * and SQ shared read/write at page offset UP_RING_SQ_PGOFF. Lengths are
+ * sizeof(struct up_ring_cq/sq) rounded up to a page. The two sides must
+ * use acquire loads of peer indices and release stores of their indices.
+ * Monotonic u32 indices wrap. Each ring has a single userspace consumer
+ * and producer. All reserved fields are zero.
+ */
+#define UP_PRE_MGLRU_RING _IO(0xb7, 114)
+#define UP_RING_REFRESH   _IO(0xb7, 115)
+#define UP_RING_RESYNC    _IO(0xb7, 116)
+#define UP_RING_ENTER     _IO(0xb7, 117)
+#define UP_RING_VERSION 1
+#define UP_RING_CQ_SIZE 32768
+#define UP_RING_SQ_SIZE 32
+#define UP_RING_SQ_PGOFF 4096
+#define UP_RING_OVERFLOW 1
+#define UP_RING_BEGIN 1
+#define UP_RING_ADD   2
+#define UP_RING_DEL   3
+#define UP_RING_MOD   4
+#define UP_RING_END   5
+#define UP_RING_DONE  6
+
+/* REFRESH emits BEGIN, changed slots and END as a unit. BEGIN.full
+ * requires discarding the old inventory. ADD and MOD carry the new
+ * state. phys_addr is valid only for eligible slots and is never an
+ * eviction key. DEL removes a slot. An absent slot has state zero.
+ * First refresh and sequence gaps emit full inventories. A gap may lose
+ * young bits, so also reset aging history. Readability without events
+ * means an invalidation requires another refresh. Permanent revocation
+ * reports HUP and ERR. Previously mapped snapshots remain readable.
+ *
+ * Successful ENTER consumes one up_mglru_apply. DONE.status contains
+ * zero or a negative errno. Failed ENTER consumes nothing. ENOSPC
+ * latches OVERFLOW and stops submissions. Drain or discard the CQ
+ * before RESYNC. Successful RESYNC drops outstanding SQ commands
+ * without DONE and publishes a new full inventory. All ring ioctls
+ * take a zero argument.
+ */
+struct up_ring_event {
+	__aligned_u64 seq;
+	__u16 op, slot, state, reserved;
+	union {
+		struct { __u32 pages[2], full; } begin;
+		struct { __aligned_u64 phys_addr; } page;
+		struct { __u32 changes; } end;
+		struct {
+			__s32 status;
+			__u32 count, isolated, pageout, reclaimed, recent;
+		} done;
+	};
+};
+
+struct up_ring_cq {
+	__u32 version, nid, flags, reserved;
+	__u32 tail, sq_head;
+	__aligned_u64 overflows;
+	struct up_ring_event event[UP_RING_CQ_SIZE];
+};
+
+struct up_ring_sq {
+	__u32 cq_head, tail;
+	struct up_mglru_apply cmd[UP_RING_SQ_SIZE];
+};
+
 /* DIRECT_ONCE with a 1536-page total per class across four masks. */
 #define UP_PRE_BIND_DIRECT_POOL _IOW(0xb7, 98, struct up_node_bind)
 

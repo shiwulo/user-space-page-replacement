@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Only raw observations cross this interface. Userspace owns generation
+/* Userspace receives raw observations. Userspace owns generation
  * numbers, tier decisions, refault history and the eviction order.
  */
 struct ub_mglru_scope {
@@ -10,36 +10,73 @@ struct ub_mglru_scope {
 	u64 seq, ready;
 	DECLARE_BITMAP(eligible, 2 * UP_MGLRU_PAGES);
 	struct up_mglru_result result;
-	bool stale;
+	wait_queue_head_t changed;
+	spinlock_t change_lock;
+	u64 generation;
+	unsigned int invalidating;
+	bool stale, ring_open;
 };
+
+static void ub_mglru_revoke(struct ub_mglru_scope *s)
+{
+	WRITE_ONCE(s->stale, true);
+	wake_up_interruptible_poll(&s->changed, EPOLLHUP | EPOLLERR);
+}
 
 static void ub_mglru_release(struct mmu_notifier *mn, struct mm_struct *mm)
 {
-	struct ub_mglru_scope *s = container_of(mn, struct ub_mglru_scope, notifier);
-
-	WRITE_ONCE(s->stale, true);
+	ub_mglru_revoke(container_of(mn, struct ub_mglru_scope, notifier));
 }
 
+static bool ub_mglru_overlaps(struct ub_region *r, const struct mmu_notifier_range *range)
+{
+	return (range->start < r->end && range->end > r->start) ||
+	       (range->start < r->file_end && range->end > r->file_start);
+}
+
+/* Parallel and nested invalidations are possible. CLEAR (e.g. COW)
+ * invalidates an address sample while preserving logical registration.
+ * Never take the region mutex or access the ring from a notifier.
+ */
 static int ub_mglru_invalidate(struct mmu_notifier *mn,
 			       const struct mmu_notifier_range *range)
 {
 	struct ub_mglru_scope *s = container_of(mn, struct ub_mglru_scope, notifier);
-	const struct ub_region *r = s->region;
+	unsigned long flags;
 
-	/* A swap-out or COW leaves the logical offset in the mapping. An
-	 * overlapping unmap invalidates it even if a later MAP_FIXED puts
-	 * exactly the same file back. Never acquire locks in this callback.
-	 */
-	if (range->event == MMU_NOTIFY_UNMAP &&
-	    ((range->start < r->end && range->end > r->start) ||
-	     (range->start < r->file_end && range->end > r->file_start)))
-		WRITE_ONCE(s->stale, true);
+	if (!ub_mglru_overlaps(s->region, range))
+		return 0;
+	spin_lock_irqsave(&s->change_lock, flags);
+	s->invalidating++;
+	s->generation++;
+	spin_unlock_irqrestore(&s->change_lock, flags);
+	if (range->event == MMU_NOTIFY_UNMAP)
+		ub_mglru_revoke(s);
+	else
+		wake_up_interruptible_poll(&s->changed, EPOLLIN | EPOLLRDNORM);
 	return 0;
+}
+
+static void ub_mglru_invalidated(struct mmu_notifier *mn,
+				 const struct mmu_notifier_range *range)
+{
+	struct ub_mglru_scope *s = container_of(mn, struct ub_mglru_scope, notifier);
+	unsigned long flags;
+	bool idle;
+
+	if (!ub_mglru_overlaps(s->region, range))
+		return;
+	spin_lock_irqsave(&s->change_lock, flags);
+	idle = !--s->invalidating;
+	spin_unlock_irqrestore(&s->change_lock, flags);
+	if (idle)
+		wake_up_interruptible_poll(&s->changed, EPOLLIN | EPOLLRDNORM);
 }
 
 static const struct mmu_notifier_ops ub_mglru_notifier_ops = {
 	.release = ub_mglru_release,
 	.invalidate_range_start = ub_mglru_invalidate,
+	.invalidate_range_end = ub_mglru_invalidated,
 };
 
 static void ub_mglru_close(struct ub_region *r)
@@ -91,6 +128,8 @@ static long ub_mglru_enable(struct ub_region *r, unsigned int nid)
 		rc = -ENODEV;
 		goto fail;
 	}
+	init_waitqueue_head(&s->changed);
+	spin_lock_init(&s->change_lock);
 	s->nid = nid;
 	s->region = r;
 	s->notifier.ops = &ub_mglru_notifier_ops;
@@ -116,6 +155,7 @@ fail:
 struct ub_mglru_walk {
 	struct ub_mglru_scope *scope;
 	u16 *out;
+	u64 *phys;
 	unsigned long start;
 	bool file;
 };
@@ -179,8 +219,13 @@ static int ub_mglru_pte(pte_t *ptep, unsigned long addr, unsigned long end,
 	    folio_mapcount(f) == 1 &&
 	    (w->file ? !(bits & UP_MGLRU_DIRTY) : folio_test_swapbacked(f)))
 		bits |= UP_MGLRU_ELIGIBLE;
-	if (bits & UP_MGLRU_ELIGIBLE)
-		__set_bit(i + w->file * UP_MGLRU_PAGES, s->eligible);
+	if (bits & UP_MGLRU_ELIGIBLE) {
+		unsigned long slot = i + w->file * UP_MGLRU_PAGES;
+
+		__set_bit(slot, s->eligible);
+		if (w->phys)
+			w->phys[slot] = (u64)folio_pfn(f) << PAGE_SHIFT;
+	}
 	folio_unlock(f);
 	w->out[i] = bits;
 	return 0;
@@ -203,12 +248,13 @@ static bool ub_mglru_current(struct ub_mglru_scope *s)
 	return match && !css_is_dying(&s->memcg->css) && !READ_ONCE(s->stale);
 }
 
-static int ub_mglru_sample(struct ub_mglru_scope *s, struct up_mglru_epoch *out)
+static int ub_mglru_sample(struct ub_mglru_scope *s, struct up_mglru_epoch *out,
+			    u64 *phys)
 {
 	struct ub_region *r = s->region;
 	struct mm_struct *mm = r->mm;
 	struct vm_area_struct *vmas[2];
-	struct ub_mglru_walk walk = { .scope = s };
+	struct ub_mglru_walk walk = { .scope = s, .phys = phys };
 	int rc;
 
 	if (!ub_mglru_current(s) || !mmget_not_zero(mm))
@@ -343,7 +389,8 @@ static int ub_mglru_validate(const struct ub_mglru_scope *s,
  * unmapping or issuing I/O. The isolation reference is the only extra ref
  * held during reclaim. No callback into the userspace policy is needed.
  */
-static int ub_mglru_apply(struct ub_mglru_scope *s, const struct up_mglru_apply *req)
+static int ub_mglru_apply(struct ub_mglru_scope *s, const struct up_mglru_apply *req,
+			   const u64 *phys, u64 generation)
 {
 	struct ub_region *r = s->region;
 	struct mm_struct *mm = r->mm;
@@ -404,11 +451,18 @@ static int ub_mglru_apply(struct ub_mglru_scope *s, const struct up_mglru_apply 
 		cap->original[i] = lookup.folio;
 		if (rc)
 			goto unlock;
+		if (phys && lookup.folio &&
+		    phys[slot] != (u64)folio_pfn(lookup.folio) << PAGE_SHIFT) {
+			rc = -ESTALE;
+			goto unlock;
+		}
 		if (lookup.recent)
 			result.recent |= BIT(i);
 	}
 	rc = -ESTALE;
 	if (!ub_mglru_current(s))
+		goto unlock;
+	if (phys && generation != READ_ONCE(s->generation))
 		goto unlock;
 	s->ready = 0;
 	for (i = 0; i < req->count; i++) {
@@ -460,8 +514,11 @@ free:
 	return rc;
 }
 
-static long ub_mglru_ioctl(struct ub_region *r, unsigned int cmd, unsigned long arg)
+#include "upager_ring.inc"
+
+static long ub_mglru_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
+	struct ub_region *r = file->private_data;
 	struct up_mglru_query query;
 	struct up_mglru_apply req;
 	struct up_mglru_result result;
@@ -492,8 +549,13 @@ static long ub_mglru_ioctl(struct ub_region *r, unsigned int cmd, unsigned long 
 		rc = ub_mglru_enable(r, nid);
 	} else if (!r->mglru) {
 		rc = -EACCES;
+	} else if (cmd == UP_PRE_MGLRU_RING) {
+		rc = arg ? -EINVAL : ub_ring_open(file);
+	} else if (r->mglru->ring_open &&
+		   (cmd == UP_PRE_MGLRU_APPLY || cmd == UP_PRE_MGLRU_EPOCH)) {
+		rc = -EBUSY;
 	} else if (cmd == UP_PRE_MGLRU_APPLY) {
-		rc = ub_mglru_apply(r->mglru, &req);
+		rc = ub_mglru_apply(r->mglru, &req, NULL, 0);
 	} else if (cmd == UP_PRE_MGLRU_RESULT) {
 		result = r->mglru->result;
 		rc = result.seq ? 0 : -EAGAIN;
@@ -501,11 +563,11 @@ static long ub_mglru_ioctl(struct ub_region *r, unsigned int cmd, unsigned long 
 		if (current->mm != r->mm) {
 			rc = -EXDEV;
 		} else {
-			WRITE_ONCE(r->mglru->stale, true);
+			ub_mglru_revoke(r->mglru);
 			rc = 0;
 		}
 	} else {
-		rc = ub_mglru_sample(r->mglru, out);
+		rc = ub_mglru_sample(r->mglru, out, NULL);
 	}
 	mutex_unlock(&r->lock);
 	if (!rc && cmd == UP_PRE_MGLRU_RESULT &&
@@ -517,7 +579,8 @@ static long ub_mglru_ioctl(struct ub_region *r, unsigned int cmd, unsigned long 
 		} else {
 			/* Do not arm a partially delivered, stale or superseded epoch. */
 			mutex_lock(&r->lock);
-			if (r->mglru->seq != out->seq || !ub_mglru_current(r->mglru))
+			if (r->mglru->ring_open || r->mglru->seq != out->seq ||
+			    !ub_mglru_current(r->mglru))
 				rc = -ESTALE;
 			else
 				r->mglru->ready = out->seq;

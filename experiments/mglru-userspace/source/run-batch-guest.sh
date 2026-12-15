@@ -33,6 +33,10 @@ if [[ $suite == mglru-perf-probe ]]; then
     "${CC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror -static -Iinclude \
         "$src/mglru-perf-probe.c" -o "root/bin/mglru-perf-probe"
 fi
+if [[ $suite == mglru-ring ]]; then
+    "${CC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror -static -Iinclude \
+        "$src/mglru-ring-fixture.c" -o "root/bin/mglru-ring-fixture"
+fi
 truncate -s 256M swap.raw
 drives=(-drive file=swap.raw,if=virtio,format=raw,cache=none)
 if [[ $suite == kswapd* ]]; then

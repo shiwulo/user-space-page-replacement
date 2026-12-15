@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: GPL-2.0
+/* One privileged producer/consumer pair per registered range pair.
+ * User indices live on a separate writable page. No index supplied by
+ * userspace is trusted for indexing or determining an allocation size.
+ */
+struct ub_ring_image {
+	struct up_mglru_epoch epoch;
+	u64 phys[2 * UP_MGLRU_PAGES];
+};
+
+struct ub_ring {
+	struct file *owner;
+	struct ub_mglru_scope *scope;
+	struct up_ring_cq *cq;
+	struct up_ring_sq *sq;
+	struct ub_ring_image *last, *next;
+	u64 generation;
+};
+
+static int ub_ring_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct ub_ring *b = file->private_data;
+	unsigned long len = vma->vm_end - vma->vm_start;
+	void *area;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (!ub_mglru_current(b->scope))
+		return -ESTALE;
+	if (!(vma->vm_flags & VM_SHARED) || !(vma->vm_flags & VM_READ) ||
+	    (vma->vm_flags & VM_EXEC))
+		return -EINVAL;
+	if (vma->vm_pgoff == 0 && len == PAGE_ALIGN(sizeof(*b->cq))) {
+		if (vma->vm_flags & VM_WRITE)
+			return -EACCES;
+		vm_flags_clear(vma, VM_MAYWRITE);
+		area = b->cq;
+	} else if (vma->vm_pgoff == UP_RING_SQ_PGOFF &&
+		   len == PAGE_ALIGN(sizeof(*b->sq))) {
+		area = b->sq;
+	} else {
+		return -EINVAL;
+	}
+	vm_flags_mod(vma, VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP, VM_MAYEXEC);
+	return remap_vmalloc_range(vma, area, 0);
+}
+
+static __poll_t ub_ring_poll(struct file *file, poll_table *wait)
+{
+	struct ub_ring *b = file->private_data;
+	struct ub_mglru_scope *s = b->scope;
+	unsigned long flags;
+	u32 used, posted;
+	__poll_t mask = 0;
+
+	poll_wait(file, &s->changed, wait);
+	if (!capable(CAP_SYS_ADMIN) || !ub_mglru_current(s))
+		return EPOLLHUP | EPOLLERR;
+	/* A consumer can advance cq_head as soon as tail is published. */
+	spin_lock_irqsave(&s->change_lock, flags);
+	used = b->cq->tail - smp_load_acquire(&b->sq->cq_head);
+	posted = smp_load_acquire(&b->sq->tail) - b->cq->sq_head;
+	if (used || s->generation != b->generation)
+		mask |= EPOLLIN | EPOLLRDNORM;
+	spin_unlock_irqrestore(&s->change_lock, flags);
+	if (used > UP_RING_CQ_SIZE || posted > UP_RING_SQ_SIZE)
+		return EPOLLERR;
+	if (READ_ONCE(b->cq->flags) & UP_RING_OVERFLOW)
+		return mask | EPOLLERR;
+	if (posted < UP_RING_SQ_SIZE)
+		mask |= EPOLLOUT | EPOLLWRNORM;
+	return mask;
+}
+
+/* Index arithmetic is modulo 2^32. The kernel owns both indices used
+ * to access the arrays. The terminal stores publish whole batches.
+ */
+static struct up_ring_event *ub_ring_event(struct ub_ring *b, u32 pos, u64 seq, u16 op)
+{
+	struct up_ring_event *e = &b->cq->event[pos & (UP_RING_CQ_SIZE - 1)];
+
+	memset(e, 0, sizeof(*e));
+	e->seq = seq;
+	e->op = op;
+	return e;
+}
+
+static int ub_ring_overflow(struct ub_ring *b)
+{
+	b->scope->ready = 0;
+	b->cq->overflows++;
+	smp_store_release(&b->cq->flags, UP_RING_OVERFLOW);
+	return -ENOSPC;
+}
+
+static int ub_ring_refresh(struct ub_ring *b, u32 free, bool resync, u32 sq_tail)
+{
+	struct ub_mglru_scope *s = b->scope;
+	struct up_mglru_epoch *out = &b->next->epoch;
+	struct up_ring_event *e;
+	u32 tail = b->cq->tail, start = tail;
+	unsigned long flags;
+	u64 generation;
+	bool full;
+	int rc;
+
+	spin_lock_irqsave(&s->change_lock, flags);
+	generation = s->generation;
+	rc = s->invalidating ? -EAGAIN : 0;
+	spin_unlock_irqrestore(&s->change_lock, flags);
+	if (rc)
+		return rc;
+
+	memset(b->next, 0, sizeof(*b->next));
+	rc = ub_mglru_sample(s, out, b->next->phys);
+	if (rc)
+		return rc;
+
+	full = resync || !b->last->epoch.seq || out->seq != b->last->epoch.seq + 1;
+
+	/* Leave room for END. A partially built batch is never published. */
+	if (free < 2)
+		return ub_ring_overflow(b);
+	e = ub_ring_event(b, tail++, out->seq, UP_RING_BEGIN);
+	e->begin.full = full;
+	memcpy(e->begin.pages, out->pages, sizeof(out->pages));
+	for (unsigned int t = 0; t < 2; t++) {
+		for (unsigned int i = 0; i < out->pages[t]; i++) {
+			u16 slot = t * UP_MGLRU_PAGES + i;
+			u16 old = full ? 0 : b->last->epoch.state[t][i];
+			u16 state = out->state[t][i];
+			u64 phys = b->next->phys[slot];
+
+			if (old == state && (full || phys == b->last->phys[slot]))
+				continue;
+			if (tail - start >= free - 1)
+				return ub_ring_overflow(b);
+			e = ub_ring_event(b, tail++, out->seq, !state ? UP_RING_DEL :
+					  old ? UP_RING_MOD : UP_RING_ADD);
+			e->slot = slot;
+			e->state = state;
+			e->page.phys_addr = phys;
+		}
+	}
+	e = ub_ring_event(b, tail++, out->seq, UP_RING_END);
+	e->end.changes = tail - start - 2;
+
+	spin_lock_irqsave(&s->change_lock, flags);
+	if (!ub_mglru_current(s)) {
+		rc = -ESTALE;
+	} else if (s->invalidating || generation != s->generation) {
+		rc = -EAGAIN;
+	} else {
+		s->ready = out->seq;
+		WRITE_ONCE(b->generation, generation);
+		swap(b->last, b->next);
+		if (resync)
+			smp_store_release(&b->cq->sq_head, sq_tail);
+		WRITE_ONCE(b->cq->flags, 0);
+		smp_store_release(&b->cq->tail, tail);
+	}
+	spin_unlock_irqrestore(&s->change_lock, flags);
+	return rc;
+}
+
+static int ub_ring_enter(struct ub_ring *b, u32 free, u32 posted)
+{
+	struct ub_mglru_scope *s = b->scope;
+	struct up_mglru_result *result = &s->result;
+	struct up_mglru_apply req;
+	struct up_ring_event *e;
+	u32 head = b->cq->sq_head, tail = b->cq->tail;
+	unsigned long flags;
+	int rc;
+
+	if (!posted)
+		return -EAGAIN;
+	if (!free)
+		return ub_ring_overflow(b);
+	/* A racing writer can submit garbage. Validate only the private
+	 * snapshot and never fetch the command again after validation.
+	 */
+	memcpy(&req, &b->sq->cmd[head & (UP_RING_SQ_SIZE - 1)], sizeof(req));
+	barrier();
+	spin_lock_irqsave(&s->change_lock, flags);
+	rc = (s->invalidating || b->generation != s->generation) ? -ESTALE : 0;
+	spin_unlock_irqrestore(&s->change_lock, flags);
+	if (!rc)
+		rc = ub_mglru_apply(s, &req, b->last->phys, b->generation);
+	e = ub_ring_event(b, tail, req.seq, UP_RING_DONE);
+	e->done.status = rc;
+	e->done.count = req.count <= UP_MGLRU_BATCH ? req.count : 0;
+	if (!rc) {
+		e->done.isolated = result->isolated;
+		e->done.pageout = result->pageout;
+		e->done.reclaimed = result->reclaimed;
+		e->done.recent = result->recent;
+	}
+	spin_lock_irqsave(&s->change_lock, flags);
+	smp_store_release(&b->cq->sq_head, head + 1);
+	smp_store_release(&b->cq->tail, tail + 1);
+	spin_unlock_irqrestore(&s->change_lock, flags);
+	return 0;
+}
+
+static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct ub_ring *b = file->private_data;
+	struct ub_mglru_scope *s = b->scope;
+	u32 used, posted, sq_tail;
+	int rc;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (arg)
+		return -EINVAL;
+	if (cmd != UP_RING_REFRESH && cmd != UP_RING_RESYNC && cmd != UP_RING_ENTER)
+		return -ENOTTY;
+	mutex_lock(&s->region->lock);
+	used = b->cq->tail - smp_load_acquire(&b->sq->cq_head);
+	sq_tail = smp_load_acquire(&b->sq->tail);
+	posted = sq_tail - b->cq->sq_head;
+	if (!ub_mglru_current(s)) {
+		rc = -ESTALE;
+	} else if (used > UP_RING_CQ_SIZE || posted > UP_RING_SQ_SIZE) {
+		rc = -EINVAL;
+	} else if (cmd == UP_RING_RESYNC) {
+		if (used) {
+			rc = -EBUSY;
+		} else {
+			rc = ub_ring_refresh(b, UP_RING_CQ_SIZE, true, sq_tail);
+		}
+	} else if (b->cq->flags & UP_RING_OVERFLOW) {
+		rc = -ENOSPC;
+	} else if (cmd == UP_RING_ENTER) {
+		rc = ub_ring_enter(b, UP_RING_CQ_SIZE - used, posted);
+	} else {
+		rc = ub_ring_refresh(b, UP_RING_CQ_SIZE - used, false, sq_tail);
+	}
+	mutex_unlock(&s->region->lock);
+	wake_up_interruptible_poll(&s->changed, EPOLLIN | EPOLLOUT | EPOLLERR);
+	return rc;
+}
+
+static void ub_ring_free(struct ub_ring *b)
+{
+	vfree(b->cq);
+	vfree(b->sq);
+	vfree(b->last);
+	vfree(b->next);
+	kfree(b);
+}
+
+static int ub_ring_release(struct inode *inode, struct file *file)
+{
+	struct ub_ring *b = file->private_data;
+	struct ub_mglru_scope *s = b->scope;
+
+	mutex_lock(&s->region->lock);
+	s->ready = 0;
+	s->ring_open = false;
+	mutex_unlock(&s->region->lock);
+	fput(b->owner);
+	ub_ring_free(b);
+	return 0;
+}
+
+static const struct file_operations ub_ring_ops = {
+	.mmap = ub_ring_mmap,
+	.poll = ub_ring_poll,
+	.unlocked_ioctl = ub_ring_ioctl,
+	.release = ub_ring_release,
+};
+
+static int ub_ring_open(struct file *owner)
+{
+	struct ub_region *r = owner->private_data;
+	struct ub_mglru_scope *s = r->mglru;
+	struct ub_ring *b;
+	int fd;
+
+	lockdep_assert_held(&r->lock);
+	if (current->mm != r->mm)
+		return -EXDEV;
+	if (!ub_mglru_current(s))
+		return -ESTALE;
+	if (s->ring_open)
+		return -EBUSY;
+	b = kzalloc(sizeof(*b), GFP_KERNEL);
+	if (!b)
+		return -ENOMEM;
+	b->cq = vmalloc_user(PAGE_ALIGN(sizeof(*b->cq)));
+	b->sq = vmalloc_user(PAGE_ALIGN(sizeof(*b->sq)));
+	b->last = vzalloc(sizeof(*b->last));
+	b->next = vzalloc(sizeof(*b->next));
+	if (!b->cq || !b->sq || !b->last || !b->next) {
+		ub_ring_free(b);
+		return -ENOMEM;
+	}
+	b->cq->version = UP_RING_VERSION;
+	b->cq->nid = s->nid;
+	b->generation = READ_ONCE(s->generation);
+	b->scope = s;
+	b->owner = get_file(owner);
+	fd = anon_inode_getfd("[upager-ring]", &ub_ring_ops, b, O_RDWR | O_CLOEXEC);
+	if (fd < 0) {
+		fput(b->owner);
+		ub_ring_free(b);
+	} else {
+		s->ring_open = true;
+		s->ready = 0;
+	}
+	return fd;
+}

@@ -62,6 +62,7 @@
 #include <linux/mmu_notifier.h>
 #include <linux/parser.h>
 #include <linux/poll.h>
+#include <linux/vmalloc.h>
 #include <uapi/linux/upager_batch.h>
 
 #include <asm/tlbflush.h>
