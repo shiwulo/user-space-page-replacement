@@ -12,6 +12,7 @@
 #include "mglru-perf-probe.c" /* sysfs PMU discovery and format parsing only */
 #pragma GCC diagnostic pop
 #include "access-pmu.h"
+#include "host-perf-client.h"
 #include <cpuid.h>
 #include <stddef.h>
 
@@ -90,11 +91,12 @@ struct ap_feed {
 	struct ap_loss losses;
 	uint64_t base[2], start_ns, sequence;
 	uint32_t owner;
-	bool active;
+	bool active, host;
 	uint8_t raw[AP_RING_BYTES];
 };
 
 struct ap_report {
+	struct ap_host_pages host_pages;
 	const char *source, *reason;
 	int err;
 	unsigned samples, valid, overflow, unattributed;
@@ -115,10 +117,10 @@ static inline uint64_t ap_feed_now(void)
 /* A successful mmap owns the fd, including fd 0. Zero-init is inert. */
 static inline void ap_feed_close(struct ap_feed *f)
 {
-	if (f->meta) {
+	if (f->meta)
 		munmap(f->meta, AP_FEED_MAP);
+	if (f->meta || f->host)
 		close(f->fd);
-	}
 	memset(f, 0, sizeof(*f));
 	f->fd = -1;
 	f->reason = "disabled";
@@ -150,13 +152,26 @@ static inline int ap_feed_open(struct ap_feed *f, const char *mode, pid_t owner,
 		return -EINVAL;
 	if (!strcmp(mode, "disabled"))
 		return 0;
-	if ((strcmp(mode, "auto") && strcmp(mode, "all-loads")) ||
+	if ((strcmp(mode, "auto") && strcmp(mode, "all-loads") && strcmp(mode, "host-linux")) ||
 	    owner <= 0 || owner == getpid() || !anon_base || !file_base ||
 	    (anon_base | file_base) % AP_PAGE_BYTES ||
 	    anon_base > (UINT64_C(1) << 56) - AP_FEED_SPAN ||
 	    file_base > (UINT64_C(1) << 56) - AP_FEED_SPAN ||
 	    (anon_base < file_base + AP_FEED_SPAN && file_base < anon_base + AP_FEED_SPAN))
 		return -EINVAL;
+	if (!strcmp(mode, "host-linux")) {
+		int fd = ap_host_open();
+
+		if (fd < 0) {
+			f->err = -fd;
+			f->reason = "host_error";
+		} else {
+			f->host = true;
+			f->fd = fd;
+			f->reason = "missing_window";
+		}
+		return 0;
+	}
 	f->owner = owner;
 	f->base[0] = anon_base;
 	f->base[1] = file_base;
@@ -194,6 +209,14 @@ static inline int ap_feed_open(struct ap_feed *f, const char *mode, pid_t owner,
 
 static inline int ap_feed_start(struct ap_feed *f)
 {
+	if (f->host) {
+		int rc = f->active ? -EBUSY : ap_host_start(f->fd, ++f->sequence);
+
+		if (rc)
+			return ap_feed_failed(f, "host_error", -rc);
+		f->active = true;
+		return 0;
+	}
 	if (!f->meta)
 		return 0; /* finish still publishes the PTE fallback */
 	if (f->active)
@@ -259,6 +282,22 @@ static inline void ap_feed_finish(struct ap_feed *f, bool scope_ok, struct ap_re
 	if (!f->active)
 		goto fallback;
 	f->active = false;
+	if (f->host) {
+		struct ap_host_pages pages = { 0 };
+		int rc = ap_host_stop(f->fd, f->sequence, &pages);
+
+		if (rc) {
+			ap_feed_failed(f, "host_error", -rc);
+			goto fallback;
+		}
+		if (f->sequence == 2) {
+			ap_feed_close(f);
+			f->reason = "missing_window";
+		}
+		*r = (struct ap_report){ .source = "pte", .reason = "host_only",
+					.host_pages = pages };
+		return;
+	}
 	if (ioctl(f->fd, PERF_EVENT_IOC_DISABLE, 0)) {
 		ap_feed_failed(f, "disable_failed", errno);
 		goto fallback;

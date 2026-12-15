@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import sys
 
-from check_access import require, ties, transcript
+from check_access import host_evidence, require, ties, transcript
 
 
 def digest(run, name, manifest="manifest.before"):
@@ -32,7 +32,13 @@ def check_case(run, mode):
     if (run / "root/access-feed").exists():
         common += (digest(run, "root/access-feed"),)
         feed = (run / "root/access-feed").read_text(encoding="ascii").strip()
-        require(feed in ("auto", "disabled", "all-loads"), "feed file")
+        require(feed in ("auto", "disabled", "all-loads", "host-linux"), "feed file")
+    if feed == "host-linux":
+        common += (digest(run, "host-vcpu-perf"), digest(run, "qemu-ram.json", "manifest.after"))
+        digest(run, "host-perf.log", "manifest.after")
+        host_evidence(run, lines)
+    if (run / "qemu-memory.txt").exists() or feed == "host-linux":
+        common += (digest(run, "qemu-memory.txt"),)
     waves = ties(lines, mode, int(seed), feed)
     times = [int(line.split("pressure_ns=")[1]) for line in lines
              if line.startswith("ACCESS_PRESSURE ")]

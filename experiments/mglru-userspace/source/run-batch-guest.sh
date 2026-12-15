@@ -48,7 +48,7 @@ elif [[ $suite == access-tie-cold[01] ]]; then
     feed=${UPAGER_ACCESS_FEED:-}
     case "$feed" in
         "") ;;
-        disabled|auto|all-loads) echo "$feed" >root/access-feed ;;
+        disabled|auto|all-loads|host-linux) echo "$feed" >root/access-feed ;;
         *) echo "invalid UPAGER_ACCESS_FEED" >&2; exit 2 ;;
     esac
     "${CC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror -static -Iinclude \
@@ -115,6 +115,27 @@ if [[ -f root/tie-seed ]]; then
     fi
 fi
 memory=(-m 768M)
+machine=q35,accel=kvm
+launcher=()
+if [[ ${feed:-} == host-linux ]]; then
+    [[ ${UPAGER_RECLAIM_TRACE:-0} == 0 ]] || { echo "ttyS1 already in use" >&2; exit 2; }
+    host_flags=()
+    case "${UPAGER_HOST_ACCEL:-kvm}" in
+        kvm) ;;
+        tcg) machine=q35,accel=tcg; host_flags=(-DUPAGER_TCG_CONTROL) ;;
+        *) exit 2 ;;
+    esac
+    "${HOSTCC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror "${host_flags[@]}" "$src/host-vcpu-perf.c" -o host-vcpu-perf
+    sha256sum host-vcpu-perf >>manifest.before
+    launcher=(python3 -B "$src/qemu_host_perf.py")
+fi
+if [[ ${feed:-} == host-linux || ${UPAGER_QEMU_RAM:-} == 2G ]]; then
+    [[ $nodes == 1 && $suite == access-* ]] || exit 2
+    machine+=,memory-backend=upager.ram,max-ram-below-4g=2G
+    memory=(-m 2G -object memory-backend-memfd,id=upager.ram,size=2G,share=off,seal=on,merge=off,dump=off)
+    printf '%s\n' "$machine" "${memory[@]}" >qemu-memory.txt
+    sha256sum qemu-memory.txt >>manifest.before
+fi
 if [[ $nodes == 2 && $cpus == 2 ]]; then
     memory=(-m 1024M -object memory-backend-ram,id=m0,size=512M -object memory-backend-ram,id=m1,size=512M
             -numa node,nodeid=0,cpus=0,memdev=m0 -numa node,nodeid=1,cpus=1,memdev=m1)
@@ -132,15 +153,21 @@ case "${UPAGER_QEMU_PEBS:-0}" in
     *) echo "invalid UPAGER_QEMU_PEBS" >&2; exit 2 ;;
 esac
 if [[ $suite == access-* ]]; then
+    if [[ $machine == q35,accel=tcg,* ]]; then
+        cpu=max
+    fi
     printf 'cpu=%s\n' "$cpu" >qemu-cpu.txt
 fi
-timeout -k 5 120 "${QEMU:-qemu-system-x86_64}" \
-    -machine q35,accel=kvm -cpu "$cpu" -smp "$cpus,maxcpus=$cpus" "${memory[@]}" \
+timeout -k 5 120 "${launcher[@]}" "${QEMU:-qemu-system-x86_64}" \
+    -machine "$machine" -cpu "$cpu" -smp "$cpus,maxcpus=$cpus" "${memory[@]}" \
     -nographic -monitor none -nic none -nodefaults -no-reboot \
     -kernel bzImage -initrd initrd.gz -serial stdio "${drives[@]}" \
     -append "console=ttyS0 rdinit=/init loglevel=3 upager_lab_driver=1 upager_pressure_guest=1 transparent_hugepage=never oops=panic panic=1$scan_arg" \
     </dev/null >serial.raw 2>qemu.err
 sha256sum serial.raw > manifest.after
+if [[ ${feed:-} == host-linux ]]; then
+    sha256sum qemu-ram.json host-perf.log >>manifest.after
+fi
 if [[ $suite == access-* ]]; then
     sha256sum qemu-cpu.txt >> manifest.after
 fi

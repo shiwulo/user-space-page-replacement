@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0
-"""Verify the local KVM transcript. Never print raw perf samples."""
+"""Verify an isolated QEMU transcript. Never print raw perf samples."""
 from pathlib import Path
+import json
 import re
 import sys
 
@@ -103,9 +104,61 @@ def observe(lines):
     return f"timer_pte=verified disabled={results[0]} pmu={results[1]} all_loads={results[2]}"
 
 
+def host_report(line, window):
+    fields = "samples exact nonzero ram lost overflow err cycles cycles_err sent".split()
+    m = re.fullmatch(rf"ACCESS_HOST window={window}" + "".join(rf" {k}=(\d+)" for k in fields), line)
+    require(m, "host record or window")
+    data = dict(zip(fields, map(int, m.groups())))
+    require(max(data.values()) <= MASK and data["ram"] <= data["nonzero"] <= data["samples"]
+            and data["samples"] == data["exact"] > 0, "host attribution or precision")
+    require(data["cycles"] > 0 and not any(data[k] for k in ("lost", "overflow", "err", "cycles_err")),
+            "host perf error, loss or missing cycles")
+    require(data["sent"] <= min(data["ram"], 32) and bool(data["sent"]) == bool(data["ram"]),
+            "bounded page transfer")
+    return data
+
+
+def gpa_report(line, seq, sent, mode):
+    m = re.fullmatch(rf"ACCESS_GPA epoch={seq} matched=(\d+) anon=(\d+) file_low=(\d+) "
+                     r"file_high=(\d+) young=(\d+)", line)
+    require(m, "missing GPA report")
+    matched, anon, low, high, young = map(int, m.groups())
+    require(matched == anon + low + high <= sent and young == matched, "GPA attribution")
+    require(not anon and not (low if mode.endswith("0") else high), "GPA outside the hot set")
+    return matched
+
+
+def host_evidence(run, lines):
+    rows = [line for line in lines if line.startswith("ACCESS_HOST ")]
+    require(len(rows) == 2, "two host reports required")
+    reply = ["READY errno=0"]
+    for i, row in enumerate(rows, 1):
+        host_report(row, i)
+        reply += [f"STARTED {i}", row.replace("ACCESS_HOST window=", "RESULT ", 1)]
+    require((run / "host-perf.log").read_text("ascii").splitlines() == reply,
+            "host and guest window reports differ")
+    layout = json.loads((run / "qemu-ram.json").read_text("ascii"))
+    require(layout == dict(bytes=2 << 30, backend="upager.ram", excluded_low_bytes=1 << 20,
+                           checks_per_pass=6, passes=2, stable=True, linear=True, vcpu=0),
+            "unverified RAM layout")
+    memory = (run / "qemu-memory.txt").read_text("ascii")
+    accel = "tcg" if memory.startswith("q35,accel=tcg,") else "kvm"
+    require(memory == f"q35,accel={accel},memory-backend=upager.ram,max-ram-below-4g=2G\n"
+            "-m\n2G\n-object\nmemory-backend-memfd,id=upager.ram,size=2G,share=off,"
+            "seal=on,merge=off,dump=off\n", "RAM configuration")
+    cpu = (run / "qemu-cpu.txt").read_text("ascii")
+    require(cpu in (("cpu=max\n",) if accel == "tcg" else
+                    ("cpu=host\n", "cpu=host,migratable=off,pmu=on\n")), "CPU/accelerator pair")
+    matches = [int(r.split("matched=")[1].split()[0]) for r in lines if r.startswith("ACCESS_GPA ")]
+    require(len(matches) == 2, "GPA window count")
+    if accel == "tcg":
+        require(min(matches) >= 4, "insufficient TCG page matches")
+    return f" accel={accel} host_perf=verified matched={matches[0]},{matches[1]}"
+
+
 def feed_record(line, mode, epoch):
     """Cross-check the bounded counters. Hardware verification needs the raw probe."""
-    require(mode in ("disabled", "auto", "all-loads"), "unknown feed mode")
+    require(mode in ("disabled", "auto", "all-loads", "host-linux"), "unknown feed mode")
     fields = ("errno samples valid invalid lost overflow used extra foreign stale outside "
               "throttled malformed").split()
     match = re.fullmatch(rf"ACCESS_FEED mode={mode} source=(pte|pebs|ibs) reason=([a-z_]+) "
@@ -116,7 +169,10 @@ def feed_record(line, mode, epoch):
     require(f["samples"] == sum(f[k] for k in ("valid", "invalid", "foreign", "stale", "outside")),
             "feed attribution")
     require(f["extra"] <= f["used"] <= min(f["valid"], 512), "feed protection")
-    if mode == "disabled":
+    if mode == "host-linux":
+        expected = "missing_window" if epoch in (1, 4) else "host_only"
+        require(source == "pte" and reason == expected and not any(f.values()), "host feed isolation")
+    elif mode == "disabled":
         require(source == "pte" and reason == "disabled" and not any(f.values()), "disabled feed")
     elif reason == "open_failed":
         require(source == "pte" and 0 < f["errno"] < 4096 and sum(f.values()) == f["errno"],
@@ -149,6 +205,15 @@ def ties(lines, mode, seed, feed=""):
     waves = []
     setup = []
     for seq in range(1, 5):
+        if feed == "host-linux" and seq in (2, 3):
+            require(len(lines) > len(ordered), "missing host report")
+            row = lines[len(ordered)]
+            host = host_report(row, seq - 1)
+            ordered.append(row)
+            require(len(lines) > len(ordered), "missing GPA record")
+            row = lines[len(ordered)]
+            gpa_report(row, seq, host["sent"], mode)
+            ordered.append(row)
         if feed:
             require(len(lines) > len(ordered), "missing feed")
             row = lines[len(ordered)]
@@ -171,7 +236,7 @@ def ties(lines, mode, seed, feed=""):
         seed += 1
     if feed and setup[0][0] != "missing_window":
         require(len(set(setup)) == 1, "feed initialization changed")
-    elif feed:
+    elif feed and feed != "host-linux":
         require(all(r in ("no_samples", "no_valid_addr", "ok") for r, _ in setup[1:3])
                 and setup[3] == setup[0], "feed interval changed")
     require(lines[:len(ordered)] == ordered, "timer coverage or cutoff group")
@@ -221,6 +286,8 @@ def verify(mode, path, seed, feed=""):
         reasons = [line.split(" reason=")[1].split()[0] for line in lines
                    if line.startswith("ACCESS_FEED ")]
         detail = f" feed={feed} epochs={','.join(reasons)}"
+    if feed == "host-linux":
+        detail += host_evidence(Path(path).parent, lines)
     return f"timer_pte=verified random_tie=verified seed={seed} confirmed=64 readback_refault=64{detail}"
 
 
@@ -229,5 +296,5 @@ if __name__ == "__main__":
         raise SystemExit("usage: check_access.py MODE SERIAL SEED-OR-EMPTY [FEED]")
     try:
         print(verify(*sys.argv[1:]))
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         raise SystemExit(f"access verification failed: {exc}")

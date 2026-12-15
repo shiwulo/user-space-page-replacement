@@ -7,7 +7,7 @@
  *                [--hold-ms H] [--max-samples K] [--max-dones K] \
  *                [--mode file|anon|bg|bg-anon] [--drain-ms D] [--file-batches 1..4]
  *
- * With --tie-seed N, --access-feed disabled|auto|all-loads accepts a
+ * With --tie-seed N, --access-feed disabled|auto|all-loads|host-linux accepts a
  * sealed owner registration on fd 4. Success adds positive evidence only.
  * No stdin prompt.  Attaches to an inherited ring_fd opened by the non-root
  * memcg owner after ENABLE.  Uses timerfd + select() to refresh delta state,
@@ -809,6 +809,35 @@ static int rd_process_epoch(struct rd_ctx *c, FILE *out, struct ap_report *repor
 		if (rd_reset_mglru(c))
 			return -1;
 	}
+	/* Correlate host samples only with live inventory, for diagnostics.
+	 * A QEMU access cannot by itself establish a workload access. */
+	if (c->feed && report->reason && !strcmp(report->reason, "host_only")) {
+		unsigned matched = 0, anon = 0, hot = 0, lower = 0;
+		const struct ap_host_pages *h = &report->host_pages;
+
+		if (registered && !gap && c->have_epoch && !full && periodic) {
+			for (unsigned j = 0; j < h->n; j++) {
+				uint16_t slot;
+				uint64_t since;
+				unsigned type, page;
+
+				if (up_ring_lookup_pa(c->ring, (uint64_t)h->pfn[j] << 12, &slot))
+					continue;
+				since = up_ring_slot_since(c->ring, e->seq, slot);
+				if (!since || since >= e->seq)
+					continue;
+				type = slot / UP_MGLRU_PAGES;
+				page = slot % UP_MGLRU_PAGES;
+				matched++;
+				anon += type == UPM_ANON;
+				lower += type == UPM_FILE && page < AP_FEED_HALF / 2;
+				hot += !!(e->state[type][page] & UP_MGLRU_YOUNG);
+			}
+		}
+		fprintf(stderr, "ACCESS_GPA epoch=%" PRIu64 " matched=%u anon=%u file_low=%u"
+			" file_high=%u young=%u\n", (uint64_t)e->seq, matched, anon, lower,
+			matched - anon - lower, hot);
+	}
 	/* The hardware interval ended before REFRESH. A discontinuity in
 	 * either stream invalidates the join even if the virtual range matches.
 	 */
@@ -1401,7 +1430,7 @@ static int usage_err(FILE *out)
 		"--batch 1..32 --swappiness 0..201 [--hold-ms 5..9000] [--max-samples K] "
 		"[--max-dones K] [--mode file|anon|bg|bg-anon] [--drain-ms 0..9000] "
 		"[--file-batches 1..4] [--tie-seed 0..4294967295] "
-		"[--access-feed disabled|auto|all-loads]\n");
+		"[--access-feed disabled|auto|all-loads|host-linux]\n");
 	fflush(out);
 	return 2;
 }
@@ -1449,7 +1478,7 @@ static int rd_parse_cli(int argc, const char *const *argv, struct rd_cfg *cfg_ou
 			const char *mode = argv[i + 1];
 
 			if (cfg.feed_mode || (strcmp(mode, "disabled") && strcmp(mode, "auto") &&
-					      strcmp(mode, "all-loads")))
+					      strcmp(mode, "all-loads") && strcmp(mode, "host-linux")))
 				return usage_err(out);
 			cfg.feed_mode = mode;
 		} else if (!strcmp(argv[i], "--swappiness")) {
