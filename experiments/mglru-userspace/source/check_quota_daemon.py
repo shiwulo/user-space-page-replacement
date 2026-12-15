@@ -156,7 +156,15 @@ def retained(ids, policy, history):
     return max(ids, key=lambda v: (history.count(v) if policy.startswith("bg-lfu") else 0, last.get(v, -1)))
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False):
+def file_paths(line, gen, ticket):
+    result = fields(line, "gen freed kept busy referenced unmap missing remove_failed")
+    reasons = sum(result[k] for k in ("busy", "referenced", "unmap", "missing", "remove_failed"))
+    check(result["gen"] == gen and result["freed"] == ticket["reclaimed"] and
+          result["freed"] + result["kept"] == ticket["isolated"] and reasons <= result["kept"], result)
+    return dict(result, other=result["kept"]-reasons)
+
+
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     result = []
@@ -301,6 +309,8 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
         if policy in ORDER:
             from check_reuse import read_order
             order = read_order(take, gen, policy, selected)
+        if audit_file:
+            path_line = take("QD_PATHS ")
         clusters = []
         line = take("QD_") if timed else take("QD_RETIRE ")
         while timed and line.startswith("QD_CLUSTER "):
@@ -421,6 +431,9 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             read_audit(take, entry)
         if timed:
             entry["clusters"] = clusters
+        if audit_file:
+            entry["paths"] = file_paths(path_line, gen, entry["file"])
+            print("file paths", entry["paths"])
         result.append(entry)
 
 

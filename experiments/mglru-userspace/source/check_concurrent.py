@@ -111,7 +111,8 @@ def read_busy(take, writer, retry=False):
 
 def verify_concurrent(take, suite):
     retry = suite in ("qd-proactive-retry0", "qd-proactive-retry1")
-    direct_probe = suite in ("qd-direct-lock0", "qd-direct-lock1")
+    audit = suite in ("qd-direct-audit0", "qd-direct-audit1")
+    direct_probe = audit or suite in ("qd-direct-lock0", "qd-direct-lock1")
     probe = retry or suite in ("qd-proactive-lock0", "qd-proactive-lock1")
     timed = probe or suite in ("qd-proactive-timed0", "qd-proactive-timed1")
     direct = direct_probe or suite in ("qd-direct-concurrent0", "qd-direct-concurrent1")
@@ -143,7 +144,7 @@ def verify_concurrent(take, suite):
         policy = "proactive-aa-75" if side == high else "proactive-half"
         if direct:
             policy = "tail-full" if side == high else "tail-half"
-        gens = verify_daemon(take, policy, timed=timed)
+        gens = verify_daemon(take, policy, timed=timed, audit_file=audit)
         check(len(gens) == 2, suite)
         idle, live = gens
         check(idle["reason"] == "timer" and not idle["count"] and not idle["tail"]["calls"]

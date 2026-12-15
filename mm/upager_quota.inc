@@ -408,7 +408,7 @@ static noinline unsigned long ub_quota_cluster(struct ub_ticket *t, struct lruve
 	struct folio **pages = t->pages + offset;
 	struct up_cluster_time *sample = NULL;
 	struct ub_reuse *u = file ? NULL : t->quota->reuse;
-	struct ub_capture *cap = NULL;
+	struct ub_capture *cap = file ? t->quota->file_cap : NULL;
 	unsigned long got;
 
 	if (retry) {

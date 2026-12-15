@@ -30,7 +30,8 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 	start = stamp_ns();
 	for (unsigned i = 0; i < 2; i++) {
 		daemon[i] = launch_at(split && i == full ? "tail-full" : "tail-half", 1, 0,
-				      pair_logs[i], scope_group[i], "--direct-scope");
+				      pair_logs[i], scope_group[i],
+				      mode == SCOPE_DIRECT_AUDIT ? "--direct-audit" : "--direct-scope");
 		while (!ticket_staged(i, 1)) {
 			check(stamp_ns() - start < UINT64_C(500000000), "direct bind");
 			usleep(2000);
@@ -43,7 +44,7 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 	check(scope_bind(ctl, cg[first], UP_PRE_BIND_DIRECT_SCOPE) < 0 &&
 	      errno == EBUSY, "direct both occupied");
 	if (mode >= SCOPE_DIRECT_PARALLEL) {
-		concurrent_run(&pair, cg, p, w, start, mode == SCOPE_DIRECT_LOCK ? ctl : -1, 0);
+		concurrent_run(&pair, cg, p, w, start, mode >= SCOPE_DIRECT_LOCK ? ctl : -1, 0);
 	} else {
 		scope_sample(&p[0], w);
 		for (unsigned i = 0; i < 2; i++) {

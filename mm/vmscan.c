@@ -1082,6 +1082,7 @@ static bool may_enter_fs(struct folio *folio, gfp_t gfp_mask)
 
 /* Per-cluster scratch owned by one background quota reservation. */
 struct ub_capture {
+	struct up_file_paths *paths;
 	struct folio *original[SWAP_CLUSTER_MAX], *saved[SWAP_CLUSTER_MAX];
 	swp_entry_t entry[SWAP_CLUSTER_MAX];
 	unsigned int count;
@@ -1145,7 +1146,7 @@ retry:
 		cond_resched();
 
 		folio = lru_to_folio(folio_list);
-		if (cap) {
+		if (cap && !cap->paths) {
 			while (slot < cap->count && cap->original[slot] != folio)
 				slot++;
 			if (WARN_ON_ONCE(slot == cap->count)) {
@@ -1155,8 +1156,11 @@ retry:
 		}
 		list_del(&folio->lru);
 
-		if (!folio_trylock(folio))
+		if (!folio_trylock(folio)) {
+			if (cap && cap->paths)
+				cap->paths->busy++;
 			goto keep;
+		}
 
 		if (cap && cap->retry && !ub_clean_retry(folio, cap->entry[slot]))
 			goto keep_locked;
@@ -1303,6 +1307,9 @@ retry:
 		if (!ignore_references)
 			references = folio_check_references(folio, sc);
 
+		if (cap && cap->paths &&
+		    (references == FOLIOREF_ACTIVATE || references == FOLIOREF_KEEP))
+			cap->paths->referenced++;
 		switch (references) {
 		case FOLIOREF_ACTIVATE:
 			goto activate_locked;
@@ -1424,6 +1431,8 @@ retry:
 
 			try_to_unmap(folio, flags);
 			if (folio_mapped(folio)) {
+				if (cap && cap->paths)
+					cap->paths->unmap++;
 				stat->nr_unmap_fail += nr_pages;
 				if (!was_swapbacked &&
 				    folio_test_swapbacked(folio))
@@ -1489,7 +1498,7 @@ retry:
 				}
 				goto activate_locked;
 			case PAGE_SUCCESS:
-				if (cap) {
+				if (cap && !cap->paths) {
 					cap->sent |= BIT(slot);
 					sent = true;
 				}
@@ -1579,11 +1588,20 @@ retry:
 			count_vm_events(PGLAZYFREED, nr_pages);
 			count_memcg_folio_events(folio, PGLAZYFREED, nr_pages);
 		} else if (!mapping || !__remove_mapping(mapping, folio, true,
-							 sc->target_mem_cgroup))
+							 sc->target_mem_cgroup)) {
+			if (cap && cap->paths) {
+				if (mapping)
+					cap->paths->remove_failed++;
+				else
+					cap->paths->missing++;
+			}
 			goto keep_locked;
+		}
 
 		folio_unlock(folio);
 free_it:
+		if (cap && cap->paths)
+			cap->paths->freed++;
 		/*
 		 * Folio may get swapped out as a whole, need to account
 		 * all pages in it.
@@ -1624,6 +1642,8 @@ activate_locked:
 keep_locked:
 		folio_unlock(folio);
 keep:
+		if (cap && cap->paths)
+			cap->paths->kept++;
 		/* Acquire only after pageout, while the isolate ref still exists. */
 		if (sent && (cap->allow & BIT(slot)) && folio_trylock(folio)) {
 			if (folio_test_swapcache(folio) && folio_test_anon(folio) &&

@@ -440,6 +440,14 @@ struct up_bg_map_reply {
  */
 #define UP_PRE_DIRECT_BUSY_BEGIN _IO(0xb7, 72)
 #define UP_PRE_DIRECT_BUSY_END _IOR(0xb7, 73, struct up_writer_busy)
+/* Opt-in terminal path counts for isolated inactive file folios only.
+ * The final five fields describe disjoint subsets of kept.
+ */
+struct up_file_paths {
+	__u32 freed, kept, busy, referenced, unmap, missing, remove_failed;
+};
+#define UP_PRE_BIND_DIRECT_AUDIT _IOW(0xb7, 74, struct up_node_bind)
+#define UP_PRE_FILE_PATHS _IOR(0xb7, 75, struct up_file_paths)
 
 
 struct up_bg_compact_reply {

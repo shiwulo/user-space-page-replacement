@@ -2716,3 +2716,16 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - qd-direct-lock1 符合序列 `2d7c37483d212f12439bc89739bc4d5be5ad70366a9e46bc9fa4c2abbabe5177`
 - qd-direct-lock1 符合序列 `bf3efc66d22b265cd320da4494a740d464d55ee4513feb275c55d9592857ec5e`
 - qd-proactive-lock1 符合序列 `2599a15fb91f095981c1ade8559e55f21a3e6098c4d8d787d222f57e6eba6740`
+
+### 262　已隔離檔案頁的路徑計數
+
+命令 74 綁定直接壓力診斷票，75 在退役後讀取同票累計。只在該票的非活躍檔案回收中收集 free_it 和 keep，另計初次頁鎖忙、引用判讀保留或活化、解映射失敗、無 mapping 與移除失敗。引用判讀包含反向映射鎖競爭等情況，不能直接解釋為應用程式讀取。每次核對 freed 等於實收，freed 加 kept 等於隔離，分類總數不得大於 kept。兩次讀取須相同。
+
+四次雙組診斷均全數實收，兩側各 583、572 頁，共 4620 頁。另一次不開路徑觀測的取鎖對照通過。98 項離線測試通過。四窗均未重現第 261 組的一頁保留，不能倒推原因。下一步在提名後再讀取特定頁，驗證保留路徑。
+
+- 262 映像 SHA-256 `d1f8d0930adfd5f00b905ab41f7aef21a6a7bc0885d56a74d9bd7c82279f9412`
+- qd-direct-audit0 符合序列 `136b1b115ac43e75bbf37ee922b38f399e64bb35785e59fddf970e4b6b37e141`
+- qd-direct-audit0 符合序列 `938e14b85bb5c9790bddeadfcf0c0419d6757aaf3a747b8bc0ca5402db4db17f`
+- qd-direct-audit1 符合序列 `85e4e88ea6adfea07cc8474114984bda514f739c79cf150cc8a6558d6472a58e`
+- qd-direct-audit1 符合序列 `ce3ff5e49a1777a4aa0c4e92fc547cb4470ecd7387036391ed831b0f5f8d3381`
+- qd-direct-lock0 符合序列 `0220e387535cd66d001be0d02397320469792bb1f94703838d45e322e1488d70`
