@@ -79,6 +79,18 @@ class TestDirectHistory(unittest.TestCase):
             lines.append(line)
         text = "\n".join(lines).replace("END live-even", "END rush-even")
         self.replay(text, "rush-even")
+        for mode in ("wake-even", "lead-even"):
+            updated = text.replace("END rush-even", "END " + mode)
+            if mode == "lead-even":
+                updated = updated.replace("elapsed_ns=3344556", "elapsed_ns=3344556 lead_ns=531000")
+            pulses = "COLD pulses=2 wakes=2"
+            updated = updated.replace("STOP generations=", pulses + "\nSTOP generations=")
+            self.replay(updated, mode)
+            for bad in ("COLD pulses=1 wakes=1", "COLD pulses=2 wakes=0", "COLD pulses=2 wakes=3"):
+                with self.subTest(mode=mode, bad=bad), self.assertRaises(ValueError):
+                    self.replay(updated.replace(pulses, bad), mode)
+            with self.assertRaises(ValueError):
+                self.replay(updated.replace(pulses + "\n", ""), mode)
         for old, new in (("generation=0", "generation=4"),
                          ("pressure=1", "pressure=2"),
                          ("elapsed_ns=3344556", "elapsed_ns=0"),

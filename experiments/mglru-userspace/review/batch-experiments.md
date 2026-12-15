@@ -2488,3 +2488,23 @@ upager-policyd 的 skip-hot 搭配 --mapping PATH --bitmap PATH，可另加 --pr
 - 234 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
 - policyd-rush-even 符合序列 `784d6b29a2849f4372c21764a0fe3f15aeaf1729fb9fb6cd7cf87a2dc4ce5de4`
 - policyd-rush-odd 符合序列 `b7786bb634609a0262f5ad2f1bf8f51897b4f9cc2b3c055249b34c7e81dd7b40`
+
+### P9 主動通知與提前發布（235–236）
+
+在 --watch-bitmap PATH --prefetch 後加 --eventfd FD，傳入由發布端持有的非阻塞讀寫 eventfd。每次替換檔案後寫入 1。daemon 的監看迴圈最多輪詢 25 ms，讀到計數後重新比較位圖。讀到通知不代表新選擇已提交。測試要求共收到兩個單位，允許合併為一次讀取。沒有增加核心回收路徑的等待。
+
+235 發布及通知後立刻降限。四次均觀察到兩次通知。三次符合逐頁與總量核對，第二輪各有 247、247、623 頁沿用舊位圖，第三輪各有 527、976、976 頁。六輪目前熱門集合的缺頁數介於 81 與 496。另一次實收 2899 頁但掃描 2930 頁，差 31 頁，整窗拒收。這個差值只描述額外掃描。
+
+236 改在收到負載的位圖時發布並通知，與 MADV_COLD、駐留和 cgroup 計量同步重疊，沒有另等 daemon。四次三次符合帳務及頁號核對。兩次所有輪次均無舊選擇，另一次第三輪 976 頁全用舊選擇，失去 468 個當前熱門頁。失敗窗第三輪第七張票用盡後有四次備援，總掃描比實收多 97 頁。提前量受工作進度影響。
+
+- 235 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
+- policyd-wake-even 符合序列 `93b2d2c0f5698cd1efbeb37399875c315c2e9e4133e2e389982eb30655b87cbc`
+- policyd-wake-even 失敗序列 `9234c6b697eae29c18a8805568a581b49eb57339c73b608b27770fca3214cdb9`
+- policyd-wake-odd 符合序列 `a1dfb10d19aa7ad449915ac18115e85c47046f79aa697d878d5470a46c330178`
+- policyd-wake-odd 符合序列 `40b924ac0bb0078eab865ee96084246c2d12849ea373d188e6c351c816ac3395`
+
+- 236 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
+- policyd-lead-even 符合序列 `1e2f004a18edbc7786725977ed0c646ff8339f46058e2be3628d1ea36ce9eaac`
+- policyd-lead-even 失敗序列 `66e1d1b1b9e48d4f71eb367ad13f3437ebfa3dffc72c08e73c18fbba4e1795f3`
+- policyd-lead-odd 符合序列 `fdc8a48fed762fabfc4f9f376c3e6965f7f9c0be1d3f248aa6f1d89be606d143`
+- policyd-lead-odd 符合序列 `876b5b244ac4aa9b3ad662f79776da515145bdc0214e35fcdab9842ae90cd764`

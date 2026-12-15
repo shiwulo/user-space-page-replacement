@@ -8,7 +8,9 @@ def verify_direct(take, mode):
     waves = {}
     missing = {}
     timed = mode.startswith(("watch-", "timer-"))
-    rush = mode.startswith("rush-")
+    lead = mode.startswith("lead-")
+    wake = lead or mode.startswith("wake-")
+    rush = wake or mode.startswith("rush-")
     rotate = rush or timed or mode.startswith("live-")
     dual = rotate or mode.startswith("dual-")
     expected = {}
@@ -23,7 +25,8 @@ def verify_direct(take, mode):
             print("update", i, int(update[2]), "ns", "sync", update[3] or "included")
         if rush and i:
             line = take("COLD ")
-            check(re.fullmatch(rf"COLD pressure={i} elapsed_ns=[1-9]\d*", line), line)
+            extra = r" lead_ns=[1-9]\d*" if lead else ""
+            check(re.fullmatch(rf"COLD pressure={i} elapsed_ns=[1-9]\d*" + extra, line), line)
         lost = set()
         if traced:
             for start in range(0, 8192, 512):
@@ -57,7 +60,13 @@ def verify_direct(take, mode):
     records = ("STAGED ", "STOP ") + (("COLD ",) if traced else ()) + (("RETIRED ",) if dual else ())
     while True:
         line = take(records)
+        if wake and line.startswith("COLD pulses="):
+            check(re.fullmatch(r"COLD pulses=2 wakes=[12]", line), line)
+            print(line)
+            line = take("STOP ")
+            break
         if line.startswith("STOP "):
+            check(not wake, line)
             break
         if dual and line.startswith("RETIRED "):
             check(pending, line)

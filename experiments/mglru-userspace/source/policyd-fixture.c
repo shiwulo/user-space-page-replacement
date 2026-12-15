@@ -4,6 +4,7 @@
 #include <linux/upager_batch.h>
 #include <sys/ioctl.h>
 #include <time.h>
+#include <sys/eventfd.h>
 
 static unsigned char bits[PAGES / 8];
 
@@ -96,7 +97,9 @@ int main(int argc, char **argv)
 	__u64 start = 0, end;
 
 	check(argc == 2 && !pipe2(ready, O_CLOEXEC) && !pipe2(resume, O_CLOEXEC), "pipes");
-	int rush = !strncmp(argv[1], "rush-", 5);
+	int lead = !strncmp(argv[1], "lead-", 5);
+	int wake = lead || !strncmp(argv[1], "wake-", 5);
+	int rush = wake || !strncmp(argv[1], "rush-", 5);
 	int watch = !strncmp(argv[1], "watch-", 6);
 	int timed = watch || !strncmp(argv[1], "timer-", 6);
 	int rotate = rush || timed || !strncmp(argv[1], "live-", 5);
@@ -129,6 +132,11 @@ int main(int argc, char **argv)
 		read_hot(ready[0], stripe);
 		publish_hot();
 	}
+	int notify = wake ? eventfd(0, EFD_NONBLOCK) : -1;
+	char arg[24];
+
+	check(!wake || notify >= 0, "notify");
+	snprintf(arg, sizeof(arg), "%d", notify);
 	pid_t daemon = fork();
 	check(daemon >= 0, "policy");
 	if (!daemon) {
@@ -136,7 +144,7 @@ int main(int argc, char **argv)
 		if (stripe >= 0) {
 			execl("/bin/upager-policyd", "upager-policyd", "--cgroup", CG, "--policy",
 			      "skip-hot", "--mapping", "/dev/vdb", (watch || rush) ? "--watch-bitmap" : rotate ? "--live-bitmap" : "--bitmap",
-			      "/history", dual ? "--prefetch" : NULL, NULL);
+			      "/history", dual ? "--prefetch" : NULL, wake ? "--eventfd" : NULL, arg, NULL);
 			_exit(127);
 		}
 		execl("/bin/upager-policyd", "upager-policyd", "--cgroup", CG,
@@ -145,12 +153,17 @@ int main(int argc, char **argv)
 	}
 	close(log);
 	for (int i = 0; i < PHASES; i++) {
-		uint64_t begin = 0, sync = 0;
+		uint64_t begin = 0, sync = 0, published = 0;
 
 		if (i && stripe >= 0) {
 			read_hot(ready[0], rotate ? (stripe + i) % 2 : stripe);
 			if (timed)
 				sync = stamp();
+			if (lead) {
+				publish_hot();
+				check(!eventfd_write(notify, 1), "early notification");
+				published = stamp();
+			}
 			if (rotate && !timed && !rush) {
 				begin = stamp();
 				publish_hot();
@@ -193,11 +206,18 @@ int main(int argc, char **argv)
 			puts("PAUSED after=2");
 		}
 		if (rush && i) {
-			publish_hot();
+			if (!lead) {
+				publish_hot();
+				if (wake)
+					check(!eventfd_write(notify, 1), "wake policy");
+			}
 			begin = stamp();
 		}
 		control(CG "memory.max", stream ? "29360128" : "31457280");
-		if (rush && i)
+		if (lead && i)
+			printf("COLD pressure=%d elapsed_ns=%llu lead_ns=%llu\n", i,
+			       (unsigned long long)(stamp() - begin), (unsigned long long)(begin - published));
+		else if (rush && i)
 			printf("COLD pressure=%d elapsed_ns=%llu\n", i, (unsigned long long)(stamp() - begin));
 		control(CG "memory.max", "max");
 		unsigned absent = PAGES - resident(p, PAGES);

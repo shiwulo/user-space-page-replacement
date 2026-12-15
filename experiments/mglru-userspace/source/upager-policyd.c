@@ -10,6 +10,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/eventfd.h>
+#include <limits.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -21,6 +24,8 @@ static unsigned char hot[1024];
 static uint64_t chosen[UP_PRE_WINDOWS * 256];
 static const char *live_bitmap;
 static int watch_bitmap;
+static int wake_fd = -1;
+static uint64_t pulses, wakes;
 
 /* The producer publishes a complete regular file by rename. Open once
  * per offer, before binding. An existing ticket keeps its own selection.
@@ -255,6 +260,27 @@ static int monitor(int fd, int interval, int64_t created, unsigned selected, int
 			if (rc > 0) {
 				notifications++;
 				break;
+			}
+		} else if (wake_fd >= 0) {
+			struct pollfd pfd = { .fd = wake_fd, .events = POLLIN };
+			int rc = poll(&pfd, 1, 25);
+
+			if (rc < 0 && errno != EINTR)
+				return errno;
+			if (rc > 0) {
+				eventfd_t n;
+
+				if (pfd.revents != POLLIN)
+					return EIO;
+				if (eventfd_read(wake_fd, &n)) {
+					if (errno == EINTR || errno == EAGAIN)
+						continue;
+					return errno;
+				}
+				if (!n || n > UINT64_MAX - pulses)
+					return EOVERFLOW;
+				pulses += n;
+				wakes++;
 			}
 		} else {
 			usleep(25000);
@@ -530,6 +556,8 @@ static int run(int ctl, int cg, enum up_select_policy policy, int depth)
 	}
 	if (recycle || cascade)
 		printf("WAITS retire=%u busy=%u\n", retire_waits, busy_retries);
+	if (wake_fd >= 0)
+		printf("COLD pulses=%" PRIu64 " wakes=%" PRIu64 "\n", pulses, wakes);
 	printf("STOP generations=%" PRIu64 " taken=%" PRIu64 " reclaimed=%" PRIu64 " error=%d\n",
 	       rounds, consumed, reclaimed, err);
 	return err ? err : (ferror(stdout) ? EIO : 0);
@@ -541,6 +569,21 @@ int main(int argc, char **argv)
 
 	int depth = 1;
 
+	if (argc == 12 && !strcmp(argv[4], "skip-hot") &&
+	    !strcmp(argv[7], "--watch-bitmap") && !strcmp(argv[9], "--prefetch") &&
+	    !strcmp(argv[10], "--eventfd")) {
+		char *end;
+		long fd = strtol(argv[11], &end, 10);
+
+		if (*end || fd <= 2 || fd > INT_MAX)
+			return 2;
+		int flags = fcntl(fd, F_GETFL);
+
+		if (flags < 0 || !(flags & O_NONBLOCK) || (flags & O_ACCMODE) != O_RDWR)
+			return 2;
+		wake_fd = fd;
+		argc -= 2;
+	}
 	if ((argc == 9 || (argc == 10 && !strcmp(argv[9], "--prefetch"))) &&
 	    !strcmp(argv[4], "skip-hot") &&
 	    !strcmp(argv[5], "--mapping") &&
@@ -584,7 +627,7 @@ int main(int argc, char **argv)
 	    (mapping < 0 && !cascade && strcmp(argv[4], "cold") && strcmp(argv[4], "random") &&
 	     (!anonymous || aging || (strcmp(argv[4], "drain") &&
 			     (depth != 2 || strcmp(argv[4], "recycle")))))) {
-		fprintf(stderr, "usage: upager-policyd --cgroup PATH --policy skip-hot --mapping PATH (--bitmap PATH | --live-bitmap PATH | --watch-bitmap PATH) [--prefetch] | cold|random|drain|recycle|cascade|pipeline [--background] [--prefetch] [--anon|--age-anon|--age-file [--follow-half|--follow-all]]\n");
+		fprintf(stderr, "usage: upager-policyd --cgroup PATH --policy skip-hot --mapping PATH (--bitmap PATH | --live-bitmap PATH | --watch-bitmap PATH) [--prefetch [--eventfd FD (watch only)]] | cold|random|drain|recycle|cascade|pipeline [--background] [--prefetch] [--anon|--age-anon|--age-file [--follow-half|--follow-all]]\n");
 		return 2;
 	}
 	drain = !strcmp(argv[4], "drain");
