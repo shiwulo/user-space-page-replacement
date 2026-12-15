@@ -279,9 +279,13 @@ int main(int argc, char **argv)
 	int stop = argc == 2 && !strcmp(argv[1], "kswapd-bg-stop");
 	int trim = argc == 2 && !strcmp(argv[1], "kswapd-bg-trim");
 	int file_only = argc == 2 && !strcmp(argv[1], "kswapd-bg-file");
-	int fixed = file_only || trim || (argc == 2 && !strcmp(argv[1], "kswapd-bg-trim-guard"));
+	const char *span = argc == 2 && (!strcmp(argv[1], "kswapd-bg-span") ||
+		!strcmp(argv[1], "kswapd-bg-span-half") || !strcmp(argv[1], "kswapd-bg-span-cap")) ?
+		argv[1] + 7 : NULL;
+	int fixed = span || file_only || trim || (argc == 2 && !strcmp(argv[1], "kswapd-bg-trim-guard"));
 	int carry = fixed || (argc == 2 && !strcmp(argv[1], "kswapd-bg-continue"));
-	int compact = carry || (argc == 2 && !strcmp(argv[1], "kswapd-bg-compact"));
+	int endguard = argc == 2 && !strcmp(argv[1], "kswapd-bg-endguard");
+	int compact = endguard || carry || (argc == 2 && !strcmp(argv[1], "kswapd-bg-compact"));
 	refresh_bg = argc == 2 && !strcmp(argv[1], "kswapd-bg-refresh");
 	int alt = refresh_bg || compact || (argc == 2 && !strcmp(argv[1], "kswapd-bg-alt"));
 	int reserve = alt || (argc == 2 && !strcmp(argv[1], "kswapd-bg-reserve"));
@@ -492,8 +496,10 @@ int main(int argc, char **argv)
 		if (compact) {
 			check(ioctl(ctl, UP_PRE_BIND_BG_ALT, &cg) == -1 && errno == EAGAIN,
 			      "large ticket unexpectedly available");
+			if (endguard)
+				span_guards(ctl, cg, z.fi / PAGE);
 			check(!unlink("/quota.log"), "clear retired log");
-			pid_t follow = start_quota(file_only ? "bg-file" : trim ? "bg-trim" : carry ? "bg-compact-stop" : "bg-compact", 1);
+			pid_t follow = start_quota(span ? span : file_only ? "bg-file" : trim ? "bg-trim" : carry ? "bg-compact-stop" : "bg-compact", 1);
 
 			printf("MIX_COMPACT large_errno=%d\n", EAGAIN);
 			if (carry) {

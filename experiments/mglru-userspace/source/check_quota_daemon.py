@@ -7,6 +7,7 @@ from check_mix import CLASS
 from check_quota import ROW, NAMES, split
 from check_repeat import fields, check
 
+SPAN = ("bg-span", "bg-span-half", "bg-span-cap")
 POLICIES = ("anon", "file", "balanced")
 PLANS = ("plan-file", "plan-anon", "plan-balanced", "plan-only")
 WIDE = ("wide-anon", "wide-file", "wide-balanced")
@@ -20,6 +21,8 @@ UINT = r"([0-9]{1,20})"
 
 
 def max_budget(policy):
+    if policy in SPAN:
+        return 2048
     return {"bg-file": 2048, "bg-alt": 2048, "bg-reserve": 2048, "bg-deep": 2048, "bg-wide": 1024}.get(policy, 512)
 
 
@@ -30,8 +33,8 @@ def budget(policy, b):
 
 
 def amounts(policy, b):
-    if policy in ("bg-file", "bg-trim"):
-        return 0, b
+    if policy in SPAN + ("bg-file", "bg-trim"):
+        return 0, 0 if policy == "bg-span-cap" and b > 512 else b
     if policy in ("bg-alt", "bg-reserve") and b > 1024:
         return b - 384, 384
     if policy == "bg-deep" and b > 1024:
@@ -86,10 +89,10 @@ def cold_mask(flags, seq, start=0, limit=384):
     return "".join(f"{mask >> i & U64:016x}" for i in range(0, 512, 64))
 
 
-def pick(line, gen, name, window=None, limit=384):
+def pick(line, gen, name, window=None, limit=384, size=512):
     extra = "" if window is None else f" window={window}"
     alphabet = "014589cd" if name == "anon" else "2367abef" if name == "active_anon" else "23" if name == "active" else "01"
-    m = re.fullmatch(rf"QD_PICK gen={gen} name={name}{extra} seq={UINT} flags=([{alphabet}]{{512}}) "
+    m = re.fullmatch(rf"QD_PICK gen={gen} name={name}{extra} seq={UINT} flags=([{alphabet}]{{{size}}}) "
                      r"mask=([0-9a-f]{128})", line)
     start = 64 if name.startswith("active") and window == 0 else 0
     check(m and 0 < int(m[1]) <= U64 and m[3] == cold_mask(m[2], int(m[1]), start, limit), line)
@@ -126,9 +129,10 @@ def age_hash(policy, alt=False, conserve=False):
 
 def verify_daemon(take, policy, stop=False, refresh=False):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
-    check(policy in POLICIES + PLANS + WIDE + TRI + ("bg-file",), policy)
+    check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",), policy)
     result = []
-    files = policy == "bg-file"
+    span = policy in SPAN
+    files = span or policy == "bg-file"
     tri = policy in TRI or files
     names = NAMES + ("active",) if tri else NAMES
     if policy in QUAD or files:
@@ -138,7 +142,7 @@ def verify_daemon(take, policy, stop=False, refresh=False):
         "quad-full": "tri-full", "tail-full": "tri-full",
         "bg-wide": "bg-wide", "bg-deep": "bg-deep", "bg-reserve": "bg-deep", "bg-alt": "bg-deep",
     }.get(policy, "tri-half")
-    width = 5 if files else 2 if policy in ("bg-compact", "bg-trim") else 4 if policy in WIDE + TRI else 1
+    width = 6 if span else 5 if files else 2 if policy in ("bg-compact", "bg-trim") else 4 if policy in WIDE + TRI else 1
     maximum = max_budget(policy)
     limit = 448 if files or policy in ("bg-deep", "bg-reserve", "bg-alt") else 384
     capacity = width * limit
@@ -165,12 +169,21 @@ def verify_daemon(take, policy, stop=False, refresh=False):
             return result
         gen = len(result) + 1
         selected = []
+        if span:
+            capacity = 0
         offered = ("file",) if files else names
         for slot in range(width * len(offered)):
             if slot:
                 line = take("QD_PICK ")
             name = offered[slot // width]
-            seq, flags = pick(line, gen, name, slot % width if width > 1 else None, limit)
+            size = 512
+            if span:
+                if slot == width - 1:
+                    size = len(line.partition(" flags=")[2].partition(" ")[0])
+                    check(1 <= size <= 512, "partial last window")
+                limit = (size+1)//2 if policy == "bg-span-half" else size
+                capacity += limit
+            seq, flags = pick(line, gen, name, slot % width if width > 1 else None, limit, size)
             if slot == 0:
                 a = seq
                 check(not result or (result[-1]["first_seq"] + len(offered) * width <= a and
@@ -202,7 +215,7 @@ def verify_daemon(take, policy, stop=False, refresh=False):
             row = fields(take("QD_ROW "), "gen " + ROW)
             check(row.pop("gen") == gen and row["idx"] == idx and max(row.values()) < 2**32, row)
             b = row["before_anon"] + row["before_file"]
-            if policy in ("bg-file", "bg-trim"):
+            if policy in SPAN + ("bg-file", "bg-trim"):
                 check(not row["before_anon"] and b, row)
             minimum = 0 if policy in EARLY + QUAD else 2 if policy in POLICIES else 1
             check(minimum <= b <= maximum and 1 <= row["priority"] <= 12, row)
@@ -281,7 +294,7 @@ def verify_text(text, policy):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in POLICIES + PLANS + WIDE + TRI + ("bg-file",):
+    if len(sys.argv) != 3 or sys.argv[1] not in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",):
         sys.exit("usage: check_quota_daemon.py POLICY daemon.log")
     logs = verify_text(Path(sys.argv[2]).read_text(), sys.argv[1])
     print(f"generations={len(logs)} rounds={sum(e['count'] for e in logs)}")

@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 import unittest
 
-from check_quota_daemon import POLICIES, PLANS, WIDE, TRI, verify_text
+from check_quota_daemon import SPAN, POLICIES, PLANS, WIDE, TRI, verify_text
 
 
 class TestQuotaDaemon(unittest.TestCase):
@@ -80,7 +80,22 @@ class TestQuotaDaemon(unittest.TestCase):
             subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                             "-I", str(root / "include"), "-idirafter", str(root / "../../../include/uapi"), str(root / "test-quota-daemon.c"),
                             "-o", str(exe)], check=True)
-            cls.logs = {p: subprocess.check_output([exe, p], text=True) for p in POLICIES + PLANS + WIDE + TRI + ("bg-file",)}
+            cls.logs = {p: subprocess.check_output([exe, p], text=True) for p in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",)}
+
+    def test_partial_file(self):
+        for policy, taken in zip(SPAN, (2049, 1025, 513)):
+            log = self.logs[policy]
+            records = verify_text(log, policy)
+            selected = [2561, 2893, 3071, 3072]
+            if policy.endswith("-half"):
+                selected = [(n+1)//2 for n in selected]
+            self.assertEqual([r["file"]["selected"] for r in records], selected)
+            self.assertEqual(records[1]["file"]["taken"], taken)
+            for edit in ("", "0"*513):
+                broken = log.replace("window=5 seq=11 flags=1 ", "window=5 seq=11 flags="+edit+" ", 1)
+                self.assertNotEqual(broken, log)
+                with self.assertRaises(ValueError):
+                    verify_text(broken, policy)
 
     def test_file_only(self):
         policy = "bg-file"
@@ -99,7 +114,7 @@ class TestQuotaDaemon(unittest.TestCase):
 
     def test_policies(self):
         for policy, log in self.logs.items():
-            if policy == "bg-file":
+            if policy in SPAN + ("bg-file",):
                 continue
             cases = verify_text(log, policy)
             self.assertEqual([e["count"] for e in cases], [0, 2, 0, 0])

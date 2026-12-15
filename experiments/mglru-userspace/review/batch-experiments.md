@@ -1998,3 +1998,39 @@ bg-refresh 沿用命令 44。當上一次回收退役時 IF 剩餘少於 IA，da
 - kswapd-bg-file 符合序列 `8e1f2ea1ca55790387c07604fad3208d2b3ee5dc2dff596d2ce85d1cb3154f50`
 - qd-file-guard 符合序列 `4c2dcf27caaf3bb004f00be706f02e77a67ae142cdd75615d761577f514654b8`
 - qd-file-guard 符合序列 `88e6d51f28ad7f4a533dcafccd6ccbbcb39a2ad63b80cc099dc50b1dd13ba13c`
+
+### P9 動態末窗與使用者配額對照（186–188）
+
+命令 48 提供五個 512 頁的完整窗和 1 至 512 頁的末窗。核心按實際候選數限制每個遮罩，拒絕整張空清單。daemon 可自行選取任意非空子集並對每個預算授權全額或拒絕。原本每類固定額度的其他命令維持不變。
+
+186 全選取得 2893 頁後實收 2892 頁，遇到只要求匿名頁的下一輪。判讀器初判未涵蓋這種退出，補核正匿名需求、檔案需求與上限為零、票上有餘額後回放通過。另兩種策略原判通過。187 交錯重跑九次如下。數字為第二波，兩波之間不喚醒工作負載。
+
+| daemon 決策 | 整窗通過 | 取用且實收檔案頁 | 額外實收 | 退出條件 |
+| --- | --- | --- | --- | --- |
+| 全選 | 3/3 | 2797 或 2892 | 552–1654 | 剩 1 頁，檔案駐留減量等於票上實收，下一輪要求匿名頁 |
+| 每窗向上取半 | 3/3 | 1218 | 2382–3297 | 下一輪需 837 頁，餘 229 |
+| 全選但拒絕超過 512 頁的列 | 2/3 | 660 | 3652–3774 | 票上仍有足夠頁數，daemon 拒絕 558 頁列 |
+
+限額組另一次準備時已多掃三頁。188 補跑限額組符合，五窗回歸則在準備期中止。兩次末窗邊界測試均為 333 頁，索引 332 可單獨提交且重讀退役計數一致。空清單、索引 333、非零保留欄、末列少配和重複提交都拒絕。另以合成測試覆蓋 1、333、511、512 頁和錯誤長度。各組有原生匿名實收，駐留減量相符尚不足以核對留下的檔案頁身分。
+
+- 186 映像 SHA-256 `86898847f5361cbbf22cf7d179d1d85ea9b39f2ef38215fe5cbd9df5363e46be`
+- kswapd-bg-span-cap 符合序列 `5e3450388d979fcafbac9b272302d8a27f94124d251197e6bf654ff4e262f912`
+- kswapd-bg-span-half 符合序列 `a49463aad739ab25955bb6ac0bcffd18aca2ccdf6a2008e261b3f680098780a1`
+- kswapd-bg-span 初判未涵蓋退出原因，補核後回放符合，序列 `2fc052328c4610be08106cd9d84c20e2ddd41619a8aec3171c4959c85d8dce1d`
+
+- 187 映像 SHA-256 `86898847f5361cbbf22cf7d179d1d85ea9b39f2ef38215fe5cbd9df5363e46be`
+- kswapd-bg-span-cap 失敗序列 `693bc5d2c24e53a42ae0b674c1df8cd48f59916e6bcdb1550c2e4d9d19d36a7d`
+- kswapd-bg-span-cap 符合序列 `293152fada52b3e404302f3b1d94717572945e183916fe65ad3bda85020dc6c8`
+- kswapd-bg-span-cap 符合序列 `3f3d285c51ef6ce46b8233559fec820017fcb3062efd42297a531dfc0af11802`
+- kswapd-bg-span-half 符合序列 `69f5cc079a5655e027ee06ea4781e9d02291222c242052b1b9c3496fba653d49`
+- kswapd-bg-span-half 符合序列 `af0aaa5d3015d6dea43e4a3dfcd8facdbdfbc9e509612983afc3b68c964ccbdb`
+- kswapd-bg-span-half 符合序列 `9d693b01cc7e6ec21ec78bc59bdb044cb6a28646b35032539a5c5a3903f8e965`
+- kswapd-bg-span 符合序列 `3f7683193c3def31be0fb91c1e58f532258e1f01def943ec1ec1071677c76ec4`
+- kswapd-bg-span 符合序列 `25b5bee536a6c9ab8c6c9ba63f987306bc9859e1bb73d1fd1bcbe1db77047255`
+- kswapd-bg-span 符合序列 `7a442094d3d01258cd626abc049e8592a9f6bea562747ce42954d71756c807d5`
+
+- 188 映像 SHA-256 `86898847f5361cbbf22cf7d179d1d85ea9b39f2ef38215fe5cbd9df5363e46be`
+- kswapd-bg-endguard 符合序列 `a15875a3dfd378f8941e9398dbf568a45418a64caf3b602a0f06462d7adb135e`
+- kswapd-bg-endguard 符合序列 `61d1db494473ba822a48dca550208244476f89541ad670a6b5205ffc807a4d3e`
+- kswapd-bg-file 失敗序列 `1aeea631b05add6a2258e0d84e9b8c71f261a0e144181294557be27f7717d9b9`
+- kswapd-bg-span-cap 符合序列 `12f1892be91d883afcd50814432c321988a4b914650ba90231aef20ac2548feb`

@@ -278,6 +278,15 @@ struct up_bg_file_reply {
 	struct up_batch_reply masks[UP_FILE_WINDOWS];
 	__u16 file[2049], reserved[3];
 };
+/* Five complete file windows plus a nonempty, possibly short last one.
+ * Caller selects any nonempty subset and may decline individual budgets.
+ */
+#define UP_PRE_BIND_BG_SPAN _IOW(0xb7, 48, __s32)
+#define UP_SPAN_WINDOWS 6
+struct up_bg_span_reply {
+	struct up_batch_reply masks[UP_SPAN_WINDOWS];
+	__u16 file[2049], reserved[3];
+};
 struct up_bg_compact_reply {
 	struct up_batch_reply masks[UP_COMPACT_WINDOWS];
 	__u16 anon[513], file[513], age[513], age_anon[513];

@@ -5,39 +5,53 @@
 #undef main
 #include <assert.h>
 
-static void file_sample(unsigned gen)
+static void file_sample(enum policy policy, unsigned gen)
 {
-	struct up_batch_offer q[UP_FILE_WINDOWS] = {};
+	struct up_batch_offer q[UP_SPAN_WINDOWS] = {};
+	int span = policy != BG_FILE;
+	unsigned count = gen == 1 ? 1 : gen == 2 ? 333 : gen == 3 ? 511 : 512;
+	unsigned capacity = 0;
 	union wire_reply buf;
-	struct reply r = reply_for(&buf, BG_FILE);
+	struct reply r = reply_for(&buf, policy);
 	struct up_tail_result ledger = {};
 	struct up_quota_result *z = &ledger.quad.tri.base;
 	__u32 proactive[4] = {};
 
-	assert(!r.anon && !r.age && !r.age_anon && r.file == buf.files.file);
-	assert(r.size == 4464 && r.max_budget == 2048 && r.offers == 5 && r.windows == 5);
+	assert(!r.anon && !r.age && !r.age_anon && r.max_budget == 2048);
+	assert(r.size == (span ? 4536 : 4464) && r.offers == (span ? 6 : 5) && r.windows == r.offers);
 	for (unsigned i = 0; i < r.offers; i++) {
-		q[i].seq = 5 * gen + i;
-		q[i].count = 512;
-		q[i].limit = 448;
-		for (unsigned j = 0; j < 512; j++)
+		q[i].seq = 6 * gen + i;
+		q[i].count = span && i == 5 ? count : 512;
+		q[i].limit = span ? q[i].count : 448;
+		capacity += policy == BG_SPAN_HALF ? (q[i].count + 1) / 2 : q[i].limit;
+		for (unsigned j = 0; j < q[i].count; j++)
 			q[i].flags[j] = UP_BATCH_FILE | (j % 4 ? 0 : UP_BATCH_REFERENCED);
 	}
 	q[4].flags[511] |= UP_BATCH_ACTIVE;
-	assert(prepare(q, r, BG_FILE, 0) == EPROTO);
+	assert(prepare(q, r, policy, 0) == EPROTO);
 	q[4].flags[511] = UP_BATCH_FILE;
-	assert(prepare(q, r, BG_FILE, q[0].seq) == EPROTO);
-	assert(!prepare(q, r, BG_FILE, q[0].seq - 1));
+	assert(prepare(q, r, policy, q[0].seq) == EPROTO);
+	if (span) {
+		q[5].count = q[5].limit = 0;
+		assert(prepare(q, r, policy, 0) == EPROTO);
+		q[5].count = q[5].limit = 513;
+		assert(prepare(q, r, policy, 0) == EPROTO);
+		q[5].count = q[5].limit = count;
+		q[4].count = q[4].limit = 511;
+		assert(prepare(q, r, policy, 0) == EPROTO);
+		q[4].count = q[4].limit = 512;
+	}
+	assert(!prepare(q, r, policy, q[0].seq - 1));
 	for (unsigned b = 0; b <= 2048; b++)
-		assert(r.file[b] == b);
+		assert(r.file[b] == (policy == BG_SPAN_CAP && b > 512 ? 0 : b));
 	for (unsigned i = 0; i < 3; i++)
-		assert(!buf.files.reserved[i]);
-	staged(gen, q, r, BG_FILE);
-	z->file.selected = 2240;
+		assert(!(span ? buf.span.reserved[i] : buf.files.reserved[i]));
+	staged(gen, q, r, policy);
+	z->file.selected = capacity;
 	if (gen == 2) {
 		for (unsigned i = 0; i < 2; i++) {
 			struct up_quota_round *row = &z->rows[i];
-			unsigned b = i ? 2048 : 1;
+			unsigned b = i ? (policy == BG_SPAN_CAP ? 512 : policy == BG_SPAN_HALF ? 1024 : 2048) : 1;
 
 			row->priority = i ? 1 : 11;
 			row->cap_anon = row->cap_file = row->before_file = row->assigned_file = b;
@@ -52,7 +66,7 @@ static void file_sample(unsigned gen)
 	else
 		z->file.queued = z->file.selected - z->file.taken;
 	assert(!report(gen, gen == 1 ? "timer" : gen == 4 ? "stop" : "pri", gen - 1, &ledger,
-		       4, BG_FILE, proactive));
+		       4, policy, proactive));
 }
 
 static void sample(enum policy p, unsigned gen)
@@ -319,8 +333,8 @@ int main(int argc, char **argv)
 		if (strcmp(argv[1], policies[p]))
 			continue;
 		for (unsigned i = 1; i <= 4; i++)
-			if (p == BG_FILE)
-				file_sample(i);
+			if (p >= BG_FILE)
+				file_sample(p, i);
 			else
 				sample(p, i);
 		puts("QD_STOP staged=4 retired=4 retries=5");

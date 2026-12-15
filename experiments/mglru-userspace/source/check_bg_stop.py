@@ -28,6 +28,11 @@ def read_stop(take, g, policy="bg-deep", conserve=False):
     file_age = (af+1)//2 if mask & 1 and af <= limit else 0
     anon_age = (aa+1)//2 if mask & 2 and aa <= limit else 0
     check([a, f, file_age, anon_age] == [r["want_" + k] for k in NAMES], r)
+    if policy == "bg-span" and r["reason"] == 2:
+        # A positive inactive anonymous target cannot be a file trim pass.
+        check(r["accepted"] > 0 and 0 < r["before_anon"] <= r["cap_anon"] and
+              r["before_file"] == r["cap_file"] == 0 and left[1] > 0, r)
+        return r
     if policy == "bg-compact" and r["reason"] == 2:
         check(not r["accepted"] and not (mask & 1) and not r["before_active_anon"] and not r["before_anon"] and
               r["before_file"] == r["cap_file"] > 0, r)
@@ -37,7 +42,7 @@ def read_stop(take, g, policy="bg-deep", conserve=False):
     # This fixture requires a refusal independently visible in the quota
     # inputs. Route, permissions and available swap need separate evidence.
     tests = ((3, b and min(r["cap_anon"], r["cap_file"]) == 0),
-             (4, b > limit), (8, a > r["cap_anon"]), (9, f > r["cap_file"]),
+             (4, b > limit), (7, policy == "bg-span-cap" and b > 512), (8, a > r["cap_anon"]), (9, f > r["cap_file"]),
              (10, a > left[0]), (11, f > left[1]), (12, g["count"] == 64),
              (13, mask & 2 and aa > limit), (14, anon_age > left[3]),
              (15, mask & 1 and af > limit), (16, file_age > left[2]))

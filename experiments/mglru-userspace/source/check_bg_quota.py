@@ -1,12 +1,13 @@
 """Attribute one global reclaim wave to the target and its single working ticket."""
-from check_mix import STATE, VM, tagged
+from check_mix import PAGE, STATE, VM, tagged
 from check_quota_daemon import verify_daemon
 from check_repeat import check, fields
 
 
 def verify_bg(take, suite):
     from check_refresh import NAMES, account, read_wave
-    files = suite == "kswapd-bg-file"
+    span = suite.startswith("kswapd-bg-span")
+    files = span or suite == "kswapd-bg-file"
     trim = files or suite == "kswapd-bg-trim"
     guard = suite == "kswapd-bg-trim-guard"
     if trim or guard:
@@ -14,7 +15,7 @@ def verify_bg(take, suite):
     _, a, v0, w, c, vm, cg = read_wave(take, 1, refresh=False)
     check(not any(cg[0].values()), cg)
     carry = guard or trim or suite == "kswapd-bg-continue"
-    compact = carry or suite == "kswapd-bg-compact"
+    compact = carry or suite in ("kswapd-bg-compact", "kswapd-bg-endguard")
     alt = compact or suite == "kswapd-bg-alt"
     reserve = alt or suite == "kswapd-bg-reserve"
     stop = reserve or suite == "kswapd-bg-stop"
@@ -29,14 +30,23 @@ def verify_bg(take, suite):
     z = tagged(take, "MIX_STATE phase=after", STATE)
     v = tagged(take, "MIX_VM phase=after", VM)
     if compact:
+        if suite == "kswapd-bg-endguard":
+            n = z["inactive_file"] // PAGE - 2560
+            check(0 < n < 512 and take("MIX_SPAN ") ==
+                  f"MIX_SPAN final={n} index={n-1} queued=1", suite)
         check(take("MIX_COMPACT ") == "MIX_COMPACT large_errno=11", suite)
         if carry:
             _, _, _, w2, c2, sys2, cg2 = read_wave(take, 2, previous=(z, v), refresh=False)
             check(sys2[0] == vm[1] and cg2[0] == cg[1], "inter-wave activity")
-        fresh = verify_daemon(take, "bg-file" if files else "bg-trim" if trim else "bg-compact", stop=carry)
+        fresh = verify_daemon(take, suite[7:] if span else "bg-file" if files else "bg-trim" if trim else "bg-compact", stop=carry)
         check(len(fresh) == 2 and [t["reason"] for t in fresh] == ["timer", "pri" if carry else "stop"] and
               fresh[0]["first_seq"] >= g["seq_anon"] + 16, suite)
         expected = [0, 2240, 0, 0] if files else [768] * 4
+        if span:
+            available = z["inactive_file"] // PAGE
+            check(2560 < available < 3072, z)
+            expected[1] = (available+1)//2 if suite.endswith("-half") else available
+            check(fresh[1]["file"]["selected"] == expected[1], suite)
         for t in fresh[:1] if carry else fresh:
             check(not t["count"] and not t["tail"]["calls"] and
                   [t[k]["queued"] for k in NAMES] == expected, suite)
@@ -52,7 +62,16 @@ def verify_bg(take, suite):
                 if guard:
                     check(not t["count"] and not taken[1] and t["stop"]["reason"] == 2, suite)
                 else:
-                    if files:
+                    if suite == "kswapd-bg-span":
+                        check(t["stop"]["reason"] == 2 and final["inactive_file"] == PAGE and
+                              t["file"]["queued"] == 1 and z["resident"] - final["resident"] == taken[1], t["stop"])
+                    if suite == "kswapd-bg-span-half":
+                        check(t["stop"]["reason"] == 11 and
+                              t["stop"]["before_file"] > t["file"]["queued"] > 0, t["stop"])
+                    if span and suite.endswith("-cap"):
+                        check(t["stop"]["reason"] == 7 and t["stop"]["before_file"] > 512 and
+                              t["stop"]["left_file"] >= t["stop"]["before_file"], suite)
+                    elif files:
                         check(any(r["before_file"] > 512 for r in t["rows"]), suite)
                     check(t["count"] > 1 and taken[1] == t["file"]["reclaimed"] > 0, taken)
                     check(all(r["before_file"] == r["taken_file"] for r in t["rows"]), suite)

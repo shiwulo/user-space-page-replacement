@@ -277,3 +277,53 @@ static void file_guards(int ctl, int cg)
 	check(!close(fd), "file close");
 	puts("MIX_FILE_ONLY windows=5 limit=448 capacity=2240 budget=2048");
 }
+
+_Static_assert(sizeof(struct up_bg_span_reply) == 4536, "span layout");
+_Static_assert(_IOC_NR(UP_PRE_BIND_BG_SPAN) == 48, "span command");
+
+static void span_guards(int ctl, int cg, unsigned expected)
+{
+	struct up_batch_offer offers[UP_SPAN_WINDOWS];
+	struct up_bg_span_reply q = {};
+	struct up_tail_result a, b;
+	struct up_bg_stop stop, empty = {};
+	struct up_pre_stats zero = {}, file = { .selected = 1, .queued = 1 };
+	int fd = ioctl(ctl, UP_PRE_BIND_BG_SPAN, &cg);
+
+	check(fd >= 0 && read(fd, offers, sizeof(offers)) == sizeof(offers), "span offers");
+	check(expected > 2560 && expected < 3072, "short span fixture");
+	for (unsigned i = 0; i < UP_SPAN_WINDOWS; i++) {
+		unsigned n = i == 5 ? expected - 2560 : 512;
+
+		check(offers[i].count == n && offers[i].limit == n &&
+		      offers[0].seq && offers[i].seq == offers[0].seq + i, "span shape");
+		q.masks[i].seq = offers[i].seq;
+	}
+	unsigned n = offers[5].count;
+	uint64_t last = UINT64_C(1) << ((n - 1) % 64);
+
+	q.file[1] = 1;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "empty span");
+	q.masks[5].mask[n / 64] = UINT64_C(1) << (n % 64);
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "past span");
+	q.masks[5].mask[n / 64] = 0;
+	q.masks[5].mask[(n - 1) / 64] = last;
+	q.reserved[2] = 1;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "span padding");
+	q.reserved[2] = 0;
+	q.file[2048] = 2047;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "span sum");
+	q.file[2048] = 0;
+	check(write(fd, &q, sizeof(q)) == sizeof(q), "last available bit");
+	deep_rejected(fd, &q, sizeof(q), ESTALE, "repeat span");
+	check(!ioctl(fd, UP_PRE_TAIL_RETIRE, &a) && !ioctl(fd, UP_PRE_TAIL_RETIRE, &b) &&
+	      !memcmp(&a, &b, sizeof(a)) && !ioctl(fd, UP_PRE_BG_STOP, &stop) &&
+	      !memcmp(&stop, &empty, sizeof(stop)), "retire short span");
+	check(!a.calls && !a.quad.tri.base.count && !a.quad.tri.base.overflow &&
+	      !memcmp(&a.quad.tri.base.file, &file, sizeof(file)) &&
+	      !memcmp(&a.quad.tri.base.anon, &zero, sizeof(zero)) &&
+	      !memcmp(&a.quad.tri.active, &zero, sizeof(zero)) &&
+	      !memcmp(&a.quad.active_anon, &zero, sizeof(zero)), "one file reference");
+	check(!close(fd), "span close");
+	printf("MIX_SPAN final=%u index=%u queued=1\n", n, n-1);
+}
