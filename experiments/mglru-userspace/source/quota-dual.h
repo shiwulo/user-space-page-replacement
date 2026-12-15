@@ -158,8 +158,12 @@ static int dual_wave(int disk, int nid, int pair)
 	check(ctl >= 0 && cg >= 0, "dual controller");
 	node_bind_guards(ctl, cg, nid);
 	printf("MIX_DUAL_GUARDS nid=%d rejected=4\n", nid);
-	if (pair) {
-		pair_wave(ctl, cg, nid);
+	if (pair == 3) {
+		peer_guards(ctl, cg);
+		close(ctl);
+		close(cg);
+	} else if (pair) {
+		pair_wave(ctl, cg, nid, pair == 2);
 		close(ctl);
 		close(cg);
 	} else {
@@ -170,6 +174,10 @@ static int dual_wave(int disk, int nid, int pair)
 		proactive_write(0, daemon);
 	}
 	struct state z = dual_snapshot(1, workers);
+	if (pair == 3)
+		check(a.present == z.present && a.disk == z.disk && !z.swapped &&
+		      a.out == z.out && a.ia == z.ia && a.fi == z.fi && a.aa == z.aa && a.af == z.af,
+		      "peer guard disturbance");
 	check(z.scan == a.scan && z.steal == a.steal && z.bg == a.bg &&
 	      z.swap == z.swapped * PAGE && z.in == a.in, "dual proactive");
 	for (unsigned i = 0; i < 2; i++) {

@@ -12,7 +12,7 @@ PLANS = ("plan-file", "plan-anon", "plan-balanced", "plan-only")
 WIDE = ("wide-anon", "wide-file", "wide-balanced")
 BUDGET = ("tri-trim", "tri-slim")
 EARLY = ("tri-early", "tri-light") + BUDGET
-TAIL = ("tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep")
+TAIL = ("tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep", "proactive-aa-full")
 QUAD = ("quad-full", "quad-half") + TAIL
 TRI = ("tri-full", "tri-half") + EARLY + QUAD
 U64 = (1 << 64) - 1
@@ -113,7 +113,7 @@ def verify_daemon(take, policy):
     names = NAMES + ("active",) if tri else NAMES
     if policy in QUAD:
         names += ("active_anon",)
-    anon_age = policy if policy in ("bg-wide", "bg-deep") else "tri-full" if policy in ("quad-full", "tail-full") else "tri-half"
+    anon_age = policy if policy in ("bg-wide", "bg-deep") else "tri-full" if policy in ("quad-full", "tail-full", "proactive-aa-full") else "tri-half"
     width = 4 if policy in WIDE + TRI else 1
     maximum = max_budget(policy)
     limit = 448 if policy == "bg-deep" else 384
@@ -199,7 +199,7 @@ def verify_daemon(take, policy):
             entry["tail"] = x
         for name in names:
             prefix = f"QD_CLASS gen={gen} name={name} "
-            proactive = policy == "proactive-half"
+            proactive = policy in ("proactive-half", "proactive-aa-full")
             actor = "proactive" if proactive else "kswapd" if policy.startswith("bg-") else "direct"
             t = fields("CLASS " + take(prefix)[len(prefix):], CLASS + (" proactive" if proactive else ""))
             check(t["selected"] == capacity == t["taken"] + t["queued"] + t["dropped"] and

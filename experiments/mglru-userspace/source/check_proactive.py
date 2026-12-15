@@ -5,7 +5,8 @@ from check_repeat import check, fields
 
 MODES = ("qd-proactive-guard", "qd-proactive-half", "qd-proactive-n0", "qd-proactive-n1",
          "qd-proactive-dual0", "qd-proactive-dual1",
-         "qd-proactive-pair0", "qd-proactive-pair1")
+         "qd-proactive-pair0", "qd-proactive-pair1",
+         "qd-proactive-split0", "qd-proactive-split1")
 CG = ("max oom oom_kill pgscan pgsteal pgscan_proactive pgsteal_proactive "
       "pgscan_direct pgsteal_direct pgscan_kswapd pgsteal_kswapd pgrefill pgdeactivate")
 NAMES = ("anon", "file", "active", "active_anon")
@@ -52,10 +53,11 @@ def local_result(local, used):
           local["inactive_anon"] + local["active_anon"] == 8192 * PAGE, local)
 
 
-def read_ticket(take, suite, node, guard):
+def read_ticket(take, suite, node, guard, full=False):
     if node is not None:
         check(take("QD_NODE ") == f"QD_NODE nid={node}", suite)
-    gens = verify_daemon(take, "tail-half" if guard else "proactive-half")
+    policy = "tail-half" if guard else "proactive-aa-full" if full else "proactive-half"
+    gens = verify_daemon(take, policy)
     check(len(gens) == 2, suite)
     idle, g = gens
     check(idle["reason"] == "timer" and not idle["count"] and not idle["tail"]["calls"] and
@@ -118,9 +120,12 @@ def verify_proactive(take, suite):
     write = fields(take("MIX_PRO_WRITE "), "bytes swappiness written errno elapsed_ns")
     check(write["bytes"] == REQUEST and write["swappiness"] == 100 and write["errno"] == 0 and
           write["written"] == len(f"{REQUEST} swappiness=100") and write["elapsed_ns"] > 0, write)
-    idle, g, current = read_ticket(take, suite, node, guard)
+    split = suite in MODES[8:]
+    idle, g, current = read_ticket(take, suite, node, guard, split)
     if pair:
         idle2, second, current2 = read_ticket(take, suite, 1 - node, False)
+        if split:
+            check(g["active_anon"]["taken"] > second["active_anon"]["taken"], suite)
         starts = sorted(x["seq_anon"] for x in (idle, g, idle2, second))
         check(current == current2 and starts[0] == idle["seq_anon"] and
               all(a + 16 <= b for a, b in zip(starts, starts[1:])), starts)
@@ -191,3 +196,26 @@ def verify_proactive(take, suite):
         check(all(pair == (0, 0) for pair in other.values()) and refill == deact == 0, other)
         check(a["active_anon"] - z["active_anon"] == used[3] * PAGE and
               a["active_file"] - z["active_file"] == used[2] * PAGE, z)
+
+
+def verify_peer(take):
+    initial = None
+    for point, phase in enumerate(("before", "after")):
+        state = tagged(take, "MIX_STATE phase=" + phase, STATE)
+        vm = tagged(take, "MIX_VM phase=" + phase, VM)
+        rows = dual_snapshot(take, point, state)
+        check(state["swap"] == state["cached"] == 0, state)
+        snapshot = (vm, state["in"], state["out"],
+                    [[r[k] for k in DUAL.split()] for r in rows])
+        if not point:
+            initial = snapshot
+            check(take("MIX_DUAL_GUARDS ") == "MIX_DUAL_GUARDS nid=0 rejected=4", state)
+            for nid in range(2):
+                line = take("MIX_PEER_GUARD ")
+                check(line == f"MIX_PEER_GUARD first={nid} binds=5 busy=9 retired=2 last={80*(nid+1)}", line)
+        else:
+            check(initial == snapshot, snapshot)
+    for nid in range(2):
+        check(take("MIX_DUAL_READ ") == f"MIX_DUAL_READ nid={nid} data_ok=1", nid)
+    check(take("MIX_READ ") == "MIX_READ data_ok=1 oom=0 killed=0", state)
+    check(take("END ") == "END qd-peer-guard 0", state)

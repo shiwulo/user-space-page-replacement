@@ -38,11 +38,11 @@ static unsigned pair_staged(int nid)
 	return staged;
 }
 
-static void pair_wave(int ctl, int cg, int first)
+static void pair_wave(int ctl, int cg, int first, int asymmetric)
 {
 	int second = 1 - first;
 	uint64_t start = stamp_ns();
-	pid_t a = launch_quota("proactive-half", 1, first, pair_logs[first]);
+	pid_t a = launch_quota(asymmetric ? "proactive-aa-full" : "proactive-half", 1, first, pair_logs[first]);
 
 	/* Do not wait for the idle refresh before starting the peer. Each
 	 * daemon refreshes after 1400 ms, starting at bind, not log output.

@@ -1754,3 +1754,24 @@ CPU 0 發出一次 2 MiB memory.reclaim，各節點同屬一個 cgroup，依序�
 - small 符合序列 `f5914bce3c6a71b343627411a500b9a0e4e82c990fdd54ccfe06a78843a008f3`
 - stream 符合序列 `62ebc510a91ebef4394744acfd471cafee0b2f0087f6268de1b10307268a8b19`
 - swap-recycle 符合序列 `29b53612e1626de2d240baa793d4519c39a21247b249fcd57979512baae57f20`
+
+### 逐節點不同降級比例
+
+153、154 在先啟動的一側改用 proactive-aa-full，將活躍匿名頁的迴圈內與尾端降級均設為全額，檔案維持半額。另一側仍用 proactive-half。調換先啟動的節點，各三次。全額側每次取用 88、265、198、1221 頁，半額側各 86、254、198、624 頁。兩側共實收 519 個檔案頁、送交換 174 頁，逐節點端點與票據對應，整窗無額外掃描、實收或降級。每側尾端各 33 次，全額及半額分別為 1056、528 頁。啟動次序與策略同時改變，不能據此推論效能。
+
+無壓力負對照三次，每次兩種順序各建立五票，九次拒絕忙碌綁定、兩次退役並複查。涵蓋未提交與已提交票、複製描述符、先關主票或另一票、退役到最後關閉間的容量及異 cgroup 拒收。前後兩側資料與 LRU 未變。尚未在消費途中強制關閉。
+
+- 153 映像 SHA-256 `2bee573d58bb6a68b0c93b2524d5fc85eff26466cd77253f17abd293d7e09950`
+- qd-peer-guard 符合序列 `f57ac1c4cfed805cc97dc102428cdea68a0defa4f6a803d3fb7bdf3906a38ca4`
+- qd-proactive-split0 符合序列 `67e82b9cedcf77ee71c61569c051456787c8bdd57ade946808ce5b3e02149337`
+- qd-proactive-split1 符合序列 `3382716838021db2b76230fe678d358c0f1ae8e381195db0de5d1b31bf056857`
+
+- 154 映像 SHA-256 `2bee573d58bb6a68b0c93b2524d5fc85eff26466cd77253f17abd293d7e09950`
+- qd-peer-guard 符合序列 `302653f6f68e13e6dc43a883fc730360bbb74a346b8878f6852ec4e40f5870bd`
+- qd-peer-guard 符合序列 `33aa38d10e90f1bce4eaf9f79f4170a4ba4fb9fca2b027e62ace73fe3710e001`
+- qd-proactive-dual1 符合序列 `623523a45c731f9655135e252efbe8abc089827bbffce525934ac0552825db40`
+- qd-proactive-pair0 符合序列 `c8e5866c624682216acc2cf20d19b2af99e4b0a4efe538e55d24037e57bdfd0e`
+- qd-proactive-split0 符合序列 `d73b0bffadc09c95521c9cae84082b028136e4434ec432f8becb2791916f2751`
+- qd-proactive-split0 符合序列 `391db5178ae3ab0b1fc1d07c9d84e7f98c4b092db1352e308d26d7f55195f3e0`
+- qd-proactive-split1 符合序列 `d001ce361cf4fdeb65cc85c96165d30d44d2d8d9aa8d158e26d5035b643aacb1`
+- qd-proactive-split1 符合序列 `3827f751ba9c148c242d5859ff0f38449c94a1e120a4cee7858a0b99c0ea9f22`

@@ -18,12 +18,12 @@
 enum policy {
 	ANON, FILE_FIRST, BALANCED, PLAN_ANON, PLAN_FILE, PLAN_BALANCED, PLAN_ONLY,
 	WIDE_ANON, WIDE_FILE, WIDE_BALANCED, TRI_FULL, TRI_HALF, TRI_EARLY, TRI_LIGHT, TRI_TRIM, TRI_SLIM,
-	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, BG_WIDE, PROACTIVE_HALF, BG_DEEP, POLICY_COUNT
+	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, BG_WIDE, PROACTIVE_HALF, BG_DEEP, PROACTIVE_AA_FULL, POLICY_COUNT
 };
 static const char *const policies[] = {
 	"anon", "file", "balanced", "plan-anon", "plan-file", "plan-balanced", "plan-only",
 	"wide-anon", "wide-file", "wide-balanced", "tri-full", "tri-half", "tri-early", "tri-light", "tri-trim", "tri-slim",
-	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep"
+	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep", "proactive-aa-full"
 };
 static const char *const names[] = {"anon", "file", "active", "active_anon"};
 
@@ -44,6 +44,11 @@ union wire_reply {
 	struct up_bg_wide_reply bg;
 	struct up_bg_deep_reply deep;
 };
+
+static int proactive_mode(enum policy p)
+{
+	return p == PROACTIVE_HALF || p == PROACTIVE_AA_FULL;
+}
 
 struct reply {
 	struct up_batch_reply *masks;
@@ -123,7 +128,7 @@ static int prepare(const struct up_batch_offer *q, struct reply r,
 	}
 	if (r.age_anon) {
 		for (unsigned b = 1; b <= r.max_budget; b++)
-			r.age_anon[b] = (policy == QUAD_FULL || policy == TAIL_FULL) ? b : (b + 1) / 2;
+			r.age_anon[b] = (policy == QUAD_FULL || policy == TAIL_FULL || policy == PROACTIVE_AA_FULL) ? b : (b + 1) / 2;
 		policy = TRI_LIGHT;
 	}
 	if (r.age) {
@@ -263,10 +268,10 @@ static int report(uint64_t gen, const char *reason, unsigned waits,
 		       "isolated=%u reclaimed=%u direct=%u kswapd=%u fallback=%llu",
 		       gen, names[k], s->selected, s->taken, s->queued, s->dropped,
 		       s->isolated, s->reclaimed, s->direct, s->kswapd, s->fallback);
-		if (p == PROACTIVE_HALF)
+		if (proactive_mode(p))
 			printf(" proactive=%u", proactive[k]);
 		putchar('\n');
-		if (p == PROACTIVE_HALF && (s->direct || s->kswapd || proactive[k] != s->taken))
+		if (proactive_mode(p) && (s->direct || s->kswapd || proactive[k] != s->taken))
 			return EPROTO;
 	}
 	printf("QD_DONE gen=%" PRIu64 " pageout=%u\n", gen, out);
@@ -407,7 +412,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			return errno;
 		struct up_node_bind node = { .cgfd = cg, .nid = nid };
 		int fd = nid >= 0 ? ioctl(ctl, UP_PRE_BIND_NODE, &node) :
-			 ioctl(ctl, p == PROACTIVE_HALF ? UP_PRE_BIND_PROACTIVE :
+			 ioctl(ctl, proactive_mode(p) ? UP_PRE_BIND_PROACTIVE :
 			       p == BG_DEEP ? UP_PRE_BIND_BG_DEEP :
 			       p == BG_WIDE ? UP_PRE_BIND_BG_WIDE :
 			       p == BG_HALF ? UP_PRE_BIND_BG_TAIL :
@@ -450,7 +455,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			printf("QD_NODE nid=%d\n", nid);
 		staged(++gen, q, r, p);
 		rc = wait_event(ep, sig, start + 1400, &why);
-		int err = p == PROACTIVE_HALF ? retire_cmd(fd, UP_PRE_PROACTIVE_RETIRE, &result, &waits) :
+		int err = proactive_mode(p) ? retire_cmd(fd, UP_PRE_PROACTIVE_RETIRE, &result, &waits) :
 			  p >= TAIL_FULL ? retire_cmd(fd, UP_PRE_TAIL_RETIRE, &result.base, &waits) :
 			  r.age_anon ? retire_cmd(fd, UP_PRE_QUAD_RETIRE, &result.base.quad, &waits) :
 			  r.age ? retire_cmd(fd, UP_PRE_TRI_RETIRE, &result.base.quad.tri, &waits) :
@@ -529,9 +534,9 @@ int main(int argc, char **argv)
 	for (p = ANON; p < POLICY_COUNT && name && strcmp(name, policies[p]); p++)
 		;
 	if (i != argc - single || !path || !name || p >= POLICY_COUNT ||
-	    (nid >= 0 && p != PROACTIVE_HALF)) {
+	    (nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep [--node N (proactive-half only)] [--single-wave]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|proactive-aa-full [--node N (proactive policies only)] [--single-wave]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);
