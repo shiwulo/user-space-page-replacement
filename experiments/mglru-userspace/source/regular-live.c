@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: GPL-2.0
+/* Disposable guest. The worker follows its own clock, never ringd output. */
+#define _GNU_SOURCE
+#include <inttypes.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+
+#include "upager_file.h"
+
+#define ROOT "/sys/fs/cgroup/"
+#define CG ROOT "pagerlab/"
+#define MS UINT64_C(1000000)
+enum { PAGE = 4096, PAGES = 256, LEN = PAGES * PAGE, CAP = 128, HEADROOM = 16,
+       STEP_MS = 10, DELAY_MS = 1200 };
+
+#define CHECK(x) do { \
+	if (!(x)) { \
+		fprintf(stderr, "REGULAR_LIVE_FAIL line=%d errno=%d check=%s\n", \
+			__LINE__, errno, #x); \
+		exit(1); \
+	} \
+} while (0)
+
+static uint64_t now(void)
+{
+	struct timespec t;
+
+	CHECK(!clock_gettime(CLOCK_MONOTONIC, &t));
+	return t.tv_sec * 1000 * MS + t.tv_nsec;
+}
+
+static void until(uint64_t ns)
+{
+	struct timespec t = { ns / (1000 * MS), ns % (1000 * MS) };
+	int rc;
+
+	do {
+		rc = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &t, NULL);
+	} while (rc == EINTR);
+	CHECK(!rc);
+}
+
+static int control(const char *path, const char *value)
+{
+	int fd = open(path, O_WRONLY | O_CLOEXEC);
+	ssize_t n = strlen(value);
+
+	if (fd < 0)
+		return -1;
+	ssize_t written = write(fd, value, n);
+	close(fd);
+	return written == n ? 0 : -1;
+}
+
+static void expect(int fd, char expected)
+{
+	char c;
+
+	CHECK(read(fd, &c, 1) == 1 && c == expected);
+}
+
+static void tell(int fd, char c)
+{
+	CHECK(write(fd, &c, 1) == 1);
+}
+
+static int wait_child(pid_t pid)
+{
+	int status;
+
+	CHECK(waitpid(pid, &status, 0) == pid);
+	return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
+static unsigned resident(unsigned char *file, uint64_t missing[4])
+{
+	unsigned char vec[PAGES];
+	unsigned count = 0;
+
+	CHECK(!mincore(file, LEN, vec));
+	memset(missing, 0, 4 * sizeof(*missing));
+	for (unsigned i = 0; i < PAGES; i++) {
+		if (vec[i] & 1)
+			count++;
+		else
+			missing[i / 64] |= UINT64_C(1) << (i % 64);
+	}
+	return count;
+}
+
+static int verify(const volatile unsigned char *file)
+{
+	for (unsigned i = 0; i < LEN; i++) {
+		unsigned off = PAGE + i;
+
+		if (file[i] != 1 + (off / PAGE * 13 + off / 251) % 251)
+			return 0;
+	}
+	return 1;
+}
+
+static pid_t launch(int ring, const char *seed)
+{
+	pid_t owner = getpid(), pid = fork();
+
+	CHECK(pid >= 0);
+	if (pid) {
+		close(ring);
+		return pid;
+	}
+	CHECK(!prctl(PR_SET_PDEATHSIG, SIGKILL) && getppid() == owner);
+	CHECK(!control(ROOT "cgroup.procs", "0"));
+	CHECK(dup2(ring, 3) == 3 && !fcntl(3, F_SETFD, 0));
+	CHECK(freopen("/dev/null", "r", stdin));
+	CHECK(freopen("/daemon.out", "w", stdout));
+	CHECK(freopen("/daemon.err", "w", stderr));
+	execl("/bin/upager-ringd", "upager-ringd", "--ring-fd", "3",
+	      "--interval-ms", "250", "--hold-ms", "3000", "--swappiness", "0",
+	      "--batch", "32", "--max-dones", "1", "--tie-seed", seed, (char *)NULL);
+	_exit(127);
+}
+
+static int worker(int rx, int tx, const char *mode, int cold, const char *seed)
+{
+	int live = !strcmp(mode, "live");
+	cpu_set_t cpus;
+	struct stat st;
+	uint64_t mask[4], scratch[4];
+
+	alarm(15);
+	CPU_ZERO(&cpus);
+	CPU_SET(0, &cpus);
+	CHECK(!sched_setaffinity(0, sizeof(cpus), &cpus));
+	CHECK(!control(CG "cgroup.procs", "0"));
+	int fd = open("/mnt/pages.bin", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	CHECK(fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size == LEN + 2 * PAGE);
+	unsigned char *file = mmap(NULL, LEN, PROT_READ, MAP_SHARED, fd, PAGE);
+	CHECK(file != MAP_FAILED && !madvise(file, LEN, MADV_RANDOM));
+	CHECK(!madvise(file, LEN, MADV_DONTFORK));
+	close(fd);
+	unsigned char *base = mmap(NULL, (CAP + 2) * PAGE, PROT_NONE,
+				   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(base != MAP_FAILED);
+	unsigned char *pressure = base + PAGE;
+	CHECK(!mprotect(pressure, CAP * PAGE, PROT_READ | PROT_WRITE));
+	/* The minimal guest builds without THP and returns EINVAL for this
+	 * advice. The guest command line also requests transparent_hugepage=never.
+	 */
+	CHECK(!madvise(pressure, CAP * PAGE, MADV_NOHUGEPAGE) || errno == EINVAL);
+	CHECK(resident(file, scratch) == 0 && verify(file));
+	CHECK(resident(file, scratch) == PAGES && !madvise(pressure, PAGE, MADV_COLD));
+	int ring = upager_file_ring(file, PAGES, 0);
+	CHECK(ring >= 0);
+
+	/* No readiness handshake. The first touch is at t=0. */
+	uint64_t start = now();
+	pid_t daemon = live ? launch(ring, seed) : -1;
+	unsigned touches = 0;
+	for (unsigned ms = 0; ms < DELAY_MS; ms += STEP_MS) {
+		until(start + ms * MS);
+		for (unsigned i = 0; i < PAGES / 2; i++) {
+			unsigned p = (cold ? 0 : PAGES / 2) + i;
+
+			(void)((volatile unsigned char *)file)[p * PAGE];
+		}
+		touches++;
+	}
+	until(start + DELAY_MS * MS);
+	uint64_t delay = now() - start;
+	tell(tx, 'R');
+	expect(rx, 'G');
+
+	unsigned before = resident(file, mask), after = before, written = 0;
+	uint64_t t = now();
+	while (after == PAGES && written < CAP) {
+		((volatile unsigned char *)pressure)[written * PAGE] = written + 1;
+		written++;
+		after = resident(file, mask);
+	}
+	uint64_t elapsed = now() - t;
+	tell(tx, 'D');
+	expect(rx, 'U');
+
+	int data_ok = verify(file), pressure_ok = 1;
+	for (unsigned i = 0; i < written; i++)
+		pressure_ok &= ((volatile unsigned char *)pressure)[i * PAGE] == i + 1;
+	unsigned post = resident(file, scratch);
+	int rc = live ? wait_child(daemon) : -1;
+	if (!live)
+		close(ring);
+	printf("REGULAR_LIVE_RESULT mode=%s cold=%d touches=%u delay_ns=%" PRIu64
+	       " begin_ns=%" PRIu64 " pressure_ns=%" PRIu64 " pages_written=%u before=%u missing=%u"
+	       " mask=%016" PRIx64 "%016" PRIx64 "%016" PRIx64 "%016" PRIx64
+	       " after=%u data_ok=%d pressure_ok=%d post=%u daemon_rc=%d\n",
+	       mode, cold, touches, delay, t - start, elapsed, written, before, PAGES - after,
+	       mask[3], mask[2], mask[1], mask[0], after, data_ok, pressure_ok, post, rc);
+	return !(before == PAGES && written && after < before && data_ok && pressure_ok &&
+		 post == PAGES && (!live || !rc));
+}
+
+static unsigned long metric(const char *path, const char *key)
+{
+	FILE *f = fopen(path, "r");
+	char name[80];
+	unsigned long value;
+
+	CHECK(f);
+	if (!key) {
+		CHECK(fscanf(f, "%lu", &value) == 1);
+	} else {
+		do {
+			CHECK(fscanf(f, "%79s %lu", name, &value) == 2);
+		} while (strcmp(name, key));
+	}
+	fclose(f);
+	return value;
+}
+
+enum { MAX, OOM, KILL, SCAN, STEAL, DIRECT_SCAN, DIRECT_STEAL, NCOUNTERS };
+
+static void snapshot(unsigned long *values)
+{
+	static const char *const keys[] = {
+		"max", "oom", "oom_kill", "pgscan", "pgsteal", "pgscan_direct", "pgsteal_direct",
+	};
+
+	for (unsigned i = 0; i < NCOUNTERS; i++)
+		values[i] = metric(i < SCAN ? CG "memory.events" : CG "memory.stat", keys[i]);
+}
+
+static int limited;
+
+static void cleanup(void)
+{
+	if (limited) {
+		control(CG "memory.max", "max");
+		control(CG "memory.swap.max", "max");
+	}
+}
+
+static int supervise(int rx, int tx, pid_t owner)
+{
+	unsigned long first[NCOUNTERS], setup[NCOUNTERS], delta[NCOUNTERS];
+	char buf[40];
+
+	CHECK(!atexit(cleanup));
+	expect(rx, 'R');
+	snapshot(first);
+	unsigned long cur = metric(CG "memory.current", NULL);
+	unsigned long limit = cur + HEADROOM * PAGE;
+	snprintf(buf, sizeof(buf), "%lu", limit);
+	limited = 1;
+	CHECK(!control(CG "memory.swap.max", "0") && !control(CG "memory.max", buf));
+	snapshot(setup);
+	tell(tx, 'G');
+	expect(rx, 'D');
+	CHECK(!control(CG "memory.max", "max") && !control(CG "memory.swap.max", "max"));
+	limited = 0;
+	snapshot(delta);
+	tell(tx, 'U');
+
+	int rc = wait_child(owner);
+	for (unsigned i = 0; i < NCOUNTERS; i++) {
+		CHECK(first[i] <= setup[i] && setup[i] <= delta[i]);
+		delta[i] -= first[i];
+		setup[i] -= first[i];
+	}
+	printf("REGULAR_LIVE_MEMCG current=%lu limit=%lu setup_max=%lu setup_steal=%lu"
+	       " max=%lu oom=%lu oom_kill=%lu pgscan=%lu pgsteal=%lu"
+	       " pgscan_direct=%lu pgsteal_direct=%lu\n",
+	       cur, limit, setup[MAX], setup[STEAL], delta[MAX], delta[OOM], delta[KILL],
+	       delta[SCAN], delta[STEAL], delta[DIRECT_SCAN], delta[DIRECT_STEAL]);
+	return rc || setup[MAX] || setup[STEAL] || !delta[MAX] || delta[OOM] ||
+	       delta[KILL] || !delta[DIRECT_STEAL];
+}
+
+int main(int argc, char **argv)
+{
+	int request[2], reply[2];
+	char *end;
+
+	if (argc != 4 || (strcmp(argv[1], "live") && strcmp(argv[1], "off")) ||
+	    (strcmp(argv[2], "0") && strcmp(argv[2], "1")) ||
+	    argv[3][0] < '0' || argv[3][0] > '9' ||
+	    strtoull(argv[3], &end, 10) > UINT32_MAX || *end) {
+		fprintf(stderr, "usage: regular-live live|off 0|1 SEED\n");
+		return 2;
+	}
+	CHECK(!control(ROOT "cgroup.procs", "0"));
+	CHECK(signal(SIGPIPE, SIG_IGN) != SIG_ERR);
+	CHECK(!pipe2(request, O_CLOEXEC) && !pipe2(reply, O_CLOEXEC));
+	printf("REGULAR_LIVE_SETUP mode=%s cold=%s seed=%s pages=%u offset=%u"
+	       " interval_ms=%u delay_ms=%u headroom=%u capacity=%u\n",
+	       argv[1], argv[2], argv[3], PAGES, PAGE, STEP_MS, DELAY_MS, HEADROOM, CAP);
+	fflush(stdout);
+	pid_t owner = fork();
+	CHECK(owner >= 0);
+	if (!owner) {
+		close(request[0]);
+		close(reply[1]);
+		return worker(reply[0], request[1], argv[1], argv[2][0] - '0', argv[3]);
+	}
+	close(request[1]);
+	close(reply[0]);
+	return supervise(request[0], reply[1], owner);
+}

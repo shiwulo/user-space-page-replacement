@@ -6,7 +6,8 @@ umask 077
 src=$(cd "$(dirname "$0")" && pwd)
 mode=${1:-}
 seed=${UPAGER_TIE_SEED:-12345}
-[[ $# == 1 && ( $mode == regular-scope || $mode == regular-cold[01] ) ]] || exit 2
+[[ $# == 1 && ( $mode == regular-scope || $mode == regular-cold[01] ||
+    $mode == regular-live[01] || $mode == regular-off[01] ) ]] || exit 2
 [[ $seed =~ ^(0|[1-9][0-9]{0,9})$ && $seed -le 4294967295 ]] || exit 2
 run=$(mktemp -d "$PWD/regular-run.XXXXXXXX")
 echo "$run"
@@ -22,7 +23,11 @@ cc=("${CC:-gcc}" -std=gnu11 -O2 -Wall -Wextra -Werror -static -Iinclude)
 if [[ $mode == regular-scope ]]; then
     "${cc[@]}" "$src/regular-scope.c" "$src/upager_ring.c" -o root/bin/regular-scope
 else
-    "${cc[@]}" "$src/mglru-ringd-fixture.c" -o root/bin/mglru-ringd-fixture
+    if [[ $mode == regular-cold[01] ]]; then
+        "${cc[@]}" "$src/mglru-ringd-fixture.c" -o root/bin/mglru-ringd-fixture
+    else
+        "${cc[@]}" "$src/regular-live.c" -o root/bin/regular-live
+    fi
     "${cc[@]}" "$src/upager-ringd.c" "$src/upager_ring.c" "$src/upager_mglru.c" \
         -o root/bin/upager-ringd
 fi
@@ -45,4 +50,7 @@ timeout -k 5 90 "${QEMU:-qemu-system-x86_64}" \
     -append 'console=ttyS0 rdinit=/init loglevel=3 upager_lab_driver=1 upager_pressure_guest=1 transparent_hugepage=never oops=panic panic=1 upager_reclaim_trace=1' \
     </dev/null >serial.raw 2>qemu.err
 sha256sum serial.raw kernel.dump >manifest.after
-exec python3 -B "$src/check_regular.py" .
+case "$mode" in
+    regular-live*|regular-off*) exec python3 -B "$src/check_regular_live.py" . ;;
+    *) exec python3 -B "$src/check_regular.py" . ;;
+esac

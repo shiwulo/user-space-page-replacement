@@ -25,6 +25,13 @@ echo START "$mode"
 rc=0
 case "$mode" in
     regular-scope) /bin/regular-scope || rc=$? ;;
+    regular-live[01]|regular-off[01])
+        name=${mode#regular-}
+        /bin/regular-live "${name%?}" "${name#${name%?}}" "$seed" || rc=$?
+        if [ -e /daemon.err ] || [ -e /daemon.out ]; then
+            $b cat /daemon.err /daemon.out
+        fi
+        ;;
     regular-cold[01])
         UPAGER_REGULAR_FILE=1 UPAGER_TIE_SEED="$seed" \
             /bin/mglru-ringd-fixture "mglru-ringd-${mode##*-}" \

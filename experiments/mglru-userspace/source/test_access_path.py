@@ -67,6 +67,17 @@ class AccessPath(TestCase):
     def test_two_claims(self):
         self.assertEqual(verify_dump(*fixture()), BOOT)
 
+    def test_arm_during_charge_stack(self):
+        serial, dump = fixture()
+        pos = next(i for i, row in enumerate(dump) if "sample=2 route=arm" in row)
+        dump[pos - 1], dump[pos] = dump[pos], dump[pos - 1]
+        self.assertEqual(verify_dump(serial, dump), BOOT)
+        for bad in (dump[:pos] + dump[pos + 1:], dump[:pos] + ["Call Trace:"] + dump[pos:],
+                    dump[:pos] + [dump[pos + 1], dump[pos]] + dump[pos + 2:],
+                    dump[:pos - 1] + [dump[pos - 1].replace("posted=1", "posted=0")] + dump[pos:]):
+            with self.assertRaises(ValueError):
+                verify_dump(serial, bad)
+
     def test_boot_identity(self):
         serial, dump = fixture()
         for a, b in [(serial[1:], dump), (serial, dump[1:]),

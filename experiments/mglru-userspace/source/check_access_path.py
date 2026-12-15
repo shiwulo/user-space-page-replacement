@@ -49,13 +49,15 @@ def dump_boot(serial, dump):
     return boot[0]
 
 
-def verify_dump(serial, dump):
-    """Only for a single workload, two unambiguous waves and no other claims."""
+def verify_dump(serial, dump, *, waves=2):
+    """Only for a single workload, one or two waves and no other claims."""
+    require(waves in (1, 2), "invalid claim count")
     boot = dump_boot(serial, dump)
     done = [DONE_RE.fullmatch(x) for x in serial if x.startswith("MGLRU_RINGD_DONE")]
-    require(len(done) == 2 and all(done), "missing DONE")
+    require(len(done) == waves and all(done), "missing DONE")
     positions = [i for i, x in enumerate(dump) if "UP_PATH " in x]
-    require(len(positions) == 9 and dump[positions[0]] == PREFIX + "enabled=1 limit=16",
+    require(len(positions) == 1 + waves * len(STACKS) and
+            dump[positions[0]] == PREFIX + "enabled=1 limit=16",
             "extra or missing path records")
     positions = positions[1:] + [len(dump)]
     expected = []
@@ -75,7 +77,12 @@ def verify_dump(serial, dump):
         a, b = positions[i:i + 2]
         require(dump[a] == PREFIX + fields, "kernel return or order differs at event " + str(i + 1))
         if i < len(STACKS):
-            stack(dump[a + 1:b], STACKS[i])
+            # DONE is already visible on the other CPU. The second ARM
+            # has no stack of its own and can land inside the first charge
+            # dump. Check that event separately in its original position.
+            # The worker cannot trigger its next claim until charge returns.
+            end = positions[i + 2] if waves == 2 and i == len(STACKS) - 1 else b
+            stack(dump[a + 1:end], STACKS[i])
         else:
             require(not any("Call Trace:" in x for x in dump[a + 1:b]), "extra stack")
     return boot
