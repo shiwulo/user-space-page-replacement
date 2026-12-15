@@ -1,4 +1,7 @@
-# M1 fixed tracepoint ABI v1 — offline freeze, candidate for joint loader integration
+# M1 fixed tracepoint ABI v1 — historical draft (superseded by M1-ABI-v1.0.md)
+
+> **Historical draft — superseded by [M1-ABI-v1.0.md](M1-ABI-v1.0.md).** Retained for historical provenance only; do not use this file for loader calibration or ABI verification. Use [M1-ABI-v1.0.md](M1-ABI-v1.0.md) together with the canonical 1–10 probe IDs in [M1-probes-v1.0.md](M1-probes-v1.0.md) and [M1-probe-crosswalk-v1.0.md](M1-probe-crosswalk-v1.0.md). M0 NOT CLOSED.
+
 Guest only. This is the shape that the offline loader may implement now; actual event IDs, offsets, kernel attachability and runtime counts are not yet accepted.
 Subsystem upager. Ordinary tracefs common_* are kernel-owned. All event records add abi_version:u16=1, ctx_class:u8, write_id:u64. Numeric context: 0 UNKNOWN, 1 ADMIN, 2 MEMCG_MAX, 3 MEMCG_HIGH, 4 KSWAPD, 5 DIRECT, 6 DEBUGFS, 7 LIFECYCLE, 8 NODE. Non-admin uses write_id=0, not an administrative request. Actual offset and signedness read from tracefs format; loader fails closed on mismatch and never assumes packed layout. All pages are base-page counts, all times are monotonic elapsed ns. selected_slot=-1 when none.
 | Event | Fields in addition to common |
