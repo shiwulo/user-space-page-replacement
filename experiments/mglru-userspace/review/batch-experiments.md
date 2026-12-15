@@ -1669,3 +1669,24 @@ UP_PRE_BIND_BUDGET 在 EARLY 的同一格式允許每個非零原始額度 B 提
 - qd-proactive-guard 符合序列 `476fe82eb78d29ff2cedbbe203eb2d344e009df58b600bb7c5a0474b95fb8925`
 - qd-proactive-half 符合序列 `d081d4b2015852beb3825e0b22baca98232ce50b09699508c561467855bef9bf`
 - small 符合序列 `0f077a0924d09676fbe63061ed18b068a09eb7a489e8e162668ba628910d3566`
+
+### 背景回收延伸至優先級 1
+
+保留原有 1024 頁表，另以命令 41 提交上限 2048 頁的表。每類四窗各選 448 頁，上限各為 1792。大於 1024 的列保留 576 個 inactive file 名額，餘額給 inactive anon。這是固定負載的實驗策略。
+
+144、145 各模式合計各三次。舊表取用 10 輪，新表取用 14 輪，四類依 IA、IF、AF、AA 順序各為 1388、1775、1533、999 頁。首輪優先級 1 的 inactive 預算為 1564，依表取用 988 與 576 頁。匿名送交換和實收分列。新表窗內另有 1731 至 3313 頁實收，舊表則為 1293 至 4180 頁。背景工作量浮動，不能據此推斷效能或完全接管。
+
+- 144 映像 SHA-256 `bb256429b96edcfad1b4114aad3bc0f3678edcf5ebf1d8b20a5823d7c6baadf7`
+- kswapd-bg-deep 符合序列 `65f9de2a39e47378d547f13da438e03e421d2421e57fa4be10dd820bd2fc3841`
+- kswapd-bg-wide 符合序列 `33fee17695ed564668ee3cbf6b1566a3fec6cc1b1cc4ddbdae1f714d8c057620`
+
+- 145 映像 SHA-256 `bb256429b96edcfad1b4114aad3bc0f3678edcf5ebf1d8b20a5823d7c6baadf7`
+- kswapd-bg-deep 符合序列 `db1a87b07bafa51ce05790473bdcaca3655fcf745113e801352f7dcf6f75d13b`
+- kswapd-bg-deep 符合序列 `8bb524ecd56ff232e199478b15699013e423ae0054cd1bb8fc82b0908cd71a51`
+- kswapd-bg-wide 符合序列 `b578ab2336503daf664680cb9ed707fe4dd2f8bfe7ded2d8aafe2521791b9fbd`
+- kswapd-bg-wide 符合序列 `601eece2221074463361bd18b616b7437dbf1430a462194180121c3f6faaf6d1`
+- kswapd-direct-guard 符合序列 `f7607821dd30775ec2ee3a70f76b26416d2c6c89170d3580296c7a5344381d34`
+- qd-bg-guard 符合序列 `a530f40e5b785177236347aa02265f16e6b35d23029e441f5b9c4fe2cfaccd20`
+- qd-long-tail-half 符合序列 `d5c710d9d89a9c7cf6da8ad9513473abf05ac039353853df334eac03eaab981c`
+- qd-proactive-half 符合序列 `cac10421943718a5d1acc6b6dbad5c2ceabba24ad3bd0ac1465d53483268f632`
+- small 符合序列 `3e2be6ca52d8c5411b89ef0c4490984e190da947ebef5c535d1c71a689f259a6`

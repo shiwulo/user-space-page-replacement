@@ -75,7 +75,7 @@ class TestQuotaDaemon(unittest.TestCase):
         for policy, log in self.logs.items():
             cases = verify_text(log, policy)
             self.assertEqual([e["count"] for e in cases], [0, 2, 0, 0])
-            self.assertEqual(cases[2]["anon"]["dropped"], 1536 if policy in WIDE + TRI else 384)
+            self.assertEqual(cases[2]["anon"]["dropped"], 1792 if policy == "bg-deep" else 1536 if policy in WIDE + TRI else 384)
             if policy in PLANS + WIDE + TRI:
                 row = cases[1]["rows"][0]
                 self.assertEqual((row["before_anon"], row["before_file"]), (0, 1))

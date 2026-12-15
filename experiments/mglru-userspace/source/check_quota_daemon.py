@@ -12,11 +12,15 @@ PLANS = ("plan-file", "plan-anon", "plan-balanced", "plan-only")
 WIDE = ("wide-anon", "wide-file", "wide-balanced")
 BUDGET = ("tri-trim", "tri-slim")
 EARLY = ("tri-early", "tri-light") + BUDGET
-TAIL = ("tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half")
+TAIL = ("tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep")
 QUAD = ("quad-full", "quad-half") + TAIL
 TRI = ("tri-full", "tri-half") + EARLY + QUAD
 U64 = (1 << 64) - 1
 UINT = r"([0-9]{1,20})"
+
+
+def max_budget(policy):
+    return {"bg-deep": 2048, "bg-wide": 1024}.get(policy, 512)
 
 
 def budget(policy, b):
@@ -26,6 +30,8 @@ def budget(policy, b):
 
 
 def amounts(policy, b):
+    if policy == "bg-deep" and b > 1024:
+        return b - 576, 576
     b = budget(policy, b)
     if policy == "plan-only":
         return (0, b) if b <= 384 else (0, 0)
@@ -42,7 +48,7 @@ def amounts(policy, b):
 
 def table_hash(policy):
     h = 0xcbf29ce484222325
-    for b in range(1025 if policy == "bg-wide" else 513):
+    for b in range(max_budget(policy) + 1):
         for n in amounts(policy, b):
             for byte in n.to_bytes(2, "little"):
                 h = ((h ^ byte) * 0x100000001b3) & U64
@@ -63,26 +69,26 @@ def shuffle(ids, seed):
         ids[j], ids[n - 1] = ids[n - 1], ids[j]
 
 
-def cold_mask(flags, seq, start=0):
+def cold_mask(flags, seq, start=0, limit=384):
     slots = []
     for rank in (0, 4, 1, 5):
         group = [i for i, f in enumerate(flags) if i >= start and (int(f, 16) & 5) == rank]
-        if len(group) > 384 - len(slots):
+        if len(group) > limit - len(slots):
             shuffle(group, seq + 927351)
-        slots.extend(group[:384 - len(slots)])
-        if len(slots) == 384:
+        slots.extend(group[:limit - len(slots)])
+        if len(slots) == limit:
             break
     mask = sum(1 << i for i in slots)
     return "".join(f"{mask >> i & U64:016x}" for i in range(0, 512, 64))
 
 
-def pick(line, gen, name, window=None):
+def pick(line, gen, name, window=None, limit=384):
     extra = "" if window is None else f" window={window}"
     alphabet = "014589cd" if name == "anon" else "2367abef" if name == "active_anon" else "23" if name == "active" else "01"
     m = re.fullmatch(rf"QD_PICK gen={gen} name={name}{extra} seq={UINT} flags=([{alphabet}]{{512}}) "
                      r"mask=([0-9a-f]{128})", line)
     start = 64 if name.startswith("active") and window == 0 else 0
-    check(m and 0 < int(m[1]) <= U64 and m[3] == cold_mask(m[2], int(m[1]), start), line)
+    check(m and 0 < int(m[1]) <= U64 and m[3] == cold_mask(m[2], int(m[1]), start, limit), line)
     mask = sum(int(m[3][j:j+16], 16) << (4*j) for j in range(0, 128, 16))
     return int(m[1]), [int(f, 16) for i, f in enumerate(m[2]) if mask >> i & 1]
 
@@ -93,7 +99,7 @@ def age_budget(policy, b):
 
 def age_hash(policy):
     h = 0xcbf29ce484222325
-    for b in range(1025 if policy == "bg-wide" else 513):
+    for b in range(max_budget(policy) + 1):
         for byte in age_budget(policy, b).to_bytes(2, "little"):
             h = (h ^ byte) * 0x100000001b3 & U64
     return f"{h:016x}"
@@ -107,10 +113,11 @@ def verify_daemon(take, policy):
     names = NAMES + ("active",) if tri else NAMES
     if policy in QUAD:
         names += ("active_anon",)
-    anon_age = policy if policy == "bg-wide" else "tri-full" if policy in ("quad-full", "tail-full") else "tri-half"
+    anon_age = policy if policy in ("bg-wide", "bg-deep") else "tri-full" if policy in ("quad-full", "tail-full") else "tri-half"
     width = 4 if policy in WIDE + TRI else 1
-    maximum = 1024 if policy == "bg-wide" else 512
-    capacity = width * 384
+    maximum = max_budget(policy)
+    limit = 448 if policy == "bg-deep" else 384
+    capacity = width * limit
     digest = table_hash(policy)
     while True:
         line = take("QD_")
@@ -124,7 +131,7 @@ def verify_daemon(take, policy):
             if slot:
                 line = take("QD_PICK ")
             name = names[slot // width]
-            seq, flags = pick(line, gen, name, slot % width if width > 1 else None)
+            seq, flags = pick(line, gen, name, slot % width if width > 1 else None, limit)
             if slot == 0:
                 a = seq
                 check(not result or (result[-1]["seq_anon"] + len(names) * width <= a and

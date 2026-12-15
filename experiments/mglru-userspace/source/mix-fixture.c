@@ -219,9 +219,10 @@ int main(int argc, char **argv)
 	int restart = argc == 2 && !strcmp(argv[1], "qd-restart");
 	int expired = argc == 2 && !strcmp(argv[1], "qd-expire");
 	int stall = expired || (argc == 2 && !strcmp(argv[1], "qd-stall"));
+	int deep = argc == 2 && !strcmp(argv[1], "kswapd-bg-deep");
 	int bg_wide = argc == 2 && !strcmp(argv[1], "kswapd-bg-wide");
 	int reverse = argc == 2 && !strcmp(argv[1], "kswapd-direct-guard");
-	int background = reverse || bg_wide || (argc == 2 && !strcmp(argv[1], "kswapd-tail-half"));
+	int background = deep || reverse || bg_wide || (argc == 2 && !strcmp(argv[1], "kswapd-tail-half"));
 	int pro_guard = argc == 2 && !strcmp(argv[1], "qd-proactive-guard");
 	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-n0") || !strcmp(argv[1], "qd-proactive-n1")))
 		target_node = argv[1][strlen(argv[1]) - 1] - '0';
@@ -271,6 +272,8 @@ int main(int argc, char **argv)
 		policy = pro_guard ? "tail-half" : "proactive-half";
 	else if (reverse)
 		policy = "tail-half";
+	else if (deep)
+		policy = "bg-deep";
 	else if (background || bg_guard)
 		policy = (bg_guard || bg_wide) ? "bg-wide" : "bg-half";
 	else if (restart || stall)

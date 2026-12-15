@@ -21,7 +21,7 @@ struct ub_quota {
 	};
 	bool proactive;
 	struct up_quota_round row;
-	bool extended, tail, quad, flexible, early, plan, running, closing, releasing, released, late;
+	bool deep, extended, tail, quad, flexible, early, plan, running, closing, releasing, released, late;
 };
 
 /* Bounded selection for the guest pressure experiment. */
@@ -421,13 +421,16 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 	bool empty_table = false, release = false;
 	bool wide = t->quota && t->windows == UP_WIDE_WINDOWS;
 	bool quad = t->quota && t->quota->quad;
+	bool deep = quad && t->quota->deep;
 	bool extended = quad && t->quota->extended;
-	unsigned int max_budget = extended ? 1024 : 512;
+	unsigned int picks_per_window = deep ? 448 : 384;
+	unsigned int max_budget = deep ? 2048 : extended ? 1024 : 512;
 	bool tri = t->quota && t->windows == UP_TRI_WINDOWS;
 	unsigned int per_class = t->windows / (quad ? 4 : tri ? 3 : 2);
 	const u16 *anon = NULL, *file_budget = NULL, *age = NULL, *age_anon = NULL;
 
-	if (n != (extended ? sizeof(struct up_bg_wide_reply) :
+	if (n != (deep ? sizeof(struct up_bg_deep_reply) :
+		  extended ? sizeof(struct up_bg_wide_reply) :
 		  quad ? sizeof(struct up_quad_reply) : tri ? sizeof(struct up_tri_reply) :
 		  wide ? sizeof(struct up_wide_reply) : t->quota ? sizeof(struct up_quota_reply) :
 		  sizeof(r[0]) * t->windows * (t->chain ? 2 : 1)))
@@ -461,7 +464,14 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 		}
 	}
 	if (t->quota) {
-		if (extended) {
+		if (deep) {
+			struct up_bg_deep_reply *bg = (struct up_bg_deep_reply *)r;
+
+			anon = bg->anon;
+			file_budget = bg->file;
+			age = bg->age;
+			age_anon = bg->age_anon;
+		} else if (extended) {
 			struct up_bg_wide_reply *bg = (struct up_bg_wide_reply *)r;
 
 			anon = bg->anon;
@@ -496,7 +506,7 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 			if (age[i] > i || age[i] < DIV_ROUND_UP(i, 2) ||
 			    (age_anon && (age_anon[i] > i || age_anon[i] < DIV_ROUND_UP(i, 2))))
 				goto invalid;
-		if (!ub_quota_valid(anon, file_budget, t->quota, per_class * 384))
+		if (!ub_quota_valid(anon, file_budget, t->quota, per_class * picks_per_window))
 			goto invalid;
 		empty_table = !memchr_inv(anon, 0, (max_budget + 1) * sizeof(*anon)) &&
 			      !memchr_inv(file_budget, 0, (max_budget + 1) * sizeof(*file_budget));
@@ -533,7 +543,7 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 	spin_lock(&ub_ticket_lock);
 	t->writing = false;
 	/* Each mask has already been bounded by its individual limit. */
-	if (t->quota && (first != per_class * 384 || keep != t->windows * 384)) {
+	if (t->quota && (first != per_class * picks_per_window || keep != t->windows * picks_per_window)) {
 		rc = -EINVAL;
 		goto fail;
 	}
@@ -882,7 +892,8 @@ static const struct file_operations ub_bound_ops = {
 static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *parent,
 		      enum lru_list lru, bool chain, bool background, unsigned int joint_cmd)
 {
-	bool extended = joint_cmd == UP_PRE_BIND_BG_WIDE;
+	bool deep = joint_cmd == UP_PRE_BIND_BG_DEEP;
+	bool extended = deep || joint_cmd == UP_PRE_BIND_BG_WIDE;
 	bool proactive = joint_cmd == UP_PRE_BIND_PROACTIVE;
 	bool tail = proactive || extended || joint_cmd == UP_PRE_BIND_TAIL || joint_cmd == UP_PRE_BIND_BG_TAIL;
 	bool quad = joint_cmd == UP_PRE_BIND_QUAD || tail;
@@ -916,6 +927,13 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 		t->quota->early = early;
 		t->quota->tail = tail;
 		t->quota->extended = extended;
+		t->quota->deep = deep;
+		if (deep) {
+			unsigned int i;
+
+			for (i = 0; i < t->windows; i++)
+				t->offer[i].limit = 448;
+		}
 		t->quota->proactive = proactive;
 		t->quota->flexible = joint_cmd == UP_PRE_BIND_BUDGET;
 	}
@@ -965,7 +983,8 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    cmd != UP_PRE_BIND_EARLY && cmd != UP_PRE_BIND_BUDGET &&
 	    cmd != UP_PRE_BIND_QUAD && cmd != UP_PRE_BIND_TAIL &&
 	    cmd != UP_PRE_BIND_BG_TAIL && cmd != UP_PRE_BIND_BG_WIDE &&
-	    cmd != UP_PRE_BIND_PROACTIVE && cmd != UP_PRE_BIND_NODE && cmd != UP_PRE_FILE_BUSY)
+	    cmd != UP_PRE_BIND_BG_DEEP && cmd != UP_PRE_BIND_PROACTIVE &&
+	    cmd != UP_PRE_BIND_NODE && cmd != UP_PRE_FILE_BUSY)
 		return -ENOTTY;
 	if (!(ctl->f_mode & FMODE_WRITE) || !capable(CAP_SYS_ADMIN))
 		return -EPERM;
@@ -1001,6 +1020,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 				     UP_PRE_BIND_PROACTIVE);
 		put_online_mems();
 		break;
+	case UP_PRE_BIND_BG_DEEP:
 	case UP_PRE_BIND_BG_WIDE:
 	case UP_PRE_BIND_BG_TAIL:
 		rc = ub_install(memcg, NULL, LRU_INACTIVE_ANON, false, true, cmd);
@@ -1205,7 +1225,7 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 	if (!memcg || (!route && age_only))
 		return NULL;
 	eligible = route && fractional && (age_only || (caps[0] && caps[1])) &&
-		   a <= 1024 && f <= 1024 && a + f <= 1024 &&
+		   a <= 2048 && f <= 2048 && a + f <= 2048 &&
 		   sc->may_swap && sc->may_unmap && sc->may_writepage &&
 		   (sc->gfp_mask & __GFP_IO) &&
 		   mem_cgroup_get_nr_swap_pages(memcg) >= (long)max(a + f, 1UL);

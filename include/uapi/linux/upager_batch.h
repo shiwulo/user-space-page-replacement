@@ -218,4 +218,10 @@ struct up_node_bind {
 	__u32 reserved[2];
 };
 #define UP_PRE_BIND_NODE _IOW(0xb7, 40, struct up_node_bind)
+/* Same 16 offers as BG_WIDE, exactly 448 picks per window. */
+#define UP_PRE_BIND_BG_DEEP _IOW(0xb7, 41, __s32)
+struct up_bg_deep_reply {
+	struct up_batch_reply masks[UP_QUAD_WINDOWS];
+	__u16 anon[2049], file[2049], age[2049], age_anon[2049];
+};
 #endif

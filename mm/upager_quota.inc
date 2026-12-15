@@ -87,7 +87,7 @@ static bool ub_quota_valid(const u16 *anon, const u16 *file,
 {
 	unsigned int b;
 
-	for (b = 0; b <= (q->extended ? 1024 : 512); b++) {
+	for (b = 0; b <= (q->deep ? 2048 : q->extended ? 1024 : 512); b++) {
 		unsigned int a = anon[b], f = file[b];
 
 		if (!a && !f)
@@ -121,7 +121,7 @@ static bool ub_quota_take(struct ub_ticket *t, struct scan_control *sc,
 	struct ub_quota *q = t->quota;
 	struct up_quota_result *r = &q->result.quad.tri.base;
 	unsigned int b = nr[LRU_INACTIVE_ANON] + nr[LRU_INACTIVE_FILE];
-	unsigned int max_budget = q->extended ? 1024 : 512;
+	unsigned int max_budget = q->deep ? 2048 : q->extended ? 1024 : 512;
 	unsigned int a, f;
 
 	lockdep_assert_held(&ub_ticket_lock);

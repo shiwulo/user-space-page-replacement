@@ -18,12 +18,12 @@
 enum policy {
 	ANON, FILE_FIRST, BALANCED, PLAN_ANON, PLAN_FILE, PLAN_BALANCED, PLAN_ONLY,
 	WIDE_ANON, WIDE_FILE, WIDE_BALANCED, TRI_FULL, TRI_HALF, TRI_EARLY, TRI_LIGHT, TRI_TRIM, TRI_SLIM,
-	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, BG_WIDE, PROACTIVE_HALF, POLICY_COUNT
+	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, BG_WIDE, PROACTIVE_HALF, BG_DEEP, POLICY_COUNT
 };
 static const char *const policies[] = {
 	"anon", "file", "balanced", "plan-anon", "plan-file", "plan-balanced", "plan-only",
 	"wide-anon", "wide-file", "wide-balanced", "tri-full", "tri-half", "tri-early", "tri-light", "tri-trim", "tri-slim",
-	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half"
+	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep"
 };
 static const char *const names[] = {"anon", "file", "active", "active_anon"};
 
@@ -42,6 +42,7 @@ union wire_reply {
 	struct up_tri_reply tri;
 	struct up_quad_reply quad;
 	struct up_bg_wide_reply bg;
+	struct up_bg_deep_reply deep;
 };
 
 struct reply {
@@ -57,6 +58,10 @@ struct reply {
 static struct reply reply_for(union wire_reply *buf, enum policy p)
 {
 	memset(buf, 0, sizeof(*buf));
+	if (p == BG_DEEP)
+		return (struct reply){ buf->deep.masks, buf->deep.anon, buf->deep.file,
+				       sizeof(buf->deep), 4, UP_QUAD_WINDOWS, 2048,
+				       buf->deep.age, buf->deep.age_anon };
 	if (p == BG_WIDE)
 		return (struct reply){ buf->bg.masks, buf->bg.anon, buf->bg.file,
 				       sizeof(buf->bg), 4, UP_QUAD_WINDOWS, 1024,
@@ -74,9 +79,17 @@ static struct reply reply_for(union wire_reply *buf, enum policy p)
 			       sizeof(buf->quota), 1, 2, 512, NULL, NULL };
 }
 
+static unsigned picks_per_window(enum policy p)
+{
+	return p == BG_DEEP ? 448 : 384;
+}
+
 static int prepare(const struct up_batch_offer *q, struct reply r,
 		   enum policy policy, uint64_t last)
 {
+	const unsigned limit = picks_per_window(policy);
+	const int deep = policy == BG_DEEP;
+
 	if (q[0].seq <= last || q[0].seq > UINT64_MAX - (r.offers - 1))
 		return EPROTO;
 	for (unsigned k = 0; k < r.offers; k++) {
@@ -85,7 +98,7 @@ static int prepare(const struct up_batch_offer *q, struct reply r,
 		unsigned required = (file ? UP_BATCH_FILE : 0) | (kind >= 2 ? UP_BATCH_ACTIVE : 0);
 		uint64_t mask[8];
 
-		if (q[k].seq != q[0].seq + k || q[k].count != 512 || q[k].limit != 384)
+		if (q[k].seq != q[0].seq + k || q[k].count != 512 || q[k].limit != limit)
 			return EPROTO;
 		for (unsigned i = 0; i < 512; i++) {
 			unsigned f = q[k].flags[i];
@@ -98,7 +111,7 @@ static int prepare(const struct up_batch_offer *q, struct reply r,
 		/* Allow early native active-only scans to take the LRU tail. */
 		unsigned skip = kind >= 2 && k % r.windows == 0 ? 64 : 0;
 
-		if (up_select_batch(q[k].flags + skip, 512 - skip, 384, UP_POLICY_COLD_FIRST,
+		if (up_select_batch(q[k].flags + skip, 512 - skip, limit, UP_POLICY_COLD_FIRST,
 				    UINT64_C(927351) + q[k].seq, mask))
 			return EPROTO;
 		if (skip) {
@@ -143,6 +156,15 @@ static int prepare(const struct up_batch_offer *q, struct reply r,
 	for (unsigned b = 2; b <= r.max_budget; b++) {
 		unsigned h = (3 * b + 2) / 4;
 
+		/* Preserve the original split through 1024. Leave room for
+		 * the larger anonymous share in the next background pass.
+		 */
+		if (deep && b > 1024) {
+			r.file[b] = 576;
+			r.anon[b] = b - r.file[b];
+			continue;
+		}
+
 		if (h >= b)
 			h = b - 1;
 		r.anon[b] = policy == BALANCED ? (b + 1) / 2 : policy == ANON ? h : b - h;
@@ -185,13 +207,13 @@ static void staged(uint64_t gen, const struct up_batch_offer *q, struct reply r,
 	}
 	printf("QD_STAGED gen=%" PRIu64 " policy=%s seq_anon=%llu seq_file=%llu hash=%016" PRIx64
 	       " anon=%u file=%u", gen, policies[p], q[0].seq, q[r.windows].seq,
-	       hash, 384 * r.windows, 384 * r.windows);
+	       hash, picks_per_window(p) * r.windows, picks_per_window(p) * r.windows);
 	if (r.age)
 		printf(" seq_active=%llu active=%u age_hash=%016" PRIx64,
-		       q[2 * r.windows].seq, 384 * r.windows, age_hash(r.age, r.max_budget));
+		       q[2 * r.windows].seq, picks_per_window(p) * r.windows, age_hash(r.age, r.max_budget));
 	if (r.age_anon)
 		printf(" seq_active_anon=%llu active_anon=%u age_anon_hash=%016" PRIx64,
-		       q[3 * r.windows].seq, 384 * r.windows, age_hash(r.age_anon, r.max_budget));
+		       q[3 * r.windows].seq, picks_per_window(p) * r.windows, age_hash(r.age_anon, r.max_budget));
 	putchar('\n');
 }
 
@@ -250,7 +272,7 @@ static int report(uint64_t gen, const char *reason, unsigned waits,
 	printf("QD_DONE gen=%" PRIu64 " pageout=%u\n", gen, out);
 	if (ferror(stdout))
 		return EIO;
-	if (p == BG_HALF || p == BG_WIDE) {
+	if (p == BG_HALF || p == BG_WIDE || p == BG_DEEP) {
 		for (unsigned k = 0; k < classes; k++)
 			if (stats[k]->direct || stats[k]->kswapd != stats[k]->taken)
 				return EPROTO;
@@ -386,6 +408,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		struct up_node_bind node = { .cgfd = cg, .nid = nid };
 		int fd = nid >= 0 ? ioctl(ctl, UP_PRE_BIND_NODE, &node) :
 			 ioctl(ctl, p == PROACTIVE_HALF ? UP_PRE_BIND_PROACTIVE :
+			       p == BG_DEEP ? UP_PRE_BIND_BG_DEEP :
 			       p == BG_WIDE ? UP_PRE_BIND_BG_WIDE :
 			       p == BG_HALF ? UP_PRE_BIND_BG_TAIL :
 			       p >= TAIL_FULL ? UP_PRE_BIND_TAIL :
@@ -443,7 +466,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			return rc;
 		if (why == STOP)
 			break;
-		if ((single || p == BG_HALF || p == BG_WIDE) && gen == 2) {
+		if ((single || p == BG_HALF || p == BG_WIDE || p == BG_DEEP) && gen == 2) {
 			rc = wait_stop(sig);
 			if (rc)
 				return rc;
@@ -508,7 +531,7 @@ int main(int argc, char **argv)
 	if (i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (nid >= 0 && p != PROACTIVE_HALF)) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half [--node N (proactive-half only)] [--single-wave]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep [--node N (proactive-half only)] [--single-wave]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);
