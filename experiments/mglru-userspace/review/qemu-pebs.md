@@ -1,5 +1,7 @@
 # QEMU 實機 PEBS 驗收
 
+後續的[跨主機診斷與執行身分對照](qemu-pebs-portability.md)整理了上游補丁、CPU 選項、客體旗標、位址歸屬，以及六組同映像的 root 與一般使用者實測。
+
 **客體可取得精確事件樣本。PEBS 資料位址在本環境仍未驗證。** 兩次啟用測試合計取得 450 筆使用者態 `PERF_RECORD_SAMPLE`，每筆都帶 `PERF_RECORD_MISC_EXACT_IP`，每筆資料位址都為零。這個旗標描述指令精度，不能用來判斷資料頁。取樣的內容為 TID、TIME 和 ADDR，沒有收集 IP。使用者空間選頁仍採 PTE young，缺少硬體樣本的頁保持未知。
 
 ## 同一環境的客體對照
