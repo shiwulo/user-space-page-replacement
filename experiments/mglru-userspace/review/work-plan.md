@@ -28,7 +28,7 @@
 | A1P | C3,A0 | 整合端、agy | [root 診斷](diagnostic-findings.md)兩個 vCPU 各見 58 次 ID 1，仍缺完整對照。另經[四窗寬探重算](diagnostic-findings.md)確認 49 個位置掛載、32 個命中。清冊與同建置物件、語意邊及寬探逐一對帳，交代未解析項和正式 fixture，不跨窗補證 |
 | R0 | I2 | 整合端 | 對照 ok、bad、off 回歸與逐位元組讀回。[整筆等待模型](wait-budget.md)已驗合成反例。[候選映像三次開機](r0-candidate.md)已核對 18 筆等待及兩種靜默對照，保留兩次前測失敗。另核對待決錯序號及錯世代 182 組。另以衍生映像重算 256 筆等待起訖，仍待 I2 與獨立時鐘證據 |
 | M0 | A1P,R0 | 整合端、獨立審查 | 依 [M0 合約](../docs/M0-v1.1-contract.md) 四項逐項結案。不能從 3/4 猜定所缺項 |
-| O1 | C1,C3,A0 | 整合端 | [獨立 A1 附掛紀錄](diagnostic-findings.md)已核對 32 列。D04 另做三次雙 CPU canary 拆除對照，稽核仍缺四項。仍須同版 ABI、32 條 link、逐 CPU 陽性與缺掛及早關負對照。保存全窗健康和卸載結果 |
+| O1 | C1,C3,A0 | 整合端 | [獨立 A1 附掛紀錄](diagnostic-findings.md)已核對 32 列。D04 另做三次雙 CPU canary 拆除對照。衍生工具新增九次逐條對帳與 native_semantic 早關對照，仍有四項符號不可觀測與 16 條 TP 靜默。仍須同版 ABI、32 條 link、逐 CPU 陽性與缺掛及早關負對照。保存全窗健康和卸載結果 |
 | E1 | I2,O1 | 整合端、Codex | [單次中止紀錄](diagnostic-findings.md)已核對 LATE，未取得有效 S1。[單次回覆時間對照](r0-candidate.md)另在三次開機重現單輪與累計逾期，仍待正常 B 的時間證據。逐筆比對回覆內容、接收原因與有效期限，排除重送或延長等待混淆。必要修正回 I1 重建 |
 | F0 | G2,C3 | Codex、agy | [九組測試窗草案](M1-fixtures.md)及[摘要檢查器](F0-offline.md)已完成合成測試。待鎖定 root、leaf、微型選頁、rmap、shadow/refault、debugfs、壓力及背景各窗的觸發與對照規格。待確認實際可觸發 |
 | F1 | M0,O1,E1,F0 | 整合端 | 同映像各窗重建等價負載，依 A1 → B → A2 取獨立 S0/S1，逐筆驗 Eq1–3、等待、零判讀、端點靜止與排空 |
@@ -56,7 +56,7 @@ D1–D4 是後續 /dev/upager 提案，不追加至 M1 門檻。各批次依證�
 
 ## 獨立 userspace 策略原型
 
-在 [userspace-policy 的 P1–P10 工作計畫](https://github.com/shiwulo/user-space-page-replacement/blob/46473c4c71c16ef88372a6c337a4db12bd29a1bd/experiments/mglru-userspace/review/work-plan.md) 分別追蹤批次排序、active 降級、相鄰兩輪身分對應、匿名與檔案比例及壓力前預選。每次 guest 測量的適用範圍、失敗窗與摘要指紋收錄於[批次實驗紀錄](https://github.com/shiwulo/user-space-page-replacement/blob/46473c4c71c16ef88372a6c337a4db12bd29a1bd/experiments/mglru-userspace/review/batch-experiments.md)。
+在 [userspace-policy 的 P1–P10 工作計畫](https://github.com/shiwulo/user-space-page-replacement/blob/4e4cb7c56f09d82c0531a11357fad19f85c87c77/experiments/mglru-userspace/review/work-plan.md) 分別追蹤批次排序、active 降級、相鄰兩輪身分對應、匿名與檔案比例及壓力前預選。每次 guest 測量的適用範圍、失敗窗與摘要指紋收錄於[批次實驗紀錄](https://github.com/shiwulo/user-space-page-replacement/blob/4e4cb7c56f09d82c0531a11357fad19f85c87c77/experiments/mglru-userspace/review/batch-experiments.md)。
 
 截至該版本，非 root cgroup 的指定 writer 可讓 daemon 選匿名與乾淨檔案基頁。單節點、MGLRU 關閉的獨立 guest 另外測了降低 memory.max、配置觸頂及 kswapd 的乾淨檔案頁預選，逐頁對照偏移與駐留。清單用完時仍由核心維持進展。一般系統壓力、長時間運作、多節點、髒頁與大頁的替換政策仍待驗證。
 
@@ -96,5 +96,7 @@ D1–D4 是後續 /dev/upager 提案，不追加至 M1 門檻。各批次依證�
 第 192–193 組在兩個同層 cgroup 交換降級策略，每組各由一個程序寫一次 memory.reclaim。六次有五次寫入計時區間交疊且兩組獨立快照、逐票及全域帳均符合。另一次第零組實收多 30 頁、換出多 20 頁，拒收。兩個循序對照符合。待查票外差額和核心內部的消費時序。
 
 第 201–202 組分別量測每輪第一批非活躍頁面在核心內的回收呼叫。六次中五次兩側區間相交且兩組完整對帳。另一次多掃五頁、多實收一頁，拒收。區間含等待和搶佔，不能推定同時持鎖。後續獨立記錄取票鎖忙時被跳過的需求，查明與票外差額的關係。
+
+第 203 組獨立計數六次中兩次取鎖失敗，額外掃描 11、23 頁，額外降級 49、39 頁，均與跳過的需求相符。第 204–205 組只對綁定 CPU 的主動寫入程序試一次非阻塞重試。十四窗有一次真的重試並取得鎖，另一次檔案頁隔離 517、實收 516，拒收。無法推論重試成功率。
 
 這些結果不修改 M0–M4 門檻。正式 B 仍未驗收，不把獨立映像結果拼入正式測量。
