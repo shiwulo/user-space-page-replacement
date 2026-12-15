@@ -709,8 +709,9 @@ struct up_mglru_result {
  * state. phys_addr is valid only for eligible slots and is never an
  * eviction key. DEL removes a slot. An absent slot has state zero.
  * First refresh and sequence gaps emit full inventories. A gap may lose
- * young bits, so also reset aging history. Readability without events
- * means an invalidation requires another refresh. Permanent revocation
+ * young bits, so also reset aging history. Request an initial REFRESH
+ * or RESYNC before waiting for changes. Only after this first request
+ * does readability without events signal an invalidation. Permanent revocation
  * reports HUP and ERR. Previously mapped snapshots remain readable.
  *
  * Successful ENTER consumes one up_mglru_apply. DONE.status contains

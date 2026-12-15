@@ -57,6 +57,7 @@ struct ub_ring {
 	struct delayed_work timeout;
 	enum ub_job_phase phase;
 	u64 generation;
+	bool sampling;
 };
 
 static int ub_ring_mmap(struct file *file, struct vm_area_struct *vma)
@@ -106,7 +107,11 @@ static __poll_t ub_ring_poll(struct file *file, poll_table *wait)
 	posted = smp_load_acquire(&b->sq->tail) - b->cq->sq_head;
 	phase = READ_ONCE(b->phase);
 	busy = phase != UB_JOB_IDLE;
-	if (used || (!busy && s->generation != b->generation))
+	/* A fork during handoff can invalidate the owner's PTEs before
+	 * the consumer has asked for an inventory. Its first full sample
+	 * already includes these changes. Do not race its initial timer.
+	 */
+	if (used || (!busy && b->sampling && s->generation != b->generation))
 		mask |= EPOLLIN | EPOLLRDNORM;
 	/* A stale, unclaimed batch cannot pass ub_charge_isolate().
 	 * Let an interested daemon cancel and resample early. Claim
@@ -159,6 +164,7 @@ static int ub_ring_refresh(struct ub_ring *b, u32 free, bool resync, u32 sq_tail
 
 	b->drain.pending = 0;
 	spin_lock_irqsave(&s->change_lock, flags);
+	b->sampling = true;
 	generation = s->generation;
 	rc = s->invalidating ? -EAGAIN : 0;
 	spin_unlock_irqrestore(&s->change_lock, flags);

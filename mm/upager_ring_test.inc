@@ -186,6 +186,8 @@ static void ub_ring_test_publish(struct kunit *test)
 	struct ub_ring *b = &f->ring;
 
 	ub_ring_test_require_arm(test);
+	/* The mock eligible slots model a completed first refresh. */
+	b->sampling = true;
 	f->scope.invalidating = 1;
 	KUNIT_ASSERT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_ARM, 0), -ESTALE);
 	KUNIT_EXPECT_EQ(test, b->cq->sq_head, 0U);
@@ -226,6 +228,26 @@ static void ub_ring_test_cancel(struct kunit *test)
 	ub_ring_test_done(test, 0, -ECANCELED);
 	KUNIT_EXPECT_EQ(test, ub_ring_poll(&f->file, NULL), EPOLLHUP | EPOLLERR);
 	KUNIT_EXPECT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_REFRESH, 0), -ESTALE);
+}
+
+static void ub_ring_test_before_sample(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct ub_ring *b = &f->ring;
+	const __poll_t out = EPOLLOUT | EPOLLWRNORM;
+
+	if (!f->scope.memcg || !capable(CAP_SYS_ADMIN))
+		kunit_skip(test, "Require memcg and CAP_SYS_ADMIN");
+	f->scope.generation++;
+	f->scope.invalidating = 1;
+	KUNIT_EXPECT_EQ(test, ub_ring_poll(&f->file, NULL), out);
+	KUNIT_ASSERT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_REFRESH, 0), -EAGAIN);
+	f->scope.invalidating = 0;
+	KUNIT_EXPECT_EQ(test, ub_ring_poll(&f->file, NULL), out | EPOLLIN | EPOLLRDNORM);
+	KUNIT_EXPECT_EQ(test, b->cq->tail, 0U);
+	b->sampling = false;
+	ub_mglru_revoke(&f->scope);
+	KUNIT_EXPECT_EQ(test, ub_ring_poll(&f->file, NULL), EPOLLHUP | EPOLLERR);
 }
 
 static void ub_ring_test_poll_busy(struct kunit *test)
@@ -869,6 +891,7 @@ static struct kunit_case ub_ring_test_cases[] = {
 	KUNIT_CASE(ub_ring_test_wrap),
 	KUNIT_CASE(ub_ring_test_expiry),
 	KUNIT_CASE(ub_ring_test_cancel),
+	KUNIT_CASE(ub_ring_test_before_sample),
 	KUNIT_CASE(ub_ring_test_poll_busy),
 	KUNIT_CASE(ub_ring_test_priority),
 	KUNIT_CASE(ub_ring_test_revoke_running),
