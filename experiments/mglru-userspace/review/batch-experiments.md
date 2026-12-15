@@ -2615,3 +2615,16 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - kswapd-bg-lfu-two-mirror 失敗序列 `579452b1a6b5eb8f740034ab2126b5cca835c7c96b5100ac36d674afc5fb9a92`
 - kswapd-bg-lru-two-mirror 失敗序列 `fa0ba0503c4575e1f3a51add2f470c6ae9591563da336d9c466f1e5bdad0c7f4`
 - kswapd-bg-lru-two-pair 符合序列 `a6814265e9925f121993b4a03095cfe763cc4bbc87405858007571fb52b13fda`
+
+### 249–250　同層群組離線與同名重建
+
+249 兩次均使用未提供節點清單的映像，無法通過拓撲前置檢查。250 使用支援 NUMA 且僅啟用節點零的獨立 guest。兩張未提交票分屬同層群組，輪流將一個 worker 移至根群組、移除舊目錄並同名重建，保留舊目錄 fd 比對 inode。兩個方向均觀察到身分改變，舊票與跨組序號回覆均為 ESTALE，舊票不能結算。另一組原回覆仍可提交，四類各 1536 頁未消費，重建的空組綁定回 EAGAIN，兩個 worker 完整讀回。另一次循序雙組寫入對照通過。96 項離線測試通過。尚未驗證已提交票遇到離線時的實際消費。
+
+- 249 映像 SHA-256 `c228f8863accad983f96f0200a21f1048bacb9fde60572c72e4e83db8bea44af`
+- qd-proactive-offline0 失敗序列 `d025d4b2c183f41a84dad4dc8cc9a11fb6eeb3727670da3c665f708a813cad92`
+- qd-proactive-offline1 失敗序列 `3f0d7765d21346611684d6a48eb5443bef75cab040a361ca51d244a6b02e7aed`
+
+- 250 映像 SHA-256 `79bd05b2fb7891b9b0d80c33c0780e9f13d97e704a7945425287278e8cea23de`
+- qd-proactive-offline0 符合序列 `bc89f8db5e58256c95b9498fa1398d5f7ce9768dc4ff8ffc190f8314388ae0f4`
+- qd-proactive-offline1 符合序列 `90b1129019080bf0572229857a19a4743119efa607fa0ef9c3d99099a0b278eb`
+- qd-proactive-scope0 符合序列 `d295a91e041811ce224fd5b9dae84de878829da64d9b71fb6b7572fe8572570a`

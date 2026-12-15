@@ -94,3 +94,15 @@ def verify_scope(take, suite):
         check(take("MIX_SCOPE_READ ") == f"MIX_SCOPE_READ side={side} data_ok=1", suite)
     check(take("MIX_READ ") == "MIX_READ data_ok=1 oom=0 killed=0", suite)
     check(take("END ") == f"END {suite} 0", suite)
+
+
+def verify_offline(take, suite):
+    gone = int(suite[-1])
+    r = fields(take("MIX_OFFLINE "), "removed old fresh stale empty survivor seq0 seq1 queued")
+    check(r["removed"] == gone and r["survivor"] == 1-gone and
+          r["old"] > 0 and r["fresh"] > 0 and r["old"] != r["fresh"] and
+          r["stale"] == 2 and r["empty"] == 11 and r["queued"] == 6144 and
+          0 < r["seq0"] <= r["seq1"] - 16, r)
+    for side in range(2):
+        check(take("MIX_SCOPE_READ ") == f"MIX_SCOPE_READ side={side} data_ok=1", suite)
+    check(take("END ") == f"END {suite} 0", suite)

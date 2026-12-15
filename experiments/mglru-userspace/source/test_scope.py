@@ -30,3 +30,18 @@ class Scope(unittest.TestCase):
     def test_overlap(self):
         with self.assertRaises(ValueError):
             self.initial(0)
+
+    def test_offline(self):
+        from check_scope import verify_offline
+        line = ("MIX_OFFLINE removed=1 old=39 fresh=42 stale=2 empty=11 "
+                "survivor=0 seq0=1 seq1=17 queued=6144")
+        def run(first):
+            rows = iter([first, "MIX_SCOPE_READ side=0 data_ok=1",
+                         "MIX_SCOPE_READ side=1 data_ok=1", "END qd-proactive-offline1 0"])
+            verify_offline(lambda _: next(rows), "qd-proactive-offline1")
+        run(line)
+        for key, value in (("old=39", "old=42"), ("seq1=17", "seq1=16"),
+                           ("stale=2", "stale=1"), ("empty=11", "empty=16"),
+                           ("queued=6144", "queued=6143"), ("survivor=0", "survivor=1")):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                run(line.replace(key, value))

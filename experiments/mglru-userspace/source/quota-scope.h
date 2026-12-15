@@ -186,6 +186,8 @@ static struct scope_write scope_send(unsigned side)
 
 #include "quota-concurrent.h"
 
+#include "quota-offline.h"
+
 static int scope_wave(int disk, unsigned high, int concurrent)
 {
 	struct dual_worker w[2] = {};
@@ -221,6 +223,8 @@ static int scope_wave(int disk, unsigned high, int concurrent)
 		dual_start_at(&w[i], i, disk, i ? SCOPE_B "cgroup.procs" : CG "cgroup.procs");
 		scope_ready(i);
 	}
+	if (concurrent == -1)
+		return scope_offline(ctl, cg, w, high);
 	scope_guards(ctl, cg);
 	uint64_t start = stamp_ns();
 
