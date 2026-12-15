@@ -208,12 +208,15 @@ static void sample(enum policy p, unsigned gen)
 			assert(result->active_anon.taken == (p == TAIL_FULL ? 129 : 97));
 		}
 	}
+	__u32 proactive[4] = {};
 	struct up_pre_stats *stats[] = { &z->anon, &z->file, &result->tri.active, &result->active_anon };
 
 	for (unsigned k = 0; k < n / r.windows; k++) {
 		struct up_pre_stats *s = stats[k];
 
-		if (p == BG_HALF || p == BG_WIDE)
+		if (p == PROACTIVE_HALF)
+			proactive[k] = s->taken;
+		else if (p == BG_HALF || p == BG_WIDE)
 			s->kswapd = s->taken;
 		else
 			s->direct = s->taken;
@@ -224,7 +227,7 @@ static void sample(enum policy p, unsigned gen)
 			s->queued = s->selected - s->taken;
 	}
 	assert(!report(gen, gen == 1 ? "timer" : gen == 4 ? "stop" : "pri", gen - 1, &ledger,
-		       n / r.windows, p));
+		       n / r.windows, p, proactive));
 }
 
 int main(int argc, char **argv)

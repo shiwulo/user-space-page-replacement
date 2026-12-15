@@ -17,12 +17,12 @@
 enum policy {
 	ANON, FILE_FIRST, BALANCED, PLAN_ANON, PLAN_FILE, PLAN_BALANCED, PLAN_ONLY,
 	WIDE_ANON, WIDE_FILE, WIDE_BALANCED, TRI_FULL, TRI_HALF, TRI_EARLY, TRI_LIGHT, TRI_TRIM, TRI_SLIM,
-	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, BG_WIDE, POLICY_COUNT
+	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, BG_WIDE, PROACTIVE_HALF, POLICY_COUNT
 };
 static const char *const policies[] = {
 	"anon", "file", "balanced", "plan-anon", "plan-file", "plan-balanced", "plan-only",
 	"wide-anon", "wide-file", "wide-balanced", "tri-full", "tri-half", "tri-early", "tri-light", "tri-trim", "tri-slim",
-	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half", "bg-wide"
+	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half"
 };
 static const char *const names[] = {"anon", "file", "active", "active_anon"};
 
@@ -195,7 +195,8 @@ static void staged(uint64_t gen, const struct up_batch_offer *q, struct reply r,
 }
 
 static int report(uint64_t gen, const char *reason, unsigned waits,
-		  const struct up_tail_result *ledger, unsigned classes, enum policy p)
+		  const struct up_tail_result *ledger, unsigned classes, enum policy p,
+		  const __u32 *proactive)
 {
 	const struct up_quad_result *result = &ledger->quad;
 	const struct up_quota_result *q = &result->tri.base;
@@ -236,9 +237,14 @@ static int report(uint64_t gen, const char *reason, unsigned waits,
 		const struct up_pre_stats *s = stats[k];
 
 		printf("QD_CLASS gen=%" PRIu64 " name=%s selected=%u taken=%u queued=%u dropped=%u "
-		       "isolated=%u reclaimed=%u direct=%u kswapd=%u fallback=%llu\n",
+		       "isolated=%u reclaimed=%u direct=%u kswapd=%u fallback=%llu",
 		       gen, names[k], s->selected, s->taken, s->queued, s->dropped,
 		       s->isolated, s->reclaimed, s->direct, s->kswapd, s->fallback);
+		if (p == PROACTIVE_HALF)
+			printf(" proactive=%u", proactive[k]);
+		putchar('\n');
+		if (p == PROACTIVE_HALF && (s->direct || s->kswapd || proactive[k] != s->taken))
+			return EPROTO;
 	}
 	printf("QD_DONE gen=%" PRIu64 " pageout=%u\n", gen, out);
 	if (ferror(stdout))
@@ -365,7 +371,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single)
 		union wire_reply buf;
 		struct reply r = reply_for(&buf, p);
 		size_t bytes = r.offers * sizeof(*q);
-		struct up_tail_result result = {};
+		struct up_proactive_result result = {};
 		unsigned waits = 0;
 		int rc = wait_event(ep, sig, next, &why);
 
@@ -376,7 +382,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single)
 		int64_t start = now_ms();
 		if (start < 0)
 			return errno;
-		int fd = ioctl(ctl, p == BG_WIDE ? UP_PRE_BIND_BG_WIDE :
+		int fd = ioctl(ctl, p == PROACTIVE_HALF ? UP_PRE_BIND_PROACTIVE :
+			       p == BG_WIDE ? UP_PRE_BIND_BG_WIDE :
 			       p == BG_HALF ? UP_PRE_BIND_BG_TAIL :
 			       p >= TAIL_FULL ? UP_PRE_BIND_TAIL :
 			       r.age_anon ? UP_PRE_BIND_QUAD :
@@ -415,17 +422,18 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single)
 		last = q[r.offers - 1].seq;
 		staged(++gen, q, r, p);
 		rc = wait_event(ep, sig, start + 1400, &why);
-		int err = p >= TAIL_FULL ? retire_cmd(fd, UP_PRE_TAIL_RETIRE, &result, &waits) :
-			  r.age_anon ? retire_cmd(fd, UP_PRE_QUAD_RETIRE, &result.quad, &waits) :
-			  r.age ? retire_cmd(fd, UP_PRE_TRI_RETIRE, &result.quad.tri, &waits) :
-			  retire(fd, &result.quad.tri.base, &waits);
+		int err = p == PROACTIVE_HALF ? retire_cmd(fd, UP_PRE_PROACTIVE_RETIRE, &result, &waits) :
+			  p >= TAIL_FULL ? retire_cmd(fd, UP_PRE_TAIL_RETIRE, &result.base, &waits) :
+			  r.age_anon ? retire_cmd(fd, UP_PRE_QUAD_RETIRE, &result.base.quad, &waits) :
+			  r.age ? retire_cmd(fd, UP_PRE_TRI_RETIRE, &result.base.quad.tri, &waits) :
+			  retire(fd, &result.base.quad.tri.base, &waits);
 		if (close(fd) && !rc)
 			rc = errno;
 		if (err)
 			return err;
 		if (rc)
 			return rc;
-		rc = report(gen, reasons[why], waits, &result, r.offers / r.windows, p);
+		rc = report(gen, reasons[why], waits, &result.base, r.offers / r.windows, p, result.proactive);
 		if (rc)
 			return rc;
 		if (why == STOP)
@@ -470,7 +478,7 @@ int main(int argc, char **argv)
 		;
 	if (argc != 5 + single || !path || !name || p >= POLICY_COUNT) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide [--single-wave]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half [--single-wave]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

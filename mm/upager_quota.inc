@@ -54,7 +54,8 @@ static long ub_quota_retire(struct ub_ticket *t, unsigned int cmd, unsigned long
 	struct ub_quota *q = t->quota;
 	bool release, ready;
 
-	if (cmd != (q->tail ? UP_PRE_TAIL_RETIRE : q->quad ? UP_PRE_QUAD_RETIRE :
+	if (cmd != (q->proactive ? UP_PRE_PROACTIVE_RETIRE :
+		    q->tail ? UP_PRE_TAIL_RETIRE : q->quad ? UP_PRE_QUAD_RETIRE :
 		    t->windows == UP_TRI_WINDOWS ? UP_PRE_TRI_RETIRE : UP_PRE_QUOTA_RETIRE))
 		return -EOPNOTSUPP;
 	spin_lock(&ub_ticket_lock);
@@ -73,6 +74,8 @@ static long ub_quota_retire(struct ub_ticket *t, unsigned int cmd, unsigned long
 		ub_quota_release(t);
 	else if (!ready)
 		return -EAGAIN;
+	if (q->proactive)
+		return copy_to_user((void __user *)arg, &q->pro, sizeof(q->pro)) ? -EFAULT : 0;
 	return copy_to_user((void __user *)arg, &q->result,
 			    q->tail ? sizeof(q->result) :
 			    q->quad ? sizeof(q->result.quad) :
@@ -97,10 +100,15 @@ static bool ub_quota_valid(const u16 *anon, const u16 *file,
 }
 
 /* Global direct reclaim cannot consume a background nomination. */
-static bool ub_mix_route(struct scan_control *sc, struct mem_cgroup *memcg)
+static bool ub_mix_route(struct lruvec *lv, struct scan_control *sc,
+			 struct mem_cgroup *memcg)
 {
-	if (lru_gen_enabled() || sc->proactive || !memcg || mem_cgroup_is_root(memcg))
+	if (lru_gen_enabled() || !memcg || mem_cgroup_is_root(memcg))
 		return false;
+	/* The legacy RPC can return early before quota_finish. */
+	if (sc->proactive)
+		return !current_is_kswapd() && sc->target_mem_cgroup == memcg &&
+		       !up_classic_scope(lv, sc);
 	if (current_is_kswapd())
 		return !sc->target_mem_cgroup && !cgroup_reclaim(sc);
 	return sc->target_mem_cgroup == memcg;
@@ -196,7 +204,9 @@ static noinline unsigned long ub_quota_run(struct ub_ticket *t, struct lruvec *l
 	if (!isolated)
 		got = 0;
 	s->taken += n;
-	if (t->background)
+	if (t->quota->proactive)
+		t->quota->pro.proactive[file ? 1 : 0] += n;
+	else if (t->background)
 		s->kswapd += n;
 	else
 		s->direct += n;
@@ -245,7 +255,9 @@ static noinline void ub_quota_age(struct ub_ticket *t, struct lruvec *lv,
 		}
 	}
 	active->taken += n;
-	if (t->background)
+	if (t->quota->proactive)
+		t->quota->pro.proactive[file ? 2 : 3] += n;
+	else if (t->background)
 		active->kswapd += n;
 	else
 		active->direct += n;
@@ -289,13 +301,14 @@ static noinline bool ub_quota_tail(struct lruvec *lv, struct scan_control *sc,
 	unsigned int n;
 
 	BUILD_BUG_ON(SWAP_CLUSTER_MAX > 512);
-	if (!weighted || !ub_mix_route(sc, memcg) || !sc->may_swap ||
+	if (!weighted || !ub_mix_route(lv, sc, memcg) || !sc->may_swap ||
 	    !sc->may_unmap || !sc->may_writepage || !(sc->gfp_mask & __GFP_IO) ||
 	    mem_cgroup_get_nr_swap_pages(memcg) <= 0 || !spin_trylock(&ub_ticket_lock))
 		return false;
 	t = ub_live;
 	if (!t || t->background != !!current_is_kswapd() ||
 	    !t->committed || !t->quota || !t->quota->tail ||
+	    t->quota->proactive != !!sc->proactive ||
 	    t->memcg != memcg || css_is_dying(&memcg->css) || t->retired ||
 	    t->expired || time_after_eq(jiffies, t->deadline))
 		goto skip;

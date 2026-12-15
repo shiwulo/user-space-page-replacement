@@ -12,7 +12,7 @@ PLANS = ("plan-file", "plan-anon", "plan-balanced", "plan-only")
 WIDE = ("wide-anon", "wide-file", "wide-balanced")
 BUDGET = ("tri-trim", "tri-slim")
 EARLY = ("tri-early", "tri-light") + BUDGET
-TAIL = ("tail-full", "tail-half", "bg-half", "bg-wide")
+TAIL = ("tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half")
 QUAD = ("quad-full", "quad-half") + TAIL
 TRI = ("tri-full", "tri-half") + EARLY + QUAD
 U64 = (1 << 64) - 1
@@ -192,11 +192,12 @@ def verify_daemon(take, policy):
             entry["tail"] = x
         for name in names:
             prefix = f"QD_CLASS gen={gen} name={name} "
-            t = fields("CLASS " + take(prefix)[len(prefix):], CLASS)
+            proactive = policy == "proactive-half"
+            actor = "proactive" if proactive else "kswapd" if policy.startswith("bg-") else "direct"
+            t = fields("CLASS " + take(prefix)[len(prefix):], CLASS + (" proactive" if proactive else ""))
             check(t["selected"] == capacity == t["taken"] + t["queued"] + t["dropped"] and
-                  t["kswapd" if policy.startswith("bg-") else "direct"] == t["taken"] and
-                  t["direct" if policy.startswith("bg-") else "kswapd"] == t["fallback"] == 0 and
-                  all(t[k] == v for k, v in totals[name].items()), t)
+                  t[actor] == t["taken"] == t["kswapd"] + t["direct"] + t.get("proactive", 0) and
+                  not t["fallback"] and all(t[k] == v for k, v in totals[name].items()), t)
             entry[name] = t
         check(not (any(entry[k]["dropped"] for k in names) and
                    any(entry[k]["queued"] for k in names)), entry)

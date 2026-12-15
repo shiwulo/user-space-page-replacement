@@ -202,4 +202,13 @@ struct up_bg_wide_reply {
 	struct up_batch_reply masks[UP_QUAD_WINDOWS];
 	__u16 anon[1025], file[1025], age[1025], age_anon[1025];
 };
+/* Explicit memory.reclaim route. Same offers and reply as TAIL.
+ * Proactive counters follow IA, IF, AF, AA offer order.
+ */
+#define UP_PRE_BIND_PROACTIVE _IOW(0xb7, 38, __s32)
+struct up_proactive_result {
+	struct up_tail_result base;
+	__u32 proactive[4];
+};
+#define UP_PRE_PROACTIVE_RETIRE _IOR(0xb7, 39, struct up_proactive_result)
 #endif

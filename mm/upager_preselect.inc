@@ -14,7 +14,11 @@ struct ub_chain {
 struct ub_quota {
 	struct up_batch_reply *table;
 	const u16 *anon, *file, *age, *age_anon;
-	struct up_tail_result result;
+	union {
+		struct up_tail_result result;
+		struct up_proactive_result pro;
+	};
+	bool proactive;
 	struct up_quota_round row;
 	bool extended, tail, quad, flexible, early, plan, running, closing, releasing, released, late;
 };
@@ -869,7 +873,8 @@ static int ub_install(struct mem_cgroup *memcg, struct ub_ticket *parent,
 		      enum lru_list lru, bool chain, bool background, unsigned int joint_cmd)
 {
 	bool extended = joint_cmd == UP_PRE_BIND_BG_WIDE;
-	bool tail = extended || joint_cmd == UP_PRE_BIND_TAIL || joint_cmd == UP_PRE_BIND_BG_TAIL;
+	bool proactive = joint_cmd == UP_PRE_BIND_PROACTIVE;
+	bool tail = proactive || extended || joint_cmd == UP_PRE_BIND_TAIL || joint_cmd == UP_PRE_BIND_BG_TAIL;
 	bool quad = joint_cmd == UP_PRE_BIND_QUAD || tail;
 	bool early = quad || joint_cmd == UP_PRE_BIND_EARLY || joint_cmd == UP_PRE_BIND_BUDGET;
 	bool tri = joint_cmd == UP_PRE_BIND_TRI || early;
@@ -901,6 +906,7 @@ static int ub_install(struct mem_cgroup *memcg, struct ub_ticket *parent,
 		t->quota->early = early;
 		t->quota->tail = tail;
 		t->quota->extended = extended;
+		t->quota->proactive = proactive;
 		t->quota->flexible = joint_cmd == UP_PRE_BIND_BUDGET;
 	}
 	fd_install(fd, ticket);
@@ -943,7 +949,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    cmd != UP_PRE_BIND_EARLY && cmd != UP_PRE_BIND_BUDGET &&
 	    cmd != UP_PRE_BIND_QUAD && cmd != UP_PRE_BIND_TAIL &&
 	    cmd != UP_PRE_BIND_BG_TAIL && cmd != UP_PRE_BIND_BG_WIDE &&
-	    cmd != UP_PRE_FILE_BUSY)
+	    cmd != UP_PRE_BIND_PROACTIVE && cmd != UP_PRE_FILE_BUSY)
 		return -ENOTTY;
 	if (!(ctl->f_mode & FMODE_WRITE) || !capable(CAP_SYS_ADMIN))
 		return -EPERM;
@@ -967,6 +973,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	case UP_PRE_BIND_BG_TAIL:
 		rc = ub_install(memcg, NULL, LRU_INACTIVE_ANON, false, true, cmd);
 		break;
+	case UP_PRE_BIND_PROACTIVE:
 	case UP_PRE_BIND_MIX:
 	case UP_PRE_BIND_TAIL:
 	case UP_PRE_BIND_QUAD:
@@ -1158,7 +1165,7 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 	struct ub_ticket *t;
 	struct up_pre_mix *m;
 	bool age_only = !a && !f;
-	bool route = ub_mix_route(sc, memcg);
+	bool route = ub_mix_route(lv, sc, memcg);
 	bool eligible;
 
 	if (age_only && (!nr[LRU_ACTIVE_FILE] || !(sc->may_deactivate & DEACTIVATE_FILE)))
@@ -1183,7 +1190,8 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 	 * scanning the ticket's own lruvec. An in-flight owner releases
 	 * its references at finish, without blocking the competing pass.
 	 */
-	if (!route || t->background != !!current_is_kswapd()) {
+	if (!route || t->background != !!current_is_kswapd() ||
+	    !!sc->proactive != !!(t->quota && t->quota->proactive)) {
 		if (!t->quota || age_only)
 			goto skip;
 		if (t->quota->running) {

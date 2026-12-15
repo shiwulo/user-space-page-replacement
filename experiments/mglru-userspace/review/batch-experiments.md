@@ -1622,3 +1622,24 @@ UP_PRE_BIND_BUDGET 在 EARLY 的同一格式允許每個非零原始額度 B 提
 - qd-long-tail-half 符合序列 `f355b7448e135bf67e2db071c3aa73d02b079f77828c0a9164564048fb7643f0`
 - quota-off 符合序列 `b7863bc55a97b3181d5b51045c0a68692cdf03d78eec317b3e9b08af02e325b4`
 - small 符合序列 `a7fdc194223e2bdb16958b716f0f4f0e66ac3ce25291f0295bde2bdc40632ba5`
+
+### memory.reclaim 專用票（139–140）
+
+同一目標的主動回收使用獨立綁定及退役命令，維持 TAIL 報價與額度格式，四類另計 proactive。僅允許 classic LRU、同目標、雙正權重且符合既有回收條件的呼叫。保留舊 RPC 專用路徑，排除它可能提前返回的情況。目標外控制端寫一次 2 MiB，swappiness 100。每次核對目標 pgscan、pgsteal 各自等於 proactive 增量，直接與背景均零，另以全域分型、交換及檔案駐留差額交叉核對。
+
+139 首次各一案後加嚴正向檢查，要求四類取用與隔離相等、兩類活躍頁減量與取用相等、無額外掃描、實收或降級。首測重讀及 140 每種再兩次均符合。專用票每次 38 列，匿名取用並送出 180、實收零，檔案取用及實收 532，活躍檔案與匿名分別降級 398、894。匿名含 44 次迴圈外操作共 704 頁。直接票負對照三次皆 PRI 且零消費，由原生路徑實收至少 512 頁並完整讀回。寫入的端到端時長無法代表 RPC 等待時間。
+
+- 139 映像 SHA-256 `15a0839e805a7c41098be8810c7340e8fb54fe8429dbe8256027c5ee28775f05`
+- qd-proactive-guard 符合序列 `9a138ef3c3875ae2e664fc4dc932c789bcc46159cdcd4090b7104a10989f1c08`
+- qd-proactive-half 符合序列 `f12ee38999f62aac1f0a99c38d8ce40b08cfb6a7fc7bdb245540351e2f24af75`
+
+- 140 映像 SHA-256 `15a0839e805a7c41098be8810c7340e8fb54fe8429dbe8256027c5ee28775f05`
+- kswapd-bg-wide 符合序列 `8c19520d19e2656fa511464847572468e498b984251b37984f7e4f0a61604161`
+- kswapd-direct-guard 符合序列 `928052db5deb065ef18957bd2fb26dfb6563d2635ad9031f6e53a04f69833ce1`
+- qd-bg-guard 符合序列 `6f7081f33034e63414e16b69795bbd90d145159d5bcb511e9d026ad3c292d2f2`
+- qd-burst-tail-half 符合序列 `8217153762ffb8018f855af7954128c59df755790b0f8da67421a2f1c1877424`
+- qd-proactive-guard 符合序列 `932a90e2f7f2df536f0f2be83d14dba3928ee49157098d6f5c32d49cee36b5f6`
+- qd-proactive-guard 符合序列 `6295b3ef7a5b4a551bf06d7c88df621c4762057fed9826e7884c67bf5e4205db`
+- qd-proactive-half 符合序列 `189a6950401fdde25a9ca69e06f444447fccc613766b38a15b04a001726c0dba`
+- qd-proactive-half 符合序列 `9dd9a3214d3d7cd270876270608f9c63765301e79d80f2e3b40c7dffcb66f842`
+- small 符合序列 `8efa3361434338290ec21b7d65e000932f03a4bbdc4c08c34a9cd40ba6109a83`

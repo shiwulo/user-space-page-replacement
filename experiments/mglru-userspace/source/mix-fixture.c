@@ -204,6 +204,7 @@ static void wait_idle(void)
 #include "quota-test.h"
 #include "quota-guest.h"
 #include "quota-zone.h"
+#include "quota-proactive.h"
 
 int main(int argc, char **argv)
 {
@@ -219,8 +220,10 @@ int main(int argc, char **argv)
 	int bg_wide = argc == 2 && !strcmp(argv[1], "kswapd-bg-wide");
 	int reverse = argc == 2 && !strcmp(argv[1], "kswapd-direct-guard");
 	int background = reverse || bg_wide || (argc == 2 && !strcmp(argv[1], "kswapd-tail-half"));
+	int pro_guard = argc == 2 && !strcmp(argv[1], "qd-proactive-guard");
+	int proactive = pro_guard || (argc == 2 && !strcmp(argv[1], "qd-proactive-half"));
 	int bg_guard = argc == 2 && !strcmp(argv[1], "qd-bg-guard");
-	int quad = bg_guard || background || stall || restart || long_tail || (argc == 2 && (!strcmp(argv[1], "qd-burst-tail-full") ||
+	int quad = proactive || bg_guard || background || stall || restart || long_tail || (argc == 2 && (!strcmp(argv[1], "qd-burst-tail-full") ||
 				 !strcmp(argv[1], "qd-burst-tail-half") ||
 				 !strcmp(argv[1], "qd-burst-quad-full") ||
 				 !strcmp(argv[1], "qd-burst-quad-half")));
@@ -260,7 +263,9 @@ int main(int argc, char **argv)
 				  !strcmp(argv[1], "qd-burst-plan-only"));
 	const char *policy = NULL;
 
-	if (reverse)
+	if (proactive)
+		policy = pro_guard ? "tail-half" : "proactive-half";
+	else if (reverse)
 		policy = "tail-half";
 	else if (background || bg_guard)
 		policy = (bg_guard || bg_wide) ? "bg-wide" : "bg-half";
@@ -327,7 +332,9 @@ int main(int argc, char **argv)
 		wide_guards(ctl, cg);
 	if (table == Q_OFF)
 		quota_guards(ctl, cg);
-	pid_t daemon = policy ? start_quota(policy, reverse) : 0;
+	pid_t daemon = policy ? start_quota(policy, reverse || proactive) : 0;
+	if (proactive)
+		return proactive_wave(pro_guard, daemon, pm, anon, file, a, resume[1], child);
 	if (background) {
 		zone_fire();
 		if (reverse)

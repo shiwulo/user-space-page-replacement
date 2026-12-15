@@ -8,6 +8,16 @@ from check_quota_daemon import POLICIES, PLANS, WIDE, TRI, verify_text
 
 
 class TestQuotaDaemon(unittest.TestCase):
+    def test_proactive_route(self):
+        log = self.logs["proactive-half"]
+        for old, new in (("proactive=47", "proactive=46"),
+                         ("direct=0 kswapd=0", "direct=1 kswapd=0"),
+                         ("proactive=144", "proactive=0")):
+            with self.subTest(old=old):
+                self.assertIn(old, log)
+                with self.assertRaises(ValueError):
+                    verify_text(log.replace(old, new, 1), "proactive-half")
+
     def test_bg_upper_budget(self):
         log = self.logs["bg-wide"]
         for old, new in (("before=1023 assigned=512", "before=1023 assigned=511"),
