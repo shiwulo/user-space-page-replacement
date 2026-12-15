@@ -9,6 +9,9 @@ with zero data addresses. The [daemon](review/daemon-access-feed.md) uses
 PTE young and randomizes ties. Separate [host Linux PEBS measurements](review/qemu-host-pebs.md)
 identified hot pages in TCG. The [three-minute test](review/qemu-pebs-minute.md)
 checks page identity and byte offsets as the guest switches hot pages every minute.
+The [timed file reclaim test](review/pebs-minute-reclaim.md) repeats that
+A → B → A pattern on a read-only disk. Each strategy runs for three minutes
+in one TCG guest, with a fresh cgroup and daemon for each interval.
 In a separate [paired memory.max test](review/host-pebs-selection.md),
 the daemon uses corroborated host PEBS hits to protect hot file pages
 accessed through a second mapping. Optional [same-boot kernel stacks](review/host-pebs-selection.md#同一次開機的核心回傳與呼叫堆疊)
