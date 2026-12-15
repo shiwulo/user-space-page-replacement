@@ -115,9 +115,15 @@ static int shortage(const char *mode)
 	return !strcmp(mode, "short") || !strcmp(mode, "trim");
 }
 
+static int cooling(const char *mode)
+{
+	return !strcmp(mode, "rest") || !strcmp(mode, "steady") ||
+	       !strcmp(mode, "cool") || !strcmp(mode, "reheat");
+}
+
 static int twice(const char *mode)
 {
-	return !strcmp(mode, "follow") || shortage(mode);
+	return !strcmp(mode, "follow") || shortage(mode) || cooling(mode);
 }
 
 static pid_t launch(int ring, const char *seed, int renew, int replace, const char *mode)
@@ -138,12 +144,15 @@ static pid_t launch(int ring, const char *seed, int renew, int replace, const ch
 	if (pages == MAX_PAGES) {
 		const char *option = !strcmp(mode, "plain") ? NULL : "--replace-ms";
 		const char *repeat = twice(mode) ? "--replace-rounds" : NULL;
-		const char *trim = !strcmp(mode, "trim") ? "--trim-last" : NULL;
+		const char *trim = !strcmp(mode, "trim") || cooling(mode) ? "--trim-last" : NULL;
+		const char *cool = cooling(mode) && strcmp(mode, "rest") ?
+				   "--cool-ms" : NULL;
 
 		execl("/bin/upager-ringd", "upager-ringd", "--ring-fd", "3",
 		      "--interval-ms", "250", "--hold-ms", "3000", "--swappiness", "0",
 		      "--batch", "32", "--max-dones", "4", "--tie-seed", seed,
-		      "--file-batches", "4", option, "500", repeat, "2", trim, "1", (char *)NULL);
+		      "--file-batches", "4", option, "500", repeat, "2", trim, "1",
+		      cool, "500", (char *)NULL);
 		_exit(127);
 	}
 	if (renew) {
@@ -178,8 +187,8 @@ static int series(int rx, int tx, const char *mode, int cold, const char *seed,
 		  int ring, unsigned char *file, unsigned char *pressure,
 		  const char *first, uint64_t cgid)
 {
-	const char *names[] = { "late", "second", "burst", "again" };
-	char marker[4][96];
+	const char *names[] = { "late", "second", "burst", "again", "rest", "resume" };
+	char marker[6][96];
 	struct series_step steps[4] = { 0 };
 	uint64_t scratch[MAX_PAGES / 64], late = 0, again = 0;
 	unsigned before = resident(file, scratch), after = before;
@@ -189,8 +198,13 @@ static int series(int rx, int tx, const char *mode, int cold, const char *seed,
 	unsigned follow = twice(mode);
 	unsigned heat = !strcmp(mode, "series") || follow;
 	unsigned more = 0, more_passes = 0;
+	unsigned rested = 0, rest_passes = 0;
+	unsigned pause = cooling(mode) && strcmp(mode, "steady");
+	unsigned reheat = !strcmp(mode, "reheat"), resumed = 0, resume_passes = 0;
+	unsigned reads[16] = { 0 }, rereads[16] = { 0 };
+	uint64_t rest = 0, resume = 0;
 
-	for (unsigned i = 0; i < 4; i++) {
+	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
 		int len = snprintf(marker[i], sizeof(marker[i]),
 				   "<6>UP_SERIES mode=%s cold=%d step=%s tid=%ld\n",
 				   mode, cold, names[i], (long)getpid());
@@ -206,6 +220,14 @@ static int series(int rx, int tx, const char *mode, int cold, const char *seed,
 			CHECK(!control("/dev/kmsg", marker[0]));
 			late = now() - start;
 		}
+		if (ms == 950 && cooling(mode)) {
+			CHECK(!control("/dev/kmsg", marker[4]));
+			rest = now() - start;
+		}
+		if (ms == 1580 && reheat) {
+			CHECK(!control("/dev/kmsg", marker[5]));
+			resume = now() - start;
+		}
 		if (ms == 1300 && follow) {
 			CHECK(!control("/dev/kmsg", marker[3]));
 			again = now() - start;
@@ -219,11 +241,36 @@ static int series(int rx, int tx, const char *mode, int cold, const char *seed,
 				for (unsigned i = cold_start; i < cold_start + pages / 4; i++) {
 					if (steps[0].mask[i / 64] & (UINT64_C(1) << (i % 64)))
 						continue;
+					/* Retire the first 16 offsets after five reads. Never
+					 * consult the daemon's nominations or observation mask.
+					 */
+					if (pause && ms >= 950 && i < cold_start + 16) {
+						if (ms == 950)
+							rested++;
+						continue;
+					}
 					(void)((volatile unsigned char *)file)[i * PAGE];
+					if (cooling(mode) && i < cold_start + 16)
+						reads[i - cold_start]++;
 					if (!passes)
 						extra++;
 				}
+				if (cooling(mode) && (!pause || ms < 950))
+					rest_passes++;
 				passes++;
+			}
+			if (reheat && ms >= 1580) {
+				for (unsigned j = 0; j < 16; j++) {
+					unsigned i = cold_start + j;
+
+					if (steps[1].mask[i / 64] & (UINT64_C(1) << (i % 64)))
+						continue;
+					(void)((volatile unsigned char *)file)[i * PAGE];
+					rereads[j]++;
+					if (!resume_passes)
+						resumed++;
+				}
+				resume_passes++;
 			}
 			if (follow && ms >= 1300) {
 				unsigned start_page = cold_start + pages / 4;
@@ -273,6 +320,15 @@ static int series(int rx, int tx, const char *mode, int cold, const char *seed,
 		pressure_ok &= ((volatile unsigned char *)pressure)[i * PAGE] == (unsigned char)(i + 1);
 	unsigned post = resident(file, scratch);
 	int rc = wait_child(daemon);
+	if (cooling(mode)) {
+		for (unsigned j = 0; j < 16; j++) {
+			unsigned i = cold_start + j;
+			uint64_t lost = steps[0].mask[i / 64] & (UINT64_C(1) << (i % 64));
+
+			CHECK(reads[j] == (lost ? 0 : rest_passes));
+			CHECK(rereads[j] == (lost ? 0 : resume_passes));
+		}
+	}
 	for (unsigned i = 0; i < n; i++) {
 		struct series_step *step = &steps[i];
 
@@ -290,6 +346,11 @@ static int series(int rx, int tx, const char *mode, int cold, const char *seed,
 	       pressure_ok, post, rc);
 	if (follow)
 		printf(" again_ns=%" PRIu64 " more=%u more_touches=%u", again, more, more_passes);
+	if (cooling(mode))
+		printf(" rest_ns=%" PRIu64 " rested=%u rest_passes=%u", rest, rested, rest_passes);
+	if (reheat)
+		printf(" resume_ns=%" PRIu64 " resumed=%u resume_passes=%u", resume, resumed,
+		       resume_passes);
 	putchar('\n');
 	/* Only the shortage control expects additional native losses. The
 	 * verifier checks every claim and the exact direct reclaim ledger.
@@ -541,12 +602,12 @@ int main(int argc, char **argv)
 			  strcmp(argv[1], "hot") && strcmp(argv[1], "series") &&
 			  strcmp(argv[1], "sprint") && strcmp(argv[1], "plain") &&
 			  !twice(argv[1])) ||
-	    (shortage(argv[1]) && strcmp(argv[3], "15")) ||
+	    ((shortage(argv[1]) || cooling(argv[1])) && strcmp(argv[3], "15")) ||
 	    (strcmp(argv[2], "0") && strcmp(argv[2], "1")) ||
 	    argv[3][0] < '0' || argv[3][0] > '9' ||
 	    strtoull(argv[3], &end, 10) > UINT32_MAX || *end) {
 		fprintf(stderr, "usage: regular-live live|off|late|flip|renew|empty|replace|"
-			"race|hot|series|sprint|plain|follow|short|trim 0|1 SEED\n");
+			"race|hot|series|sprint|plain|follow|short|trim|rest|steady|cool|reheat 0|1 SEED\n");
 		return 2;
 	}
 	CHECK(!control(ROOT "cgroup.procs", "0"));

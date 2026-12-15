@@ -29,7 +29,7 @@ case "$mode" in
     regular-live[01]|regular-off[01]|regular-late[01]|regular-flip[01]|regular-renew[01]|regular-empty[01]|\
     regular-replace[01]|regular-race[01]|regular-hot[01]|\
     regular-series[01]|regular-sprint[01]|regular-plain[01]|regular-follow[01]|\
-    regular-short[01]|regular-trim[01])
+    regular-short[01]|regular-trim[01]|regular-cool[01]|regular-steady[01]|regular-rest[01]|regular-reheat[01])
         name=${mode#regular-}
         /bin/regular-live "${name%?}" "${name#${name%?}}" "$seed" || rc=$?
         if [ -e /daemon.err ] || [ -e /daemon.out ]; then

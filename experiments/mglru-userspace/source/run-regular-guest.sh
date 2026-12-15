@@ -14,8 +14,11 @@ seed=${UPAGER_TIE_SEED:-12345}
     $mode == regular-renew[01] || $mode == regular-empty[01] ||
     $mode == regular-replace[01] || $mode == regular-race[01] || $mode == regular-hot[01] ||
     $mode == regular-series[01] || $mode == regular-sprint[01] || $mode == regular-plain[01] ||
-    $mode == regular-follow[01] || $mode == regular-short[01] || $mode == regular-trim[01] ) ]] || exit 2
-if [[ $mode == regular-short* || $mode == regular-trim* ]]; then
+    $mode == regular-follow[01] || $mode == regular-short[01] || $mode == regular-trim[01] ||
+    $mode == regular-rest[01] || $mode == regular-cool[01] || $mode == regular-steady[01] ||
+    $mode == regular-reheat[01] ) ]] || exit 2
+if [[ $mode == regular-short* || $mode == regular-trim* || $mode == regular-cool* ||
+      $mode == regular-rest* || $mode == regular-steady* || $mode == regular-reheat* ]]; then
     seed=${UPAGER_TIE_SEED:-15}
     [[ $seed == 15 ]] || exit 2
 fi
@@ -58,7 +61,8 @@ else
         fi
         if [[ $mode == regular-series* || $mode == regular-sprint* ||
               $mode == regular-plain* || $mode == regular-follow* ||
-              $mode == regular-short* || $mode == regular-trim* ]]; then
+              $mode == regular-short* || $mode == regular-trim* || $mode == regular-cool* ||
+              $mode == regular-rest* || $mode == regular-steady* || $mode == regular-reheat* ]]; then
             extra=" upager_charge_trace=1"
             pages=514
             if [[ $mode == regular-sprint* ]]; then
@@ -94,6 +98,8 @@ case "$mode" in
     regular-series*|regular-sprint*|regular-plain*|regular-follow*)
         exec python3 -B "$src/check_regular_series.py" . ;;
     regular-short*|regular-trim*) exec python3 -B "$src/check_regular_short.py" . ;;
+    regular-cool*|regular-steady*|regular-rest*|regular-reheat*)
+        exec python3 -B "$src/check_regular_cool.py" . ;;
     regular-live*|regular-off*|regular-late*|regular-flip*|regular-renew*|regular-empty*|\
     regular-replace*|regular-race*|regular-hot*)
         exec python3 -B "$src/check_regular_live.py" . ;;
