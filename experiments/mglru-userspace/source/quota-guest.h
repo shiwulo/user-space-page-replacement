@@ -2,11 +2,30 @@
 /* The controller observes the daemon's standard output only. */
 #include <signal.h>
 
+static unsigned wait_staged(unsigned minimum)
+{
+	char line[1024];
+	unsigned staged = 0;
+
+	for (unsigned i = 0; i < 500 && staged < minimum; i++) {
+		FILE *f = fopen("/quota.log", "r");
+
+		check(f != NULL, "read daemon log");
+		staged = 0;
+		while (fgets(line, sizeof(line), f))
+			if (!strncmp(line, "QD_STAGED ", 10) && strchr(line, '\n'))
+				staged++;
+		check(!ferror(f) && !fclose(f), "read staged");
+		if (staged < minimum)
+			usleep(10000);
+	}
+	check(staged >= minimum, "daemon refresh");
+	return staged;
+}
+
 static pid_t start_quota(const char *policy)
 {
 	int log = open("/quota.log", O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
-	char line[1024];
-	unsigned staged = 0;
 
 	check(log >= 0, "create daemon log");
 	pid_t daemon = fork();
@@ -19,19 +38,7 @@ static pid_t start_quota(const char *policy)
 		_exit(127);
 	}
 	close(log);
-	for (unsigned i = 0; i < 500 && staged < 2; i++) {
-		FILE *f = fopen("/quota.log", "r");
-
-		check(f != NULL, "read daemon log");
-		staged = 0;
-		while (fgets(line, sizeof(line), f))
-			if (!strncmp(line, "QD_STAGED ", 10) && strchr(line, '\n'))
-				staged++;
-		check(!ferror(f) && !fclose(f), "read staged");
-		if (staged < 2)
-			usleep(10000);
-	}
-	check(staged == 2, "daemon idle refresh");
+	check(wait_staged(2) == 2, "daemon idle refresh");
 	return daemon;
 }
 
@@ -48,4 +55,36 @@ static void stop_quota(pid_t pid, unsigned long current)
 		fputs(line, stdout);
 	check(!ferror(f) && !fclose(f) && success, "daemon exit");
 	printf("MIX_EXIT current=%lu\n", current);
+}
+
+/* The workload stays asleep across all three limits. The daemon gets no
+ * start/end command for individual windows. Wait for a new generation
+ * after each limit so a single ledger never spans two windows.
+ */
+static unsigned long quota_series(int pm, unsigned char *anon, unsigned char *file,
+				  unsigned long bytes)
+{
+	unsigned first = 2;
+	unsigned long current = 0;
+
+	for (unsigned i = 0; i < 3; i++) {
+		unsigned long target = (bytes - DROP) / PAGE * PAGE;
+		char limit[32];
+
+		check(bytes > DROP, "window headroom");
+		snprintf(limit, sizeof(limit), "%lu", target);
+		control(CG "memory.max", limit);
+		current = value(CG "memory.current");
+		control(CG "memory.max", "max");
+		check(current && current <= target, "window limit");
+		wait_idle();
+		unsigned last = wait_staged(first);
+
+		printf("MIX_WAVE idx=%u first=%u last=%u bytes=%lu current=%lu\n",
+		       i, first, last, target, current);
+		bytes = snapshot("wave", pm, anon, file).bytes;
+		if (i < 2)
+			first = wait_staged(last + 1);
+	}
+	return current;
 }

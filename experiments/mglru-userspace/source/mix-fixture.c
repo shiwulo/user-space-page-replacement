@@ -201,7 +201,10 @@ int main(int argc, char **argv)
 	struct up_pre_mix m = {};
 	struct up_quota_result ledger = {};
 	enum quota_mode table = argc == 2 ? parse_quota(argv[1]) : Q_NONE;
-	const char *policy = argc == 2 && (!strcmp(argv[1], "qd-file") || !strcmp(argv[1], "qd-anon") ||
+	int series = argc == 2 && (!strcmp(argv[1], "qd-series-file") ||
+				   !strcmp(argv[1], "qd-series-anon") ||
+				   !strcmp(argv[1], "qd-series-balanced"));
+	const char *policy = series ? argv[1] + 10 : argc == 2 && (!strcmp(argv[1], "qd-file") || !strcmp(argv[1], "qd-anon") ||
 					!strcmp(argv[1], "qd-balanced")) ? argv[1] + 3 : NULL;
 	char path[80], limit[32];
 
@@ -247,9 +250,15 @@ int main(int argc, char **argv)
 	snprintf(limit, sizeof(limit), "%lu", target);
 	printf("MIX_LIMIT bytes=%lu noswap=%d swappiness=%lu\n", target, noswap,
 	       value("/proc/sys/vm/swappiness"));
-	control(CG "memory.max", limit);
-	unsigned long current = value(CG "memory.current");
-	control(CG "memory.max", "max");
+	unsigned long current;
+
+	if (series)
+		current = quota_series(pm, anon, file, a.bytes);
+	else {
+		control(CG "memory.max", limit);
+		current = value(CG "memory.current");
+		control(CG "memory.max", "max");
+	}
 	if (policy) {
 		stop_quota(daemon, current);
 	} else if (table) {

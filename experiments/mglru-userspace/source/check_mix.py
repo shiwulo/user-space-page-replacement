@@ -31,15 +31,7 @@ def baseline(take):
 def check_pressure(take, suite, a, v0, used, pageout, noswap):
     z = tagged(take, "MIX_STATE phase=after", STATE)
     v1 = tagged(take, "MIX_VM phase=after", VM)
-    delta = {k: v1[k] - v0[k] for k in v0}
-    check(min(delta.values()) >= 0 and not delta["bg"], delta)
-    check(delta["scan"] == delta["scan_anon"] + delta["scan_file"] and
-          delta["steal"] == delta["steal_anon"] + delta["steal_file"] > 0, delta)
-    check(z["resident"] + delta["steal_file"] == 8192 and z["present"] + z["swapped"] == 3072 and
-          z["swap"] == z["swapped"] * PAGE == z["cached"] + delta["steal_anon"] * PAGE and
-          z["in"] == a["in"] and z["swapped"] == z["out"] - a["out"] >= pageout, z)
-    if noswap:
-        check(z["swapped"] == delta["scan_anon"] == 0 and delta["steal_file"] > 0, z)
+    delta = pressure_delta(a, v0, z, v1, pageout, noswap)
     check(take("MIX_READ ") == "MIX_READ data_ok=1 oom=0 killed=0", suite)
     total = suite.startswith("qd-")
     other = fields(take("MIX_TOTAL " if total else "MIX_OTHER "), "scan_anon scan_file steal_anon steal_file")
@@ -108,3 +100,16 @@ if __name__ == "__main__":
     if len(sys.argv) != 3 or sys.argv[1] not in MODES:
         sys.exit("usage: check_mix.py mix-{file,anon,noswap} serial.raw")
     verify(Path(sys.argv[2]), sys.argv[1])
+
+
+def pressure_delta(a, v0, z, v1, pageout, noswap):
+    delta = {k: v1[k] - v0[k] for k in v0}
+    check(min(delta.values()) >= 0 and not delta["bg"], delta)
+    check(delta["scan"] == delta["scan_anon"] + delta["scan_file"] and
+          delta["steal"] == delta["steal_anon"] + delta["steal_file"] > 0, delta)
+    check(z["resident"] + delta["steal_file"] == 8192 and z["present"] + z["swapped"] == 3072 and
+          z["swap"] == z["swapped"] * PAGE == z["cached"] + delta["steal_anon"] * PAGE and
+          z["in"] == a["in"] and z["swapped"] == z["out"] - a["out"] >= pageout, z)
+    if noswap:
+        check(z["swapped"] == delta["scan_anon"] == 0 and delta["steal_file"] > 0, z)
+    return delta

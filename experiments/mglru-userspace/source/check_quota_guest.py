@@ -1,5 +1,5 @@
-"""Cross-check a standalone quota daemon against a single pressure window."""
-from check_mix import PAGE, baseline, check_pressure
+"""Cross-check a standalone quota daemon against one or three pressure windows."""
+from check_mix import PAGE, STATE, VM, baseline, check_pressure, pressure_delta, tagged
 from check_quota_daemon import verify_daemon
 from check_repeat import check, fields
 
@@ -9,11 +9,58 @@ def verify_guest(take, suite):
     limit = fields(take("MIX_LIMIT "), "bytes noswap swappiness")
     check(limit == dict(bytes=(a["bytes"] // PAGE - 128) * PAGE,
                         noswap=0, swappiness=100), limit)
-    gens = verify_daemon(take, suite[3:])
+    waves = []
+    series = suite.startswith("qd-series-")
+    for i in range(3 if series else 0):
+        w = fields(take("MIX_WAVE "), "idx first last bytes current")
+        z = tagged(take, "MIX_STATE phase=wave", STATE)
+        v = tagged(take, "MIX_VM phase=wave", VM)
+        prev = waves[-1][1] if waves else a
+        check(w["idx"] == i and 0 < w["current"] <= w["bytes"] ==
+              (prev["bytes"] // PAGE - 128) * PAGE, w)
+        check(w["first"] == (waves[-1][0]["last"] + 1 if waves else 2)
+              and w["last"] >= w["first"], w)
+        waves.append((w, z, v))
+    gens = verify_daemon(take, suite.split("-")[-1])
     check(len(gens) >= 2 and gens[0]["reason"] == "timer" and
           not gens[0]["count"] and gens[1]["count"] > 0, suite)
     current = fields(take("MIX_EXIT "), "current")["current"]
     check(0 < current <= limit["bytes"], current)
+    used, pageout = totals(gens, series)
+    if waves:
+        check(current == waves[-1][0]["current"], current)
+        prior = {}
+        for w, z, v in waves:
+            check(w["last"] <= len(gens), w)
+            actual, sent = totals(gens[w["first"] - 1:w["last"]], w["idx"] > 0)
+            delta = pressure_delta(a, v0, z, v, 0, False)
+            diff = {k: delta[k] - prior.get(k, 0) for k in delta}
+            check(min(diff.values()) >= 0 and diff["steal"] > 0, diff)
+            check(z["out"] - (waves[w["idx"] - 1][1]["out"] if w["idx"] else a["out"]) >= sent, z)
+            prior = delta
+            for name, result in actual.items():
+                scan = diff["scan_" + name] - result["taken"]
+                free = diff["steal_" + name] - result["reclaimed"]
+                check(0 <= free <= scan, (w, diff, actual))
+            print(f"{suite} wave={w['idx']} used={actual} scan={diff['scan']} steal={diff['steal']}")
+        check(not any(g["count"] for g in gens[waves[-1][0]["last"]:]), suite)
+    other = check_pressure(take, suite, a, v0, used, pageout, False)
+    print(f"{suite} rounds={[g['count'] for g in gens]} used={used} other={other}")
+
+
+def totals(gens, allow_cache):
+    for g in gens:
+        offset = 0
+        for row in g["rows"]:
+            n = row["taken_anon"]
+            flags = g["anon_fifo"][offset:offset + n]
+            offset += n
+            # The kernel consumes set bits in ascending order. A clean,
+            # already unmapped swap entry can be freed without new I/O.
+            cached = sum((f & 12) == 8 for f in flags)
+            check(len(flags) == n and (allow_cache or not cached) and
+                  row["reclaimed_anon"] == cached and row["pageout"] == n - cached, row)
+
     used = {}
     for name in ("anon", "file"):
         for g in gens:
@@ -21,7 +68,6 @@ def verify_guest(take, suite):
             check(not t["dropped"] and t["isolated"] == t["taken"], t)
         used[name] = {k: sum(g[name][k] for g in gens) for k in ("taken", "reclaimed")}
     pageout = sum(g["pageout"] for g in gens)
-    check(pageout == used["anon"]["taken"] > 0 and
+    check(pageout + used["anon"]["reclaimed"] == used["anon"]["taken"] > 0 and
           used["file"]["taken"] == used["file"]["reclaimed"] > 0, used)
-    other = check_pressure(take, suite, a, v0, used, pageout, False)
-    print(f"{suite} rounds={[g['count'] for g in gens]} used={used} other={other}")
+    return used, pageout

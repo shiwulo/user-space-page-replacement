@@ -1164,3 +1164,32 @@ upager-policyd 可並用 --background 和 --prefetch，首票由背景綁定取�
 - qd-file 符合序列 `1886b712ae148fea9603355bd8b187884de3f98a6dd264a64afdd2d46ace78c0`
 - quota-off 符合序列 `c69c53272f7112ed1448045cb2fd45252392a8382623479a1654608704a4e915`
 - small 符合序列 `b452852ed1c6b98ddbcc1c8a90e01d9ab29c8b1b4db9dbfa8b04b8dffae8657b`
+
+### 連續三窗初測（103，沿用單窗送出判準）
+
+- 103 映像 SHA-256 `2ff6cf8116e3f59eac18f825b302cffc27ef6e0c725b7afc86ce1f339c4bc103`
+- qd-series-anon 失敗序列 `6ec7e890cf82854d2a8ba885e882671abf0399a4f6566b5d4bbcabe6af9d2503`
+- qd-series-balanced 失敗序列 `065346ae3ddd9faaf5962af1751661936b2f62657563057ec7d3829f0b70dea4`
+- qd-series-file 失敗序列 `ac46579a50f3ddcc1279ad5d2a7669e1646b2e1b6748bb94c2ee555898aa11df`
+
+同一負載休眠期間，外部 daemon 連續服務三次降限，每窗按上次實際用量少 128 頁，窗間回復無上限並等待新代。首版離線判準要求全部匿名取用都送出，三次均拒絕。核對後兩窗可見已有未映射乾淨 swap cache。按遮罩由小到大逐輪切出實取前綴，此類數量須等於匿名實收，其他取用須等於送出。首窗與獨立單窗維持全送出。另在各窗核對 PTE、pswpout、swapcached、兩類掃描實收與餘額，最後全量讀回。103 三份按新判準重播均符合，僅作探索，不算新開機。數量吻合仍無法證明個別頁的身分。
+
+### 連續三窗重測（104）
+
+新開機偏匿名及平分各 3/3，偏檔案 2/3 通過。偏檔案另一次第三窗及停機後的 swap PTE 都是 128，pswpout 只有 125，保留失敗。通過的八組各有額外原生掃描及實收，預選匿名實收分別為偏匿名 147–189、平分 136–156、偏檔案 37 頁。另五次單窗回歸均通過。窗間等待新代，未驗證不間斷施壓。
+
+- 104 映像 SHA-256 `2ff6cf8116e3f59eac18f825b302cffc27ef6e0c725b7afc86ce1f339c4bc103`
+- mix-anon 符合序列 `fb8bec39fb865dca7827c0bdb6e8773d084250b56d843db5aaa1e6efe8a2bf51`
+- qd-anon 符合序列 `b98b7c1f28f9cc2b0e91298ecb1e4ebed393c7d0dc9f41b4e689a6c26af45f72`
+- qd-balanced 符合序列 `b4027def72350a7b1e8d033ee7b38378f8e08c6e80f01d16fcba2a57e19f144f`
+- qd-file 符合序列 `8126e45b27561fd02f73c1112d7f04e9ed452bb169bfb3a10a04e52442126866`
+- qd-series-anon 符合序列 `ae5e15379849c26d62635747408802dae6c1a0479d5437e980e774cfaec5c5e5`
+- qd-series-anon 符合序列 `f1ebf46337118f083d78fe819c3b849813400bee079c61f87baf03b4be56f020`
+- qd-series-anon 符合序列 `bfd3db582f440187b81a657935c19164c12211a163eb2887106816e9fce301a4`
+- qd-series-balanced 符合序列 `7fd77c78072de24b9ed2aabb23e4f1829c5615d0e7c40d54b2fc07138933f2af`
+- qd-series-balanced 符合序列 `6ee339bbe4f52834e815257da8b4cf3d68aac0630b46b1fd9a5803336f4cb033`
+- qd-series-balanced 符合序列 `11f9e22ddeecb7da89bfabc4328604e2fc5c900d1a157a51d6959eca0c8b7bf1`
+- qd-series-file 失敗序列 `0c0e9ecad39facca797ab08bc77d4cf2b2ed420395a1d27ac8957b804e7a1ef5`
+- qd-series-file 符合序列 `467f5c356372ae986af3511df7a27d5ab95fd37c7815fbf53262c03b5e10f7d1`
+- qd-series-file 符合序列 `36e3e74c27d42ced0568eab140ce474ec430a9fe3e8149967d392d36d559e7cb`
+- quota-anon 符合序列 `cc6044739cd409ff25e3232a5a949051b4d609b0875f55465bbe4864ab7606bf`

@@ -61,7 +61,8 @@ def pick(line, gen, name):
     m = re.fullmatch(rf"QD_PICK gen={gen} name={name} seq={UINT} flags=([{alphabet}]{{512}}) "
                      r"mask=([0-9a-f]{128})", line)
     check(m and 0 < int(m[1]) <= U64 and m[3] == cold_mask(m[2], int(m[1])), line)
-    return int(m[1])
+    mask = sum(int(m[3][j:j+16], 16) << (4*j) for j in range(0, 128, 16))
+    return int(m[1]), [int(f, 16) for i, f in enumerate(m[2]) if mask >> i & 1]
 
 
 def verify_daemon(take, policy):
@@ -76,8 +77,8 @@ def verify_daemon(take, policy):
             check(end["staged"] == end["retired"] == len(result), end)
             return result
         gen = len(result) + 1
-        a = pick(line, gen, "anon")
-        f = pick(take("QD_PICK "), gen, "file")
+        a, selected = pick(line, gen, "anon")
+        f, _ = pick(take("QD_PICK "), gen, "file")
         check(a + 1 == f and (not result or result[-1]["seq_file"] < a and
                                result[-1]["reason"] != "stop"), line)
         line = take("QD_STAGED ")
@@ -88,7 +89,7 @@ def verify_daemon(take, policy):
                          rf"count={UINT} overflow=0", line)
         check(m and int(m[2]) <= 2000 and int(m[3]) <= 64, line)
         entry = dict(gen=gen, reason=m[1], waits=int(m[2]), count=int(m[3]), overflow=0,
-                     seq_anon=a, seq_file=f, rows=[], pageout=0)
+                     seq_anon=a, seq_file=f, anon_fifo=selected, rows=[], pageout=0)
         totals = {k: dict(taken=0, isolated=0, reclaimed=0) for k in NAMES}
         for idx in range(entry["count"]):
             row = fields(take("QD_ROW "), "gen " + ROW)
