@@ -75,6 +75,7 @@
 #include "upager_unmap.h"
 #include "swap.h"
 #include "upager_path.inc"
+#include "upager_charge_trace.h"
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/vmscan.h>
@@ -178,6 +179,11 @@ struct scan_control {
 
 	/* Number of pages freed so far during a call to shrink_zones() */
 	unsigned long nr_reclaimed;
+
+#ifdef CONFIG_UPAGER_MGLRU
+	/* One max-charge reclaim invocation, across all priorities. */
+	unsigned long up_inactive_scan, up_inactive_steal;
+#endif
 
 	struct {
 		unsigned int dirty;
@@ -2246,6 +2252,10 @@ static unsigned long __shrink_inactive_list(unsigned long nr_to_scan,
 
 	spin_unlock_irq(&lruvec->lru_lock);
 
+#ifdef CONFIG_UPAGER_MGLRU
+	if (static_branch_unlikely(&upager_trace_max) && sc->max_charge && !picked && !cap)
+		sc->up_inactive_scan += nr_scanned;
+#endif
 	if (nr_taken == 0)
 		return 0;
 	if (picked) {
@@ -2276,6 +2286,11 @@ static unsigned long __shrink_inactive_list(unsigned long nr_to_scan,
 
 	lru_note_cost_unlock_irq(lruvec, file, stat.nr_pageout,
 					nr_scanned - nr_reclaimed);
+
+#ifdef CONFIG_UPAGER_MGLRU
+	if (static_branch_unlikely(&upager_trace_max) && sc->max_charge && !picked && !cap)
+		sc->up_inactive_steal += nr_reclaimed;
+#endif
 
 	/*
 	 * If dirty folios are scanned that are not queued for IO, it
@@ -7165,6 +7180,18 @@ unsigned long try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
 	trace_mm_vmscan_memcg_reclaim_end(nr_reclaimed);
 	set_task_reclaim_state(current, NULL);
 
+#ifdef CONFIG_UPAGER_MGLRU
+	if (static_branch_unlikely(&upager_trace_max) && sc.max_charge) {
+		static atomic_t remaining = ATOMIC_INIT(16);
+		int left = atomic_dec_if_positive(&remaining);
+
+		if (left >= 0)
+			pr_info("UP_CHARGE inactive sample=%d tid=%d cgid=%llu scan=%lu steal=%lu reclaimed=%lu returned=%lu\n",
+				16 - left, current->pid, cgroup_id(memcg->css.cgroup),
+				sc.up_inactive_scan, sc.up_inactive_steal,
+				sc.nr_reclaimed, nr_reclaimed);
+	}
+#endif
 	return nr_reclaimed;
 }
 #else

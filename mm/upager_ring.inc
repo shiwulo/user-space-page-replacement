@@ -330,6 +330,20 @@ static int ub_ring_check_scope(struct ub_ring *b, void __user *arg)
 
 #include "upager_rejoin.inc"
 
+/* The region mutex still protects last. A successful CANCEL is tied to
+ * the inventory that was withdrawn, not the next successful refresh.
+ */
+static void ub_trace_file_cmd(struct ub_ring *b, unsigned int cmd, int rc)
+{
+	static atomic_t remaining = ATOMIC_INIT(16);
+	int left = atomic_dec_if_positive(&remaining);
+
+	if (left >= 0)
+		pr_info("UP_CHARGE ring sample=%d tid=%d cgid=%llu op=%u seq=%llu rc=%d\n",
+			16 - left, current->pid, cgroup_id(b->scope->memcg->css.cgroup),
+			_IOC_NR(cmd), b->last->seq, rc);
+}
+
 static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct ub_ring *b = file->private_data;
@@ -386,6 +400,10 @@ static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 			rejoin = ub_rejoin_prepare(b);
 	}
 out:
+	if (static_branch_unlikely(&upager_trace_max) &&
+	    (cmd == UP_RING_CANCEL || cmd == UP_RING_REFRESH ||
+	     cmd == UP_RING_RESYNC || cmd == UP_RING_ARM))
+		ub_trace_file_cmd(b, cmd, rc);
 	mutex_unlock(&s->region->lock);
 	if (rejoin)
 		ub_rejoin_submit();

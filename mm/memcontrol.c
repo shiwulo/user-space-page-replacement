@@ -64,6 +64,7 @@
 #include <linux/sched/isolation.h>
 #include <linux/kmemleak.h>
 #include "internal.h"
+#include "upager_charge_trace.h"
 #include <net/sock.h>
 #include <net/ip.h>
 #include "slab.h"
@@ -2355,6 +2356,53 @@ out:
 	css_put(&memcg->css);
 }
 
+#ifdef CONFIG_UPAGER_MGLRU
+DEFINE_STATIC_KEY_FALSE(upager_trace_max);
+
+static int __init upager_charge_trace_setup(char *arg)
+{
+	if (!strcmp(arg, "1"))
+		static_branch_enable(&upager_trace_max);
+	return 1;
+}
+__setup("upager_charge_trace=", upager_charge_trace_setup);
+
+/* Limit the number of transitions, including repeated failures of one
+ * charge. Record the branch already taken, never re-evaluate its predicate.
+ */
+static noinline unsigned int upager_charge_branch(struct mem_cgroup *over, unsigned int pages,
+						 unsigned long reclaimed, unsigned long margin,
+						 unsigned int previous, const char *action)
+{
+	static atomic_t remaining = ATOMIC_INIT(16);
+	int left = atomic_dec_if_positive(&remaining);
+
+	if (left < 0)
+		return 0;
+	pr_info("UP_CHARGE branch sample=%d prev=%u tid=%d cgid=%llu pages=%u returned=%lu margin=%lu action=%s\n",
+		16 - left, previous, current->pid, cgroup_id(over->css.cgroup),
+		pages, reclaimed, margin, action);
+	if (left == 15)
+		dump_stack();
+	return 16 - left;
+}
+
+#define upager_branch(action) do {						\
+	if (static_branch_unlikely(&upager_trace_max) &&			\
+	    (reclaim_options & MEMCG_RECLAIM_MAX_CHARGE))			\
+		trace = upager_charge_branch(mem_over_limit, nr_pages,		\
+					     nr_reclaimed, margin, trace, action); \
+} while (0)
+#define upager_outcome(result) do {						\
+	if (unlikely(trace))							\
+		pr_info("UP_CHARGE end sample=%u tid=%d cgid=%llu result=%s\n",\
+			trace, current->pid, cgroup_id(memcg->css.cgroup), result);\
+} while (0)
+#else
+#define upager_branch(...) do { } while (0)
+#define upager_outcome(...) do { } while (0)
+#endif
+
 static int try_charge_memcg(struct mem_cgroup *memcg, gfp_t gfp_mask,
 			    unsigned int nr_pages)
 {
@@ -2369,10 +2417,16 @@ static int try_charge_memcg(struct mem_cgroup *memcg, gfp_t gfp_mask,
 	bool raised_max_event = false;
 	unsigned long pflags;
 	bool allow_spinning = gfpflags_allow_spinning(gfp_mask);
+	unsigned long margin;
+#ifdef CONFIG_UPAGER_MGLRU
+	unsigned int trace = 0;
+#endif
 
 retry:
-	if (consume_stock(memcg, nr_pages))
+	if (consume_stock(memcg, nr_pages)) {
+		upager_outcome("stock");
 		return 0;
+	}
 
 	if (!allow_spinning)
 		/* Avoid the refill and flush of the older stock */
@@ -2436,17 +2490,23 @@ retry:
 						    gfp_mask, reclaim_options, NULL);
 	psi_memstall_leave(&pflags);
 
-	if (mem_cgroup_margin(mem_over_limit) >= nr_pages)
+	margin = mem_cgroup_margin(mem_over_limit);
+	if (margin >= nr_pages) {
+		upager_branch("margin");
 		goto retry;
+	}
 
 	if (!drained) {
 		drain_all_stock(mem_over_limit);
 		drained = true;
+		upager_branch("drain");
 		goto retry;
 	}
 
-	if (gfp_mask & __GFP_NORETRY)
+	if (gfp_mask & __GFP_NORETRY) {
+		upager_branch("noretry");
 		goto nomem;
+	}
 	/*
 	 * Even though the limit is exceeded at this point, reclaim
 	 * may have been able to free some pages.  Retry the charge
@@ -2456,18 +2516,26 @@ retry:
 	 * unlikely to succeed so close to the limit, and we fall back
 	 * to regular pages anyway in case of failure.
 	 */
-	if (nr_reclaimed && nr_pages <= (1 << PAGE_ALLOC_COSTLY_ORDER))
+	if (nr_reclaimed && nr_pages <= (1 << PAGE_ALLOC_COSTLY_ORDER)) {
+		upager_branch("progress");
 		goto retry;
+	}
 
-	if (nr_retries--)
+	if (nr_retries--) {
+		upager_branch("retry");
 		goto retry;
+	}
 
-	if (gfp_mask & __GFP_RETRY_MAYFAIL)
+	if (gfp_mask & __GFP_RETRY_MAYFAIL) {
+		upager_branch("mayfail");
 		goto nomem;
+	}
 
 	/* Avoid endless loop for tasks bypassed by the oom killer */
-	if (passed_oom && task_is_dying())
+	if (passed_oom && task_is_dying()) {
+		upager_branch("dying");
 		goto nomem;
+	}
 
 	/*
 	 * keep retrying as long as the memcg oom killer is able to make
@@ -2478,8 +2546,10 @@ retry:
 			   get_order(nr_pages * PAGE_SIZE))) {
 		passed_oom = true;
 		nr_retries = MAX_RECLAIM_RETRIES;
+		upager_branch("oom_retry");
 		goto retry;
 	}
+	upager_branch("oom_failed");
 nomem:
 	/*
 	 * Memcg doesn't have a dedicated reserve for atomic
@@ -2487,8 +2557,10 @@ nomem:
 	 * put the burden of reclaim on regular allocation requests
 	 * and let these go through as privileged allocations.
 	 */
-	if (!(gfp_mask & (__GFP_NOFAIL | __GFP_HIGH)))
+	if (!(gfp_mask & (__GFP_NOFAIL | __GFP_HIGH))) {
+		upager_outcome("nomem");
 		return -ENOMEM;
+	}
 force:
 	/*
 	 * If the allocation has to be enforced, don't forget to raise
@@ -2506,9 +2578,11 @@ force:
 	if (do_memsw_account())
 		page_counter_charge(&memcg->memsw, nr_pages);
 
+	upager_outcome("force");
 	return 0;
 
 done_restock:
+	upager_outcome("charged");
 	if (batch > nr_pages)
 		refill_stock(memcg, batch - nr_pages);
 
@@ -2567,6 +2641,9 @@ done_restock:
 		__mem_cgroup_handle_over_high(gfp_mask);
 	return 0;
 }
+
+#undef upager_outcome
+#undef upager_branch
 
 static inline int try_charge(struct mem_cgroup *memcg, gfp_t gfp_mask,
 			     unsigned int nr_pages)
