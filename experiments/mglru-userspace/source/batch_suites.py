@@ -45,7 +45,7 @@ kswapd-bg-span-half kswapd-bg-span-last kswapd-bg-stop kswapd-bg-trim kswapd-bg-
 kswapd-bg-watch-cache kswapd-bg-watch-split kswapd-bg-watch-write kswapd-bg-wide kswapd-cross
 kswapd-daemon kswapd-direct-guard kswapd-empty kswapd-expire kswapd-handoff kswapd-limit
 kswapd-native kswapd-pair kswapd-pair-fixed kswapd-pcp kswapd-repeat kswapd-stall
-kswapd-tail-half kswapd-wide mglru-epoch mglru-file-cold0 mglru-file-cold1 mglru-ring mix-anon mix-file mix-noswap mixed policyd policyd-ahead-even
+kswapd-tail-half kswapd-wide mglru-epoch mglru-file-cold0 mglru-file-cold1 mglru-max-cold0 mglru-max-cold1 mglru-ring mix-anon mix-file mix-noswap mixed policyd policyd-ahead-even
 policyd-ahead-odd policyd-cycle-even policyd-cycle-odd policyd-dual-even policyd-dual-odd
 policyd-even policyd-lead-even policyd-lead-odd policyd-live-even policyd-live-odd policyd-odd
 policyd-random policyd-rush-even policyd-rush-odd policyd-timer-even policyd-timer-odd

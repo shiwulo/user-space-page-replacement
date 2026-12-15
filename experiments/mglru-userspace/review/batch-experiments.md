@@ -3980,3 +3980,13 @@ ARM_SWAP 完成後，只有已隔離、解除映射、已提交寫入、尚未�
 - 423 映像 SHA-256 `078505c38b76c164daf90896a1a5daa55e916c268dbc18eb5ca5373af2c0a257`
 - mglru-max-cold0 符合序列 `c9c64ac34561f4a48738c1b298ac5765be930c2182a72eae19487436887d2e63`
 - mglru-max-cold1 符合序列 `3b202143ab79f4f7d36e45da8cebb7ab860b3afc7f55c4a0cb910701bcce7496`
+
+### 424 · 檔案配額案例納入客體測試套件
+
+AGY-57 將兩個方向登記為 mglru-max-cold0 和 mglru-max-cold1。經由 run-batch-guest.sh 各啟動一次獨立客體，從 BATCH_BOOT 到 BATCH_COMPLETE 均通過。兩例都只發生一次 max 事件，直接掃描及實收分別為 32、32 頁，無額外掃描與實收，熱頁和匿名頁均保留。各自修改十個欄位的副本共 20 份均遭拒絕。
+
+第 412、413、418、423 組共十份先前獨立啟動的紀錄沒有 BATCH_COMPLETE。完整套件檢查會拒絕這些紀錄。單獨重播每份從 MGLRU_MAX_PREP 至 END 的八行，均通過新驗證器的案例檢查。
+
+- 424 映像 SHA-256 `078505c38b76c164daf90896a1a5daa55e916c268dbc18eb5ca5373af2c0a257`
+- mglru-max-cold0 符合序列 `b22376fdb0505d55a28335d7c519cae3640b1cba7a4ab05a9cef62d85c6a2fb2`
+- mglru-max-cold1 符合序列 `49351dee0c65e7265923fa37119f5aa53f915527fbb718cacb48684688cc0e3f`

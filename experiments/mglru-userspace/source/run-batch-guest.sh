@@ -37,6 +37,10 @@ if [[ $suite == mglru-ring ]]; then
     "${CC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror -static -Iinclude \
         "$src/mglru-ring-fixture.c" -o "root/bin/mglru-ring-fixture"
 fi
+if [[ $suite == mglru-max-cold0 || $suite == mglru-max-cold1 ]]; then
+    "${CC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror -static -Iinclude \
+        "$src/mglru-max-fixture.c" "$src/upager_mglru.c" -o "root/bin/mglru-max-fixture"
+fi
 truncate -s 256M swap.raw
 drives=(-drive file=swap.raw,if=virtio,format=raw,cache=none)
 if [[ $suite == kswapd* ]]; then
