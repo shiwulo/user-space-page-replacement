@@ -287,11 +287,23 @@ static noinline unsigned long ub_quota_run(struct ub_ticket *t, struct lruvec *l
 	unsigned int offset = (file ? r->anon.selected : 0) + s->taken;
 	unsigned int i, isolated = 0, pageout = 0;
 	struct folio **pages = t->pages + offset;
+	struct up_cluster_time *sample = NULL;
 	unsigned long got;
 
 	if (WARN_ON_ONCE(!n || n > s->queued || n > SWAP_CLUSTER_MAX))
 		return 0;
+	/* Only the running owner writes, prior to publication at finish. */
+	if (t->quota->times && !row->taken_anon && !row->taken_file) {
+		sample = &t->quota->times->first[r->count];
+		sample->pid = task_pid_vnr(current);
+		sample->cpu = raw_smp_processor_id();
+		sample->file = file;
+		sample->pages = n;
+		sample->start_ns = ktime_get_ns();
+	}
 	got = shrink_inactive_list(n, lv, sc, lru, pages, &pageout);
+	if (sample)
+		sample->end_ns = ktime_get_ns();
 	for (i = 0; i < n; i++) {
 		if (pages[i]) {
 			folio_put(pages[i]);

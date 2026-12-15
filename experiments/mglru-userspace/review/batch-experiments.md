@@ -2142,3 +2142,21 @@ bg-refresh 沿用命令 44。當上一次回收退役時 IF 剩餘少於 IA，da
 - kswapd-bg-log 符合序列 `35ff827701a322184f824bfe556666406705a36d1c3c42ce4796770a515e1df9`
 - kswapd-bg-long 符合序列 `89a0aa131ca5f7628dc9965136445c173d7ec73381550a116f24999336b60daa`
 - mix-anon 符合序列 `68b90996d688362c6fde114559a117e83c6bede9f0180602ade14fc7a73d0f53`
+
+### P10 同層回收核心區間（201–202）
+
+指令 53 選用獨立的時間診斷，指令 54 僅在退役且已釋放後回傳。每輪只量第一批 inactive 的 shrink_inactive_list 呼叫起訖，使用單調時鐘。對照組別、寫入 PID、CPU、代號、列號、類別與頁數，區間必須落在同一寫入內，按序不重疊。檢查提前讀取、重讀一致及無效列清零。
+
+六次中五次逐組完整對帳，兩程序的核心呼叫區間每次有 10 到 17 對相交，交集總長 1034328 至 1541995 ns。量測包含可能的搶佔與等待，不能推斷同時持鎖或同時執行指令。另一次第零組掃描 692 頁，比票內 687 頁多 5，檔案實收 516 比票內 515 多 1，拒收。另有未計時的並行與循序回歸各一次符合。
+
+- 201 映像 SHA-256 `02ac9439bd01ac8b6f1325b2fc227fc9f1351bd766b494b6446f19e1e853e595`
+- qd-proactive-timed0 符合序列 `4306be8e90025a28e503dac6683367360d3058ea4ec8c9fa96ca783cd1ad4f00`
+- qd-proactive-timed1 符合序列 `afcc45a4fe8fd2a10883da8fb1d0ab426481a9d8157424fafe579028e254ac12`
+
+- 202 映像 SHA-256 `02ac9439bd01ac8b6f1325b2fc227fc9f1351bd766b494b6446f19e1e853e595`
+- qd-proactive-concurrent0 符合序列 `4dc1247e4642e4a7149bd4500d202865110c88c1a1d701067d168f8e40571b75`
+- qd-proactive-scope1 符合序列 `0a8449fcb3f3b123763982c0ff0bdf209a8ec322f5374074ecaf6265f3c20b5c`
+- qd-proactive-timed0 失敗序列 `19656fbb628e8c6afba2ce7f98d3cd99be96872a5921ecc1501890995968d250`
+- qd-proactive-timed0 符合序列 `acee0b0ffe4552e9c9fe8339d5742d5f26a583642113fde591c36359bfe31781`
+- qd-proactive-timed1 符合序列 `c1a3943d0f4bb31402dca9122aa0b9fb393b71d244d7032021f29f5b7a2bcc45`
+- qd-proactive-timed1 符合序列 `67f4842f63d1968ffddf775e26bf8c4311455827a2f32d02666fafd4b27f2971`

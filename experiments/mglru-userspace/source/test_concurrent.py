@@ -49,3 +49,22 @@ class Concurrent(unittest.TestCase):
                         verify()
                     finally:
                         record[key] -= 1
+
+
+class Cluster(unittest.TestCase):
+    def test_intervals(self):
+        from check_concurrent import cluster_intervals, intersections
+        w = dict(pid=22, cpu=0, start_ns=15, end_ns=30)
+        t = dict(gen=2, idx=1, pid=22, cpu=0, file=0, pages=32, start_ns=19, end_ns=26)
+        g = dict(gen=2, rows=[dict(idx=0, taken_anon=0, taken_file=0),
+                             dict(idx=1, taken_anon=45, taken_file=10)], clusters=[t])
+        result = cluster_intervals(g, w)
+        self.assertEqual(intersections(result, [(16, 20), (21, 25)]), (2, 5))
+        with self.assertRaises(ValueError):
+            intersections(result, [(26, 28)])
+        for key, value in dict(pid=23, cpu=1, gen=1, idx=0, file=1, pages=45,
+                               start_ns=14, end_ns=31).items():
+            with self.subTest(field=key), self.assertRaises(ValueError):
+                cluster_intervals(g | dict(clusters=[t | {key:value}]), w)
+        with self.assertRaises(ValueError):
+            cluster_intervals(g | dict(clusters=[]), w)

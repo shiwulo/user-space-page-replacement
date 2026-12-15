@@ -21,6 +21,7 @@ struct ub_quota {
 	};
 	bool proactive;
 	struct up_quota_round row, *more;
+	struct up_scope_times *times;
 	struct up_bg_stop stop;
 	bool paired, file_only, trim, alternate, deep, extended, tail, quad, flexible, early, plan, running, closing, releasing, released, late;
 };
@@ -141,6 +142,7 @@ static void ub_ticket_put(struct kref *ref)
 	}
 	mem_cgroup_put(t->memcg);
 	if (t->quota) {
+		kfree(t->quota->times);
 		kfree(t->quota->more);
 		kfree(t->quota->table);
 		kfree(t->quota);
@@ -813,6 +815,18 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 
 	if (cmd == UP_PRE_INDICES && t->quota && t->quota->file_only)
 		return ub_indices(t, (void __user *)arg);
+	if (cmd == UP_PRE_SCOPE_TIMES) {
+		struct ub_quota *q = t->quota;
+
+		if (!q || !q->times)
+			return -EOPNOTSUPP;
+		spin_lock(&ub_ticket_lock);
+		complete = t->retired && q->released;
+		spin_unlock(&ub_ticket_lock);
+		if (!complete)
+			return -EAGAIN;
+		return copy_to_user((void __user *)arg, q->times, sizeof(*q->times)) ? -EFAULT : 0;
+	}
 	if (cmd == UP_PRE_BG_STOP)
 		return ub_bg_read_stop(t, arg);
 
@@ -1016,7 +1030,8 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 	bool alternate = joint_cmd == UP_PRE_BIND_BG_ALT;
 	bool deep = alternate || joint_cmd == UP_PRE_BIND_BG_DEEP;
 	bool extended = deep || joint_cmd == UP_PRE_BIND_BG_WIDE;
-	bool scope = joint_cmd == UP_PRE_BIND_SCOPE;
+	bool timed = joint_cmd == UP_PRE_BIND_TIMED;
+	bool scope = timed || joint_cmd == UP_PRE_BIND_SCOPE;
 	bool proactive = scope || joint_cmd == UP_PRE_BIND_PROACTIVE;
 	bool tail = compact || proactive || extended || joint_cmd == UP_PRE_BIND_TAIL || joint_cmd == UP_PRE_BIND_BG_TAIL;
 	bool quad = joint_cmd == UP_PRE_BIND_QUAD || tail;
@@ -1047,6 +1062,14 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 	if (paired || file_only || joint_cmd == UP_PRE_BIND_PLAN || joint_cmd == UP_PRE_BIND_WIDE || tri) {
 		struct ub_ticket *t = ticket->private_data;
 
+		if (timed) {
+			t->quota->times = kzalloc(sizeof(*t->quota->times), GFP_KERNEL);
+			if (!t->quota->times) {
+				fput(ticket);
+				rc = -ENOMEM;
+				goto put_fd;
+			}
+		}
 		if (log) {
 			t->quota->more = kcalloc(UP_LOG_EXTRA, sizeof(*t->quota->more), GFP_KERNEL);
 			if (!t->quota->more) {
@@ -1123,13 +1146,13 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    cmd != UP_PRE_BIND_BG_LOG && cmd != UP_PRE_BIND_BG_LONG && cmd != UP_PRE_BIND_BG_PAIR && cmd != UP_PRE_BIND_BG_SPAN &&
 	    cmd != UP_PRE_BIND_BG_FILE && cmd != UP_PRE_BIND_BG_COMPACT && cmd != UP_PRE_BIND_BG_TRIM &&
 	    cmd != UP_PRE_BIND_BG_ALT && cmd != UP_PRE_BIND_BG_DEEP && cmd != UP_PRE_BIND_PROACTIVE &&
-	    cmd != UP_PRE_BIND_NODE && cmd != UP_PRE_BIND_SCOPE && cmd != UP_PRE_FILE_BUSY)
+	    cmd != UP_PRE_BIND_TIMED && cmd != UP_PRE_BIND_NODE && cmd != UP_PRE_BIND_SCOPE && cmd != UP_PRE_FILE_BUSY)
 		return -ENOTTY;
 	if (!(ctl->f_mode & FMODE_WRITE) || !capable(CAP_SYS_ADMIN))
 		return -EPERM;
 	if (cmd == UP_PRE_FILE_BUSY)
 		return put_user((u64)atomic64_read(&ub_file_busy), (u64 __user *)arg);
-	if (cmd == UP_PRE_BIND_NODE || cmd == UP_PRE_BIND_SCOPE) {
+	if (cmd == UP_PRE_BIND_TIMED || cmd == UP_PRE_BIND_NODE || cmd == UP_PRE_BIND_SCOPE) {
 		struct up_node_bind req;
 
 		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
@@ -1153,11 +1176,12 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    (current->mm && mm_match_cgroup(current->mm, memcg)))
 		goto put_css;
 	switch (cmd) {
+	case UP_PRE_BIND_TIMED:
 	case UP_PRE_BIND_SCOPE:
 	case UP_PRE_BIND_NODE:
 		get_online_mems();
 		rc = ub_install_node(nid, memcg, NULL, LRU_INACTIVE_ANON, false, false,
-				     cmd == UP_PRE_BIND_SCOPE ? cmd : UP_PRE_BIND_PROACTIVE);
+				     cmd == UP_PRE_BIND_NODE ? UP_PRE_BIND_PROACTIVE : cmd);
 		put_online_mems();
 		break;
 	case UP_PRE_BIND_BG_SPAN:

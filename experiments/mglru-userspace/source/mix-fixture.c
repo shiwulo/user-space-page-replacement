@@ -274,6 +274,9 @@ int main(int argc, char **argv)
 	int disk = open("/dev/vdb", O_RDONLY | O_CLOEXEC);
 	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-scope0") || !strcmp(argv[1], "qd-proactive-scope1")))
 		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', 0);
+	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-timed0") ||
+			  !strcmp(argv[1], "qd-proactive-timed1")))
+		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', 2);
 	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-concurrent0") ||
 			  !strcmp(argv[1], "qd-proactive-concurrent1")))
 		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', 1);

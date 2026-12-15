@@ -6,7 +6,7 @@ from check_repeat import check, fields
 from check_scope import VM, snapshot
 
 
-def overlap(take):
+def overlap(take, writers=None):
     gate = fields(take("MIX_PAR_GATE "), "ready release_ns")
     check(gate["ready"] == 2 and gate["release_ns"] > 0, gate)
     records = []
@@ -23,6 +23,8 @@ def overlap(take):
     # Includes scheduling delays around write(2), not a kernel concurrency trace.
     duration = min(w["end_ns"] for w in records) - max(w["start_ns"] for w in records)
     check(duration > 0, "nonoverlapping write intervals")
+    if writers is not None:
+        writers.extend(records)
     return duration
 
 
@@ -45,13 +47,38 @@ def side_result(before, after, ticket, suite):
     return used
 
 
+def cluster_intervals(g, writer):
+    expected = [r for r in g["rows"] if r["taken_anon"] or r["taken_file"]]
+    check(len(expected) == len(g["clusters"]), "cluster coverage")
+    out = []
+    last = writer["start_ns"]
+    for r, t in zip(expected, g["clusters"]):
+        check((t["gen"], t["idx"], t["pid"], t["cpu"]) ==
+              (g["gen"], r["idx"], writer["pid"], writer["cpu"]), t)
+        pages = r["taken_anon"] or r["taken_file"]
+        check(t["file"] == int(not r["taken_anon"]) and t["pages"] == min(pages, 32), t)
+        check(last <= t["start_ns"] < t["end_ns"] <= writer["end_ns"], t)
+        out.append((t["start_ns"], t["end_ns"]))
+        last = t["end_ns"]
+    return out
+
+
+def intersections(first, second):
+    widths = [min(b, d) - max(a, c) for a, b in first for c, d in second
+              if max(a, c) < min(b, d)]
+    check(widths, "no intersecting first-cluster intervals")
+    return len(widths), sum(widths)
+
+
 def verify_concurrent(take, suite):
-    check(suite in ("qd-proactive-concurrent0", "qd-proactive-concurrent1"), suite)
+    timed = suite in ("qd-proactive-timed0", "qd-proactive-timed1")
+    check(timed or suite in ("qd-proactive-concurrent0", "qd-proactive-concurrent1"), suite)
     high = int(suite[-1])
     check(take("MIX_SCOPE_GUARDS ") ==
           f"MIX_SCOPE_GUARDS high={high} nid=0 same=1 unrelated=1 mixed=2 busy=2", suite)
     v0, before = snapshot(take, 0)
-    ns = overlap(take)
+    writers, clusters = [], []
+    ns = overlap(take, writers)
     v1, after = snapshot(take, 1)
     for side in range(2):
         d = fields(take("MIX_PAR_DELTA "), "side pages swapped absent")
@@ -63,14 +90,21 @@ def verify_concurrent(take, suite):
     for side in range(2):
         check(take("MIX_SCOPE_LOG ") == f"MIX_SCOPE_LOG side={side}", suite)
         check(take("QD_SCOPE ") == "QD_SCOPE nid=0", suite)
-        gens = verify_daemon(take, "proactive-aa-75" if side == high else "proactive-half")
+        gens = verify_daemon(take, "proactive-aa-75" if side == high else "proactive-half", timed=timed)
         check(len(gens) == 2, suite)
         idle, live = gens
         check(idle["reason"] == "timer" and not idle["count"] and not idle["tail"]["calls"]
               and all(idle[k]["queued"] == 1536 for k in NAMES), suite)
+        if timed:
+            check(not idle["clusters"], suite)
+            clusters.append(cluster_intervals(live, writers[side]))
         seq.extend(g["seq_anon"] for g in gens)
         used.append(side_result(before[side], after[side], live, suite))
         check(fields(take("MIX_EXIT "), "current")["current"] > 0, suite)
+    if timed:
+        count, joint = intersections(*clusters)
+        check(joint <= ns, joint)
+        print(f"{suite} cluster_intersections={count} cluster_overlap_ns={joint}")
     seq.sort()
     check(all(a + 16 <= b for a, b in zip(seq, seq[1:])), seq)
     check(used[high][3] > used[1-high][3], used)

@@ -221,6 +221,18 @@ struct up_node_bind {
  * Each fd uses the proactive reply and retirement format.
  */
 #define UP_PRE_BIND_SCOPE _IOW(0xb7, 42, struct up_node_bind)
+/* Diagnostic only. Bracket the first inactive cluster of each round.
+ * Times are CLOCK_MONOTONIC ns. The writer uses its active PID namespace.
+ */
+#define UP_PRE_BIND_TIMED _IOW(0xb7, 53, struct up_node_bind)
+struct up_cluster_time {
+	__aligned_u64 start_ns, end_ns;
+	__u32 pid, cpu, file, pages;
+};
+struct up_scope_times {
+	struct up_cluster_time first[64];
+};
+#define UP_PRE_SCOPE_TIMES _IOR(0xb7, 54, struct up_scope_times)
 #define UP_PRE_BIND_NODE _IOW(0xb7, 40, struct up_node_bind)
 /* Same 16 offers as BG_WIDE, exactly 448 picks per window. */
 #define UP_PRE_BIND_BG_DEEP _IOW(0xb7, 41, __s32)

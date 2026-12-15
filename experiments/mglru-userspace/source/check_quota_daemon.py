@@ -136,7 +136,7 @@ def age_hash(policy, alt=False, conserve=False):
     return f"{h:016x}"
 
 
-def verify_daemon(take, policy, stop=False, refresh=False):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file", "bg-pair", "bg-long", "bg-log"), policy)
     result = []
@@ -232,7 +232,12 @@ def verify_daemon(take, policy, stop=False, refresh=False):
             extra += f" alt_hash={age_hash(policy, True, conserve)}"
         check(line == f"QD_STAGED gen={gen} policy={policy} seq_anon={a} seq_file={f} "
               f"hash={digest} anon={anon_capacity} file={capacity}{extra}", line)
-        line = take("QD_RETIRE ")
+        clusters = []
+        line = take("QD_") if timed else take("QD_RETIRE ")
+        while timed and line.startswith("QD_CLUSTER "):
+            check(len(clusters) < 64, "cluster count")
+            clusters.append(fields(line, "gen idx pid cpu file pages start_ns end_ns"))
+            line = take("QD_")
         m = re.fullmatch(rf"QD_RETIRE gen={gen} reason=(pri|timer|stop) waits={UINT} "
                          rf"count={UINT} overflow=0", line)
         check(m and int(m[2]) <= 2000 and int(m[3]) <= (96 if policy == "bg-log" else 64), line)
@@ -326,6 +331,8 @@ def verify_daemon(take, policy, stop=False, refresh=False):
             entry["stop"] = read_stop(take, entry, policy, conserve)
             if refresh and entry["reason"] == "pri":
                 conserve = entry["stop"]["left_file"] < entry["stop"]["left_anon"]
+        if timed:
+            entry["clusters"] = clusters
         result.append(entry)
 
 

@@ -545,6 +545,30 @@ static int file_offsets(int fd, int disk, const struct up_batch_offer *offers,
 	return log_offsets(offers, reply, gen, ids);
 }
 
+static int log_times(int fd, uint64_t gen, const struct up_quota_result *ledger)
+{
+	struct up_scope_times times, again;
+	const struct up_cluster_time zero = {};
+
+	if (ioctl(fd, UP_PRE_SCOPE_TIMES, &times) || ioctl(fd, UP_PRE_SCOPE_TIMES, &again))
+		return errno;
+	if (ledger->count > 64 || memcmp(&times, &again, sizeof(times)))
+		return EPROTO;
+	for (unsigned i = 0; i < 64; i++) {
+		const struct up_cluster_time *t = &times.first[i];
+
+		if (i >= ledger->count ||
+		    (!ledger->rows[i].taken_anon && !ledger->rows[i].taken_file)) {
+			if (memcmp(&zero, t, sizeof(zero)))
+				return EPROTO;
+			continue;
+		}
+		printf("QD_CLUSTER gen=%" PRIu64 " idx=%u pid=%u cpu=%u file=%u pages=%u start_ns=%llu end_ns=%llu\n",
+		       gen, i, t->pid, t->cpu, t->file, t->pages, t->start_ns, t->end_ns);
+	}
+	return ferror(stdout) ? EIO : 0;
+}
+
 static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, int nid, int scope, int show_stop, int refresh, int disk)
 {
 	static const char *const reasons[] = {"timer", "stop", "pri"};
@@ -572,7 +596,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		if (start < 0)
 			return errno;
 		struct up_node_bind node = { .cgfd = cg, .nid = nid };
-		int fd = nid >= 0 ? ioctl(ctl, scope ? UP_PRE_BIND_SCOPE : UP_PRE_BIND_NODE, &node) :
+		int fd = nid >= 0 ? ioctl(ctl, scope == 2 ? UP_PRE_BIND_TIMED : scope ? UP_PRE_BIND_SCOPE : UP_PRE_BIND_NODE, &node) :
 			 ioctl(ctl, proactive_mode(p) ? UP_PRE_BIND_PROACTIVE :
 			       p == BG_LOG ? UP_PRE_BIND_BG_LOG :
 			       p == BG_LONG ? UP_PRE_BIND_BG_LONG :
@@ -603,6 +627,14 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			retries++;
 			next = start + 50;
 			continue;
+		}
+		if (scope == 2) {
+			struct up_scope_times early;
+
+			if (ioctl(fd, UP_PRE_SCOPE_TIMES, &early) != -1 || errno != EAGAIN) {
+				close(fd);
+				return EPROTO;
+			}
 		}
 		ssize_t n = read(fd, q, bytes);
 		if (n < 0 || (size_t)n != bytes)
@@ -651,6 +683,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			else if (memcmp(&stop, &repeat, sizeof(stop)))
 				err = EPROTO;
 		}
+		if (!err && scope == 2)
+			err = log_times(fd, gen, &result.base.quad.tri.base);
 		if (close(fd) && !rc)
 			rc = errno;
 		if (err)
@@ -725,8 +759,8 @@ int main(int argc, char **argv)
 			mapping = argv[i + 1];
 		else if (!strcmp(argv[i], "--policy") && !name)
 			name = argv[i + 1];
-		else if ((!strcmp(argv[i], "--node") || !strcmp(argv[i], "--scope")) && nid < 0) {
-			scope = !strcmp(argv[i], "--scope");
+		else if ((!strcmp(argv[i], "--node") || !strcmp(argv[i], "--scope") || !strcmp(argv[i], "--timed-scope")) && nid < 0) {
+			scope = !strcmp(argv[i], "--timed-scope") ? 2 : !strcmp(argv[i], "--scope");
 			nid = parse_node(argv[i + 1]);
 			if (nid < 0)
 				break;
@@ -750,7 +784,7 @@ int main(int argc, char **argv)
 	    (refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N (proactive policies only)] [--mapping PATH (first/last only)] [--single-wave]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only)] [--mapping PATH (first/last only)] [--single-wave]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);
