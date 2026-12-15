@@ -57,6 +57,15 @@ directory using the absolute path to `source/run-batch-guest.sh` with
 creates fresh data and swap images in its own temporary run directory.
 The two cases reverse which half of the file is repeatedly read.
 
+## Regular files on a read-only filesystem
+
+An owner can register a shared read-only file range without registering
+anonymous pages. [upager_file_ring](source/upager_file.h) returns a descriptor
+for the separate daemon. The [ext4 guest guide](review/regular-file-reclaim.md)
+includes the additional kernel configuration, the one-shot registration
+checks, and a [workload](source/regular-live.c) that starts memory pressure on
+its own clock. It also shows how to check native fallback with no daemon.
+
 ## Timer sampling and reproducible tie breaking
 
 The [acceptance report](review/page-access-sampling.md) covers the PTE windows,

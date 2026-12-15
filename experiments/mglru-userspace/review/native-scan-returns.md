@@ -33,6 +33,10 @@
 
 **核心必須在回傳實收前完成 DONE 發布。** [`ub_ring_complete()`](../../../mm/upager_charge.inc) 先寫結果，發布 CQ tail 與 phase 並喚醒等待者。daemon 可稍後讀取 DONE，配合取樣統計、掃描摘要和 refault 回饋更新後續批次。頁表、引用、LRU 串列與回收帳務仍要在核心指定的時點完成。完整靜態清單見[原生 MGLRU](mglru-call-contracts.md)及[使用者選頁回傳值](userspace-reclaim-returns.md)。
 
+## 未領批時的對照
+
+[一般檔案的固定時間測試](regular-file-reclaim.md)在其他客體使用 classic LRU，另驗沒有可領批次的路徑。兩次停用 daemon 的開機各觀察到 10 次 `gate=empty take=0`，ring 回零，原生回收持續到配置端收到 55 頁。當次目標均為 32 頁。此處沒有把掃描預算當作實收數。
+
 ## 核心日誌與重跑
 
 [核心插點](../../../mm/vmscan.c)在實際呼叫處收集回傳與呼叫者名稱。[記錄器](../../../mm/upager_scan.inc)使用預先配置的 256 個位置，回收時沒有額外的等待或列印。首次完整讀取 debugfs 時，以 `pr_info` 將至多 128 條詳細結果送入 kernel log。[客體腳本](../source/batch-init)從 `dmesg` 擷取 `vmscan: UP_SCAN_PATH`，去除前綴後與 debugfs 摘要一起保存在 `serial.raw`。這是執行路徑的日誌傾印，未產生當機記憶體映像。布林值用 0 或 1 表示，尚未取得結果或略過的項目用 −1。預算的 −1 本身則是合法回傳。未觸發的分支保留為未驗證。
