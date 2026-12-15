@@ -2478,3 +2478,13 @@ upager-policyd 的 skip-hot 搭配 --mapping PATH --bitmap PATH，可另加 --pr
 - policyd-timer-odd 符合序列 `613b004b55adf3f25041b50df45ac9e58de133bd3a215b60658b39d334afc598`
 - policyd-watch-even 符合序列 `3dd8c7286944cd30ecef2cb6d76e0f23070b7776ca7e9ce11631f47ec4004c68`
 - policyd-watch-odd 符合序列 `ea19bd250223dbde72cc7d7fb441bcc3fa8c1c8c8ffcc7ffed1b729a7093e8d3`
+
+### P9 更新後立即降限（234）
+
+兩種起始頁組均先等第一對票。之後兩輪在負載與計量就緒後原子替換位圖，隨即降限，不等 daemon 也不讀取其進度。generation=0 表示未採樣。重播先要求所有提名符合各自的位圖、每票取用與實收相等、無備援、全窗掃描與實收均對帳。依退役順序串接每票實收的前綴，再依各輪缺頁數切分，比對實際缺頁集合。位圖與當輪不同的實收列作舊選擇，逐頁另計目前熱門集合的缺頁數。
+
+兩次的第一輪各實收 976 頁，熱門頁零缺頁。第二輪各實收 973 頁，第三輪各實收 976 頁，這四輪全用舊選擇。第二輪各失去 323 個當前熱門頁，第三輪分別失去 694、652 個。四次降限呼叫耗時約 1.27–3.39 ms。兩次皆通過歸因檢查，均未保住當前熱門集合。
+
+- 234 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
+- policyd-rush-even 符合序列 `784d6b29a2849f4372c21764a0fe3f15aeaf1729fb9fb6cd7cf87a2dc4ce5de4`
+- policyd-rush-odd 符合序列 `b7786bb634609a0262f5ad2f1bf8f51897b4f9cc2b3c055249b34c7e81dd7b40`

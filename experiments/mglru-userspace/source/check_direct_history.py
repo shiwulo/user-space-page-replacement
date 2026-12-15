@@ -8,7 +8,8 @@ def verify_direct(take, mode):
     waves = {}
     missing = {}
     timed = mode.startswith(("watch-", "timer-"))
-    rotate = timed or mode.startswith("live-")
+    rush = mode.startswith("rush-")
+    rotate = rush or timed or mode.startswith("live-")
     dual = rotate or mode.startswith("dual-")
     expected = {}
     observed = {}
@@ -20,6 +21,9 @@ def verify_direct(take, mode):
             update = re.fullmatch(rf"COLD update={i} generation=(\d+) duration_ns=([1-9]\d*)(?: sync_ns=([1-9]\d*))?", line)
             check(update, line)
             print("update", i, int(update[2]), "ns", "sync", update[3] or "included")
+        if rush and i:
+            line = take("COLD ")
+            check(re.fullmatch(rf"COLD pressure={i} elapsed_ns=[1-9]\d*", line), line)
         lost = set()
         if traced:
             for start in range(0, 8192, 512):
@@ -31,6 +35,11 @@ def verify_direct(take, mode):
         m = re.fullmatch(rf"WAVE phase={i} generation=(\d+) absent=(\d+)", line)
         check(m, line)
         gen, absent = map(int, m.groups())
+        if rush:
+            check(gen == (0 if i else 2) and 512 <= absent <= 1024 and len(lost) == absent, line)
+            waves[i] = absent
+            missing[i] = lost
+            continue
         check(gen >= max(waves, default=0 if dual else 1) + (2 if dual else 1) and 512 <= absent <= 1024, line)
         if timed and i:
             check(int(update[1]) == gen, line)
@@ -103,7 +112,21 @@ def verify_direct(take, mode):
         result = take("RETIRED ")
         check(result == f"RETIRED generation={gen} taken={n} isolated={n} reclaimed={n} "
               f"unused={selected-n} expired=0 fallback=0", result)
-    if dual:
+    if rush:
+        check(not pending and 2 in pairs and observed[1] == observed[2] == stripe, mode)
+        # Every taken page must have been reclaimed and the cgroup totals
+        # must close. Split the resulting FIFO at the mincore boundaries.
+        fifo = [(index, observed[k]) for k in sorted(consumed) for index in consumed[k]]
+        for phase, lost in missing.items():
+            active = (stripe + phase) % 2
+            part, fifo = fifo[:len(lost)], fifo[len(lost):]
+            check({index for index, _ in part} == lost, phase)
+            stale = sum(bitmap != active for _, bitmap in part)
+            hot = sum(index % 4 == active for index in lost)
+            check(hot <= stale and (phase or not stale), phase)
+            print("immediate", phase, "total", len(lost), "old selection", stale, "hot lost", hot)
+        check(not fifo, "unmatched pages")
+    elif dual:
         check(not pending and missing.keys() <= pairs, "missing pair or unretired tickets")
         for end, lost in missing.items():
             first, second = consumed[end-1], consumed[end]

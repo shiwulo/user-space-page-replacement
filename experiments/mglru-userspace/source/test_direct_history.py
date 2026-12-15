@@ -68,6 +68,24 @@ class TestDirectHistory(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.replay(text.replace(original, bad, 1), "live-even")
 
+    def test_immediate_pressure(self):
+        lines = []
+        for line in sample(True):
+            if line.startswith(("COLD phase=1 start=0 ", "COLD phase=2 start=0 ")):
+                phase = int(line.split()[1][-1])
+                lines.append(f"COLD pressure={phase} elapsed_ns=3344556")
+            if line.startswith(("WAVE phase=1 ", "WAVE phase=2 ")):
+                line = line.replace("generation=4", "generation=0").replace("generation=6", "generation=0")
+            lines.append(line)
+        text = "\n".join(lines).replace("END live-even", "END rush-even")
+        self.replay(text, "rush-even")
+        for old, new in (("generation=0", "generation=4"),
+                         ("pressure=1", "pressure=2"),
+                         ("elapsed_ns=3344556", "elapsed_ns=0"),
+                         ("absent=0111", "absent=1011")):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                self.replay(text.replace(old, new, 1), "rush-even")
+
     def test_refresh_latency(self):
         lines = []
         for line in sample(True):

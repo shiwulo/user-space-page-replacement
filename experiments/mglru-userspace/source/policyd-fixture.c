@@ -96,9 +96,10 @@ int main(int argc, char **argv)
 	__u64 start = 0, end;
 
 	check(argc == 2 && !pipe2(ready, O_CLOEXEC) && !pipe2(resume, O_CLOEXEC), "pipes");
+	int rush = !strncmp(argv[1], "rush-", 5);
 	int watch = !strncmp(argv[1], "watch-", 6);
 	int timed = watch || !strncmp(argv[1], "timer-", 6);
-	int rotate = timed || !strncmp(argv[1], "live-", 5);
+	int rotate = rush || timed || !strncmp(argv[1], "live-", 5);
 	int dual = rotate || !strncmp(argv[1], "dual-", 5);
 	const char *kind = argv[1] + (timed ? 6 : dual ? 5 : 0);
 	int stripe = !strcmp(kind, "even") ? 0 : !strcmp(kind, "odd") ? 1 : -1;
@@ -134,7 +135,7 @@ int main(int argc, char **argv)
 		check(dup2(log, 1) == 1, "stdout");
 		if (stripe >= 0) {
 			execl("/bin/upager-policyd", "upager-policyd", "--cgroup", CG, "--policy",
-			      "skip-hot", "--mapping", "/dev/vdb", watch ? "--watch-bitmap" : rotate ? "--live-bitmap" : "--bitmap",
+			      "skip-hot", "--mapping", "/dev/vdb", (watch || rush) ? "--watch-bitmap" : rotate ? "--live-bitmap" : "--bitmap",
 			      "/history", dual ? "--prefetch" : NULL, NULL);
 			_exit(127);
 		}
@@ -150,7 +151,7 @@ int main(int argc, char **argv)
 			read_hot(ready[0], rotate ? (stripe + i) % 2 : stripe);
 			if (timed)
 				sync = stamp();
-			if (rotate && !timed) {
+			if (rotate && !timed && !rush) {
 				begin = stamp();
 				publish_hot();
 			}
@@ -160,7 +161,7 @@ int main(int argc, char **argv)
 		for (int j = 0; j < 60 && counter(CG "memory.stat", "file") != LEN; j++)
 			usleep(50000);
 		check(counter(CG "memory.stat", "file") == LEN, "charge");
-		unsigned goal = !i ? 2 : (stream ? 0 : stages() + (rotate ? 3 : dual ? 2 : 1));
+		unsigned goal = !i ? 2 : (stream || rush ? 0 : stages() + (rotate ? 3 : dual ? 2 : 1));
 		unsigned gen = 0;
 
 		if (timed && i) {
@@ -174,7 +175,7 @@ int main(int argc, char **argv)
 		} else {
 			for (int j = 0; goal && j < 400 && stages() < goal; j++)
 				usleep(10000);
-			gen = stream && i ? 0 : stages();
+			gen = (stream || rush) && i ? 0 : stages();
 		}
 		check(gen >= goal && resident(p, PAGES) == PAGES, "idle refresh");
 		if (stream) {
@@ -191,7 +192,13 @@ int main(int argc, char **argv)
 			check(gen == 2 && stages() == 2, "paused generation");
 			puts("PAUSED after=2");
 		}
+		if (rush && i) {
+			publish_hot();
+			begin = stamp();
+		}
 		control(CG "memory.max", stream ? "29360128" : "31457280");
+		if (rush && i)
+			printf("COLD pressure=%d elapsed_ns=%llu\n", i, (unsigned long long)(stamp() - begin));
 		control(CG "memory.max", "max");
 		unsigned absent = PAGES - resident(p, PAGES);
 		if (stripe >= 0)

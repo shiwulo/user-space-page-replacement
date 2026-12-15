@@ -61,6 +61,8 @@ if [ -f /policyd-dual-even ]; then cases=dual-even; fi
 if [ -f /policyd-dual-odd ]; then cases=dual-odd; fi
 if [ -f /policyd-live-even ]; then cases=live-even; fi
 if [ -f /policyd-live-odd ]; then cases=live-odd; fi
+if [ -f /policyd-rush-even ]; then cases=rush-even; fi
+if [ -f /policyd-rush-odd ]; then cases=rush-odd; fi
 if [ -f /policyd-watch-even ]; then cases=watch-even; fi
 if [ -f /policyd-watch-odd ]; then cases=watch-odd; fi
 if [ -f /policyd-timer-even ]; then cases=timer-even; fi
@@ -97,7 +99,7 @@ for mode in $cases; do
         /bin/handoff-fixture busy || rc=$?
     elif [ -f /handoff ]; then
         /bin/handoff-fixture || rc=$?
-    elif [ -f /stream ] || [ -f /stream-stall ] || [ -f /policyd ] || [ -f /policyd-random ] || [ -f /policyd-even ] || [ -f /policyd-odd ] || [ -f /policyd-dual-even ] || [ -f /policyd-dual-odd ] || [ -f /policyd-live-even ] || [ -f /policyd-live-odd ] || [ -f /policyd-watch-even ] || [ -f /policyd-watch-odd ] || [ -f /policyd-timer-even ] || [ -f /policyd-timer-odd ]; then
+    elif [ -f /stream ] || [ -f /stream-stall ] || [ -f /policyd ] || [ -f /policyd-random ] || [ -f /policyd-even ] || [ -f /policyd-odd ] || [ -f /policyd-dual-even ] || [ -f /policyd-dual-odd ] || [ -f /policyd-live-even ] || [ -f /policyd-live-odd ] || [ -f /policyd-rush-even ] || [ -f /policyd-rush-odd ] || [ -f /policyd-watch-even ] || [ -f /policyd-watch-odd ] || [ -f /policyd-timer-even ] || [ -f /policyd-timer-odd ]; then
         /bin/policyd-fixture "$mode" || rc=$?
     elif [ -f /service ]; then
         /bin/service-fixture || rc=$?
