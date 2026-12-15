@@ -1116,7 +1116,7 @@ static void split_direct(struct reply r, unsigned percent, unsigned volume)
 
 static unsigned avoid_every;
 static const char *avoid_bitmap;
-static int lock_tries, try_report;
+static int lock_tries = -1, try_report;
 static int anon_bank = -1, recent_bank, observe_bank, retain_bank;
 static unsigned char previous_anon[1024], older_anon[1024];
 static unsigned char exclusions[4096];
@@ -1297,7 +1297,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 				return rc;
 		}
 		struct up_node_bind node = { .cgfd = cg, .nid = nid };
-		int fd = nid >= 0 ? ioctl(ctl, lock_tries ? UP_PRE_BIND_DIRECT_TRY :
+		int fd = nid >= 0 ? ioctl(ctl, lock_tries == 0 ? UP_PRE_BIND_DIRECT_ONCE :
+				       lock_tries > 0 ? UP_PRE_BIND_DIRECT_TRY :
 				       (auto_volume || scan_percent) ? UP_PRE_BIND_DIRECT_VOLUME :
 				       scope == 5 ? UP_PRE_BIND_DIRECT_LONG :
 				       scope == 4 ? UP_PRE_BIND_DIRECT_AUDIT :
@@ -1473,7 +1474,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			memcpy(older_anon, previous_anon, sizeof(older_anon));
 		if (recent_bank)
 			memcpy(previous_anon, exclusions + 2048 + 1024*anon_bank, sizeof(previous_anon));
-		if (lock_tries)
+		if (lock_tries >= 0)
 			printf("QD_TRY gen=%" PRIu64 " extra=%d\n", gen, lock_tries);
 		if (scope == 5)
 			printf("QD_PLAN gen=%" PRIu64 " tail=%u\n", gen, buf.direct.tail_pages);
@@ -1701,8 +1702,9 @@ int main(int argc, char **argv)
 		} else if (!strcmp(argv[i], "--try-report") && !try_report &&
 			   (!strcmp(argv[i+1], "1") || !strcmp(argv[i+1], "both") || !strcmp(argv[i+1], "lane"))) {
 			try_report = !strcmp(argv[i+1], "lane") ? 3 : !strcmp(argv[i+1], "both") ? 2 : 1;
-		} else if (!strcmp(argv[i], "--lock-tries") && !lock_tries && !strcmp(argv[i+1], "4")) {
-			lock_tries = 4;
+		} else if (!strcmp(argv[i], "--lock-tries") && lock_tries < 0 &&
+			   (!strcmp(argv[i+1], "4") || !strcmp(argv[i+1], "0"))) {
+			lock_tries = argv[i+1][0] - '0';
 		} else if (!strcmp(argv[i], "--region-fd") && region_fd < 0) {
 			region_fd = parse_node(argv[i+1]);
 			if (region_fd < 0)
@@ -1766,7 +1768,7 @@ int main(int argc, char **argv)
 	for (p = ANON; p < POLICY_COUNT && name && strcmp(name, policies[p]); p++)
 		;
 	if ((retry_clock && !watch_mode(p)) || (warm_best && !two_mode(p)) || (history_fd >= 0) != live_mode(p) || !!events != history_mode(p) || (events && parse_history(events)) ||
-	    (sample_young && (region_fd < 0 || anon_bank >= 0)) || (try_report && !lock_tries) || (lock_tries && !auto_volume) || (anon_bank >= 0 && region_fd < 0) || (region_fd >= 0 && !mapped_age) || (adaptive_age && (!auto_volume || p != TAIL_HALF)) || (auto_volume && !auto_percent) || (scan_percent && !anon_percent && !auto_percent) ||
+	    (sample_young && (region_fd < 0 || anon_bank >= 0)) || (try_report && lock_tries < 0) || (lock_tries >= 0 && !auto_volume) || (anon_bank >= 0 && region_fd < 0) || (region_fd >= 0 && !mapped_age) || (adaptive_age && (!auto_volume || p != TAIL_HALF)) || (auto_volume && !auto_percent) || (scan_percent && !anon_percent && !auto_percent) ||
 	    ((anon_percent || auto_percent) && scope != 5) || ((avoid_every || avoid_bitmap) && scope < 4) || (scope == 5 && !avoid_bitmap && !sample_file) ||
 	    (sample_file && (!sample_young || avoid_every || avoid_bitmap || mapping)) ||
 	    !!mapping != (avoid_bitmap || avoid_every || joint_mode(p) || p == BG_SPAN_FIRST || p == BG_SPAN_LAST) ||

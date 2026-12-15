@@ -181,7 +181,7 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False, single_try=False, reset_refs=False):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     previous_file = set()
@@ -313,7 +313,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
         capacities = {"anon": anon_capacity, "file": capacity,
                       "active": 0 if files else capacity, "active_anon": 0 if files else capacity}
         if high is not None:
-            phase_high = 1 - high if (delta_file or not sample_file) and shift and gen > 1 and (2+shift-gen) % 2 else high
+            phase_high = 1 - high if (reset_refs or delta_file or not sample_file) and shift and gen > 1 and (2+shift-gen) % 2 else high
             percent = 25 if gen > 1 and stride == phase_high else 12
         if auto_volume:
             check(high is not None, "missing application heat")
@@ -356,14 +356,14 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                 fifo, marked = fifo
         if region:
             from check_stride import read_region
-            anon_queues = read_region(take, gen, region_masks, stride if protect else None, recent, observe, sample)
+            anon_queues = read_region(take, gen, region_masks, stride if protect else None, recent, observe, sample, reset_refs)
         if delta_file:
             check(take("QD_DELTA ") == f"QD_DELTA gen={gen} previous={gen-1}", "previous generation")
         if long_direct:
             check(policy in ("tail-full", "tail-half") and audit_file and bitmap, policy)
             tail_pages = 8 if policy == "tail-full" else 6 if auto_age and percent == 25 else 4
             if reserve:
-                check(take("QD_TRY ") == f"QD_TRY gen={gen} extra=4", policy)
+                check(take("QD_TRY ") == f"QD_TRY gen={gen} extra={0 if single_try else 4}", policy)
             check(take("QD_PLAN ") == f"QD_PLAN gen={gen} tail={tail_pages}", policy)
         if high is not None:
             check(take("QD_HEAT ") == f"QD_HEAT gen={gen} marked={marked}", marked)
@@ -385,8 +385,8 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                 check(row["gen"] == gen and row["depth"] == depth and
                       max(row["scan"], row["tail"]) < 2**64, row)
                 acquired.append((row["scan"], row["tail"]))
-            if gen < 2 + shift:
-                check(not any(map(any, acquired)), "idle retry acquisition")
+            if single_try or gen < 2 + shift:
+                check(not any(map(any, acquired)), "unexpected retry acquisition")
             else:
                 print("additional lock acquisitions", stride, acquired)
         if audit_file:

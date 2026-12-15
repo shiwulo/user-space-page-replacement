@@ -10,7 +10,7 @@ enum { COLD = 3072, COLD_LEN = COLD * PAGE, DROP = 128 * PAGE };
 static int target_node = -1, touch_side = -1;
 static unsigned char *application_bits;
 static int both_readers, ratio_test, adaptive, shift_heat, direct_burst, volume_test, auto_scan, auto_age, active_map, page_flags, anon_map;
-static int show_lane, meter_try, no_extra, miss_probe, delta_file, sample_file, sample_anon, trace_try, reserve_try, plain_writer, cool_anon, retain_anon, observe_anon, recent_anon, protect_anon, use_region, region_fds[2] = {-1, -1}, region_launch = -1;
+static int reset_refs, single_try, show_lane, meter_try, no_extra, miss_probe, delta_file, sample_file, sample_anon, trace_try, reserve_try, plain_writer, cool_anon, retain_anon, observe_anon, recent_anon, protect_anon, use_region, region_fds[2] = {-1, -1}, region_launch = -1;
 static unsigned anon_pages = COLD;
 static int refresh_bg, remap_reuse, history_run;
 static unsigned prefix;
@@ -141,9 +141,12 @@ reload:
 	unsigned phases = both_readers || (touch_side >= 0 && offset == (unsigned)touch_side * LEN) ?
 			  1 + shift_heat : 0;
 	for (unsigned phase = 0; phase < phases; phase++) {
-		unsigned hot = (!sample_file || delta_file) && ((shift_heat - phase) & 1) ? 1 - touch_side : touch_side;
+		unsigned hot = (!sample_file || delta_file || reset_refs) && ((shift_heat - phase) & 1) ? 1 - touch_side : touch_side;
 		unsigned reads = adaptive && offset / LEN != hot ? 48 : COLD / 16;
 
+		/* This isolated worker owns all affected mappings. */
+		if (reset_refs)
+			control("/proc/self/clear_refs", "1");
 		for (unsigned i = 0; i < reads; i++) {
 			unsigned index = i * 16;
 			if (application_bits)
@@ -481,13 +484,17 @@ int main(int argc, char **argv)
 				 !strcmp(argv[1], "qd-direct-noextra1"));
 	miss_probe = no_extra || (argc == 2 && (!strcmp(argv[1], "qd-direct-miss0") ||
 				   !strcmp(argv[1], "qd-direct-miss1")));
-	show_lane = argc == 2 && (!strcmp(argv[1], "qd-direct-lanes0") ||
-				  !strcmp(argv[1], "qd-direct-lanes1"));
+	reset_refs = argc == 2 && (!strcmp(argv[1], "qd-direct-epoch0") ||
+				   !strcmp(argv[1], "qd-direct-epoch1"));
+	single_try = reset_refs || (argc == 2 && (!strcmp(argv[1], "qd-direct-single0") ||
+				   !strcmp(argv[1], "qd-direct-single1")));
+	show_lane = single_try || (argc == 2 && (!strcmp(argv[1], "qd-direct-lanes0") ||
+				  !strcmp(argv[1], "qd-direct-lanes1")));
 	meter_try = show_lane || (argc == 2 && (!strcmp(argv[1], "qd-direct-meter0") ||
 				  !strcmp(argv[1], "qd-direct-meter1")));
-	delta_file = meter_try || miss_probe || (argc == 2 && (!strcmp(argv[1], "qd-direct-delta0") ||
+	delta_file = (meter_try && !reset_refs) || miss_probe || (argc == 2 && (!strcmp(argv[1], "qd-direct-delta0") ||
 				   !strcmp(argv[1], "qd-direct-delta1")));
-	sample_file = delta_file || (argc == 2 && (!strcmp(argv[1], "qd-direct-allpte0") ||
+	sample_file = reset_refs || delta_file || (argc == 2 && (!strcmp(argv[1], "qd-direct-allpte0") ||
 				    !strcmp(argv[1], "qd-direct-allpte1")));
 	sample_anon = sample_file || (argc == 2 && (!strcmp(argv[1], "qd-direct-sample0") ||
 				    !strcmp(argv[1], "qd-direct-sample1")));

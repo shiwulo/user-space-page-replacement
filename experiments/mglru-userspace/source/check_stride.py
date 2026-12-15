@@ -131,7 +131,7 @@ def read_absent(take, side, bitmap=False, count=192, delta_file=False):
     return missing
 
 
-def read_region(take, gen, masks, bank=None, recent=False, observe=False, sample=False):
+def read_region(take, gen, masks, bank=None, recent=False, observe=False, sample=False, reset_refs=False):
     """Resolve the two anonymous queues without exporting guest frame numbers."""
     seen = set()
     queues = ([], [])
@@ -139,7 +139,7 @@ def read_region(take, gen, masks, bank=None, recent=False, observe=False, sample
         active = int(w >= 12)
         picked = 0
         avoid = anon_history(bank, gen) if bank is not None and not observe else set()
-        for prior in range(1 if sample else max(1, gen-recent), gen):
+        for prior in range(gen if reset_refs else 1 if sample else max(1, gen-recent), gen):
             avoid |= anon_history(bank, prior)
         for j in range(0, 512, 64):
             if sample:

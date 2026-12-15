@@ -138,10 +138,12 @@ def verify_concurrent(take, suite):
     retain = suite in ("qd-direct-retain0", "qd-direct-retain1")
     no_extra = suite in ("qd-direct-noextra0", "qd-direct-noextra1")
     miss_probe = no_extra or suite in ("qd-direct-miss0", "qd-direct-miss1")
-    lanes = suite in ("qd-direct-lanes0", "qd-direct-lanes1")
+    reset_refs = suite in ("qd-direct-epoch0", "qd-direct-epoch1")
+    single_try = reset_refs or suite in ("qd-direct-single0", "qd-direct-single1")
+    lanes = single_try or suite in ("qd-direct-lanes0", "qd-direct-lanes1")
     meter = lanes or suite in ("qd-direct-meter0", "qd-direct-meter1")
-    delta_file = meter or miss_probe or suite in ("qd-direct-delta0", "qd-direct-delta1")
-    sample_file = delta_file or suite in ("qd-direct-allpte0", "qd-direct-allpte1")
+    delta_file = (meter and not reset_refs) or miss_probe or suite in ("qd-direct-delta0", "qd-direct-delta1")
+    sample_file = reset_refs or delta_file or suite in ("qd-direct-allpte0", "qd-direct-allpte1")
     sample = sample_file or suite in ("qd-direct-sample0", "qd-direct-sample1")
     trace_try = sample or suite in ("qd-direct-tries0", "qd-direct-tries1")
     reserve = trace_try or suite in ("qd-direct-reserve0", "qd-direct-reserve1")
@@ -187,6 +189,8 @@ def verify_concurrent(take, suite):
     if touch or stride:
         for side in range(2) if both else (high,):
             reads = 48 if adaptive and side != high else 192
+            if reset_refs:
+                check(take("MIX_EPOCH ") == f"MIX_EPOCH side={side} resets=3", suite)
             if cool and not sample:
                 check(take("MIX_COLD ") ==
                       f"MIX_COLD side={side} phase=2 first={3+5*side} stride=32 pages=96", suite)
@@ -222,7 +226,7 @@ def verify_concurrent(take, suite):
         if direct:
             policy = "tail-full" if not ratio and side == high else "tail-half"
         gens = verify_daemon(take, policy, timed=timed, audit_file=audit, long_direct=direct_retry or suite[:-1] == "qd-direct-long",
-                             high=high if adaptive else None, shift=shift, auto_volume=auto_scan, auto_age=auto_age, mapped=mapped, region=region, protect=protect, recent=2 if retain else int(recent), observe=observe, reserve=reserve and not no_extra, trace_try=trace_try and not no_extra, sample=sample, sample_file=sample_file, delta_file=delta_file, meter=meter, lanes=lanes,
+                             high=high if adaptive else None, shift=shift, auto_volume=auto_scan, auto_age=auto_age, mapped=mapped, region=region, protect=protect, recent=2 if retain else int(recent), observe=observe, reserve=reserve and not no_extra, trace_try=trace_try and not no_extra, sample=sample, sample_file=sample_file, delta_file=delta_file, meter=meter, lanes=lanes, single_try=single_try, reset_refs=reset_refs,
                              percent=(25 if side == high or volume else 12) if ratio and not adaptive else 0,
                              volume=(100 if side == high else 75) if volume else 0,
                              stride=side if side in absent else None, bitmap="both" if both else bitmap)
@@ -252,13 +256,13 @@ def verify_concurrent(take, suite):
             if region:
                 if protect and not observe:
                     from check_stride import anon_history
-                    if retain or sample:
+                    if retain or (sample and not reset_refs):
                         check(anon_delta[side].isdisjoint(anon_history(side, len(gens)-2)), "older anonymous read")
-                    if recent:
+                    if recent and not reset_refs:
                         check(anon_delta[side].isdisjoint(anon_history(side, len(gens)-1)), "prior anonymous read")
                     check(anon_delta[side].isdisjoint(anon_history(side, len(gens))), "protected anonymous page")
                 ia, aa = live["anon_queues"]
-                if cool and not sample:
+                if reset_refs or (cool and not sample):
                     released = set(ia[:swapped]) & anon_history(side, 2)
                     check(released and released <= anon_delta[side], "released cohort unused")
                     print(suite, "side", side, "released and swapped", len(released))

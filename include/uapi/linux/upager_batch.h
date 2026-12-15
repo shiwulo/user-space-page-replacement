@@ -487,6 +487,8 @@ struct up_anon_region {
 /* Same reply as VOLUME. Permit four additional nonblocking lock attempts
  * only for this direct-reclaim target while its policy is committed.
  */
+/* Same lanes and meters as DIRECT_TRY, no additional lock attempts. */
+#define UP_PRE_BIND_DIRECT_ONCE _IOW(0xb7, 94, struct up_node_bind)
 #define UP_PRE_BIND_DIRECT_TRY _IOW(0xb7, 87, struct up_node_bind)
 /* Successful additional lock acquisitions by attempt, before route checks. */
 struct up_direct_tries {

@@ -67,7 +67,7 @@ struct ub_ticket {
 	struct mem_cgroup *memcg;
 	unsigned int windows, head, index_readers;
 	int nid;
-	bool explicit_node, direct_try, secondary;
+	bool explicit_node, direct_try, secondary, single_try;
 	struct up_direct_tries tries;
 	struct ub_try_meter *meter;
 	enum ub_scope scope;
@@ -133,11 +133,14 @@ static unsigned int ub_count;
  * only, never dereferenced. A stale match can only buy extra trylocks.
  * Lookup rechecks the lane before reading mutable ticket state.
  */
+/* Bit zero disables the extra attempts for this target. */
+#define UB_TRY_ONCE 1UL
 static unsigned long ub_try_keys[2];
 
 static spinlock_t *ub_route_lock(struct lruvec *lv)
 {
-	return READ_ONCE(ub_try_keys[1]) == (unsigned long)lv ? &ub_peer_lock : &ub_ticket_lock;
+	BUILD_BUG_ON(__alignof__(struct lruvec) < 2);
+	return (READ_ONCE(ub_try_keys[1]) & ~UB_TRY_ONCE) == (unsigned long)lv ? &ub_peer_lock : &ub_ticket_lock;
 }
 
 static struct ub_try_meter __rcu *ub_meters[2];
@@ -185,7 +188,7 @@ static void ub_try_hint(struct ub_ticket *t, bool enable)
 	lockdep_assert_held(ub_lane(t));
 	slot = t->secondary;
 	rcu_assign_pointer(ub_meters[slot], enable ? t->meter : NULL);
-	WRITE_ONCE(ub_try_keys[slot], enable ? t->meter->key : 0);
+	WRITE_ONCE(ub_try_keys[slot], enable ? t->meter->key | (t->single_try ? UB_TRY_ONCE : 0) : 0);
 }
 
 static atomic64_t ub_file_busy = ATOMIC64_INIT(0);
@@ -354,12 +357,13 @@ static bool ub_retry_reservation(spinlock_t *lock, struct lruvec *lv, struct sca
 	p = get_cpu_ptr(&ub_writer_probes);
 	/* A busy-only writer observes the daemon policy without replacing it. */
 	if ((!ub_writer_owner(p) || !p->retry || !p->direct) && !sc->proactive &&
-	    sc->target_mem_cgroup == lruvec_memcg(lv) &&
-	    (READ_ONCE(ub_try_keys[0]) == (unsigned long)lv ||
-	     READ_ONCE(ub_try_keys[1]) == (unsigned long)lv)) {
-		unsigned int i;
+	    sc->target_mem_cgroup == lruvec_memcg(lv)) {
+		unsigned long key = READ_ONCE(ub_try_keys[lock == &ub_peer_lock]);
+		unsigned int i, tries = key & UB_TRY_ONCE ? 0 : 4;
 
-		for (i = 0; i < 4; i++) {
+		if ((key & ~UB_TRY_ONCE) != (unsigned long)lv)
+			goto observe;
+		for (i = 0; i < tries; i++) {
 			cpu_relax();
 			if (spin_trylock(lock)) {
 				struct ub_ticket *t = ub_for_node(lv, lock);
@@ -368,7 +372,7 @@ static bool ub_retry_reservation(spinlock_t *lock, struct lruvec *lv, struct sca
 				/* A hint can outlive its ticket. Never transfer a retry
 				 * to an uncommitted or non-participating replacement.
 				 */
-				if (!t || !t->committed || !t->direct_try || t->retired ||
+				if (!t || !t->committed || !t->direct_try || t->single_try || t->retired ||
 				    t->expired || time_after_eq(jiffies, t->deadline) ||
 				    t->memcg != sc->target_mem_cgroup ||
 				    t->nid != lruvec_pgdat(lv)->node_id || t->quota->closing) {
@@ -384,6 +388,7 @@ static bool ub_retry_reservation(spinlock_t *lock, struct lruvec *lv, struct sca
 		}
 		ub_try_exhausted(lock, lv, sc, nr);
 	}
+observe:
 	if (ub_writer_owner(p) && p->direct == !sc->proactive) {
 		if (p->retry) {
 			unsigned int i, limit = p->burst ? ARRAY_SIZE(p->data.acquired) : 1;
@@ -1510,7 +1515,8 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 	bool deep = alternate || joint_cmd == UP_PRE_BIND_BG_DEEP;
 	bool extended = deep || joint_cmd == UP_PRE_BIND_BG_WIDE;
 	bool timed = joint_cmd == UP_PRE_BIND_TIMED;
-	bool volume = joint_cmd == UP_PRE_BIND_DIRECT_VOLUME || joint_cmd == UP_PRE_BIND_DIRECT_TRY;
+	bool scoped_lock = joint_cmd == UP_PRE_BIND_DIRECT_TRY || joint_cmd == UP_PRE_BIND_DIRECT_ONCE;
+	bool volume = joint_cmd == UP_PRE_BIND_DIRECT_VOLUME || scoped_lock;
 	bool long_direct = volume || joint_cmd == UP_PRE_BIND_DIRECT_LONG;
 	bool file_audit = long_direct || joint_cmd == UP_PRE_BIND_DIRECT_AUDIT;
 	enum ub_scope scope = file_audit || joint_cmd == UP_PRE_BIND_DIRECT_SCOPE ? UB_DIRECT_SCOPE :
@@ -1622,7 +1628,7 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 				t->offer[i].limit = 448;
 		}
 		t->quota->proactive = proactive;
-		if (joint_cmd == UP_PRE_BIND_DIRECT_TRY) {
+		if (scoped_lock) {
 			t->meter = kzalloc(sizeof(*t->meter), GFP_KERNEL);
 			if (!t->meter) {
 				fput(ticket);
@@ -1630,6 +1636,7 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 				goto put_fd;
 			}
 			t->direct_try = true;
+			t->single_try = joint_cmd == UP_PRE_BIND_DIRECT_ONCE;
 		}
 		t->quota->flexible = volume || joint_cmd == UP_PRE_BIND_BUDGET;
 	}
@@ -1690,7 +1697,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    cmd != UP_PRE_BIND_BG_LOG && cmd != UP_PRE_BIND_BG_LONG && cmd != UP_PRE_BIND_BG_PAIR && cmd != UP_PRE_BIND_BG_SPAN &&
 	    cmd != UP_PRE_BIND_BG_FILE && cmd != UP_PRE_BIND_BG_COMPACT && cmd != UP_PRE_BIND_BG_TRIM &&
 	    cmd != UP_PRE_BIND_BG_ALT && cmd != UP_PRE_BIND_BG_DEEP && cmd != UP_PRE_BIND_PROACTIVE &&
-	    cmd != UP_PRE_BIND_DIRECT_TRY && cmd != UP_PRE_BIND_DIRECT_VOLUME && cmd != UP_PRE_BIND_DIRECT_LONG &&
+	    cmd != UP_PRE_BIND_DIRECT_ONCE && cmd != UP_PRE_BIND_DIRECT_TRY && cmd != UP_PRE_BIND_DIRECT_VOLUME && cmd != UP_PRE_BIND_DIRECT_LONG &&
 	    cmd != UP_PRE_BIND_DIRECT_AUDIT && cmd != UP_PRE_BIND_DIRECT_SCOPE &&
 	    cmd != UP_PRE_BIND_TIMED && cmd != UP_PRE_BIND_NODE && cmd != UP_PRE_BIND_SCOPE && cmd != UP_PRE_FILE_BUSY)
 		return -ENOTTY;
@@ -1706,7 +1713,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 		return ub_writer_window(cmd, arg);
 	if (cmd == UP_PRE_FILE_BUSY)
 		return put_user((u64)atomic64_read(&ub_file_busy), (u64 __user *)arg);
-	if (cmd == UP_PRE_BIND_DIRECT_TRY || cmd == UP_PRE_BIND_DIRECT_VOLUME || cmd == UP_PRE_BIND_DIRECT_LONG ||
+	if (cmd == UP_PRE_BIND_DIRECT_ONCE || cmd == UP_PRE_BIND_DIRECT_TRY || cmd == UP_PRE_BIND_DIRECT_VOLUME || cmd == UP_PRE_BIND_DIRECT_LONG ||
 	    cmd == UP_PRE_BIND_DIRECT_AUDIT || cmd == UP_PRE_BIND_DIRECT_SCOPE ||
 	    cmd == UP_PRE_BIND_TIMED || cmd == UP_PRE_BIND_NODE || cmd == UP_PRE_BIND_SCOPE) {
 		struct up_node_bind req;
@@ -1732,6 +1739,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    (current->mm && mm_match_cgroup(current->mm, memcg)))
 		goto put_css;
 	switch (cmd) {
+	case UP_PRE_BIND_DIRECT_ONCE:
 	case UP_PRE_BIND_DIRECT_TRY:
 	case UP_PRE_BIND_DIRECT_VOLUME:
 	case UP_PRE_BIND_DIRECT_LONG:

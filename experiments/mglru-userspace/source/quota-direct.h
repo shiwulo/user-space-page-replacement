@@ -160,6 +160,8 @@ static void direct_presence(const struct scope_point *point, unsigned side, enum
 			reads++;
 			lost += !point->side[side].file[i];
 		}
+		if (reset_refs)
+			printf("MIX_EPOCH side=%u resets=%d\n", side, shift_heat+1);
 		if (cool_anon && !sample_anon)
 			printf("MIX_COLD side=%u phase=2 first=%u stride=32 pages=%u\n",
 			       side, 3 + 5 * side, COLD / 32);

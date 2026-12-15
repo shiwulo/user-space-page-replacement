@@ -3181,3 +3181,20 @@ audit_file_prefix.py 另外列出配置差額，不會放寬完整檢查。六�
 - kswapd-bg-lfu-two-mirror 符合序列 `c84ae48f7d81b757fa1b806b821009b58ad1f23415865a04fd4fb991e7101dc0`
 - kswapd-bg-lru-two-mirror 符合序列 `4100574f7ae6b2b5b868b468071f5919f55da86c114836ffe15582259aee2165`
 - small 符合序列 `6758f45cc027f7625e87ed35702620bde1d809e5b81eb99e5ded3a116e68fcf9`
+
+### P10 第 328–329 組　分鎖且不追加取鎖嘗試
+
+命令 94 沿用分鎖、退役與查詢，daemon 明確選擇 --lock-tries 0。普通寫入者不啟用探針。328–329 移動熱區兩方向各兩窗均過。另測命令 87 既有四次重試介面一窗過。不可由此估算一般負載的失敗機率。
+
+329 另由兩個隔離工作程序每輪讀取前各向自己的 clear_refs 寫 1，重新取樣同一批檔案位置的熱度變化。影響範圍是整個工作程序。兩窗末代當輪標記頁無缺失，取用的首輪非活躍匿名頁各 8、4 頁確實換出。兩組首輪 single 與兩個 epoch 窗各拒絕 14 份鎖槽與取樣變體、13 份差集變體。
+
+- 328 映像 SHA-256 `76cf397dd8ef544a8947d67f772a50bdb1c6aa0c5cac8e461b1c431b8610dfc8`
+- qd-direct-lanes1 符合序列 `de091ef658e6795f2af7ae6c33f062b61b4959247bf3c8139a7258d4082c7d60`
+- qd-direct-single0 符合序列 `37f75c271a05df049197d4fb4e62ff7337a84f1f4d704d04c704e5152b74a015`
+- qd-direct-single1 符合序列 `0652b99e557060016fcdc43c7c9d02e356da25e545c807b2160b55dada09ac92`
+
+- 329 映像 SHA-256 `76cf397dd8ef544a8947d67f772a50bdb1c6aa0c5cac8e461b1c431b8610dfc8`
+- qd-direct-epoch0 符合序列 `7c2f0e4f21e5e026f698ebbe81f72c2d3a0d5744991925ca3a8cb99d083b45e8`
+- qd-direct-epoch1 符合序列 `8d982c11ff94701525e769a3874233370a2d88ab770671d12cc8739bc1233f49`
+- qd-direct-single0 符合序列 `f7bccb5d6022cf24e7813e6d6e322d2ea8469a4d609f979452406b21ea35d2f2`
+- qd-direct-single1 符合序列 `e77bc7f541b4e72d1fa496cb57dd24d59fd60dd34cd77f6ca17785c9df726e2d`
