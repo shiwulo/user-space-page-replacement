@@ -14,11 +14,15 @@
 #define AP_SAMPLE_TYPE (PERF_SAMPLE_TID | PERF_SAMPLE_TIME | PERF_SAMPLE_ADDR)
 #define AP_PAGE_BYTES 4096U
 #define AP_PAGES 512U
+#define AP_FEED_HALF (AP_PAGES / 2U)
+#define AP_FEED_SPAN (AP_FEED_HALF * AP_PAGE_BYTES)
 #define AP_RING_BYTES 65536U
 
 struct ap_scope {
 	uint32_t pid, tid;
 	uint64_t mm, generation, base;
+	/* Zero for the contiguous probe, otherwise two independent guest VAs. */
+	uint64_t file_base;
 };
 
 struct ap_sample {
@@ -39,10 +43,31 @@ struct ap_window {
 
 static inline bool ap_same_scope(const struct ap_scope *a, const struct ap_scope *b)
 {
+	if (a->file_base &&
+	    (a->file_base % AP_PAGE_BYTES || a->file_base > UINT64_MAX - AP_FEED_SPAN ||
+	     a->base > UINT64_MAX - AP_FEED_SPAN ||
+	     (a->base < a->file_base + AP_FEED_SPAN && a->file_base < a->base + AP_FEED_SPAN)))
+		return false;
 	return b && a->mm && a->generation && a->base && a->pid && a->tid &&
 	       a->mm == b->mm && a->generation == b->generation &&
 	       a->pid == b->pid && a->tid == b->tid && a->base == b->base &&
-	       !(a->base % AP_PAGE_BYTES) && a->base <= UINT64_MAX - AP_PAGES * AP_PAGE_BYTES;
+	       a->file_base == b->file_base && !(a->base % AP_PAGE_BYTES) &&
+	       (a->file_base || a->base <= UINT64_MAX - AP_PAGES * AP_PAGE_BYTES);
+}
+
+/* Data linear address of the sampled task, never a pointer to dereference.
+ * Map to a histogram index without rewriting a byte of the perf record.
+ * The caller checks the registration epoch and the kernel slot identity.
+ */
+static inline unsigned ap_guest_bin(const struct ap_scope *s, uint64_t addr)
+{
+	uint64_t size = s->file_base ? AP_FEED_SPAN : AP_PAGES * AP_PAGE_BYTES;
+
+	if (addr >= s->base && addr - s->base < size)
+		return (addr - s->base) / AP_PAGE_BYTES;
+	if (s->file_base && addr >= s->file_base && addr - s->file_base < AP_FEED_SPAN)
+		return AP_FEED_HALF + (addr - s->file_base) / AP_PAGE_BYTES;
+	return AP_PAGES;
 }
 
 static inline void ap_attribute(struct ap_window *w, const struct ap_scope *live,
@@ -57,11 +82,14 @@ static inline void ap_attribute(struct ap_window *w, const struct ap_scope *live
 		w->stale++;
 	else if (!rec->addr)
 		w->invalid++;
-	else if (rec->addr < w->scope.base ||
-		 rec->addr - w->scope.base >= AP_PAGES * AP_PAGE_BYTES)
-		w->outside++;
 	else {
-		w->hits[(rec->addr - w->scope.base) / AP_PAGE_BYTES]++;
+		unsigned bin = ap_guest_bin(&w->scope, rec->addr);
+
+		if (bin == AP_PAGES) {
+			w->outside++;
+			return;
+		}
+		w->hits[bin]++;
 		w->valid++;
 	}
 }

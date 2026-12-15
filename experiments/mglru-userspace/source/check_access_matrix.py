@@ -28,7 +28,12 @@ def check_case(run, mode):
     seed = (run / "root/tie-seed").read_text(encoding="ascii")
     require(re.fullmatch(r"(0|[1-9][0-9]{0,9})\n", seed), "seed file")
     lines = transcript(run / "serial.raw", mode)
-    waves = ties(lines, mode, int(seed))
+    feed = ""
+    if (run / "root/access-feed").exists():
+        common += (digest(run, "root/access-feed"),)
+        feed = (run / "root/access-feed").read_text(encoding="ascii").strip()
+        require(feed in ("auto", "disabled", "all-loads"), "feed file")
+    waves = ties(lines, mode, int(seed), feed)
     times = [int(line.split("pressure_ns=")[1]) for line in lines
              if line.startswith("ACCESS_PRESSURE ")]
     print(f"{mode} seed={int(seed)} nominations=32,32 isolated=32,32 reclaimed=32,32 "

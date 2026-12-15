@@ -103,7 +103,43 @@ def observe(lines):
     return f"timer_pte=verified disabled={results[0]} pmu={results[1]} all_loads={results[2]}"
 
 
-def ties(lines, mode, seed):
+def feed_record(line, mode, epoch):
+    """Cross-check the bounded counters. Hardware verification needs the raw probe."""
+    require(mode in ("disabled", "auto", "all-loads"), "unknown feed mode")
+    fields = ("errno samples valid invalid lost overflow used extra foreign stale outside "
+              "throttled malformed").split()
+    match = re.fullmatch(rf"ACCESS_FEED mode={mode} source=(pte|pebs|ibs) reason=([a-z_]+) "
+                         rf"epoch={epoch}" + "".join(rf" {k}=(\d+)" for k in fields), line)
+    require(match, "feed record format or epoch")
+    source, reason, *values = match.groups()
+    f = dict(zip(fields, map(int, values)))
+    require(f["samples"] == sum(f[k] for k in ("valid", "invalid", "foreign", "stale", "outside")),
+            "feed attribution")
+    require(f["extra"] <= f["used"] <= min(f["valid"], 512), "feed protection")
+    if mode == "disabled":
+        require(source == "pte" and reason == "disabled" and not any(f.values()), "disabled feed")
+    elif reason == "open_failed":
+        require(source == "pte" and 0 < f["errno"] < 4096 and sum(f.values()) == f["errno"],
+                "failed event open")
+    elif reason in ("unsupported_vendor", "unsupported_model", "no_cpu_pmu", "no_pmu",
+                    "no_mem_loads", "bad_format", "no_ibs_op", "no_ibs_swfilt"):
+        require(source == "pte" and not any(f.values()), "unavailable feed")
+    elif epoch in (1, 4):  # first timer and first timer after ARM
+        require(source == "pte" and reason == "missing_window" and not any(f.values()),
+                "uncovered interval")
+    else:
+        require(not any(f[k] for k in ("errno", "lost", "overflow", "foreign", "stale",
+                                       "malformed", "throttled")), "incomplete feed")
+        if f["valid"]:
+            require(source in ("pebs", "ibs") and reason == "ok" and not f["extra"] and
+                    (mode == "auto" or source == "pebs"), "unexpected hardware protection")
+        else:
+            expected = "no_valid_addr" if f["samples"] else "no_samples"
+            require(source == "pte" and reason == expected, "missing PTE fallback")
+    return reason, f
+
+
+def ties(lines, mode, seed, feed=""):
     require(mode in ("access-tie-cold0", "access-tie-cold1"), "invalid tie direction")
     require(0 <= seed < 1 << 32, "seed range")
     start = SLOT + (128 if mode.endswith("1") else 0)
@@ -111,7 +147,14 @@ def ties(lines, mode, seed):
     # stderr is archived before stdout. Both streams have strict ordering.
     ordered = []
     waves = []
+    setup = []
     for seq in range(1, 5):
+        if feed:
+            require(len(lines) > len(ordered), "missing feed")
+            row = lines[len(ordered)]
+            reason, data = feed_record(row, feed, seq)
+            setup.append((reason, data["errno"]))
+            ordered.append(row)
         fresh, young = (512, 512) if seq == 1 else (0, 128)
         available = 0 if seq == 1 else len(candidates)
         ordered.append(f"ACCESS_SAMPLE source=pte epoch={seq} young={young} "
@@ -126,6 +169,11 @@ def ties(lines, mode, seed):
         waves.append(slots)
         candidates.difference_update(slots)
         seed += 1
+    if feed and setup[0][0] != "missing_window":
+        require(len(set(setup)) == 1, "feed initialization changed")
+    elif feed:
+        require(all(r in ("no_samples", "no_valid_addr", "ok") for r, _ in setup[1:3])
+                and setup[3] == setup[0], "feed interval changed")
     require(lines[:len(ordered)] == ordered, "timer coverage or cutoff group")
     inner = "mglru-ringd-" + mode.rsplit("-", 1)[1]
     it = iter(lines[len(ordered):])
@@ -162,17 +210,23 @@ def ties(lines, mode, seed):
     return waves
 
 
-def verify(mode, path, seed):
+def verify(mode, path, seed, feed=""):
     lines = transcript(path, mode)
     if mode == "access-observe":
+        require(not feed, "unexpected feed")
         return observe(lines)
-    ties(lines, mode, int(seed))
-    return f"timer_pte=verified random_tie=verified seed={seed} confirmed=64 readback_refault=64"
+    ties(lines, mode, int(seed), feed)
+    detail = ""
+    if feed:
+        reasons = [line.split(" reason=")[1].split()[0] for line in lines
+                   if line.startswith("ACCESS_FEED ")]
+        detail = f" feed={feed} epochs={','.join(reasons)}"
+    return f"timer_pte=verified random_tie=verified seed={seed} confirmed=64 readback_refault=64{detail}"
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4:
-        raise SystemExit("usage: check_access.py MODE SERIAL SEED-OR-EMPTY")
+    if len(sys.argv) not in (4, 5):
+        raise SystemExit("usage: check_access.py MODE SERIAL SEED-OR-EMPTY [FEED]")
     try:
         print(verify(*sys.argv[1:]))
     except ValueError as exc:

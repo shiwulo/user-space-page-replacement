@@ -7,6 +7,8 @@
  *                [--hold-ms H] [--max-samples K] [--max-dones K] \
  *                [--mode file|anon|bg|bg-anon] [--drain-ms D] [--file-batches 1..4]
  *
+ * With --tie-seed N, --access-feed disabled|auto|all-loads accepts a
+ * sealed owner registration on fd 4. Success adds positive evidence only.
  * No stdin prompt.  Attaches to an inherited ring_fd opened by the non-root
  * memcg owner after ENABLE.  Uses timerfd + select() to refresh delta state,
  * feeds anon & file observations into user-space MGLRU (window=4), pre-arms
@@ -21,7 +23,7 @@
  * upm_reject strictly from actual reclaimed masks.  Never logs or prints any
  * VA, PA, PFN or swap entry; preserves default file-only output compatibility.
  */
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -32,6 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/select.h>
+#include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
@@ -40,7 +43,9 @@
 
 #include "upager_mglru.h"
 #include "upager_ring.h"
+#include "access-feed.h"
 
+#define RD_SCOPE_FD 4
 #define RD_WINDOW		4U
 #define RD_SLOTS		(2U * UP_MGLRU_PAGES)
 #define RD_WARMUP_EPOCHS	2U
@@ -72,10 +77,13 @@ struct rd_cfg {
 	uint32_t drain_ms;
 	bool random_ties;
 	uint32_t tie_seed;
+	const char *feed_mode;
+	uint64_t scope[3]; /* parent pid, anonymous start, file start */
 };
 
 struct rd_ctx {
 	struct rd_cfg cfg;
+	struct ap_feed *feed;
 	struct up_ring_client *ring;
 	bool owns_ring;
 	int timer_fd;
@@ -242,13 +250,48 @@ static struct upm_vec *rd_new_vec(void)
 	return upm_create(&c, NULL);
 }
 
+/* The inherited descriptor is consumed before signal pipes or timerfds can
+ * reuse fd 4. Check seals before size so the registration cannot race pread.
+ */
+static int rd_read_scope(int fd, struct rd_cfg *cfg)
+{
+	const int mask = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
+	int seals = fcntl(fd, F_GET_SEALS);
+	uint64_t scope[3];
+	struct stat st;
+	int rc = -EINVAL;
+
+	if (seals >= 0 && (seals & mask) == mask && !fstat(fd, &st) &&
+	    S_ISREG(st.st_mode) && st.st_size == (off_t)sizeof(scope) &&
+	    pread(fd, scope, sizeof(scope), 0) == (ssize_t)sizeof(scope) &&
+	    scope[0] && scope[0] == (uint64_t)getppid() &&
+	    scope[1] && scope[2] && !((scope[1] | scope[2]) % AP_PAGE_BYTES) &&
+	    scope[1] <= (UINT64_C(1) << 56) - AP_FEED_SPAN &&
+	    scope[2] <= (UINT64_C(1) << 56) - AP_FEED_SPAN &&
+	    (scope[1] + AP_FEED_SPAN <= scope[2] || scope[2] + AP_FEED_SPAN <= scope[1])) {
+		memcpy(cfg->scope, scope, sizeof(scope));
+		rc = 0;
+	}
+	close(fd);
+	return rc;
+}
+
+static void rd_close_feed(struct rd_ctx *c)
+{
+	if (c->feed) {
+		ap_feed_close(c->feed);
+		free(c->feed);
+		c->feed = NULL;
+	}
+}
+
 static int rd_init(struct rd_ctx *c, const struct rd_cfg *cfg,
 		   struct up_ring_client *custom_ring, int sig_read_fd, int *err_out)
 {
 	int err = 0;
 
 	memset(c, 0, sizeof(*c));
-	if (!cfg || cfg->file_batches > UP_RING_FILE_RUN_MAX ||
+	if (!cfg || (cfg->feed_mode && !cfg->random_ties) || cfg->file_batches > UP_RING_FILE_RUN_MAX ||
 	    (cfg->file_batches > 1U && cfg->mode != RD_MODE_FILE) ||
 	    !cfg->batch || cfg->batch > UP_MGLRU_BATCH ||
 	    (sig_read_fd >= 0 && !rd_fd_selectable(sig_read_fd))) {
@@ -308,11 +351,26 @@ static int rd_init(struct rd_ctx *c, const struct rd_cfg *cfg,
 		err = -ENOMEM;
 		goto fail;
 	}
+	if (cfg->feed_mode) {
+		c->feed = calloc(1, sizeof(*c->feed));
+		if (!c->feed) {
+			err = -ENOMEM;
+			goto fail;
+		}
+		if (cfg->scope[0] != (uint64_t)getppid() ||
+		    ap_feed_open(c->feed, cfg->feed_mode, (pid_t)cfg->scope[0],
+				 cfg->scope[1], cfg->scope[2]) ||
+		    cfg->scope[0] != (uint64_t)getppid()) {
+			err = -EINVAL;
+			goto fail;
+		}
+	}
 	if (err_out)
 		*err_out = 0;
 	return 0;
 
 fail:
+	rd_close_feed(c);
 	if (c->timer_fd >= 0)
 		close(c->timer_fd);
 	upm_destroy(c->v);
@@ -327,6 +385,7 @@ fail:
 
 static void rd_free(struct rd_ctx *c)
 {
+	rd_close_feed(c);
 	if (c->timer_fd >= 0)
 		close(c->timer_fd);
 	upm_destroy(c->v);
@@ -730,7 +789,8 @@ static int rd_submit_picks(struct rd_ctx *c, FILE *out)
 
 /* Feed reconstructed epoch into user-space MGLRU, select cold picks and ARM.
  * Returns 0 to continue, 1 on clean revoke, -1 on fatal error. */
-static int rd_process_epoch(struct rd_ctx *c, FILE *out)
+static int rd_process_epoch(struct rd_ctx *c, FILE *out, struct ap_report *report,
+			    bool periodic)
 {
 	const struct up_mglru_epoch *e = c->ep;
 	bool full = up_ring_last_batch_full(c->ring);
@@ -738,6 +798,9 @@ static int rd_process_epoch(struct rd_ctx *c, FILE *out)
 	uint32_t kind, i, young = 0, inval = 0, present[2] = { 0, 0 };
 	const char *upm = "ok";
 	uint32_t unknown = 0, fresh = 0, available = 0;
+	unsigned used = 0, extra = 0;
+	bool registered = e->pages[0] == AP_FEED_HALF && e->pages[1] == AP_FEED_HALF &&
+			  c->feed && c->cfg.scope[0] == (uint64_t)getppid();
 	char slots[RD_SLOT_TEXT];
 
 	if (c->have_epoch && (full || e->seq != c->last_seq + 1U ||
@@ -745,6 +808,15 @@ static int rd_process_epoch(struct rd_ctx *c, FILE *out)
 		gap = true;
 		if (rd_reset_mglru(c))
 			return -1;
+	}
+	/* The hardware interval ended before REFRESH. A discontinuity in
+	 * either stream invalidates the join even if the virtual range matches.
+	 */
+	if (c->feed && (!registered || gap || !c->have_epoch || full || !periodic) &&
+	    strcmp(report->source, "pte")) {
+		report->source = "pte";
+		report->reason = "scope_gap";
+		memset(report->hits, 0, sizeof(report->hits));
 	}
 	c->have_epoch = true;
 	c->sampling_gap = false;
@@ -763,6 +835,7 @@ static int rd_process_epoch(struct rd_ctx *c, FILE *out)
 				    !(s & UP_MGLRU_WRITEBACK) &&
 				    !(excl_active && (s & UP_MGLRU_ACTIVE));
 			bool yg = pres && (s & UP_MGLRU_YOUNG);
+			bool sampled = false;
 			struct upm_page_info pi;
 			bool known = upm_page_info(c->v, slot, &pi) == UPM_OK;
 
@@ -787,7 +860,13 @@ static int rd_process_epoch(struct rd_ctx *c, FILE *out)
 					young += yg;
 					continue;
 				}
-				elig = elig && !yg && since && since < e->seq && known;
+				/* PMU positives can only protect a still-known page.
+				 * Never turn the absence of a sample into eligibility. */
+				sampled = registered && pres && known && since && since < e->seq &&
+					  report->hits[kind][i];
+				used += sampled;
+				extra += sampled && !yg;
+				elig = elig && !yg && !sampled && since && since < e->seq && known;
 				available += elig && kind == rd_target_type(c);
 			}
 			if (!pres) {
@@ -833,7 +912,7 @@ static int rd_process_epoch(struct rd_ctx *c, FILE *out)
 				struct upm_obs o = {
 					.cookie = slot,
 					.type = kind,
-					.young = yg,
+					.young = yg || sampled,
 					.eligible = elig,
 					.fd_accesses = refs > c->last_refs[slot] ?
 						       refs - c->last_refs[slot] : 0,
@@ -863,6 +942,16 @@ static int rd_process_epoch(struct rd_ctx *c, FILE *out)
 	c->epochs_since_reset++;
 	c->samples++;
 
+	if (c->feed) {
+		fprintf(stderr, "ACCESS_FEED mode=%s source=%s reason=%s epoch=%" PRIu64
+			" errno=%d samples=%u valid=%u invalid=%u lost=%" PRIu64
+			" overflow=%u used=%u extra=%u foreign=%u stale=%u outside=%u"
+			" throttled=%u malformed=%u\n",
+			c->cfg.feed_mode, report->source, report->reason, c->last_seq,
+			report->err, report->samples, report->valid, report->invalid,
+			report->lost, report->overflow, used, extra, report->foreign,
+			report->stale, report->outside, report->throttled, report->malformed);
+	}
 	if (c->cfg.random_ties) {
 		fprintf(stderr, "ACCESS_SAMPLE source=pte epoch=%" PRIu64
 			" young=%u unknown=%u fresh=%u available=%u missed=%" PRIu64
@@ -884,6 +973,11 @@ static int rd_process_epoch(struct rd_ctx *c, FILE *out)
 		upm = rd_select_picks(c, pol_sw);
 	}
 
+	/* Start before the owner sees SAMPLE and can begin its next accesses.
+	 * No event spans ARM, cancellation or DRAIN. After any such transition
+	 * the next timer rebuilds the baseline before restarting the feed. */
+	if (registered && periodic && !c->npicks && strcmp(upm, "error"))
+		(void)ap_feed_start(c->feed);
 	fmt_slots(slots, sizeof(slots), c->picks, c->npicks);
 	fprintf(out, "SAMPLE status=ok errno=0 sample=%" PRIu64 " epoch=%" PRIu64 " nid=%u "
 		"full=%d anon_pages=%u file_pages=%u anon_present=%u file_present=%u "
@@ -904,8 +998,11 @@ static int rd_process_epoch(struct rd_ctx *c, FILE *out)
 static int rd_step_unarmed(struct rd_ctx *c, bool via_readable, FILE *out)
 {
 	bool updated = false;
+	struct ap_report report = { 0 };
 	int rc;
 
+	if (c->feed)
+		ap_feed_finish(c->feed, !via_readable && !c->sampling_gap, &report);
 	if (via_readable) {
 		rc = up_ring_on_readable(c->ring, c->ep, &updated);
 		if (rc == 0 && !updated)
@@ -932,7 +1029,7 @@ static int rd_step_unarmed(struct rd_ctx *c, bool via_readable, FILE *out)
 		fflush(out);
 		return -1;
 	}
-	return rd_process_epoch(c, out);
+	return rd_process_epoch(c, out, &report, !via_readable);
 }
 
 static int rearm_periodic_timer(struct rd_ctx *c)
@@ -1303,7 +1400,8 @@ static int usage_err(FILE *out)
 	fprintf(out, "ERROR status=usage msg=upager-ringd --ring-fd N --interval-ms 1..60000 "
 		"--batch 1..32 --swappiness 0..201 [--hold-ms 5..9000] [--max-samples K] "
 		"[--max-dones K] [--mode file|anon|bg|bg-anon] [--drain-ms 0..9000] "
-		"[--file-batches 1..4] [--tie-seed 0..4294967295]\n");
+		"[--file-batches 1..4] [--tie-seed 0..4294967295] "
+		"[--access-feed disabled|auto|all-loads]\n");
 	fflush(out);
 	return 2;
 }
@@ -1347,6 +1445,13 @@ static int rd_parse_cli(int argc, const char *const *argv, struct rd_cfg *cfg_ou
 			if (cfg.random_ties || parse_u32(argv[i + 1], 0, UINT32_MAX, &cfg.tie_seed))
 				return usage_err(out);
 			cfg.random_ties = true;
+		} else if (!strcmp(argv[i], "--access-feed")) {
+			const char *mode = argv[i + 1];
+
+			if (cfg.feed_mode || (strcmp(mode, "disabled") && strcmp(mode, "auto") &&
+					      strcmp(mode, "all-loads")))
+				return usage_err(out);
+			cfg.feed_mode = mode;
 		} else if (!strcmp(argv[i], "--swappiness")) {
 			if (parse_u32(argv[i + 1], 0, 201, &cfg.swappiness))
 				return usage_err(out);
@@ -1380,6 +1485,7 @@ static int rd_parse_cli(int argc, const char *const *argv, struct rd_cfg *cfg_ou
 		}
 	}
 	if (!got_fd || !got_int || !got_batch || !got_sw ||
+	    (cfg.feed_mode && (!cfg.random_ties || cfg.ring_fd == RD_SCOPE_FD)) ||
 	    (got_file_batches && cfg.mode != RD_MODE_FILE) ||
 	    (cfg.drain_enabled && !rd_mode_is_anon(cfg.mode)) ||
 	    !rd_fd_selectable(cfg.ring_fd) ||
@@ -1446,6 +1552,10 @@ int main(int argc, char **argv)
 	if (rc != 0)
 		return rc;
 
+	if (cfg.feed_mode && rd_read_scope(RD_SCOPE_FD, &cfg)) {
+		fprintf(stdout, "ERROR status=scope_invalid errno=%d\n", EINVAL);
+		return 1;
+	}
 	if (setup_signals() < 0) {
 		fprintf(stdout, "ERROR status=signal_init errno=%d\n", errno);
 		fflush(stdout);

@@ -2,16 +2,9 @@
 /* Isolated guest only. The private serial log includes raw userspace samples.
  * Do not export it. This probe never asks for physical addresses or IPs.
  */
-#define MGLRU_PERF_PROBE_NO_MAIN
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wunused-function"
-#include "mglru-perf-probe.c" /* sysfs PMU discovery and format parsing only */
-#pragma GCC diagnostic pop
-#include "access-pmu.h"
-#include <cpuid.h>
+#include "access-feed.h"
 #include <sys/timerfd.h>
 
-#define AP_SYSFS "/sys/bus/event_source/devices"
 #define AP_INTERVAL_NS 8000000U
 #define AP_BYTES (AP_PAGES * AP_PAGE_BYTES)
 #define AP_MAP_BYTES (AP_PAGE_BYTES + AP_RING_BYTES)
@@ -98,71 +91,6 @@ static int record_windows(int fd, struct perf_event_mmap_page *meta, int timer,
 	return 0;
 }
 
-static const char *configure(struct perf_event_attr *attr, struct pmu_info *p,
-			     const char *vendor, unsigned signature, bool all_loads,
-			     const char **source)
-{
-	memset(p, 0, sizeof(*p));
-	p->type = -1;
-	strcpy(p->dir, "none");
-	attr->size = sizeof(*attr);
-	attr->sample_type = AP_SAMPLE_TYPE;
-	attr->read_format = PERF_FORMAT_LOST;
-	attr->disabled = 1;
-	attr->exclude_kernel = 1;
-	attr->exclude_hv = 1;
-	attr->use_clockid = 1;
-	attr->clockid = CLOCK_MONOTONIC;
-	if (all_loads && (strcmp(vendor, "GenuineIntel") || signature != 0xa06d1))
-		return "unsupported_model";
-	if (!strcmp(vendor, "GenuineIntel")) {
-		discover_pmu(AP_SYSFS, p);
-		if (p->type < 0)
-			return "no_pmu";
-		if (all_loads) {
-			/* Granite Rapids MEM_INST_RETIRED.ALL_LOADS has Data_LA,
-			 * independent of the latency event's extra MSR. See
-			 * intel_glc_pebs_event_constraints in intel/ds.c.
-			 */
-			if (p->type != PERF_TYPE_RAW || strcmp(p->dir, "cpu"))
-				return "no_cpu_pmu";
-			p->event_val = 0xd0;
-			attr->config = 0x81d0;
-		} else {
-			if (!p->has_mem_loads)
-				return "no_mem_loads";
-			if (!p->format_ok || !p->event_val)
-				return "bad_format";
-			attr->config = p->config;
-			attr->config1 = p->config1;
-			attr->config2 = p->config2;
-		}
-		attr->precise_ip = 2;
-		attr->sample_period = 16381;
-		*source = "pebs";
-	} else if (!strcmp(vendor, "AuthenticAMD")) {
-		char fmt[64];
-
-		strcpy(p->dir, "ibs_op");
-		p->type = read_sysfs_int(AP_SYSFS "/ibs_op/type", -1);
-		if (p->type < 0)
-			return "no_ibs_op";
-		/* arch/x86/events/amd/ibs.c requires swfilt for user-only
-		 * events. IBS Op supplies ADDR only for a valid linear address.
-		 */
-		if (read_sysfs_line(AP_SYSFS "/ibs_op/format/swfilt", fmt, sizeof(fmt)) ||
-		    strcmp(fmt, "config2:0"))
-			return "no_ibs_swfilt";
-		attr->config2 = 1;
-		attr->sample_period = 65536;
-		*source = "ibs";
-	} else {
-		return "unsupported_vendor";
-	}
-	attr->type = p->type;
-	return NULL;
-}
-
 /* Print the exact native-endian event records after both timers, never
  * perform serial I/O from the measured region or the bounded drain.
  */
@@ -213,7 +141,7 @@ int main(int argc, char **argv)
 	__cpuid(1, ax, bx, cx, dx);
 	bool all_loads = argc == 2 && !strcmp(argv[1], "--all-loads");
 
-	reason = configure(&attr, &p, vendor, ax, all_loads, &source);
+	reason = ap_configure(&attr, &p, vendor, ax, all_loads, &source);
 	if (argc == 2 && !strcmp(argv[1], "--disabled"))
 		reason = "disabled";
 	else if (argc != 1 && !all_loads)

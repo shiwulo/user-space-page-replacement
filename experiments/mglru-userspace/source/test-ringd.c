@@ -2280,8 +2280,131 @@ static void test_file_runs(void)
 	test_run_mode(CHG_RUN_UNSUPPORTED, 128, 4, 0, 0, 0, 128, 0);
 }
 
+static void test_access_cli(void)
+{
+	struct rd_cfg cfg;
+	const char *args[] = {
+		"upager-ringd", "--ring-fd", "0", "--batch", "32",
+		"--interval-ms", "10", "--swappiness", "0",
+		"--access-feed", "disabled", "--tie-seed", "1",
+		"--access-feed", "auto",
+	};
+	FILE *out = tmpfile();
+
+	CHECK(out != NULL);
+	CHECK(rd_parse_cli(11, args, &cfg, out) == 2); /* no seed */
+	CHECK(rd_parse_cli(13, args, &cfg, out) == 0 && !strcmp(cfg.feed_mode, "disabled"));
+	CHECK(rd_parse_cli(15, args, &cfg, out) == 2); /* duplicate */
+	args[10] = "auto";
+	CHECK(rd_parse_cli(13, args, &cfg, out) == 0 && !strcmp(cfg.feed_mode, "auto"));
+	args[10] = "all-loads";
+	CHECK(rd_parse_cli(13, args, &cfg, out) == 0 && !strcmp(cfg.feed_mode, "all-loads"));
+	args[10] = "software";
+	CHECK(rd_parse_cli(13, args, &cfg, out) == 2);
+	args[10] = "auto";
+	args[2] = "4"; /* reserved for the sealed registration */
+	CHECK(rd_parse_cli(13, args, &cfg, out) == 2);
+	fclose(out);
+}
+
+static int scope_case(const uint64_t scope[4], size_t bytes, int seals, struct rd_cfg *cfg)
+{
+	int fd = memfd_create("scope-test", MFD_ALLOW_SEALING | MFD_CLOEXEC);
+	int rc;
+
+	CHECK(fd >= 0);
+	CHECK(write(fd, scope, bytes) == (ssize_t)bytes);
+	CHECK(fcntl(fd, F_ADD_SEALS, seals) == 0);
+	rc = rd_read_scope(fd, cfg);
+	CHECK(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+	return rc;
+}
+
+static void test_access_scope(void)
+{
+	const int seals = F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
+	struct rd_cfg cfg = { 0 };
+	uint64_t scope[4] = { getppid(), 0x4000000, 0x6000000, 0 };
+
+	CHECK(scope_case(scope, 24, seals, &cfg) == 0);
+	CHECK(!memcmp(scope, cfg.scope, sizeof(cfg.scope)));
+	CHECK(scope_case(scope, 16, seals, &cfg) == -EINVAL);
+	CHECK(scope_case(scope, 32, seals, &cfg) == -EINVAL);
+	CHECK(scope_case(scope, 24, 0, &cfg) == -EINVAL);
+	CHECK(scope_case(scope, 24, seals & ~F_SEAL_WRITE, &cfg) == -EINVAL);
+	CHECK(scope_case(scope, 24, seals & ~F_SEAL_SHRINK, &cfg) == -EINVAL);
+	CHECK(scope_case(scope, 24, seals & ~F_SEAL_GROW, &cfg) == -EINVAL);
+	scope[0]++;
+	CHECK(scope_case(scope, 24, seals, &cfg) == -EINVAL);
+	scope[0]--;
+	scope[2]++;
+	CHECK(scope_case(scope, 24, seals, &cfg) == -EINVAL);
+	scope[2] = scope[1] + 4096;
+	CHECK(scope_case(scope, 24, seals, &cfg) == -EINVAL);
+}
+
+/* Feed a synthetic positive after the real ring inventory was assembled.
+ * The disabled feed never makes a perf syscall. The selector sees one
+ * stable cold hit, one new mapping, and one already-young page. */
+static void test_access_join(void)
+{
+	struct rd_cfg cfg = {
+		.ring_fd = 3, .interval_ms = 50, .hold_ms = 500, .batch = 32,
+		.random_ties = true, .tie_seed = 12345, .feed_mode = "disabled",
+		.scope = { getppid(), 0x4000000, 0x6000000 },
+	};
+	struct sim_kernel k;
+	struct up_ring_client *r;
+	struct rd_ctx c;
+	struct upm_page_info pi;
+	FILE *out = tmpfile();
+	int err;
+
+	sim_init(&k, CHG_IMMEDIATE_OK);
+	k.pages[0] = k.pages[1] = AP_FEED_HALF;
+	r = sim_client(&k);
+	CHECK(out && !rd_init(&c, &cfg, r, k.sig_pfd[0], &err));
+	CHECK(!rd_step_unarmed(&c, false, out));
+	CHECK(c.feed && !c.feed->active);
+	for (int step = 0; step < 4; step++) {
+		struct ap_report report = {
+			.source = "pebs", .reason = "ok", .samples = 3, .valid = 3,
+		};
+
+		report.hits[1][0] = report.hits[1][32] = report.hits[1][33] = 1;
+		if (step == 0)
+			c.sampling_gap = true;
+		if (step == 1)
+			k.has_last = false;
+		if (step == 3)
+			k.live_pa[UP_MGLRU_PAGES + 33] = sim_pa(8000);
+		CHECK(!up_ring_refresh(r, c.ep));
+		CHECK(!rd_process_epoch(&c, out, &report, true));
+		if (step < 2) {
+			CHECK(!strcmp(report.source, "pte") && !strcmp(report.reason, "scope_gap"));
+			CHECK(!report.hits[1][32] && !c.armed);
+		} else {
+			CHECK(!strcmp(report.source, "pebs"));
+			CHECK(upm_page_info(c.v, UP_MGLRU_PAGES + 32, &pi) == UPM_OK &&
+			      !pi.eligible && !pi.selected);
+		}
+	}
+	CHECK(c.armed && c.npicks == 30 && c.draws == 1 && !c.feed->active);
+	for (unsigned i = 0; i < c.npicks; i++)
+		CHECK(c.picks[i].cookie == UP_MGLRU_PAGES + 34 + i);
+	CHECK(!rd_disarm_for_shutdown(&c, out));
+	CHECK(c.confirmed_total == 30 && !k.non_cold_nominated_bug && !k.hot_reclaimed_bug);
+	rd_free(&c);
+	up_ring_close(r);
+	sim_free(&k);
+	fclose(out);
+}
+
 int main(void)
 {
+	test_access_cli();
+	test_access_scope();
+	test_access_join();
 	test_multi_round_cold_reclaim_and_partial_accounting();
 	test_hold_timeout_cancel_and_resume();
 	test_pre_done_invalidation_no_busyloop_and_error_dones();

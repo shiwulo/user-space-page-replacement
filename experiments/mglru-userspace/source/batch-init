@@ -125,6 +125,10 @@ for mode in $cases; do
         /bin/access-pte || rc=$?
     elif [ "$mode" = access-tie-cold0 ] || [ "$mode" = access-tie-cold1 ]; then
         read -r seed </tie-seed
+        if [ -f /access-feed ]; then
+            read -r UPAGER_ACCESS_FEED </access-feed
+            export UPAGER_ACCESS_FEED
+        fi
         UPAGER_TIE_SEED="$seed" /bin/mglru-ringd-fixture "mglru-ringd-${mode##*-}" \
             >/ringd-log 2>/access-log || rc=$?
         $b cat /access-log /ringd-log

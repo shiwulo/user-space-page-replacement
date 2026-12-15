@@ -439,6 +439,24 @@ static unsigned char *map_file_slice(int disk, off_t off, size_t len)
 	return p;
 }
 
+/* The workload is the daemon's parent. Keep its two registered ranges off
+ * argv and out of the transcript. Pass the sealed scope only for feed tests.
+ */
+static uint64_t registered_scope[3];
+
+static void pass_feed_scope(void)
+{
+	int seals = F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
+	int fd = memfd_create("access-scope", MFD_ALLOW_SEALING);
+
+	if (fd < 0 || write(fd, registered_scope, sizeof(registered_scope)) !=
+	    (ssize_t)sizeof(registered_scope) || fcntl(fd, F_ADD_SEALS, seals) ||
+	    dup2(fd, 4) != 4)
+		_exit(126);
+	if (fd != 4)
+		close(fd);
+}
+
 static int create_bound_region(int ctl, unsigned char *anon, unsigned char *file, unsigned pages)
 {
 	int rfd = ioctl(ctl, UP_PRE_REGION_CREATE);
@@ -448,6 +466,9 @@ static int create_bound_region(int ctl, unsigned char *anon, unsigned char *file
 	check_owner(!ioctl(rfd, UP_PRE_REGION_SET, &reg), "region set anon");
 	reg.start = (uintptr_t)file;
 	check_owner(!ioctl(rfd, UP_PRE_REGION_FILE_SET, &reg), "region set file");
+	registered_scope[0] = getpid();
+	registered_scope[1] = (uintptr_t)anon;
+	registered_scope[2] = (uintptr_t)file;
 	return rfd;
 }
 
@@ -706,11 +727,16 @@ static void spawn_ringd_daemon(int *ring_fd_inout, struct line_reader *lr_out)
 
 		const char *seed = getenv("UPAGER_TIE_SEED");
 		if (seed) {
+			const char *feed = getenv("UPAGER_ACCESS_FEED");
+
+			if (feed)
+				pass_feed_scope();
 			execl("/bin/upager-ringd", "upager-ringd",
 			      "--ring-fd", ring_str, "--interval-ms", int_str,
 			      "--batch", batch_str, "--swappiness", "0",
 			      "--hold-ms", hold_str, "--max-dones", dones_str,
-			      "--tie-seed", seed, (char *)NULL);
+			      "--tie-seed", seed, feed ? "--access-feed" : (char *)NULL,
+			      feed, (char *)NULL);
 			_exit(127);
 		}
 		execl("/bin/upager-ringd", "upager-ringd",
@@ -893,7 +919,12 @@ static int run_owner_child(const char *mode, int cold1, int to_parent, int from_
 					fail_verify("malformed or error SAMPLE line");
 
 				/* Immediately re-read the hot half on every SAMPLE tick. */
-				touch_hot_file(file, hot_start);
+				/* Repeat the same 128 hot accesses to cross the hardware
+				 * sampling period. Keep the touched set identical. */
+				unsigned passes = getenv("UPAGER_ACCESS_FEED") ? 512 : 1;
+
+				for (unsigned pass = 0; pass < passes; pass++)
+					touch_hot_file(file, hot_start);
 				hot_touches++;
 
 				total_samples++;

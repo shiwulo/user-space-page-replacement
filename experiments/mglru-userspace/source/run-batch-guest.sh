@@ -40,6 +40,12 @@ elif [[ $suite == access-tie-cold[01] ]]; then
     seed=${UPAGER_TIE_SEED:-12345}
     [[ $seed =~ ^(0|[1-9][0-9]{0,9})$ && $seed -le 4294967295 ]] || exit 2
     echo "$seed" >root/tie-seed
+    feed=${UPAGER_ACCESS_FEED:-}
+    case "$feed" in
+        "") ;;
+        disabled|auto|all-loads) echo "$feed" >root/access-feed ;;
+        *) echo "invalid UPAGER_ACCESS_FEED" >&2; exit 2 ;;
+    esac
     "${CC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror -static -Iinclude \
         "$src/mglru-ringd-fixture.c" -o root/bin/mglru-ringd-fixture
     "${CC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror -static -Iinclude \
@@ -97,6 +103,9 @@ fi
 sha256sum bzImage initrd.gz root/init root/bin/* *.raw > manifest.before
 if [[ -f root/tie-seed ]]; then
     sha256sum root/tie-seed >> manifest.before
+    if [[ -f root/access-feed ]]; then
+        sha256sum root/access-feed >> manifest.before
+    fi
 fi
 memory=(-m 768M)
 if [[ $nodes == 2 && $cpus == 2 ]]; then
@@ -129,6 +138,6 @@ if [[ $suite == access-* ]]; then
     sha256sum qemu-cpu.txt >> manifest.after
 fi
 if [[ $suite == access-* ]]; then
-    exec python3 -B "$src/check_access.py" "$suite" serial.raw "${seed:-}"
+    exec python3 -B "$src/check_access.py" "$suite" serial.raw "${seed:-}" "${feed:-}"
 fi
 python3 -B "$src/check_batch_run.py" "$suite" serial.raw
