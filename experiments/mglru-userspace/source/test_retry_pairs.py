@@ -32,3 +32,23 @@ class TestPair(unittest.TestCase):
                             ("switched", {0}), ("switched", {64, 65})):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 pair_order({**pairs, key: values}, 577, 111)
+
+    def test_mirror(self):
+        from check_reuse import read_map
+        expected = list(range(1023, 511, -1))
+        lines = [f"QD_MAP gen=2 start={i} slots=" + "".join(f"{j:04x}" for j in expected[i:i+128])
+                 for i in range(0, 512, 128)]
+        def parse(rows):
+            it = iter(rows)
+            return read_map(lambda _: next(it), 2)
+        self.assertEqual(parse(lines), expected)
+        for bad in (lines[0][:-1], lines[1], lines[0].replace("03ff", "0200"),
+                    lines[0].replace("gen=2", "gen=3")):
+            with self.assertRaises(ValueError):
+                parse([bad] + lines[1:])
+        checked = {510, 511}
+        pairs = dict(checked=checked, blocked=checked, switched=checked, both=set())
+        self.assertEqual(pair_order(pairs, 514, 512, expected)[510:], [513, 512, 511, 510])
+        for bad in (expected[:-1], [511]+expected[1:], [1024]+expected[1:], [512]+expected[1:]):
+            with self.assertRaises(ValueError):
+                pair_order(pairs, 514, 512, bad)

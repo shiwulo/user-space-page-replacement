@@ -19,6 +19,8 @@ struct ub_reuse {
 	struct up_retry_stamps *stamps;
 	struct up_retry_pairs *pairs;
 	const u16 *order;
+	const u16 *partner;
+	bool mapped;
 	bool ordered;
 	struct ub_capture cap;
 	struct folio *held[UP_REUSE_MAX];
@@ -563,6 +565,22 @@ static ssize_t ub_ticket_read(struct file *file, char __user *buf, size_t n, lof
 	return simple_read_from_buffer(buf, n, off, t->offer, t->windows * sizeof(t->offer[0]));
 }
 
+static noinline bool ub_partner_valid(const u16 *partner)
+{
+	DECLARE_BITMAP(seen, UP_REUSE_MAX / 2);
+	unsigned int i;
+
+	bitmap_zero(seen, UP_REUSE_MAX / 2);
+	for (i = 0; i < UP_REUSE_MAX / 2; i++) {
+		unsigned int j = partner[i] - UP_REUSE_MAX / 2;
+
+		if (j >= UP_REUSE_MAX / 2 || test_bit(j, seen))
+			return false;
+		__set_bit(j, seen);
+	}
+	return true;
+}
+
 static noinline bool ub_order_valid(const u16 *order)
 {
 	DECLARE_BITMAP(seen, UP_ORDER_SLOTS);
@@ -591,7 +609,8 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 	bool empty_table = false, release = false;
 	bool paired = t->quota && t->quota->paired;
 	bool ordered = paired && t->quota->reuse && t->quota->reuse->ordered;
-	const u16 *order = NULL;
+	bool mapped = ordered && t->quota->reuse->mapped;
+	const u16 *order = NULL, *partner = NULL;
 	bool file_only = t->quota && t->quota->file_only;
 	bool span = file_only && t->windows == UP_SPAN_WINDOWS;
 	bool wide = t->quota && t->windows == UP_WIDE_WINDOWS;
@@ -605,7 +624,8 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 	unsigned int per_class = paired ? t->windows - UP_SPAN_WINDOWS : t->windows / (quad ? 4 : tri ? 3 : 2);
 	const u16 *anon = NULL, *file_budget = NULL, *age = NULL, *age_anon = NULL;
 
-	if (n != (ordered ? sizeof(struct up_bg_order_reply) :
+	if (n != (mapped ? sizeof(struct up_bg_map_reply) :
+		  ordered ? sizeof(struct up_bg_order_reply) :
 		  paired && t->quota->reuse ? sizeof(struct up_bg_reuse_reply) :
 		  paired && t->windows == UP_LONG_WINDOWS ? sizeof(struct up_bg_long_reply) :
 		  paired ? sizeof(struct up_bg_pair_reply) :
@@ -665,6 +685,11 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 					goto invalid;
 				if (ordered) {
 					order = ((struct up_bg_order_reply *)r)->order;
+					if (mapped) {
+						partner = ((struct up_bg_map_reply *)r)->partner;
+						if (!ub_partner_valid(partner))
+							goto invalid;
+					}
 					if (!ub_order_valid(order))
 						goto invalid;
 				}
@@ -822,8 +847,10 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 		struct up_quota_result *result = &t->quota->result.quad.tri.base;
 
 		t->quota->table = r;
-		if (ordered)
+		if (ordered) {
 			t->quota->reuse->order = order;
+			t->quota->reuse->partner = partner;
+		}
 		t->quota->anon = anon;
 		t->quota->file = file_budget;
 		result->anon.selected = result->anon.queued = first;
@@ -1194,7 +1221,8 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 		      enum lru_list lru, bool chain, bool background, unsigned int joint_cmd)
 {
 	bool audit = joint_cmd == UP_PRE_BIND_BG_AUDIT;
-	bool partner = joint_cmd == UP_PRE_BIND_BG_PARTNER;
+	bool mapped = joint_cmd == UP_PRE_BIND_BG_MAP;
+	bool partner = mapped || joint_cmd == UP_PRE_BIND_BG_PARTNER;
 	bool clocked = partner || joint_cmd == UP_PRE_BIND_BG_CLOCK;
 	bool ordered = clocked || joint_cmd == UP_PRE_BIND_BG_ORDER;
 	bool reuse = ordered || audit || joint_cmd == UP_PRE_BIND_BG_REUSE;
@@ -1264,6 +1292,7 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 				goto put_fd;
 			}
 			t->quota->reuse->ordered = ordered;
+			t->quota->reuse->mapped = mapped;
 			if (ordered)
 				t->quota->reuse->misses = (void *)(t->quota->reuse + 1);
 			if (clocked)
@@ -1348,6 +1377,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    cmd != UP_PRE_BIND_EARLY && cmd != UP_PRE_BIND_BUDGET &&
 	    cmd != UP_PRE_BIND_QUAD && cmd != UP_PRE_BIND_TAIL &&
 	    cmd != UP_PRE_BIND_BG_TAIL && cmd != UP_PRE_BIND_BG_WIDE &&
+	    cmd != UP_PRE_BIND_BG_MAP &&
 	    cmd != UP_PRE_BIND_BG_PARTNER &&
 	    cmd != UP_PRE_BIND_BG_CLOCK && cmd != UP_PRE_BIND_BG_ORDER && cmd != UP_PRE_BIND_BG_AUDIT && cmd != UP_PRE_BIND_BG_REUSE &&
 	    cmd != UP_PRE_BIND_BG_LOG && cmd != UP_PRE_BIND_BG_LONG && cmd != UP_PRE_BIND_BG_PAIR && cmd != UP_PRE_BIND_BG_SPAN &&
@@ -1398,6 +1428,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	case UP_PRE_BIND_BG_FILE:
 		rc = ub_install(memcg, NULL, LRU_INACTIVE_FILE, false, true, cmd);
 		break;
+	case UP_PRE_BIND_BG_MAP:
 	case UP_PRE_BIND_BG_PARTNER:
 	case UP_PRE_BIND_BG_CLOCK:
 	case UP_PRE_BIND_BG_ORDER:

@@ -61,7 +61,8 @@ def verify_bg(take, suite):
     probe = suite in ("kswapd-bg-probe-low", "kswapd-bg-probe-high")
     flip = suite in ("kswapd-bg-lfu-flip", "kswapd-bg-lru-flip")
     history_guard = suite == "kswapd-bg-historyguard"
-    partner = suite in ("kswapd-bg-lfu-two-pair", "kswapd-bg-lru-two-pair")
+    mirror = suite in ("kswapd-bg-lfu-two-mirror", "kswapd-bg-lru-two-mirror")
+    partner = mirror or suite in ("kswapd-bg-lfu-two-pair", "kswapd-bg-lru-two-pair")
     clocked = partner or suite in ("kswapd-bg-lfu-two-time", "kswapd-bg-lru-two-time")
     auto = clocked or suite in ("kswapd-bg-lfu-two-auto", "kswapd-bg-lru-two-auto")
     warm = auto or suite in ("kswapd-bg-lfu-two-warm", "kswapd-bg-lru-two-warm")
@@ -71,7 +72,7 @@ def verify_bg(take, suite):
     if history_guard:
         policy = "bg-lfu-live"
     elif flip or warm:
-        policy = policy[:-5]
+        policy = policy[:-7] if mirror else policy[:-5]
     elif probe:
         policy = policy.replace("probe", "keep")
     elif one and not recorded:
@@ -83,12 +84,12 @@ def verify_bg(take, suite):
     files = span or suite == "kswapd-bg-file"
     trim = files or suite == "kswapd-bg-trim"
     guard = suite == "kswapd-bg-trim-guard"
-    if trim or guard or suite in ("kswapd-bg-pairguard", "kswapd-bg-reuseguard", "kswapd-bg-orderguard"):
+    if trim or guard or suite in ("kswapd-bg-pairguard", "kswapd-bg-reuseguard", "kswapd-bg-orderguard", "kswapd-bg-mapguard"):
         check(take("MIX_BOOST ") == "MIX_BOOST disabled=1", suite)
     _, a, v0, w, c, vm, cg = read_wave(take, 1, refresh=False)
     check(not any(cg[0].values()), cg)
     carry = guard or trim or suite == "kswapd-bg-continue"
-    compact = carry or suite in ("kswapd-bg-pairguard", "kswapd-bg-reuseguard", "kswapd-bg-orderguard", "kswapd-bg-compact", "kswapd-bg-endguard", "kswapd-bg-offsetguard")
+    compact = carry or suite in ("kswapd-bg-pairguard", "kswapd-bg-reuseguard", "kswapd-bg-orderguard", "kswapd-bg-mapguard", "kswapd-bg-compact", "kswapd-bg-endguard", "kswapd-bg-offsetguard")
     alt = compact or suite == "kswapd-bg-alt"
     reserve = alt or suite == "kswapd-bg-reserve"
     stop = reserve or suite == "kswapd-bg-stop"
@@ -103,6 +104,8 @@ def verify_bg(take, suite):
     z = tagged(take, "MIX_STATE phase=after", STATE)
     v = tagged(take, "MIX_VM phase=after", VM)
     if compact:
+        if suite == "kswapd-bg-mapguard":
+            check(take("MIX_MAP ") == "MIX_MAP rejected=5 mirror=512", suite)
         if suite == "kswapd-bg-orderguard":
             check(take("MIX_ORDER ") == "MIX_ORDER rejected=5 reverse=3584", suite)
         if suite == "kswapd-bg-reuseguard":
@@ -163,7 +166,7 @@ def verify_bg(take, suite):
             timing = fields(take("MIX_RESUME "), "finished end")
             check(0 < start < timing["finished"] < start + 1_400_000_000 and
                   timing["end"] >= timing["finished"] + 2_200_000_000, timing)
-        fresh = verify_daemon(take, policy if span else "bg-file" if files else "bg-trim" if trim else "bg-compact", stop=carry, warm=auto, clocked=clocked, partner=partner)
+        fresh = verify_daemon(take, policy if span else "bg-file" if files else "bg-trim" if trim else "bg-compact", stop=carry, warm=auto, clocked=clocked, partner=partner, mirror=mirror)
         check(len(fresh) == 2, suite)
         retired_live = not expiry and policy in LONG and fresh[1]["reason"] == "stop"
         reason = "pri" if carry and not retired_live else "stop"
@@ -278,7 +281,7 @@ def verify_bg(take, suite):
                       not t[k]["dropped"] for k in NAMES), taken)
         else:
             check(vm2 == v and all(final[k] == z[k] for k in z if k != "bytes"), final)
-    if trim or guard or suite in ("kswapd-bg-pairguard", "kswapd-bg-reuseguard", "kswapd-bg-orderguard"):
+    if trim or guard or suite in ("kswapd-bg-pairguard", "kswapd-bg-reuseguard", "kswapd-bg-orderguard", "kswapd-bg-mapguard"):
         check(take("MIX_BOOST ") == "MIX_BOOST restored=1", suite)
     check(take("MIX_READ ") == "MIX_READ data_ok=1 oom=0 killed=0", suite)
     check(take("END ") == f"END {suite} 0", suite)

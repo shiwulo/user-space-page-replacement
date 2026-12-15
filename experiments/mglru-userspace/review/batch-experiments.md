@@ -2596,3 +2596,22 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - kswapd-bg-lfu-two-pair 符合序列 `d5a07fd33dee0d14fa45f42b71a4a7eb9af8cf9cbec230429ddf02b9736e6dd2`
 - kswapd-bg-lru-two-pair 符合序列 `34f789b9439267557f7a337c5e7cfbf52b27011ae4172d2c844e35f87f4ac5c9`
 - kswapd-bg-lru-two-pair 符合序列 `719843cbb699251b92ea19dc35145647d6719160ceb48cf69886f28ccad9dd37`
+
+### 247–248　由 daemon 指定二取配對
+
+命令 70 使用 512 個 16 位元位置，須恰為 512 到 1023 的排列。daemon 的 `--retry-mirror` 送出 1023−i，序列逐段記錄並獨立驗算。保留數不足時只略過缺少夥伴的那一對。原始與鏡像兩種配對在 0 至 1024 個保留位置的合成測試皆過。核心建置無警告，95 項離線測試通過。
+
+247 四窗通過。缺表、低於 512、高於 1023、重複位置、再次提交均拒收，同票修正後可提交。舊排序對照通過。LFU 二取 914 頁，檢查 512 對，未觸發交換。LRU 無二取。
+
+248 三窗只有固定配對 LRU 對照通過，鏡像 LRU 在準備期已觸發背景回收。鏡像 LFU 二取 936 頁，檢查 512 對，其中 144 個前位仍寫回，110 對兩側均寫回。將 622–655 反向提前至 368–401，34 頁全部實收。這些頁原先都在前 936 位內，故只觀察到順序改變，沒有新增前綴外的實收頁。仍有 254 頁隔離時寫回，整窗拒收。不得把提前數當作淨收益。
+
+- 247 映像 SHA-256 `c228f8863accad983f96f0200a21f1048bacb9fde60572c72e4e83db8bea44af`
+- kswapd-bg-lfu-two-mirror 符合序列 `67a1fa0c251751613c82009fd3bcd1f1174b8dbbb81396b4f173dc12c6358518`
+- kswapd-bg-lru-two-mirror 符合序列 `8709de09675b97a1706ee73827d655d3fcaacbe919ef27011c2194d444d8c076`
+- kswapd-bg-mapguard 符合序列 `1c10101d650d583f2b7aeb8402b0201772672a9672a7c983e61f9bef6b72db47`
+- kswapd-bg-orderguard 符合序列 `3d0e10cabac2b860c0601297f0a1a5e87c3852f3d2ecfa0fda6180bd83ffb8f5`
+
+- 248 映像 SHA-256 `c228f8863accad983f96f0200a21f1048bacb9fde60572c72e4e83db8bea44af`
+- kswapd-bg-lfu-two-mirror 失敗序列 `579452b1a6b5eb8f740034ab2126b5cca835c7c96b5100ac36d674afc5fb9a92`
+- kswapd-bg-lru-two-mirror 失敗序列 `fa0ba0503c4575e1f3a51add2f470c6ae9591563da336d9c466f1e5bdad0c7f4`
+- kswapd-bg-lru-two-pair 符合序列 `a6814265e9925f121993b4a03095cfe763cc4bbc87405858007571fb52b13fda`

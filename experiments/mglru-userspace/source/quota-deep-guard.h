@@ -449,13 +449,13 @@ static void reuse_guards(int ctl, int cg)
 	puts("MIX_REUSE rejected=5 alternating=1024 saved=0");
 }
 
-static void order_guards(int ctl, int cg)
+static void order_guards(int ctl, int cg, int mapped)
 {
 	struct up_batch_offer offers[UP_LONG_WINDOWS];
 	struct up_bg_order_reply q = {};
 	struct up_bg_log_result result;
 	struct up_reuse_info info, empty = {};
-	int fd = ioctl(ctl, UP_PRE_BIND_BG_ORDER, &cg);
+	int fd = ioctl(ctl, mapped ? UP_PRE_BIND_BG_MAP : UP_PRE_BIND_BG_ORDER, &cg);
 
 	check(fd >= 0 && read(fd, offers, sizeof(offers)) == sizeof(offers), "order offers");
 	struct up_pre_indices ix = { .fd = -1, .window = UP_LONG_ANON_WINDOWS - 1,
@@ -476,6 +476,29 @@ static void order_guards(int ctl, int cg)
 	q.base.base.anon[2048] = q.base.base.file[2048] = 2048;
 	for (unsigned i = 0; i < UP_ORDER_SLOTS; i++)
 		q.order[i] = UP_ORDER_SLOTS - 1 - i;
+	if (mapped) {
+		struct up_bg_map_reply m = { .base = q };
+		struct up_retry_pairs pairs, zero = {};
+
+		deep_rejected(fd, &q, sizeof(q), EMSGSIZE, "missing map");
+		for (unsigned i = 0; i < 512; i++)
+			m.partner[i] = 1023 - i;
+		m.partner[0] = 511;
+		deep_rejected(fd, &m, sizeof(m), EINVAL, "front half");
+		m.partner[0] = 1024;
+		deep_rejected(fd, &m, sizeof(m), EINVAL, "past rear");
+		m.partner[0] = 512;
+		deep_rejected(fd, &m, sizeof(m), EINVAL, "duplicate partner");
+		m.partner[0] = 1023;
+		check(write(fd, &m, sizeof(m)) == sizeof(m), "mirror commit");
+		deep_rejected(fd, &m, sizeof(m), ESTALE, "mirror repeat");
+		check(!ioctl(fd, UP_PRE_LOG_RETIRE, &result) && !result.base.quad.tri.base.count &&
+		      !ioctl(fd, UP_PRE_RETRY_PAIRS, &pairs) && !memcmp(&pairs, &zero, sizeof(zero)),
+		      "idle mirror");
+		check(!close(fd), "mirror close");
+		puts("MIX_MAP rejected=5 mirror=512");
+		return;
+	}
 	deep_rejected(fd, &q, sizeof(q.base), EMSGSIZE, "missing order");
 	q.order[0] = UP_ORDER_SLOTS;
 	deep_rejected(fd, &q, sizeof(q), EINVAL, "ordinal past end");

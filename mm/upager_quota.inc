@@ -375,11 +375,11 @@ static void ub_pair_retry(struct ub_reuse *u, unsigned int start, unsigned int n
 	unsigned int i;
 
 	for (i = start; i < start + n && i < UP_REUSE_MAX / 2; i++) {
-		unsigned int j = i + UP_REUSE_MAX / 2;
+		unsigned int j = u->partner ? u->partner[i] : i + UP_REUSE_MAX / 2;
 		u64 bit = BIT_ULL(i % 64);
 
 		if (j >= u->info.retry.selected)
-			break;
+			continue;
 		p->checked[i / 64] |= bit;
 		if (!folio_test_writeback(u->held[i]))
 			continue;

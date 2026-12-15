@@ -93,19 +93,36 @@ def read_pairs(take, gen):
             for k, mask in zip(names, m.groups())}
 
 
-def pair_order(pairs, count, taken):
+def read_map(take, gen):
+    mapping = []
+    for i in range(0, 512, 128):
+        prefix = f"QD_MAP gen={gen} start={i} slots="
+        line = take(prefix)
+        slots = line[len(prefix):]
+        check(line.startswith(prefix) and re.fullmatch("[0-9a-f]{512}", slots), line)
+        mapping.extend(int(slots[j:j+4], 16) for j in range(0, 512, 4))
+    check(mapping == list(range(1023, 511, -1)), "daemon mirror")
+    return mapping
+
+
+def pair_order(pairs, count, taken, mapping=None):
     checked, blocked = pairs["checked"], pairs["blocked"]
     both, switched = pairs["both"], pairs["switched"]
     check(0 <= taken <= count <= 1024, "pair bounds")
-    check(checked == set(range(min(taken, max(0, count-512)))) and blocked <= checked and
+    if mapping is None:
+        mapping = range(512, 1024)
+    check(sorted(mapping) == list(range(512, 1024)), "partner permutation")
+    expected = {i for i, j in enumerate(mapping) if i < taken and j < count}
+    check(checked == expected and blocked <= checked and
           both | switched == blocked and both.isdisjoint(switched), "pair decisions")
     order = list(range(count))
     for i in switched:
-        order[i], order[i+512] = order[i+512], order[i]
+        j = mapping[i]
+        order[i], order[j] = order[j], order[i]
     return order
 
 
-def read_reuse(take, g, policy, pairs=None):
+def read_reuse(take, g, policy, pairs=None, mapping=None):
     gen = g["gen"]
     bits = read_masks(take, "QD_REUSE", gen, "allow sent saved consumed isolated reclaimed")
     t = fields(take("QD_RETRY "), "gen " + CLASS)
@@ -126,12 +143,14 @@ def read_reuse(take, g, policy, pairs=None):
           <= bits["sent"] & bits["allow"], "reuse ancestry")
     saved = [i for i in order if i in bits["saved"]]
     if pairs is not None:
-        permutation = pair_order(pairs, len(saved), t["taken"])
+        permutation = pair_order(pairs, len(saved), t["taken"], mapping)
+        outside = set(saved[t["taken"]:])
         saved = [saved[i] for i in permutation]
         g["retry_order"] = permutation
         promoted = {saved[i] for i in pairs["switched"]}
         print("partner", {k: len(v) for k, v in pairs.items()},
-              "promoted reclaimed", len(promoted & bits["reclaimed"]))
+              "promoted reclaimed", len(promoted & bits["reclaimed"]),
+              "from outside FIFO prefix", len(promoted & outside & bits["reclaimed"]))
     g["saved_fifo"] = saved
     check(bits["consumed"] == set(saved[:t["taken"]]), "reuse FIFO")
     check(t["selected"] == len(saved) == a["selected"] - 3584 and

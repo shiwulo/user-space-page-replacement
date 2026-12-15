@@ -53,6 +53,7 @@ union wire_reply {
 	struct up_bg_long_reply longer;
 	struct up_bg_reuse_reply reuse;
 	struct up_bg_order_reply ordered;
+	struct up_bg_map_reply mapped;
 };
 
 /* Ordered page offsets for a single mapping, oldest first. */
@@ -824,7 +825,17 @@ static uint64_t keep_offset(const struct up_batch_offer *offers, const struct re
 	return best;
 }
 
-static int warm_best, retry_clock, pair_retry;
+static int warm_best, retry_clock, pair_retry, mirror_retry;
+
+static void report_map(uint64_t gen, const struct up_bg_map_reply *m)
+{
+	for (unsigned i = 0; i < UP_REUSE_MAX / 2; i += 128) {
+		printf("QD_MAP gen=%" PRIu64 " start=%u slots=", gen, i);
+		for (unsigned j = i; j < i + 128; j++)
+			printf("%04x", (unsigned)m->partner[j]);
+		putchar('\n');
+	}
+}
 
 static void report_pairs(uint64_t gen, const struct up_retry_pairs *pairs)
 {
@@ -1024,6 +1035,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		struct up_node_bind node = { .cgfd = cg, .nid = nid };
 		int fd = nid >= 0 ? ioctl(ctl, scope == 2 ? UP_PRE_BIND_TIMED : scope ? UP_PRE_BIND_SCOPE : UP_PRE_BIND_NODE, &node) :
 			 ioctl(ctl, proactive_mode(p) ? UP_PRE_BIND_PROACTIVE :
+			       mirror_retry ? UP_PRE_BIND_BG_MAP :
 			       pair_retry ? UP_PRE_BIND_BG_PARTNER :
 			       retry_clock ? UP_PRE_BIND_BG_CLOCK :
 			       order_mode(p) ? UP_PRE_BIND_BG_ORDER :
@@ -1080,6 +1092,11 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			rc = prepare(q, r, p, last);
 		if (!rc && order_mode(p))
 			order_anon(&buf.ordered, q, p);
+		if (!rc && mirror_retry) {
+			for (unsigned j = 0; j < UP_REUSE_MAX / 2; j++)
+				buf.mapped.partner[j] = UP_REUSE_MAX - 1 - j;
+			r.size = sizeof(buf.mapped);
+		}
 		if (!rc && (p == BG_REUSE_NEW || p == BG_REUSE_AUDIT))
 			allow_new(&buf.reuse, q);
 		if (!rc && gen == 1 && live_mode(p)) {
@@ -1179,6 +1196,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			return err;
 		if (rc)
 			return rc;
+		if (mirror_retry)
+			report_map(gen, &buf.mapped);
 		if (pair_retry)
 			report_pairs(gen, &pairs);
 		if (order_mode(p))
@@ -1250,7 +1269,8 @@ static int parse_node(const char *s)
 int main(int argc, char **argv)
 {
 	const char *path = NULL, *name = NULL, *mapping = NULL, *events = NULL;
-	pair_retry = argc > 1 && !strcmp(argv[argc - 1], "--retry-pair");
+	mirror_retry = argc > 1 && !strcmp(argv[argc - 1], "--retry-mirror");
+	pair_retry = mirror_retry || (argc > 1 && !strcmp(argv[argc - 1], "--retry-pair"));
 	retry_clock = pair_retry || (argc > 1 && !strcmp(argv[argc - 1], "--retry-clock"));
 	argc -= retry_clock;
 	warm_best = argc == 10 && !strcmp(argv[9], "--warm-best");
@@ -1297,7 +1317,7 @@ int main(int argc, char **argv)
 	    (refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only)] [--mapping PATH (file retention)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)] [--retry-clock | --retry-pair]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only)] [--mapping PATH (file retention)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)] [--retry-clock | --retry-pair | --retry-mirror]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

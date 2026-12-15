@@ -423,6 +423,15 @@ struct up_retry_pairs {
 #define UP_PRE_BIND_BG_PARTNER _IOW(0xb7, 68, __s32)
 #define UP_PRE_RETRY_PAIRS _IOR(0xb7, 69, struct up_retry_pairs)
 
+/* Userspace selects a permutation of [512,1024) in saved FIFO space.
+ * A missing partner in a partial FIFO leaves that position unchanged.
+ */
+struct up_bg_map_reply {
+	struct up_bg_order_reply base;
+	__u16 partner[UP_REUSE_MAX / 2];
+};
+#define UP_PRE_BIND_BG_MAP _IOW(0xb7, 70, __s32)
+
 
 struct up_bg_compact_reply {
 	struct up_batch_reply masks[UP_COMPACT_WINDOWS];

@@ -422,7 +422,9 @@ int main(int argc, char **argv)
 	if (argc == 2)
 		prefix = history_guard || !strcmp(argv[1], "kswapd-bg-lfu-live") ? 2 :
 			 !strcmp(argv[1], "kswapd-bg-lru-live") ? 1 : 0;
-	pair_retries = argc == 2 && (!strcmp(argv[1], "kswapd-bg-lfu-two-pair") ||
+	mirror_retries = argc == 2 && (!strcmp(argv[1], "kswapd-bg-lfu-two-mirror") ||
+				       !strcmp(argv[1], "kswapd-bg-lru-two-mirror"));
+	pair_retries = argc == 2 && (mirror_retries || !strcmp(argv[1], "kswapd-bg-lfu-two-pair") ||
 				     !strcmp(argv[1], "kswapd-bg-lru-two-pair"));
 	sample_retries = argc == 2 && (pair_retries || !strcmp(argv[1], "kswapd-bg-lfu-two-time") ||
 				       !strcmp(argv[1], "kswapd-bg-lru-two-time"));
@@ -439,7 +441,7 @@ int main(int argc, char **argv)
 	}
 	int flip = argc == 2 && (!strcmp(argv[1], "kswapd-bg-lfu-flip") ||
 				 !strcmp(argv[1], "kswapd-bg-lru-flip"));
-	int lfu = argc == 2 && (prefix == 2 || !strcmp(argv[1], "kswapd-bg-lfu-two-pair") || !strcmp(argv[1], "kswapd-bg-lfu-two-time") || !strcmp(argv[1], "kswapd-bg-lfu-two-auto") || !strcmp(argv[1], "kswapd-bg-lfu-two-warm") || !strcmp(argv[1], "kswapd-bg-lfu-two") || !strcmp(argv[1], "kswapd-bg-lfu") ||
+	int lfu = argc == 2 && (prefix == 2 || !strcmp(argv[1], "kswapd-bg-lfu-two-mirror") || !strcmp(argv[1], "kswapd-bg-lfu-two-pair") || !strcmp(argv[1], "kswapd-bg-lfu-two-time") || !strcmp(argv[1], "kswapd-bg-lfu-two-auto") || !strcmp(argv[1], "kswapd-bg-lfu-two-warm") || !strcmp(argv[1], "kswapd-bg-lfu-two") || !strcmp(argv[1], "kswapd-bg-lfu") ||
 			       !strcmp(argv[1], "kswapd-bg-lfu-flip"));
 	history_run = two || prefix || flip || lfu || (argc == 2 && !strcmp(argv[1], "kswapd-bg-lru"));
 	if (flip)
@@ -462,7 +464,8 @@ int main(int argc, char **argv)
 		!strcmp(argv[1], "kswapd-bg-span-half") || !strcmp(argv[1], "kswapd-bg-span-cap")) ?
 		argv[1] + 7 : NULL;
 	int reuseguard = argc == 2 && !strcmp(argv[1], "kswapd-bg-reuseguard");
-	int orderguard = argc == 2 && !strcmp(argv[1], "kswapd-bg-orderguard");
+	int mapguard = argc == 2 && !strcmp(argv[1], "kswapd-bg-mapguard");
+	int orderguard = mapguard || (argc == 2 && !strcmp(argv[1], "kswapd-bg-orderguard"));
 	int pairguard = orderguard || reuseguard || (argc == 2 && !strcmp(argv[1], "kswapd-bg-pairguard"));
 	int fixed = pairguard || span || file_only || trim || (argc == 2 && !strcmp(argv[1], "kswapd-bg-trim-guard"));
 	int carry = (fixed && !pairguard) || (argc == 2 && !strcmp(argv[1], "kswapd-bg-continue"));
@@ -695,7 +698,7 @@ int main(int argc, char **argv)
 			if (positions)
 				file_presence(file, 0);
 			if (orderguard)
-				order_guards(ctl, cg);
+				order_guards(ctl, cg, mapguard);
 			else if (reuseguard)
 				reuse_guards(ctl, cg);
 			else if (pairguard)

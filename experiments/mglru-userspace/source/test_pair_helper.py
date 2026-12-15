@@ -28,6 +28,7 @@ typedef __u64 u64;
 #define swap(a,b) do { __typeof__(a) tmp = a; a = b; b = tmp; } while (0)
 struct ub_reuse {
     struct up_retry_pairs *pairs;
+    const unsigned short *partner;
     struct up_reuse_info info;
     unsigned *held[1024], entries[1024], origin[1024];
 };
@@ -37,10 +38,15 @@ static unsigned folio_test_writeback(unsigned *f) { return *f; }
 CASES = r"""
 int main(void)
 {
+    for (unsigned mirror = 0; mirror < 2; mirror++)
     for (unsigned count = 0; count <= 1024; count++) {
         struct up_retry_pairs p = {0};
         struct ub_reuse u = {.pairs = &p};
         unsigned flags[1024];
+        unsigned short map[512];
+        for (unsigned i = 0; i < 512; i++)
+            map[i] = mirror ? 1023-i : 512+i;
+        u.partner = mirror ? map : 0;
         u.info.retry.selected = count;
         for (unsigned i = 0; i < count; i++) {
             flags[i] = (i >> (i >= 512)) & 1;
@@ -54,17 +60,17 @@ int main(void)
                 n = count-pos;
             ub_pair_retry(&u, pos, n);
             for (unsigned i = pos; i < pos+n; i++) {
-                unsigned k = i % 512, j = i;
-                if (k+512 < count && flags[k] && !flags[k+512])
-                    j ^= 512;
+                unsigned k = i < 512 ? i : mirror ? 1023-i : i-512, j = i;
+                if (map[k] < count && flags[k] && !flags[map[k]])
+                    j = i < 512 ? map[k] : k;
                 assert(u.held[i] == flags+j && u.entries[i] == j+91 && u.origin[i] == 3583-j);
                 u.held[i] = 0;
             }
             pos += n;
         }
         for (unsigned i = 0; i < 512; i++) {
-            unsigned checked = i+512 < count, blocked = checked && flags[i];
-            unsigned both = blocked && flags[i+512];
+            unsigned checked = map[i] < count, blocked = checked && flags[i];
+            unsigned both = blocked && flags[map[i]];
             u64 bit = BIT_ULL(i%64);
             assert(!!(p.checked[i/64] & bit) == checked);
             assert(!!(p.blocked[i/64] & bit) == blocked);
