@@ -342,26 +342,33 @@ static int ub_ring_check_scope(struct ub_ring *b, void __user *arg)
 static void ub_trace_file_cmd(struct ub_ring *b, unsigned int cmd, int rc, u32 index,
 			      u32 batches, u32 marked)
 {
-	static atomic_t remaining = ATOMIC_INIT(16);
+	/* Four paired charges already take 15 records. Mark the extension
+	 * so a replay can distinguish a longer trace from the old cutoff.
+	 */
+	enum { limit = 32 };
+	static atomic_t remaining = ATOMIC_INIT(limit);
 	int left = atomic_dec_if_positive(&remaining);
+	int sample = limit - left;
 
 	if (left < 0)
 		return;
+	if (sample == 16)
+		pr_info("UP_CHARGE ring_limit=%d\n", limit);
 	/* Log the caller's captured cursor. A competing claim could already
 	 * have advanced the live one by the time this message is emitted.
 	 */
 	if (cmd == UP_RING_COOL_RUN)
 		pr_info("UP_CHARGE ring sample=%d tid=%d cgid=%llu op=%u seq=%llu rc=%d index=%u batches=%u marked=%u\n",
-			16 - left, current->pid, cgroup_id(b->scope->memcg->css.cgroup),
+			sample, current->pid, cgroup_id(b->scope->memcg->css.cgroup),
 			_IOC_NR(cmd), b->last->seq, rc, index, batches, marked);
 	else if (cmd == UP_RING_PEEK_RUN || cmd == UP_RING_REPLACE_RUN ||
 		 cmd == UP_RING_REPLACE_TRIM || cmd == UP_RING_REPLACE_SPARE)
 		pr_info("UP_CHARGE ring sample=%d tid=%d cgid=%llu op=%u seq=%llu rc=%d index=%u batches=%u\n",
-			16 - left, current->pid, cgroup_id(b->scope->memcg->css.cgroup),
+			sample, current->pid, cgroup_id(b->scope->memcg->css.cgroup),
 			_IOC_NR(cmd), b->last->seq, rc, index, batches);
 	else
 		pr_info("UP_CHARGE ring sample=%d tid=%d cgid=%llu op=%u seq=%llu rc=%d\n",
-			16 - left, current->pid, cgroup_id(b->scope->memcg->css.cgroup),
+			sample, current->pid, cgroup_id(b->scope->memcg->css.cgroup),
 			_IOC_NR(cmd), b->last->seq, rc);
 }
 
