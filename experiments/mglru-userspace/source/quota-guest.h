@@ -73,7 +73,7 @@ static pid_t launch_at(const char *policy, int single, int nid, const char *path
 			      "--direct-long", "0", "--mapping", "/dev/vdb", "--avoid-bitmap", "/exclusions",
 			      "--anon-percent", !strcmp(selector, "--ratio-auto") ? "auto" :
 			      !strcmp(selector, "--ratio-high") ? "25" : "12",
-			      "--single-wave", NULL);
+			      shift_heat ? NULL : "--single-wave", NULL);
 			_exit(127);
 		}
 		if (nid >= 0 && (!strcmp(selector, "--direct-bitmap") || !strcmp(selector, "--direct-long"))) {

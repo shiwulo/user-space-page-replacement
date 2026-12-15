@@ -20,15 +20,16 @@ static unsigned ticket_staged(int side, int scope)
 		if (sscanf(line, scope ? "QD_SCOPE nid=%d" : "QD_NODE nid=%d", &node) == 1) {
 			check(node == nid, "pair node");
 		} else if (sscanf(line, "QD_STAGED gen=%u", &gen) == 1) {
-			check(node == nid && gen == staged + 1 && gen <= 2 && staged == done,
+			check(node == nid && gen == staged + 1 && gen <= 2U + shift_heat && staged == done,
 			      "pair generation");
 			staged++;
 		} else if (sscanf(line, "QD_RETIRE gen=%u", &gen) == 1) {
-			check(!retired && gen == 1 && staged == 1 && strstr(line, " reason=timer "),
+			check(retired == done && gen == retired + 1 && staged == gen &&
+			      gen <= 1U + shift_heat && strstr(line, " reason=timer "),
 			      "pair premature retirement");
 			retired++;
 		} else if (sscanf(line, "QD_DONE gen=%u", &gen) == 1) {
-			check(!done && gen == 1 && retired == 1, "pair idle completion");
+			check(gen == done + 1 && retired == gen, "pair idle completion");
 			done++;
 		} else if (!strncmp(line, "QD_STOP ", 8)) {
 			check(0, "pair premature stop");

@@ -122,7 +122,8 @@ def read_busy(take, writer, retry=False):
 
 def verify_concurrent(take, suite):
     retry = suite in ("qd-proactive-retry0", "qd-proactive-retry1")
-    adaptive = suite in ("qd-direct-adaptive0", "qd-direct-adaptive1")
+    shift = suite in ("qd-direct-shift0", "qd-direct-shift1")
+    adaptive = shift or suite in ("qd-direct-adaptive0", "qd-direct-adaptive1")
     ratio = adaptive or suite in ("qd-direct-ratio0", "qd-direct-ratio1")
     fixed = ratio or suite in ("qd-direct-fixed0", "qd-direct-fixed1")
     direct_retry = fixed or suite in ("qd-direct-retry0", "qd-direct-retry1")
@@ -176,15 +177,17 @@ def verify_concurrent(take, suite):
         if direct:
             policy = "tail-full" if not ratio and side == high else "tail-half"
         gens = verify_daemon(take, policy, timed=timed, audit_file=audit, long_direct=direct_retry or suite[:-1] == "qd-direct-long",
-                             high=high if adaptive else None,
+                             high=high if adaptive else None, shift=shift,
                              percent=(25 if side == high else 12) if ratio and not adaptive else 0,
                              stride=side if side in absent else None, bitmap="both" if both else bitmap)
-        check(len(gens) == 2, suite)
-        idle, live = gens
-        check(idle["reason"] == "timer" and not idle["count"] and not idle["tail"]["calls"]
-              and all(idle[k]["queued"] == 1536 for k in NAMES), suite)
+        check(len(gens) == 2 + shift, suite)
+        live = gens[-1]
+        for idle in gens[:-1]:
+            check(idle["reason"] == "timer" and not idle["count"] and not idle["tail"]["calls"]
+                  and all(idle[k]["queued"] == 1536 for k in NAMES), suite)
+            if timed:
+                check(not idle["clusters"], suite)
         if timed:
-            check(not idle["clusters"], suite)
             clusters.append(cluster_intervals(live, writers[side]))
         seq.extend(g["seq_anon"] for g in gens)
         if side in absent:

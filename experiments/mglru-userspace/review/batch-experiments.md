@@ -2857,3 +2857,17 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - qd-direct-adaptive0 符合序列 `23d5228d8649ef3ae20ca2a5d1c6729191141adf74798f5882cb13a44af14f30`
 - qd-direct-adaptive1 符合序列 `f64dc1c15b718a0352ffb6efd5cdacace12958e697a208b46a5458d5c82e83ae`
 - qd-direct-ratio0 失敗序列 `1cf72e6ce284ddb216f6a83adbda265f341eecdb55151774ee61416be942faab`
+
+### 280–281 常駐服務熱度反轉
+
+同一對 daemon 連續三代，每次在閒置票有效時清除應用位圖並重新讀取、原子發布。兩側先後交換 192 與 48 頁讀取量。前兩代計時退役且無消費，第三代施壓。檢查每代候選交集、位圖與額度，駐留保護僅要求最新一代。通過的兩個方向均見一側比例 12→25→12，另一側 12→12→25。另兩窗各有一次重試失敗且同側失去 7 個最新重讀頁，均拒收。兩個舊對照和 103 項離線測試通過。
+
+- 280 映像 SHA-256 `238a1ee49498ab9673026a8c9df25254e0c56a2682209645c6cd1ad507301006`
+- qd-direct-shift0 失敗序列 `933ec5cabae8eba26d2254aef07d316b46edb4e9ed643d5144ad5a68076d05ab`
+- qd-direct-shift1 符合序列 `f230690067a03c1bfc5ed8e3fac8455c2134fbd9f4e871ef8bf75134d40d726a`
+
+- 281 映像 SHA-256 `238a1ee49498ab9673026a8c9df25254e0c56a2682209645c6cd1ad507301006`
+- qd-direct-adaptive0 符合序列 `ec72bb8c7cf5f123cc4894894228f88ae2e235e62b20ad7c3be4d7e3a187a57c`
+- qd-direct-shift0 符合序列 `4263373d7d19e8eaed20bb4718819594d2098e4b5972cd1fb6a4267f3808916c`
+- qd-direct-shift1 失敗序列 `a6ae184033edb5d3e0b0e6e9c340bac7915f4c49bfc914e90c3ae9c3e3cba1d7`
+- qd-proactive-scope1 符合序列 `d9e5227111e43e267f1efd160af628d639b0e2147ed8d4f15a4434fb1ee20229`

@@ -141,8 +141,9 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 	check(pair->inode[0] != pair->inode[1], "distinct scope");
 	scope_sample(&points[0], w);
 	for (unsigned i = 0; i < 2; i++)
-		check(ticket_staged(i, 1) == 2 && stamp_ns() - start < UINT64_C(2500000000),
-		      "concurrent second generation");
+		check(ticket_staged(i, 1) == 2U + shift_heat &&
+		      stamp_ns() - start < UINT64_C(2500000000) + shift_heat * UINT64_C(1400000000),
+		      "concurrent live generation");
 	/* Both children read exactly one byte from a common gate. */
 	pair->release = stamp_ns();
 	check(write(go[1], "RR", 2) == 2 && !close(go[1]), "release writers");

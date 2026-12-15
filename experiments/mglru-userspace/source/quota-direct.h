@@ -82,19 +82,26 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 			usleep(2000);
 		}
 	}
-	if (application_bits) {
+	for (unsigned phase = 0; application_bits && phase <= (unsigned)shift_heat; phase++) {
+		memset(application_bits, 0, 2048);
 		for (unsigned i = 0; i < 2; i++) {
 			if (!both_readers && i != full)
 				continue;
 			signal_fd(w[i].resume);
 			await_fd(w[i].touched);
-			close(w[i].touched);
+			if (phase == (unsigned)shift_heat)
+				close(w[i].touched);
 		}
 		publish_exclusions();
-		check(ticket_staged(0, 1) == 1 && ticket_staged(1, 1) == 1,
-		      "publish during first ticket");
+		check(ticket_staged(0, 1) == phase + 1 && ticket_staged(1, 1) == phase + 1,
+		      "publish during idle ticket");
+		while (ticket_staged(0, 1) != phase + 2 || ticket_staged(1, 1) != phase + 2) {
+			check(stamp_ns() - start < UINT64_C(2200000000) + phase * UINT64_C(1400000000),
+			      "bitmap refresh");
+			usleep(5000);
+		}
 	}
-	while (ticket_staged(0, 1) != 2 || ticket_staged(1, 1) != 2) {
+	while (!application_bits && (ticket_staged(0, 1) != 2 || ticket_staged(1, 1) != 2)) {
 		check(stamp_ns() - start < UINT64_C(2200000000), "direct refresh");
 		usleep(5000);
 	}
