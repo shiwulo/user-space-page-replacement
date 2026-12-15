@@ -100,7 +100,7 @@ static pid_t launch_at(const char *policy, int single, int nid, const char *path
 				      late_ref ? "--file-refs" : NULL, rise_file ?
 				      (track_actions ? "promote" : "promote-test") : "1",
 				      track_actions ? "--file-actions" : NULL, "1",
-				      pass ? (load ? "--load-heat" : "--save-heat") : NULL, heat,
+				      pass ? (load ? "--load-heat" : file_epoch_map ? "--save-file-map" : "--save-heat") : NULL, heat,
 				      load && tune_start ? "--start-percent" : NULL, restart_percent, NULL);
 				_exit(127);
 			}

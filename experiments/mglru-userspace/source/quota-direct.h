@@ -306,6 +306,9 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 			follow.saved_region = fcntl(region_launch, F_DUPFD_CLOEXEC, 3);
 			check(follow.saved_region >= 0, "preserve authorized region");
 		}
+		if (file_epoch_map)
+			check(ioctl(region_launch, UP_PRE_REGION_ALLOW_FILE_MAP) == -1 &&
+			      errno == EXDEV, "foreign file map owner");
 		if (rearm)
 			check(ioctl(region_launch, UP_PRE_REGION_ALLOW_EPOCH) == -1 && errno == EXDEV,
 			      "foreign epoch owner");

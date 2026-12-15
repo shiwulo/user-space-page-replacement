@@ -3593,3 +3593,22 @@ qd-direct-inherit0、1 與 377 相同的 256 頁壓力和 75% 首票備選量。
 - qd-direct-fitmid1 符合序列 `318a19a529eaac15439c74503efd90bac5cea56ed2da4a8674a22f70c40999cd`
 - qd-direct-fixedhigh0 失敗序列 `7fad53a4c58183422196943f972fe6520b0ed91ae424f6b135d71cf1c7a7dcf4`
 - qd-direct-fixedlow1 符合序列 `7d86f3c62aa6e441050ce42a479ba82ca384c71291197a330cb5a0e86b2b5e16`
+
+### 382–384 · 由擁有者另行授權檔案全區取樣
+
+使用相同核心、384 頁目標、80% 備選量。382 的兩個 filemap 案例將 1024 位元組位圖寫成一行十六進位，超過客體 1024 位元組的行緩衝，觀察器在第二代等候逾時。修為每段 256 位元組並驗起始索引、內容與總數。383 兩個方向通過，各拒絕 138 個變造。兩個方向均核對未授權、缺少前置授權、錯誤擁有者及替換映射位置的拒絕行為。實作與限制見 [PTE 策略](pte-policy.md)。
+
+382 的 mapctl0、1 只交接提案內取樣，兩次第三代讀回都失敗。方向 0 與 383 起始用量相差一頁，拒絕配對，384 重跑對照。用 check_file_epoch.py 比較 384 的 mapctl0、382 的 mapctl1 與 383 對應的 filemap。每對的映像、原狀態及頁位圖、候選順序、起始用量與上限一致。重啟後一律換出 72、移除檔案 540、降級檔案 352 及匿名 212 頁。方向 0 的檔案 2056、2064 和方向 1 的 2049 在完整取樣後均保留，第三代讀回主要缺頁分別從 2、1 降為 0。完整讀回仍有 222 次匿名次要和 1942 次檔案主要缺頁，仍超額 156 頁。此結果僅限有序重啟及這兩個工作集。
+
+- 382 映像 SHA-256 `2b317611e620b75f72d16aa45911a0cbbac9478c4fa7a78849918f62914b9a23`
+- qd-direct-filemap0 失敗序列 `70777c7183f5b6b71f52468743d4d94ddadeb9b717ff288c84a0d53873e8f8a6`
+- qd-direct-filemap1 失敗序列 `1592cab731359b091d3cf31ff86a5499085e8b6a3f962e49e2cfdc5e27a88ebe`
+- qd-direct-mapctl0 失敗序列 `bb0746fa09edef92f18f665a9c536302c81174d50b25ee2603d4b13449f7a339`
+- qd-direct-mapctl1 失敗序列 `15bea336c119357bfd35f202f83d3796b1792159751324971ae180e0c7996a8e`
+
+- 383 映像 SHA-256 `2b317611e620b75f72d16aa45911a0cbbac9478c4fa7a78849918f62914b9a23`
+- qd-direct-filemap0 符合序列 `aa19ec6d848c36659558dec042c7d9a7631da802016b5b745c688faddfba08c1`
+- qd-direct-filemap1 符合序列 `9288c7341b8d91bac4bde4032f1eb75a4900dc9e84617a31b61fee26b01d1c37`
+
+- 384 映像 SHA-256 `2b317611e620b75f72d16aa45911a0cbbac9478c4fa7a78849918f62914b9a23`
+- qd-direct-mapctl0 失敗序列 `d7f934f5c30090a87071e62c6780b258d82abb7308d5a0cff41c71b669b00112`

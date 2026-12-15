@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* An opt-in range is bound once by its owner. Only offsets and optional
- * accessed bits of nominated pages in this live range can leave the ticket. A reference
+ * accessed bits of nominated pages can leave the ticket. The owner can
+ * separately opt in to the registered file range bitmap. A reference
  * to the mm descriptor does not keep the exiting task's mappings alive.
  */
 struct ub_region {
@@ -9,7 +10,7 @@ struct ub_region {
 	unsigned long start, end, file_start, file_end;
 	struct file *mapping_file;
 	pgoff_t file_index;
-	bool allow_epoch;
+	bool allow_epoch, allow_file_map;
 };
 
 static bool ub_private_range(struct vm_area_struct *vma, unsigned long end)
@@ -28,6 +29,8 @@ static bool ub_read_mapping(struct vm_area_struct *vma, unsigned long end)
 
 struct ub_epoch_walk {
 	struct up_region_epoch result;
+	struct up_region_file_epoch *file_map;
+	unsigned long start;
 	unsigned int kind;
 };
 
@@ -47,8 +50,14 @@ static int ub_epoch_pte(pte_t *pte, unsigned long addr, unsigned long end,
 
 	if (pte_present(value) && vm_normal_page(walk->vma, addr, value)) {
 		state->result.present[state->kind]++;
-		if (ptep_test_and_clear_young(walk->vma, addr, pte))
+		if (ptep_test_and_clear_young(walk->vma, addr, pte)) {
 			state->result.young[state->kind]++;
+			if (state->file_map && state->kind) {
+				unsigned long i = (addr - state->start) >> PAGE_SHIFT;
+
+				state->file_map->accessed[i / 8] |= BIT(i % 8);
+			}
+		}
 	}
 	return 0;
 }
@@ -62,11 +71,12 @@ static const struct mm_walk_ops ub_epoch_ops = {
 /* Cold control path, never invoked by reclaim. Both VMAs must still
  * match the registration before either invalidation is issued.
  */
-static long ub_region_flush(struct ub_region *r, bool reset, unsigned long arg)
+static long ub_region_flush(struct ub_region *r, bool reset, unsigned long arg,
+			    struct up_region_file_epoch *map)
 {
 	struct file *mapped = smp_load_acquire(&r->mapping_file);
 	struct mm_struct *mm;
-	struct ub_epoch_walk state = {};
+	struct ub_epoch_walk state = { .file_map = map };
 	struct vm_area_struct *anon, *disk;
 	int rc = -EXDEV;
 
@@ -87,6 +97,7 @@ static long ub_region_flush(struct ub_region *r, bool reset, unsigned long arg)
 		if (reset) {
 			rc = walk_page_range(mm, r->start, r->end, &ub_epoch_ops, &state);
 			state.kind = 1;
+			state.start = r->file_start;
 			if (!rc)
 				rc = walk_page_range(mm, r->file_start, r->file_end, &ub_epoch_ops, &state);
 		}
@@ -99,6 +110,11 @@ static long ub_region_flush(struct ub_region *r, bool reset, unsigned long arg)
 	mmap_read_unlock(mm);
 	mutex_unlock(&r->lock);
 	mmput(mm);
+	if (!rc && map) {
+		map->base = state.result;
+		map->first = r->file_index;
+		return copy_to_user((void __user *)arg, map, sizeof(*map)) ? -EFAULT : 0;
+	}
 	if (!rc && reset && copy_to_user((void __user *)arg, &state.result, sizeof(state.result)))
 		return -EFAULT;
 	return rc;
@@ -112,17 +128,38 @@ static long ub_region_set(struct file *file, unsigned int cmd, unsigned long arg
 	unsigned long end;
 	bool valid;
 
-	if (cmd == UP_PRE_REGION_ALLOW_EPOCH) {
+	if (cmd == UP_PRE_REGION_ALLOW_EPOCH || cmd == UP_PRE_REGION_ALLOW_FILE_MAP) {
 		if (!capable(CAP_SYS_ADMIN))
 			return -EPERM;
 		if (!smp_load_acquire(&r->mapping_file) || r->mm != current->mm)
 			return -EXDEV;
-		smp_store_release(&r->allow_epoch, true);
+		if (cmd == UP_PRE_REGION_ALLOW_FILE_MAP) {
+			if (!smp_load_acquire(&r->allow_epoch))
+				return -EACCES;
+			smp_store_release(&r->allow_file_map, true);
+		} else {
+			smp_store_release(&r->allow_epoch, true);
+		}
 		return 0;
+	}
+	if (cmd == UP_PRE_REGION_FILE_EPOCH) {
+		struct up_region_file_epoch *map;
+		long rc;
+
+		if (!capable(CAP_SYS_ADMIN))
+			return -EPERM;
+		if (!smp_load_acquire(&r->allow_file_map))
+			return -EACCES;
+		map = kzalloc(sizeof(*map), GFP_KERNEL);
+		if (!map)
+			return -ENOMEM;
+		rc = ub_region_flush(r, true, arg, map);
+		kfree(map);
+		return rc;
 	}
 	if (cmd == UP_PRE_REGION_FLUSH || cmd == UP_PRE_REGION_EPOCH)
 		return capable(CAP_SYS_ADMIN) ?
-			ub_region_flush(r, cmd == UP_PRE_REGION_EPOCH, arg) : -EPERM;
+			ub_region_flush(r, cmd == UP_PRE_REGION_EPOCH, arg, NULL) : -EPERM;
 	if (cmd != UP_PRE_REGION_SET && cmd != UP_PRE_REGION_FILE_SET)
 		return -ENOTTY;
 	if (!mm || !capable(CAP_SYS_ADMIN))

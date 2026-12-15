@@ -93,6 +93,7 @@ qd-proactive-timed@
 
 register('dual', 4, 2, True, """
 qd-direct-fithigh@ qd-direct-fitlow@ qd-direct-fitmid@ qd-direct-fixedhigh@ qd-direct-fixedlow@
+qd-direct-mapctl@ qd-direct-filemap@
 qd-direct-inherit@ qd-direct-initial@ qd-direct-nodes@ qd-direct-rebind@ qd-direct-restart@
 qd-direct-resume@ qd-direct-survive@ qd-direct-tune@
 """)

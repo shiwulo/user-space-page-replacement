@@ -46,6 +46,26 @@ int mock_indices(int fd, unsigned long cmd, ...)
 	return 0;
 }
 
+static void test_file_epoch(void)
+{
+	struct up_region_file_epoch map = { .first = 8192 };
+
+	map.accessed[0] = 1;
+	map.accessed[1023] = 128;
+	assert(keep_file_map(&map, 1) == EPROTO);
+	map.base.young[1] = 2;
+	assert(!keep_file_map(&map, 1));
+	assert(file_history[0][1024] == 1 && file_history[0][2047] == 128);
+	map.first = 8193;
+	assert(keep_file_map(&map, 2) == ERANGE);
+	map.first = 1;
+	assert(keep_file_map(&map, 2) == ERANGE);
+	map.first = 0;
+	assert(!keep_file_map(&map, 4));
+	assert(file_history[0][0] == 1 && file_history[0][1023] == 128 &&
+	       !file_history[0][1024] && !file_history[0][2047]);
+}
+
 static void test_heat(void)
 {
 	int p[2];
@@ -276,5 +296,6 @@ int main(void)
 	assert(!close(fd) && !unlink(name));
 	assert(read_exclusions(name) == ENOENT);
 	test_heat();
+	test_file_epoch();
 	return 0;
 }

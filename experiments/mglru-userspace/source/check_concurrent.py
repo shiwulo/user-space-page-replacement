@@ -145,7 +145,8 @@ def verify_concurrent(take, suite):
     miss_probe = no_extra or suite in ("qd-direct-miss0", "qd-direct-miss1")
     flush_epoch = suite in ("qd-direct-flush0", "qd-direct-flush1")
     rebind = suite[:-1] == "qd-direct-rebind"
-    plans = {"qd-direct-fitlow": (192, 56), "qd-direct-fithigh": (384, 56),
+    plans = {"qd-direct-filemap": (384, 80), "qd-direct-mapctl": (384, 80),
+             "qd-direct-fitlow": (192, 56), "qd-direct-fithigh": (384, 56),
              "qd-direct-fixedlow": (192, 80), "qd-direct-fixedhigh": (384, 80),
              "qd-direct-fitmid": (256, 76), "qd-direct-tune": (256, 80)}
     tune = suite[:-1] in plans
@@ -354,7 +355,8 @@ def verify_concurrent(take, suite):
         policy = "proactive-aa-75" if side == high else "proactive-half"
         if direct:
             policy = "tail-full" if not ratio and side == high else "tail-half"
-        gens = verify_daemon(take, policy, timed=timed, audit_file=audit, long_direct=direct_retry or suite[:-1] == "qd-direct-long",
+        gens = verify_daemon(take, policy, full_map=suite[:-1] == "qd-direct-filemap" and side != high,
+                             timed=timed, audit_file=audit, long_direct=direct_retry or suite[:-1] == "qd-direct-long",
                              high=high if adaptive else None, shift=shift, auto_volume=auto_scan, auto_age=auto_age, mapped=mapped, region=region, protect=protect, recent=2 if retain else int(recent), observe=observe, reserve=reserve and not no_extra, trace_try=trace_try and not no_extra, sample=sample, sample_file=sample_file, delta_file=delta_file, meter=meter, lanes=lanes, single_try=single_try, reset_refs=reset_refs, renew=renew and not rearm, flush_epoch=flush_epoch, rearm=rearm, keep_window=window, pooled=pooled, dense=dense, watch_pool=watch_pool, choice=choice, normal=normal, feedback=second, extend=extend, tight=tight, late_ref=late_ref, rise=rise, actions=actions,
                              renewed=(after[side][0], anon_delta[side], absent[side], demoted[side]) if renewal else None,
                              percent=(25 if side == high or volume else 12) if ratio and not adaptive else 0,

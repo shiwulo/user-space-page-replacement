@@ -24,7 +24,7 @@ static struct live_reader *readers;
 static uint64_t stamp_ns(void);
 static unsigned restart_pages;
 static const char *restart_percent = "80";
-static int tune_start, inherit_heat, heat_pipe[2] = {-1,-1}, trim_initial, resume_pool, restart_pool, rebind_pool, survive, split_nodes, track_actions, rise_file, track_file, late_ref, tight_history, extend_history, second_wave, renewal, four_cpus, use_adaptive, normal_policy, choice_mode, cap_control, watch_pool, during, dense, pool_mode, revisit, keep_window, verify_restore, rearm, flush_epoch, renew, epoch_fd = -1, reset_refs, single_try, show_lane, meter_try, no_extra, miss_probe, delta_file, sample_file, sample_anon, trace_try, reserve_try, plain_writer, cool_anon, retain_anon, observe_anon, recent_anon, protect_anon, use_region, region_fds[2] = {-1, -1}, region_launch = -1;
+static int file_epoch_map, tune_start, inherit_heat, heat_pipe[2] = {-1,-1}, trim_initial, resume_pool, restart_pool, rebind_pool, survive, split_nodes, track_actions, rise_file, track_file, late_ref, tight_history, extend_history, second_wave, renewal, four_cpus, use_adaptive, normal_policy, choice_mode, cap_control, watch_pool, during, dense, pool_mode, revisit, keep_window, verify_restore, rearm, flush_epoch, renew, epoch_fd = -1, reset_refs, single_try, show_lane, meter_try, no_extra, miss_probe, delta_file, sample_file, sample_anon, trace_try, reserve_try, plain_writer, cool_anon, retain_anon, observe_anon, recent_anon, protect_anon, use_region, region_fds[2] = {-1, -1}, region_launch = -1;
 static unsigned anon_pages = COLD;
 static int refresh_bg, remap_reuse, history_run;
 static unsigned prefix;
@@ -113,13 +113,26 @@ static __attribute__((noinline)) void load_data(unsigned char *anon, unsigned ch
 			      "file region bind");
 			if (rearm) {
 				struct up_region_epoch early;
+				struct up_region_file_epoch early_map;
+				int whole = file_epoch_map && offset / LEN != (unsigned)touch_side;
 
+				if (whole)
+					check(ioctl(fd, UP_PRE_REGION_ALLOW_FILE_MAP) == -1 &&
+					      errno == EACCES, "file map requires epoch");
 				check(ioctl(fd, UP_PRE_REGION_EPOCH, &early) == -1 && errno == EACCES &&
 				      !ioctl(fd, UP_PRE_REGION_ALLOW_EPOCH), "allow range epoch");
+				if (whole) {
+					check(ioctl(fd, UP_PRE_REGION_FILE_EPOCH, &early_map) == -1 &&
+					      errno == EACCES && !ioctl(fd, UP_PRE_REGION_ALLOW_FILE_MAP),
+					      "owner file map");
+				}
 				/* Same fd and addresses, wrong block range. No data loaded yet. */
 				check(mmap(file, LEN, PROT_READ, MAP_SHARED | MAP_FIXED, disk, offset ^ LEN) == file &&
 				      ioctl(fd, UP_PRE_REGION_EPOCH, &early) == -1 && errno == EXDEV,
 				      "replaced mapping offset");
+				if (whole)
+					check(ioctl(fd, UP_PRE_REGION_FILE_EPOCH, &early_map) == -1 &&
+					      errno == EXDEV, "replaced file map");
 				check(mmap(file, LEN, PROT_READ, MAP_SHARED | MAP_FIXED, disk, offset) == file &&
 				      !madvise(file, LEN, MADV_RANDOM), "restore file interval");
 			}
@@ -622,6 +635,8 @@ int main(int argc, char **argv)
 		unsigned pages;
 		const char *percent;
 	} goals[] = {
+		{ "qd-direct-mapctl0", "qd-direct-mapctl1", 384, "80" },
+		{ "qd-direct-filemap0", "qd-direct-filemap1", 384, "80" },
 		{ "qd-direct-fitlow0", "qd-direct-fitlow1", 192, "56" },
 		{ "qd-direct-fithigh0", "qd-direct-fithigh1", 384, "56" },
 		{ "qd-direct-fixedlow0", "qd-direct-fixedlow1", 192, "80" },
@@ -633,6 +648,8 @@ int main(int argc, char **argv)
 			restart_pages = goals[i].pages;
 			restart_percent = goals[i].percent;
 		}
+	file_epoch_map = argc == 2 && (!strcmp(argv[1], "qd-direct-filemap0") ||
+				       !strcmp(argv[1], "qd-direct-filemap1"));
 	tune_start = restart_pages || (argc == 2 && (!strcmp(argv[1], "qd-direct-tune0") ||
 				    !strcmp(argv[1], "qd-direct-tune1")));
 	inherit_heat = tune_start || (argc == 2 && (!strcmp(argv[1], "qd-direct-inherit0") ||

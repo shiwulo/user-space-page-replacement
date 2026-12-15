@@ -25,10 +25,15 @@ def damaged(raw):
     for replacement in ("", line + "\n" + line, "QD_LANE gen=4 slot=2",
                         f"QD_LANE gen=4 slot={slots[1]}", f"QD_LANE gen=3 slot={slots[0]}"):
         yield raw.replace(line, replacement, 1)
-    if re.search(r"START qd-direct-(inherit|tune|fitlow|fithigh|fitmid|fixedlow|fixedhigh)", raw):
+    if re.search(r"START qd-direct-(inherit|filemap|mapctl|tune|fitlow|fithigh|fitmid|fixedlow|fixedhigh)", raw):
         before, after = raw.split("MIX_RESTART_LOG ")
         yield before + "MIX_RESTART_LOG " + after.replace("QD_EXTEND gen=1 extra=1", "QD_EXTEND gen=1 extra=0", 1)
         yield before + "MIX_RESTART_LOG " + re.sub(r"QD_VOLUME gen=1 percent=\d+", "QD_VOLUME gen=1 percent=100", after, count=1)
+    if "QD_FILE_MAP " in raw:
+        yield raw.replace("QD_FILE_MAP gen=3", "QD_FILE_MAP gen=2", 1)
+        yield re.sub(r"(QD_FILE_MAP gen=3 first=)\d+", r"\g<1>1", raw, count=1)
+        yield re.sub(r"(QD_FILE_MAP gen=3 first=\d+ byte=0 bits=)[0-9a-f]+",
+                     lambda m: m[1]+"0"*512, raw, count=1)
     if "MIX_THIRD " in raw:
         for key in ("limit", "before", "after", "start_ns", "end_ns"):
             yield re.sub(rf"(?m)^(MIX_THIRD .*?\b{key}=)\d+", r"\g<1>0", raw, count=1)
@@ -166,7 +171,7 @@ def damaged(raw):
 
 def replay(path):
     raw = path.read_text()
-    suite = re.search(r"(?m)^START (qd-direct-(?:lanes|single|epoch|renew|flush|rearm|readback|window|revisit|return|pool|dense|during|watch|choice|normal|four|spread|renewal|second|extend|tight|ref|stay|rise|override|native|nodes|survive|rebind|restart|resume|initial|inherit|fitlow|fithigh|fixedlow|fixedhigh|fitmid|tune)[01])$", raw)[1]
+    suite = re.search(r"(?m)^START (qd-direct-(?:lanes|single|epoch|renew|flush|rearm|readback|window|revisit|return|pool|dense|during|watch|choice|normal|four|spread|renewal|second|extend|tight|ref|stay|rise|override|native|nodes|survive|rebind|restart|resume|initial|inherit|fitlow|fithigh|fixedlow|fixedhigh|fitmid|mapctl|filemap|tune)[01])$", raw)[1]
     with contextlib.redirect_stdout(io.StringIO()):
         verify(Stream(raw), suite)
         count = 0

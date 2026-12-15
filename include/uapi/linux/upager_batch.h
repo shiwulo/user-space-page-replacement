@@ -512,6 +512,16 @@ struct up_region_epoch {
 };
 #define UP_PRE_REGION_ALLOW_EPOCH _IO(0xb7, 96)
 #define UP_PRE_REGION_EPOCH _IOR(0xb7, 97, struct up_region_epoch)
+/* Separate owner opt-in for file offsets outside live ticket offers.
+ * The least significant bit of each byte denotes its lowest page.
+ */
+struct up_region_file_epoch {
+	struct up_region_epoch base;
+	__u64 first;
+	__u8 accessed[1024];
+};
+#define UP_PRE_REGION_ALLOW_FILE_MAP _IO(0xb7, 101)
+#define UP_PRE_REGION_FILE_EPOCH _IOR(0xb7, 102, struct up_region_file_epoch)
 #define UP_PRE_REGION_FILE_SET _IOW(0xb7, 90, struct up_anon_region)
 #define UP_PRE_FILE_YOUNG _IOWR(0xb7, 91, struct up_pre_indices)
 #define UP_PRE_REGION_INDICES _IOWR(0xb7, 86, struct up_pre_indices)

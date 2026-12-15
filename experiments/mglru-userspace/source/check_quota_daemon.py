@@ -181,7 +181,7 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False, single_try=False, reset_refs=False, renew=False, flush_epoch=False, rearm=False, keep_window=False, pooled=False, dense=False, watch_pool=False, choice=False, normal=False, feedback=False, extend=False, tight=False, late_ref=False, rise=False, actions=False, restart=False, renewed=None, trim_initial=False, inherited=None, start_percent=75):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False, single_try=False, reset_refs=False, renew=False, flush_epoch=False, rearm=False, keep_window=False, pooled=False, dense=False, watch_pool=False, choice=False, normal=False, feedback=False, extend=False, tight=False, late_ref=False, rise=False, actions=False, restart=False, renewed=None, trim_initial=False, inherited=None, start_percent=75, full_map=False):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     older_file, older_anon = set(), set()
@@ -373,6 +373,24 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                       epoch["young_anon"] == (628 if dense and gen == 4 else 442 if pooled and gen == 4 else 256 if gen > 1 else 0) and
                       epoch["young_file"] == ((0 if gen == 1 else 352 if phase_high == stride else 208) +
                                               (366 if phase_high == stride else 186) * (dense and gen == 4)), epoch)
+            if full_map:
+                from check_stride import history as read_set
+                buf = bytearray()
+                for index in range(0, 1024, 256):
+                    prefix = f"QD_FILE_MAP gen={gen} first={8192*stride} byte={index} bits="
+                    line = take(prefix)
+                    check(re.fullmatch(prefix+r"[0-9a-f]{512}", line), "file map format")
+                    buf.extend(bytes.fromhex(line[len(prefix):]))
+                mask = int.from_bytes(buf, "little")
+                full_set = {i for i in range(8192) if mask >> i & 1}
+                expected = set()
+                if gen in (2, 3, 4):
+                    expected = read_set(stride, 192 if stride == phase_high else 48)
+                    expected.update(range(3085, 8192, 32))
+                if gen in (4, 5):
+                    expected.update(range(3136, 3328))
+                check(full_set == expected and len(full_set) == epoch["young_file"],
+                      (gen, "file epoch", sorted(full_set ^ expected)[:8]))
             if renew:
                 check(take("QD_EPOCH ") == f"QD_EPOCH gen={gen} written=1", "worker epoch")
             if flush_epoch:
@@ -590,7 +608,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                       and entry["paths"]["referenced"] == entry["paths"]["kept"] == expected,
                       refs)
         if extend:
-            entry["heat"] = prior_file.copy(), prior_anon.copy()
+            entry["heat"] = (full_set if full_map else prior_file.copy()), prior_anon.copy()
         result.append(entry)
 
 
