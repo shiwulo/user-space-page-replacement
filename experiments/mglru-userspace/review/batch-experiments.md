@@ -3549,3 +3549,13 @@ qd-direct-inherit0、1 與 377 相同的 256 頁壓力和 75% 首票備選量。
 - 378 映像 SHA-256 `8880f6d7fbebc869a20c03bbc8e4c99e31efd4b9d31d6ddf5e7c5efa3a136e63`
 - qd-direct-inherit0 符合序列 `ce8b906586069dae553748376eca6ab1bcb37427de7ab05d66eabeb1955dc230`
 - qd-direct-inherit1 符合序列 `21070de3e0bafb8fac585c815c9defd2a56c5390991e21c6f07f16cf353439d9`
+
+### 379 · 首票備選量與超額回收
+
+378 在最後一列前累計移除 254 個檔案頁，距 256 頁目標尚差 2，下一列另移除 253 頁。379 的 qd-direct-tune0、1 透過 feedback-start 新選項 `--start-percent 80` 增加首票備選量，未指定時仍用 75。兩個方向均通過，各拒絕 135 個變造。兩側替換程序各換出 35 頁、移除檔案 269 頁、降級檔案 188 頁及匿名 122 頁。第三代重讀缺頁維持零。重啟側完整讀回的匿名次要缺頁從 217 降至 185，檔案主要缺頁從 1909 降至 1671。
+
+用 `python3 compare_restarts.py 0 INITIAL_DIR INHERIT_DIR TUNE_DIR` 重播 377、378、379 的同方向客體目錄，再換方向 1。六次均通過單次驗證。每個方向的映像、施壓前狀態與位圖、首票提案順序、初始用量及上限均相符。378 與 379 的選頁遮罩一致，結束時低於上限的差額由 251 降至 13 頁。這是以 378 選擇參數的固定壓力對照，尚無其他目標的泛化證據。
+
+- 379 映像 SHA-256 `8880f6d7fbebc869a20c03bbc8e4c99e31efd4b9d31d6ddf5e7c5efa3a136e63`
+- qd-direct-tune0 符合序列 `c67999c3c437954b67b6c664f87507f4e3711e000832f61599dacd762f799538`
+- qd-direct-tune1 符合序列 `77b1d21d5c7d8b2868da062de29cc1f365592e9361c3946b87db43552e155e2b`

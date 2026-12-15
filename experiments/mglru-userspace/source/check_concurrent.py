@@ -144,7 +144,8 @@ def verify_concurrent(take, suite):
     miss_probe = no_extra or suite in ("qd-direct-miss0", "qd-direct-miss1")
     flush_epoch = suite in ("qd-direct-flush0", "qd-direct-flush1")
     rebind = suite[:-1] == "qd-direct-rebind"
-    inherit = suite[:-1] == "qd-direct-inherit"
+    tune = suite[:-1] == "qd-direct-tune"
+    inherit = tune or suite[:-1] == "qd-direct-inherit"
     initial = inherit or suite[:-1] == "qd-direct-initial"
     pressure_pages = 256 if initial else 48
     resume = initial or suite[:-1] == "qd-direct-resume"
@@ -477,7 +478,7 @@ def verify_concurrent(take, suite):
                              region=True, protect=True, sample=True, sample_file=True, lanes=True,
                              single_try=True, reset_refs=True, rearm=True, keep_window=True, pooled=True,
                              dense=True, watch_pool=True, choice=True, normal=True, feedback=True,
-                             extend=True, late_ref=True, rise=True, actions=True, restart=True, trim_initial=initial,
+                             extend=True, late_ref=True, rise=True, actions=True, restart=True, trim_initial=initial, start_percent=80 if tune else 75,
                              inherited=inherited if inherit else None,
                              renewed=state, stride=side, bitmap="both", meter=True, trace_try=True, reserve=True)
         check(len(rows) == 1, "replacement generation count")
