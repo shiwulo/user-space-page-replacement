@@ -13,6 +13,7 @@ static bool ub_quota_detach(struct ub_ticket *t)
 
 	lockdep_assert_held(&ub_ticket_lock);
 	if (!q->closing) {
+		ub_try_hint(t, false);
 		q->closing = true;
 		q->late = t->expired || time_after_eq(jiffies, t->deadline);
 	}
@@ -615,7 +616,7 @@ static noinline bool ub_quota_tail(struct lruvec *lv, struct scan_control *sc,
 	    !sc->may_unmap || !sc->may_writepage || !(sc->gfp_mask & __GFP_IO) ||
 	    mem_cgroup_get_nr_swap_pages(memcg) <= 0)
 		return false;
-	if (!spin_trylock(&ub_ticket_lock) && !ub_retry_reservation(sc, NULL))
+	if (!spin_trylock(&ub_ticket_lock) && !ub_retry_reservation(lv, sc, NULL))
 		return false;
 	t = ub_for_node(lv);
 	if (!t || t->background != !!current_is_kswapd() ||

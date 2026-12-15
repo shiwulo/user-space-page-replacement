@@ -1104,6 +1104,7 @@ static void split_direct(struct reply r, unsigned percent, unsigned volume)
 
 static unsigned avoid_every;
 static const char *avoid_bitmap;
+static int lock_tries, try_report;
 static int anon_bank = -1, recent_bank, observe_bank, retain_bank;
 static unsigned char previous_anon[1024], older_anon[1024];
 static unsigned char exclusions[4096];
@@ -1266,7 +1267,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 				return rc;
 		}
 		struct up_node_bind node = { .cgfd = cg, .nid = nid };
-		int fd = nid >= 0 ? ioctl(ctl, (auto_volume || scan_percent) ? UP_PRE_BIND_DIRECT_VOLUME :
+		int fd = nid >= 0 ? ioctl(ctl, lock_tries ? UP_PRE_BIND_DIRECT_TRY :
+				       (auto_volume || scan_percent) ? UP_PRE_BIND_DIRECT_VOLUME :
 				       scope == 5 ? UP_PRE_BIND_DIRECT_LONG :
 				       scope == 4 ? UP_PRE_BIND_DIRECT_AUDIT :
 				       scope == 3 ? UP_PRE_BIND_DIRECT_SCOPE :
@@ -1307,6 +1309,14 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			retries++;
 			next = start + 50;
 			continue;
+		}
+		if (try_report) {
+			struct up_direct_tries early;
+
+			if (ioctl(fd, UP_PRE_DIRECT_TRIES, &early) != -1 || errno != EAGAIN) {
+				close(fd);
+				return EPROTO;
+			}
 		}
 		if (retry_clock && (read_stamps(fd, stamps, 1) ||
 		    ioctl(fd, UP_PRE_RETRY_PAIRS, &pairs) != -1 ||
@@ -1411,6 +1421,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			memcpy(older_anon, previous_anon, sizeof(older_anon));
 		if (recent_bank)
 			memcpy(previous_anon, exclusions + 2048 + 1024*anon_bank, sizeof(previous_anon));
+		if (lock_tries)
+			printf("QD_TRY gen=%" PRIu64 " extra=%d\n", gen, lock_tries);
 		if (scope == 5)
 			printf("QD_PLAN gen=%" PRIu64 " tail=%u\n", gen, buf.direct.tail_pages);
 		if (auto_percent)
@@ -1470,6 +1482,18 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 				err = errno;
 			else if (memcmp(&stop, &repeat, sizeof(stop)))
 				err = EPROTO;
+		}
+		if (!err && try_report) {
+			struct up_direct_tries a, b;
+
+			if (ioctl(fd, UP_PRE_DIRECT_TRIES, &a) || ioctl(fd, UP_PRE_DIRECT_TRIES, &b))
+				err = errno;
+			else if (memcmp(&a, &b, sizeof(a)))
+				err = EPROTO;
+			else
+				for (unsigned i = 0; i < 4; i++)
+					printf("QD_ACQUIRED gen=%" PRIu64 " depth=%u scan=%llu tail=%llu\n",
+					       gen, i+1, (unsigned long long)a.scan[i], (unsigned long long)a.tail[i]);
 		}
 		if (!err && scope >= 4) {
 			struct up_file_paths paths, again;
@@ -1596,6 +1620,10 @@ int main(int argc, char **argv)
 			anon_bank = parse_node(argv[i+1]);
 			if (anon_bank < 0 || anon_bank > 1)
 				return 2;
+		} else if (!strcmp(argv[i], "--try-report") && !try_report && !strcmp(argv[i+1], "1")) {
+			try_report = 1;
+		} else if (!strcmp(argv[i], "--lock-tries") && !lock_tries && !strcmp(argv[i+1], "4")) {
+			lock_tries = 4;
 		} else if (!strcmp(argv[i], "--region-fd") && region_fd < 0) {
 			region_fd = parse_node(argv[i+1]);
 			if (region_fd < 0)
@@ -1659,7 +1687,7 @@ int main(int argc, char **argv)
 	for (p = ANON; p < POLICY_COUNT && name && strcmp(name, policies[p]); p++)
 		;
 	if ((retry_clock && !watch_mode(p)) || (warm_best && !two_mode(p)) || (history_fd >= 0) != live_mode(p) || !!events != history_mode(p) || (events && parse_history(events)) ||
-	    (anon_bank >= 0 && region_fd < 0) || (region_fd >= 0 && !mapped_age) || (adaptive_age && (!auto_volume || p != TAIL_HALF)) || (auto_volume && !auto_percent) || (scan_percent && !anon_percent && !auto_percent) ||
+	    (try_report && !lock_tries) || (lock_tries && !auto_volume) || (anon_bank >= 0 && region_fd < 0) || (region_fd >= 0 && !mapped_age) || (adaptive_age && (!auto_volume || p != TAIL_HALF)) || (auto_volume && !auto_percent) || (scan_percent && !anon_percent && !auto_percent) ||
 	    ((anon_percent || auto_percent) && scope != 5) || ((avoid_every || avoid_bitmap) && scope < 4) || (scope == 5 && !avoid_bitmap) ||
 	    !!mapping != (avoid_bitmap || avoid_every || joint_mode(p) || p == BG_SPAN_FIRST || p == BG_SPAN_LAST) ||
 	    (refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||

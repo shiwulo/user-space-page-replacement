@@ -474,6 +474,15 @@ struct up_anon_region {
 #define UP_PRE_REGION_SET _IOW(0xb7, 85, struct up_anon_region)
 #define UP_PRE_REGION_INDICES _IOWR(0xb7, 86, struct up_pre_indices)
 #define UP_PRE_ACTIVE_INDICES _IOWR(0xb7, 83, struct up_pre_indices)
+/* Same reply as VOLUME. Permit four additional nonblocking lock attempts
+ * only for this direct-reclaim target while its policy is committed.
+ */
+#define UP_PRE_BIND_DIRECT_TRY _IOW(0xb7, 87, struct up_node_bind)
+/* Successful additional lock acquisitions by attempt, before route checks. */
+struct up_direct_tries {
+	__u64 scan[4], tail[4];
+};
+#define UP_PRE_DIRECT_TRIES _IOR(0xb7, 88, struct up_direct_tries)
 #define UP_PRE_BIND_DIRECT_VOLUME _IOW(0xb7, 82, struct up_node_bind)
 #define UP_PRE_BIND_DIRECT_LONG _IOW(0xb7, 76, struct up_node_bind)
 /* Diagnostic only. Count successful lock acquisitions at each retry depth. */

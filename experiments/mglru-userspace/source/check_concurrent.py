@@ -136,7 +136,10 @@ def complete_assignment(ticket):
 def verify_concurrent(take, suite):
     retry = suite in ("qd-proactive-retry0", "qd-proactive-retry1")
     retain = suite in ("qd-direct-retain0", "qd-direct-retain1")
-    cool = suite in ("qd-direct-cool0", "qd-direct-cool1")
+    trace_try = suite in ("qd-direct-tries0", "qd-direct-tries1")
+    reserve = trace_try or suite in ("qd-direct-reserve0", "qd-direct-reserve1")
+    plain = reserve or suite in ("qd-direct-plain0", "qd-direct-plain1")
+    cool = plain or suite in ("qd-direct-cool0", "qd-direct-cool1")
     cycle = cool or retain or suite in ("qd-direct-cycle0", "qd-direct-cycle1")
     recent = cycle or suite in ("qd-direct-history0", "qd-direct-history1")
     observe = suite in ("qd-direct-observe0", "qd-direct-observe1")
@@ -194,7 +197,7 @@ def verify_concurrent(take, suite):
     writers, clusters = [], []
     ns = overlap(take, writers, direct, charge, fixed)
     requested = [[0] * 4 for _ in range(2)]
-    if probe or direct_probe:
+    if probe or (direct_probe and not plain):
         requested = [read_busy(take, w, retry or direct_retry, burst) for w in writers]
         print(f"{suite} skipped_requests={requested}")
     v1, after = snapshot(take, 1, direct=direct, charge=charge)
@@ -212,7 +215,7 @@ def verify_concurrent(take, suite):
         if direct:
             policy = "tail-full" if not ratio and side == high else "tail-half"
         gens = verify_daemon(take, policy, timed=timed, audit_file=audit, long_direct=direct_retry or suite[:-1] == "qd-direct-long",
-                             high=high if adaptive else None, shift=shift, auto_volume=auto_scan, auto_age=auto_age, mapped=mapped, region=region, protect=protect, recent=2 if retain else int(recent), observe=observe,
+                             high=high if adaptive else None, shift=shift, auto_volume=auto_scan, auto_age=auto_age, mapped=mapped, region=region, protect=protect, recent=2 if retain else int(recent), observe=observe, reserve=reserve, trace_try=trace_try,
                              percent=(25 if side == high or volume else 12) if ratio and not adaptive else 0,
                              volume=(100 if side == high else 75) if volume else 0,
                              stride=side if side in absent else None, bitmap="both" if both else bitmap)

@@ -61,7 +61,8 @@ struct ub_ticket {
 	struct mem_cgroup *memcg;
 	unsigned int windows, head, index_readers;
 	int nid;
-	bool explicit_node;
+	bool explicit_node, direct_try;
+	struct up_direct_tries tries;
 	enum ub_scope scope;
 	enum lru_list lru;
 	struct up_batch_offer *offer;
@@ -87,6 +88,28 @@ static DEFINE_SPINLOCK(ub_ticket_lock);
 static DEFINE_MUTEX(ub_build_lock);
 static struct ub_ticket *ub_live, *ub_next, *ub_peer;
 static unsigned int ub_count;
+
+/* The two live tickets can name distinct lruvecs. These keys are hints
+ * only, never dereferenced. A stale match can only buy extra trylocks.
+ * All ticket and route checks still run under ub_ticket_lock.
+ */
+static unsigned long ub_try_keys[2];
+
+static void ub_try_hint(struct ub_ticket *t, bool enable)
+{
+	unsigned long key;
+	int i;
+
+	lockdep_assert_held(&ub_ticket_lock);
+	if (!t->direct_try)
+		return;
+	key = (unsigned long)mem_cgroup_lruvec(t->memcg, NODE_DATA(t->nid));
+	for (i = 0; i < ARRAY_SIZE(ub_try_keys); i++)
+		if (ub_try_keys[i] == (enable ? 0 : key)) {
+			WRITE_ONCE(ub_try_keys[i], enable ? key : 0);
+			return;
+		}
+}
 static atomic64_t ub_file_busy = ATOMIC64_INIT(0);
 
 /* Explicit node tickets with compatible routes may share the global two-ticket limit.
@@ -237,7 +260,7 @@ static long ub_writer_window(unsigned int cmd, unsigned long arg)
 	return copy_to_user((void __user *)arg, &out.base, sizeof(out.base)) ? -EFAULT : 0;
 }
 
-static bool ub_retry_reservation(struct scan_control *sc, const unsigned long *nr)
+static bool ub_retry_reservation(struct lruvec *lv, struct scan_control *sc, const unsigned long *nr)
 {
 	struct ub_writer_probe *p;
 	struct up_writer_busy *s;
@@ -282,6 +305,34 @@ static bool ub_retry_reservation(struct scan_control *sc, const unsigned long *n
 				s->active_anon += nr[LRU_ACTIVE_ANON];
 		} else {
 			s->tails++;
+		}
+	} else if (!sc->proactive && sc->target_mem_cgroup == lruvec_memcg(lv) &&
+		   (READ_ONCE(ub_try_keys[0]) == (unsigned long)lv ||
+		    READ_ONCE(ub_try_keys[1]) == (unsigned long)lv)) {
+		unsigned int i;
+
+		for (i = 0; i < 4; i++) {
+			cpu_relax();
+			if (spin_trylock(&ub_ticket_lock)) {
+				struct ub_ticket *t = ub_for_node(lv);
+
+				put_cpu_ptr(&ub_writer_probes);
+				/* A hint can outlive its ticket. Never transfer a retry
+				 * to an uncommitted or non-participating replacement.
+				 */
+				if (!t || !t->committed || !t->direct_try || t->retired ||
+				    t->expired || time_after_eq(jiffies, t->deadline) ||
+				    t->memcg != sc->target_mem_cgroup ||
+				    t->nid != lruvec_pgdat(lv)->node_id || t->quota->closing) {
+					spin_unlock(&ub_ticket_lock);
+					return false;
+				}
+				if (nr)
+					t->tries.scan[i]++;
+				else
+					t->tries.tail[i]++;
+				return true;
+			}
 		}
 	}
 	put_cpu_ptr(&ub_writer_probes);
@@ -907,6 +958,7 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 	t->stats.selected = keep;
 	WRITE_ONCE(t->stats.queued, keep);
 	t->committed = true;
+	ub_try_hint(t, true);
 	if (empty_table)
 		release = ub_quota_detach(t);
 	spin_unlock(&ub_ticket_lock);
@@ -1056,6 +1108,16 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 	struct up_pre_stats stats;
 	bool notify = false, complete;
 
+	if (cmd == UP_PRE_DIRECT_TRIES) {
+		if (!t->direct_try)
+			return -EOPNOTSUPP;
+		spin_lock(&ub_ticket_lock);
+		complete = t->retired && t->quota->released;
+		spin_unlock(&ub_ticket_lock);
+		if (!complete)
+			return -EAGAIN;
+		return copy_to_user((void __user *)arg, &t->tries, sizeof(t->tries)) ? -EFAULT : 0;
+	}
 	if (cmd == UP_PRE_ACTIVE_INDICES || cmd == UP_PRE_REGION_INDICES) {
 		if (!t->quota || !t->quota->file_cap || !t->quota->flexible)
 			return -EOPNOTSUPP;
@@ -1319,7 +1381,7 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 	bool deep = alternate || joint_cmd == UP_PRE_BIND_BG_DEEP;
 	bool extended = deep || joint_cmd == UP_PRE_BIND_BG_WIDE;
 	bool timed = joint_cmd == UP_PRE_BIND_TIMED;
-	bool volume = joint_cmd == UP_PRE_BIND_DIRECT_VOLUME;
+	bool volume = joint_cmd == UP_PRE_BIND_DIRECT_VOLUME || joint_cmd == UP_PRE_BIND_DIRECT_TRY;
 	bool long_direct = volume || joint_cmd == UP_PRE_BIND_DIRECT_LONG;
 	bool file_audit = long_direct || joint_cmd == UP_PRE_BIND_DIRECT_AUDIT;
 	enum ub_scope scope = file_audit || joint_cmd == UP_PRE_BIND_DIRECT_SCOPE ? UB_DIRECT_SCOPE :
@@ -1431,6 +1493,7 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 				t->offer[i].limit = 448;
 		}
 		t->quota->proactive = proactive;
+		t->direct_try = joint_cmd == UP_PRE_BIND_DIRECT_TRY;
 		t->quota->flexible = volume || joint_cmd == UP_PRE_BIND_BUDGET;
 	}
 	fd_install(fd, ticket);
@@ -1490,7 +1553,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    cmd != UP_PRE_BIND_BG_LOG && cmd != UP_PRE_BIND_BG_LONG && cmd != UP_PRE_BIND_BG_PAIR && cmd != UP_PRE_BIND_BG_SPAN &&
 	    cmd != UP_PRE_BIND_BG_FILE && cmd != UP_PRE_BIND_BG_COMPACT && cmd != UP_PRE_BIND_BG_TRIM &&
 	    cmd != UP_PRE_BIND_BG_ALT && cmd != UP_PRE_BIND_BG_DEEP && cmd != UP_PRE_BIND_PROACTIVE &&
-	    cmd != UP_PRE_BIND_DIRECT_VOLUME && cmd != UP_PRE_BIND_DIRECT_LONG &&
+	    cmd != UP_PRE_BIND_DIRECT_TRY && cmd != UP_PRE_BIND_DIRECT_VOLUME && cmd != UP_PRE_BIND_DIRECT_LONG &&
 	    cmd != UP_PRE_BIND_DIRECT_AUDIT && cmd != UP_PRE_BIND_DIRECT_SCOPE &&
 	    cmd != UP_PRE_BIND_TIMED && cmd != UP_PRE_BIND_NODE && cmd != UP_PRE_BIND_SCOPE && cmd != UP_PRE_FILE_BUSY)
 		return -ENOTTY;
@@ -1506,7 +1569,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 		return ub_writer_window(cmd, arg);
 	if (cmd == UP_PRE_FILE_BUSY)
 		return put_user((u64)atomic64_read(&ub_file_busy), (u64 __user *)arg);
-	if (cmd == UP_PRE_BIND_DIRECT_VOLUME || cmd == UP_PRE_BIND_DIRECT_LONG ||
+	if (cmd == UP_PRE_BIND_DIRECT_TRY || cmd == UP_PRE_BIND_DIRECT_VOLUME || cmd == UP_PRE_BIND_DIRECT_LONG ||
 	    cmd == UP_PRE_BIND_DIRECT_AUDIT || cmd == UP_PRE_BIND_DIRECT_SCOPE ||
 	    cmd == UP_PRE_BIND_TIMED || cmd == UP_PRE_BIND_NODE || cmd == UP_PRE_BIND_SCOPE) {
 		struct up_node_bind req;
@@ -1532,6 +1595,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    (current->mm && mm_match_cgroup(current->mm, memcg)))
 		goto put_css;
 	switch (cmd) {
+	case UP_PRE_BIND_DIRECT_TRY:
 	case UP_PRE_BIND_DIRECT_VOLUME:
 	case UP_PRE_BIND_DIRECT_LONG:
 	case UP_PRE_BIND_DIRECT_AUDIT:
@@ -1782,7 +1846,7 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 		reason = UP_BG_STOP_PERMISSION;
 	else if (mem_cgroup_get_nr_swap_pages(memcg) < (long)max(a + f, 1UL))
 		reason = UP_BG_STOP_SWAP;
-	if (!spin_trylock(&ub_ticket_lock) && !ub_retry_reservation(sc, nr))
+	if (!spin_trylock(&ub_ticket_lock) && !ub_retry_reservation(lv, sc, nr))
 		return NULL;
 	t = ub_for_node(lv);
 	if (!t || (!t->mixed && !t->quota) || !t->committed || !t->stats.queued ||

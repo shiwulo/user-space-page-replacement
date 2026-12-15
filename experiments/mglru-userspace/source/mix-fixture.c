@@ -10,7 +10,7 @@ enum { COLD = 3072, COLD_LEN = COLD * PAGE, DROP = 128 * PAGE };
 static int target_node = -1, touch_side = -1;
 static unsigned char *application_bits;
 static int both_readers, ratio_test, adaptive, shift_heat, direct_burst, volume_test, auto_scan, auto_age, active_map, page_flags, anon_map;
-static int cool_anon, retain_anon, observe_anon, recent_anon, protect_anon, use_region, region_fds[2] = {-1, -1}, region_launch = -1;
+static int trace_try, reserve_try, plain_writer, cool_anon, retain_anon, observe_anon, recent_anon, protect_anon, use_region, region_fds[2] = {-1, -1}, region_launch = -1;
 static unsigned anon_pages = COLD;
 static int refresh_bg, remap_reuse, history_run;
 static unsigned prefix;
@@ -468,8 +468,14 @@ int main(int argc, char **argv)
 	volume_test = argc == 2 && (!strcmp(argv[1], "qd-direct-volume0") || !strcmp(argv[1], "qd-direct-volume1"));
 	retain_anon = argc == 2 && (!strcmp(argv[1], "qd-direct-retain0") ||
 				    !strcmp(argv[1], "qd-direct-retain1"));
-	cool_anon = argc == 2 && (!strcmp(argv[1], "qd-direct-cool0") ||
-				  !strcmp(argv[1], "qd-direct-cool1"));
+	trace_try = argc == 2 && (!strcmp(argv[1], "qd-direct-tries0") ||
+				  !strcmp(argv[1], "qd-direct-tries1"));
+	reserve_try = trace_try || (argc == 2 && (!strcmp(argv[1], "qd-direct-reserve0") ||
+				    !strcmp(argv[1], "qd-direct-reserve1")));
+	plain_writer = reserve_try || (argc == 2 && (!strcmp(argv[1], "qd-direct-plain0") ||
+				     !strcmp(argv[1], "qd-direct-plain1")));
+	cool_anon = plain_writer || (argc == 2 && (!strcmp(argv[1], "qd-direct-cool0") ||
+				  !strcmp(argv[1], "qd-direct-cool1")));
 	int cycle = cool_anon || retain_anon || (argc == 2 && (!strcmp(argv[1], "qd-direct-cycle0") ||
 				  !strcmp(argv[1], "qd-direct-cycle1")));
 	recent_anon = cycle || (argc == 2 && (!strcmp(argv[1], "qd-direct-history0") ||

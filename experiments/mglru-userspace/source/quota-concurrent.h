@@ -289,7 +289,7 @@ static void concurrent_report(const struct concurrent_pair *pair)
 		const struct up_writer_retry *t = &r[i].record.base;
 		const struct up_writer_busy *b = &t->busy;
 
-		if (direct_burst) {
+		if (direct_burst && !plain_writer) {
 			const __u32 *a = r[i].record.acquired;
 
 			printf("MIX_BURST side=%u first=%u second=%u third=%u fourth=%u\n",

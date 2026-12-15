@@ -3044,3 +3044,28 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - 307 映像 SHA-256 `4ac67060bb840eccda1d58109b4e48c5790a8f62aacc8ed29852a5acad52ba62`
 - qd-direct-cool0 符合序列 `9a2db3c4bdc102340a9e8f4033e5dc4d895ae68d38380d678e18e7f7635d7296`
 - qd-direct-cool1 符合序列 `da5f6ef43099de0a39ff2363579cf4da9fe2c46c09b6ed6269052a3fab22f2a0`
+
+### P10 第 308–311 組　一般寫入者與 daemon 選擇的有限重試
+
+308 移除寫入者探針及其額外嘗試。方向 0 高側有 15 頁標記檔案頁失去駐留，方向 1 過。309 由 daemon 選用命令 87，方向 0 低側取用活躍匿名頁 664，實見 696 頁降級，方向 1 過。這兩組都無實際重試計數，無法歸因到特定鎖競爭。
+
+310–311 修正換票時的授權檢查。daemon 以 --lock-tries 4 要求在原先取鎖失敗時最多增加四次非阻塞嘗試，限目標 cgroup 的直接回收。兩槽提示不解參照，取得鎖後核對目前票券、目標及期限，路由與可用額度另驗。命令 88 在退役釋放前回 EAGAIN，之後兩次讀回須一致。
+
+四窗均過，311 方向 0 側 1 尾段第一次與第二次額外嘗試各成功一次，其餘三窗未見額外取鎖成功。計數不含用盡嘗試仍失敗，也不保證取鎖後消費。311 普通寫入者方向 0 未啟用額外重試也過。樣本無法推算改善率。
+
+- 308 映像 SHA-256 `4ac67060bb840eccda1d58109b4e48c5790a8f62aacc8ed29852a5acad52ba62`
+- qd-direct-plain0 失敗序列 `cfe1cfe080e42088ef7e195460c735528f5cbf30b8ec51f45b55a26ff99ef250`
+- qd-direct-plain1 符合序列 `98a1a16e70ef219b1cc3f5fa11cda4d668ba1dc24eac3ddd07df84963d648edb`
+
+- 309 映像 SHA-256 `991dcac19075a2a0b44e9a7b729a39351efa6ace84108a4e81d921df126674de`
+- qd-direct-reserve0 失敗序列 `60d82c4e2af02f0a20e3cd7cfe32c9cf624666c9ff837726c39a2bc8fca4713a`
+- qd-direct-reserve1 符合序列 `6862eb34e2068c13af68ed24b8a9d3b70d6a0c8eb01b5f0e093d6e4130281393`
+
+- 310 映像 SHA-256 `21bf605fbe5cffd1d7bf2695ac8645e706d887c59df4c0f9ced04c966ce98ff2`
+- qd-direct-tries0 符合序列 `200fd38a39000261684ca812ca80517ac3925db477c8130bef0a3307e43ea45e`
+- qd-direct-tries1 符合序列 `56064d6283930c67c77dee6f03c8a05bd5d13bf7e6213b1f9839e5f3ad02f8cc`
+
+- 311 映像 SHA-256 `21bf605fbe5cffd1d7bf2695ac8645e706d887c59df4c0f9ced04c966ce98ff2`
+- qd-direct-plain0 符合序列 `cf45f84b31828edce6c7c1ba53bfbc19a7b0d71a1ce09af124caa48bd78d23e3`
+- qd-direct-tries0 符合序列 `2269d13f97c347b36eceb2dffd38fe63b304269de0d92b6a2688184b0af270f8`
+- qd-direct-tries1 符合序列 `8377dd8b0babc6f268cc57fd270006ee5f13a9b666df6561e6a4cbda05dcf1cf`

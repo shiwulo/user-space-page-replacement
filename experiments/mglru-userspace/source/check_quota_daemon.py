@@ -181,7 +181,7 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     result = []
@@ -359,6 +359,8 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
         if long_direct:
             check(policy in ("tail-full", "tail-half") and audit_file and bitmap, policy)
             tail_pages = 8 if policy == "tail-full" else 6 if auto_age and percent == 25 else 4
+            if reserve:
+                check(take("QD_TRY ") == f"QD_TRY gen={gen} extra=4", policy)
             check(take("QD_PLAN ") == f"QD_PLAN gen={gen} tail={tail_pages}", policy)
         if high is not None:
             check(take("QD_HEAT ") == f"QD_HEAT gen={gen} marked={marked}", marked)
@@ -367,6 +369,17 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             check(take("QD_RATIO ") == f"QD_RATIO gen={gen} percent={percent}", percent)
         if volume:
             check(take("QD_VOLUME ") == f"QD_VOLUME gen={gen} percent={volume}", volume)
+        if trace_try:
+            acquired = []
+            for depth in range(1, 5):
+                row = fields(take("QD_ACQUIRED "), "gen depth scan tail")
+                check(row["gen"] == gen and row["depth"] == depth and
+                      max(row["scan"], row["tail"]) < 2**64, row)
+                acquired.append((row["scan"], row["tail"]))
+            if gen < 2 + shift:
+                check(not any(map(any, acquired)), "idle retry acquisition")
+            else:
+                print("additional lock acquisitions", stride, acquired)
         if audit_file:
             path_line = take("QD_PATHS ")
         clusters = []
