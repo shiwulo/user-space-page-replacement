@@ -274,6 +274,8 @@ static void concurrent_report(const struct concurrent_pair *pair)
 {
 	const struct concurrent_write *r = pair->result;
 
+	if (four_cpus)
+		printf("MIX_CPUS online=4 reader0=%u reader1=%u\n", readers[0].cpu, readers[1].cpu);
 	if (during)
 		for (unsigned i = 0; i < 2; i++)
 			printf("MIX_DURING side=%u passes=%u anon=192 file=192 first_ns=%llu last_ns=%llu\n",

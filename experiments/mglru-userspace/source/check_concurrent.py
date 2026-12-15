@@ -139,8 +139,11 @@ def verify_concurrent(take, suite):
     no_extra = suite in ("qd-direct-noextra0", "qd-direct-noextra1")
     miss_probe = no_extra or suite in ("qd-direct-miss0", "qd-direct-miss1")
     flush_epoch = suite in ("qd-direct-flush0", "qd-direct-flush1")
-    choice = suite in ("qd-direct-choice0", "qd-direct-choice1")
-    watch_pool = choice or suite in ("qd-direct-watch0", "qd-direct-watch1")
+    spread = suite in ("qd-direct-spread0", "qd-direct-spread1")
+    four = spread or suite in ("qd-direct-four0", "qd-direct-four1")
+    normal = four or suite in ("qd-direct-normal0", "qd-direct-normal1")
+    choice = (normal and not spread) or suite in ("qd-direct-choice0", "qd-direct-choice1")
+    watch_pool = spread or choice or suite in ("qd-direct-watch0", "qd-direct-watch1")
     during = watch_pool or suite in ("qd-direct-during0", "qd-direct-during1")
     dense = during or suite in ("qd-direct-dense0", "qd-direct-dense1")
     pooled = dense or suite in ("qd-direct-pool0", "qd-direct-pool1")
@@ -225,12 +228,18 @@ def verify_concurrent(take, suite):
     v0, before = snapshot(take, 0, direct=direct)
     writers, clusters = [], []
     reads_live = []
+    if four:
+        check(take("MIX_CPUS ") == "MIX_CPUS online=4 reader0=2 reader1=3", "reader placement")
     if during:
         for side in range(2):
             read = fields(take("MIX_DURING "), "side passes anon file first_ns last_ns")
             check(read["side"] == side and read["passes"] > 0 and read["anon"] == read["file"] == 192, read)
             reads_live.append(read)
     ns = overlap(take, writers, direct, charge, fixed)
+    if four:
+        joint = min(r["last_ns"] for r in reads_live) - max(r["first_ns"] for r in reads_live)
+        check(0 < joint <= ns, "no common reader interval")
+        print(suite, "reader interval overlap", joint)
     for read, writer in zip(reads_live, writers):
         check(writer["start_ns"] <= read["first_ns"] < read["last_ns"] <= writer["end_ns"], read)
         print(suite, "live reader", read["side"], "passes", read["passes"])
@@ -253,7 +262,7 @@ def verify_concurrent(take, suite):
         if direct:
             policy = "tail-full" if not ratio and side == high else "tail-half"
         gens = verify_daemon(take, policy, timed=timed, audit_file=audit, long_direct=direct_retry or suite[:-1] == "qd-direct-long",
-                             high=high if adaptive else None, shift=shift, auto_volume=auto_scan, auto_age=auto_age, mapped=mapped, region=region, protect=protect, recent=2 if retain else int(recent), observe=observe, reserve=reserve and not no_extra, trace_try=trace_try and not no_extra, sample=sample, sample_file=sample_file, delta_file=delta_file, meter=meter, lanes=lanes, single_try=single_try, reset_refs=reset_refs, renew=renew and not rearm, flush_epoch=flush_epoch, rearm=rearm, keep_window=window, pooled=pooled, dense=dense, watch_pool=watch_pool, choice=choice,
+                             high=high if adaptive else None, shift=shift, auto_volume=auto_scan, auto_age=auto_age, mapped=mapped, region=region, protect=protect, recent=2 if retain else int(recent), observe=observe, reserve=reserve and not no_extra, trace_try=trace_try and not no_extra, sample=sample, sample_file=sample_file, delta_file=delta_file, meter=meter, lanes=lanes, single_try=single_try, reset_refs=reset_refs, renew=renew and not rearm, flush_epoch=flush_epoch, rearm=rearm, keep_window=window, pooled=pooled, dense=dense, watch_pool=watch_pool, choice=choice, normal=normal,
                              percent=(25 if side == high or volume else 12) if ratio and not adaptive else 0,
                              volume=(100 if side == high else 75) if volume else 0,
                              stride=side if side in absent else None, bitmap="both" if both else bitmap)

@@ -3338,3 +3338,25 @@ audit_file_prefix.py 另外列出配置差額，不會放寬完整檢查。六�
 - 349 映像 SHA-256 `ea76f9b0ef7f08bb9e5206ff6c87863480fde7aa836adb32c3e6a6f92150552a`
 - qd-direct-choice0 失敗序列 `0f449bd341c41185d7327b748a580f7305ec0f308082aaf74b157fe6528953ef`
 - qd-direct-choice1 符合序列 `39868bd1aa71c7e6e44b527ea6b9d37d39da8758204e23b6d2cfbd074c5c845a`
+
+### 350–352 · 關閉錯誤請求，分開讀取與配置 CPU
+
+第 350 組一般啟動雙 CPU 兩方向過。第 351 組起另建單節點四 vCPU 核心，保留鎖檢查。除了 NR_CPUS，設定差異還有 SPLIT_PTE_PTLOCKS、SPLIT_PMD_PTLOCKS。初次設定有一條既有 AppArmor Kconfig 字串警告，後續 bzImage 編譯未見警告。第 351 組雙表兩窗過，單表兩窗因 107 次匿名缺頁延後彙整而失敗。
+
+第 352 組統一等待後四窗過。核對相同核心、daemon、工作程序、資料磁碟與同方向的候選、存取位元、選頁遮罩。兩方向完整讀回合計各為單表 337 次輕微及 1424 次重大缺頁、雙表 221 次輕微及 1405 次重大缺頁。兩種配置的實際掃描量不同，單次配對不能推論一般效能或延遲。重讀前輪均為零缺頁。
+
+- 350 映像 SHA-256 `ea76f9b0ef7f08bb9e5206ff6c87863480fde7aa836adb32c3e6a6f92150552a`
+- qd-direct-normal0 符合序列 `9a340793c6037b749ad96325fc9614e6bcf79e89ec511bb8dfc75f2eea4815f0`
+- qd-direct-normal1 符合序列 `65e22bd3bb2e931359d806ca9d8db746503e6c12b912eef0dc2541c14b60d3a2`
+
+- 351 映像 SHA-256 `3f7505a0ddfdab4939219c7b705db8566bc9f45419d355baab89b585d9d4f987`
+- qd-direct-four0 符合序列 `439571fcd91993eba5ec6e4734d1ad8d918ba8372e6cdbe471f6ed9fa9c14cea`
+- qd-direct-four1 符合序列 `eaada7a5bbb638465ac4345c7e01d6daf9489e6c35dfcada30fc4948bde16041`
+- qd-direct-spread0 失敗序列 `8e2ec2b591156bca1680e71385e52928900355190d3fbbcf782227a6d0fc4eaf`
+- qd-direct-spread1 失敗序列 `c6e09c328ab59c5e199aed072f416ed92fac8bdffad63f01f1ffa0f977a96d3c`
+
+- 352 映像 SHA-256 `3f7505a0ddfdab4939219c7b705db8566bc9f45419d355baab89b585d9d4f987`
+- qd-direct-four0 符合序列 `af93805fa6ce21e733ea4650fa7aa78ff1ca5a25e7c841bee396232aaae546d3`
+- qd-direct-four1 符合序列 `46713bd8ee32f3c58758799b87af0c99c2620080831e1f2dcc5f3cb35286fd52`
+- qd-direct-spread0 符合序列 `bc477ed5b17b5dcdc91295874f866135c64dd99751cbbfe1fb6c3a9e8e11b619`
+- qd-direct-spread1 符合序列 `8f35bceed1e2e3cfbf41b991312529fd321e7207f5a6679e837d10f343370429`

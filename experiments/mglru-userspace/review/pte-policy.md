@@ -64,3 +64,16 @@ qd-direct-during0、qd-direct-during1 在同側施壓時持續讀取。qd-direct
 ## 兩組配額
 
 qd-direct-choice0、qd-direct-choice1 透過命令 98 使用較長的 up_direct_choice。兩個表各自驗證 0 至 512 的掃描預算。daemon 提交全檔案首選表及熱度調整的基本表。掃描時先核對首選的兩類上限與佇列餘量，不足時再核對基本表。兩個選項共用頁面順序和活躍頁政策。不等待使用者空間。舊長度仍只啟用基本表。當首選與基本表在單頁上相同時，僅憑分配結果無法區分。首票另送超額和非零保留欄兩次錯誤請求，驗證核心拒絕。
+
+## 一般選頁與四 vCPU 對照
+
+一般 daemon 用 --range-epoch 2 搭配 --pool-policy adaptive 或 file-first。前者提交一份熱度調整配額，後者另交檔案優先配額。兩者均停用預期失敗的測試請求。以下命令在實驗 guest 內由啟動端執行，CG 指向目標 cgroup，REGION 為工作程序明確授權且傳入的區域描述符，daemon 位於目標組外。仍需實驗核心、已登記映射與足額四類候選。
+
+```bash
+/bin/upager-quota --cgroup "$CG" --policy tail-half --direct-long 0 \
+  --sample-file 1 --sample-young 1 --anon-percent auto --scan-percent auto \
+  --age mapped --region-fd "$REGION" --lock-tries 0 --try-report lane \
+  --range-epoch 2 --pool-policy file-first
+```
+
+qd-direct-normal0、qd-direct-normal1 在雙 CPU 跑 file-first。四 vCPU 則用 qd-direct-four0、qd-direct-four1 與 qd-direct-spread0、qd-direct-spread1 對照。讀取程序在施壓前移到 CPU 2、3，配置程序留在 CPU 0、1。驗證兩側讀取區間重疊，未測核心函式同時執行時間。以四個輸出目錄執行 `python3 -B "$s/compare_choice.py" "$SPREAD0" "$FOUR0" "$SPREAD1" "$FOUR1"`。

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Disposable two-vCPU guest only. Run a single mode per fresh boot. */
+/* Disposable KVM guest only. Run a single mode per fresh boot. */
 #define _GNU_SOURCE
 #include "policy-load.h"
 #include <linux/upager_batch.h>
@@ -17,12 +17,12 @@ static unsigned char *application_bits;
 static int both_readers, ratio_test, adaptive, shift_heat, direct_burst, volume_test, auto_scan, auto_age, active_map, page_flags, anon_map;
 struct live_reader {
 	unsigned state;
-	unsigned passes;
+	unsigned passes, cpu;
 	uint64_t first, last;
 };
 static struct live_reader *readers;
 static uint64_t stamp_ns(void);
-static int choice_mode, cap_control, watch_pool, during, dense, pool_mode, revisit, keep_window, verify_restore, rearm, flush_epoch, renew, epoch_fd = -1, reset_refs, single_try, show_lane, meter_try, no_extra, miss_probe, delta_file, sample_file, sample_anon, trace_try, reserve_try, plain_writer, cool_anon, retain_anon, observe_anon, recent_anon, protect_anon, use_region, region_fds[2] = {-1, -1}, region_launch = -1;
+static int four_cpus, use_adaptive, normal_policy, choice_mode, cap_control, watch_pool, during, dense, pool_mode, revisit, keep_window, verify_restore, rearm, flush_epoch, renew, epoch_fd = -1, reset_refs, single_try, show_lane, meter_try, no_extra, miss_probe, delta_file, sample_file, sample_anon, trace_try, reserve_try, plain_writer, cool_anon, retain_anon, observe_anon, recent_anon, protect_anon, use_region, region_fds[2] = {-1, -1}, region_launch = -1;
 static unsigned anon_pages = COLD;
 static int refresh_bg, remap_reuse, history_run;
 static unsigned prefix;
@@ -238,6 +238,14 @@ reload:
 	}
 	if (during) {
 		struct live_reader *r = &readers[offset / LEN];
+		if (four_cpus) {
+			CPU_ZERO(&cpus);
+			CPU_SET(2 + offset / LEN, &cpus);
+			check(sysconf(_SC_NPROCESSORS_ONLN) == 4 &&
+			      !sched_setaffinity(0, sizeof(cpus), &cpus), "reader placement");
+			r->cpu = sched_getcpu();
+			check(r->cpu == 2 + offset / LEN, "reader cpu");
+		}
 		uint64_t until = stamp_ns() + UINT64_C(2000000000);
 
 		signal_fd(ready);
@@ -262,6 +270,8 @@ reload:
 				r->last = end;
 			}
 		}
+		if (four_cpus)
+			check(sched_getcpu() == (int)r->cpu, "reader final cpu");
 		signal_fd(ready);
 		await_fd(resume);
 	}
@@ -588,11 +598,17 @@ int main(int argc, char **argv)
 				   !strcmp(argv[1], "qd-direct-miss1")));
 	flush_epoch = argc == 2 && (!strcmp(argv[1], "qd-direct-flush0") ||
 				    !strcmp(argv[1], "qd-direct-flush1"));
-	choice_mode = argc == 2 && (!strcmp(argv[1], "qd-direct-choice0") ||
-				     !strcmp(argv[1], "qd-direct-choice1"));
+	use_adaptive = argc == 2 && (!strcmp(argv[1], "qd-direct-spread0") ||
+				    !strcmp(argv[1], "qd-direct-spread1"));
+	four_cpus = use_adaptive || (argc == 2 && (!strcmp(argv[1], "qd-direct-four0") ||
+						!strcmp(argv[1], "qd-direct-four1")));
+	normal_policy = four_cpus || (argc == 2 && (!strcmp(argv[1], "qd-direct-normal0") ||
+				       !strcmp(argv[1], "qd-direct-normal1")));
+	choice_mode = (normal_policy && !use_adaptive) || (argc == 2 && (!strcmp(argv[1], "qd-direct-choice0") ||
+				     !strcmp(argv[1], "qd-direct-choice1")));
 	cap_control = argc == 2 && (!strcmp(argv[1], "qd-direct-cap0") ||
 				     !strcmp(argv[1], "qd-direct-cap1"));
-	watch_pool = choice_mode || cap_control || (argc == 2 && (!strcmp(argv[1], "qd-direct-watch0") ||
+	watch_pool = use_adaptive || choice_mode || cap_control || (argc == 2 && (!strcmp(argv[1], "qd-direct-watch0") ||
 				    !strcmp(argv[1], "qd-direct-watch1")));
 	during = watch_pool || (argc == 2 && (!strcmp(argv[1], "qd-direct-during0") ||
 				 !strcmp(argv[1], "qd-direct-during1")));

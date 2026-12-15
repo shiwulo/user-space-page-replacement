@@ -43,14 +43,16 @@ def damaged(raw):
             yield raw.replace(line, altered, 1)
         if len(flipped) != 2:
             raise ValueError("missing preferred or backup row")
-        yield raw.replace("QD_CHOICE gen=1 file_first=1 rejected=2", "QD_CHOICE gen=1 file_first=1 rejected=1", 1)
+        yield re.sub(r"(QD_CHOICE gen=1 file_first=1 rejected=)[02]", r"\g<1>1", raw, count=1)
     if "QD_BG_STOP " in raw:
         yield raw.replace("QD_BG_STOP gen=4 reason=0", "QD_BG_STOP gen=4 reason=9", 1)
+    if "MIX_CPUS " in raw:
+        yield raw.replace("reader0=2 reader1=3", "reader0=2 reader1=2", 1)
     if "MIX_DURING " in raw:
         for key in ("passes", "first_ns", "last_ns", "anon", "file"):
             yield re.sub(rf"(?m)^(MIX_DURING .*?{key}=)[0-9]+", r"\g<1>0", raw, count=1)
     if "QD_POOL " in raw:
-        yield raw.replace("QD_POOL classes=4 budget=1536 rejected=1", "QD_POOL classes=4 budget=1536 rejected=0", 1)
+        yield re.sub(r"(QD_POOL classes=4 budget=1536 rejected=)[01]", r"\g<1>2", raw, count=1)
     if "MIX_TASK " in raw:
         for key in ("phase", "side", "minor", "major"):
             yield re.sub(rf"(?m)^(MIX_TASK (?=phase=1 ).*?\b{key}=)(\d+)",
@@ -82,7 +84,7 @@ def damaged(raw):
 
 def replay(path):
     raw = path.read_text()
-    suite = re.search(r"(?m)^START (qd-direct-(?:lanes|single|epoch|renew|flush|rearm|readback|window|revisit|return|pool|dense|during|watch|choice)[01])$", raw)[1]
+    suite = re.search(r"(?m)^START (qd-direct-(?:lanes|single|epoch|renew|flush|rearm|readback|window|revisit|return|pool|dense|during|watch|choice|normal|four|spread)[01])$", raw)[1]
     with contextlib.redirect_stdout(io.StringIO()):
         verify(Stream(raw), suite)
         count = 0
