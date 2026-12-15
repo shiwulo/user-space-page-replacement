@@ -8,12 +8,21 @@ struct ub_ring_image {
 	u64 phys[2 * UP_MGLRU_PAGES];
 };
 
+enum ub_job_phase {
+	UB_JOB_IDLE,
+	UB_JOB_ARMED,
+	UB_JOB_RUNNING,
+};
+
 struct ub_ring {
 	struct file *owner;
 	struct ub_mglru_scope *scope;
 	struct up_ring_cq *cq;
 	struct up_ring_sq *sq;
 	struct ub_ring_image *last, *next;
+	struct ub_ring_job *job;
+	struct delayed_work timeout;
+	enum ub_job_phase phase;
 	u64 generation;
 };
 
@@ -51,6 +60,7 @@ static __poll_t ub_ring_poll(struct file *file, poll_table *wait)
 	struct ub_mglru_scope *s = b->scope;
 	unsigned long flags;
 	u32 used, posted;
+	bool busy;
 	__poll_t mask = 0;
 
 	poll_wait(file, &s->changed, wait);
@@ -60,14 +70,15 @@ static __poll_t ub_ring_poll(struct file *file, poll_table *wait)
 	spin_lock_irqsave(&s->change_lock, flags);
 	used = b->cq->tail - smp_load_acquire(&b->sq->cq_head);
 	posted = smp_load_acquire(&b->sq->tail) - b->cq->sq_head;
-	if (used || s->generation != b->generation)
+	busy = READ_ONCE(b->phase) != UB_JOB_IDLE;
+	if (used || (!busy && s->generation != b->generation))
 		mask |= EPOLLIN | EPOLLRDNORM;
 	spin_unlock_irqrestore(&s->change_lock, flags);
 	if (used > UP_RING_CQ_SIZE || posted > UP_RING_SQ_SIZE)
 		return EPOLLERR;
 	if (READ_ONCE(b->cq->flags) & UP_RING_OVERFLOW)
 		return mask | EPOLLERR;
-	if (posted < UP_RING_SQ_SIZE)
+	if (!busy && posted < UP_RING_SQ_SIZE)
 		mask |= EPOLLOUT | EPOLLWRNORM;
 	return mask;
 }
@@ -203,6 +214,8 @@ static int ub_ring_enter(struct ub_ring *b, u32 free, u32 posted)
 	return 0;
 }
 
+#include "upager_charge.inc"
+
 static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct ub_ring *b = file->private_data;
@@ -214,9 +227,18 @@ static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		return -EPERM;
 	if (arg)
 		return -EINVAL;
-	if (cmd != UP_RING_REFRESH && cmd != UP_RING_RESYNC && cmd != UP_RING_ENTER)
+	if (cmd != UP_RING_REFRESH && cmd != UP_RING_RESYNC && cmd != UP_RING_ENTER &&
+	    cmd != UP_RING_ARM && cmd != UP_RING_CANCEL)
 		return -ENOTTY;
 	mutex_lock(&s->region->lock);
+	if (cmd == UP_RING_CANCEL) {
+		rc = ub_ring_cancel(b);
+		goto out;
+	}
+	if (ub_ring_phase(b) != UB_JOB_IDLE) {
+		rc = -EBUSY;
+		goto out;
+	}
 	used = b->cq->tail - smp_load_acquire(&b->sq->cq_head);
 	sq_tail = smp_load_acquire(&b->sq->tail);
 	posted = sq_tail - b->cq->sq_head;
@@ -232,11 +254,14 @@ static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		}
 	} else if (b->cq->flags & UP_RING_OVERFLOW) {
 		rc = -ENOSPC;
+	} else if (cmd == UP_RING_ARM) {
+		rc = ub_ring_arm(file, UP_RING_CQ_SIZE - used, posted);
 	} else if (cmd == UP_RING_ENTER) {
 		rc = ub_ring_enter(b, UP_RING_CQ_SIZE - used, posted);
 	} else {
 		rc = ub_ring_refresh(b, UP_RING_CQ_SIZE - used, false, sq_tail);
 	}
+out:
 	mutex_unlock(&s->region->lock);
 	wake_up_interruptible_poll(&s->changed, EPOLLIN | EPOLLOUT | EPOLLERR);
 	return rc;
@@ -244,6 +269,7 @@ static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 
 static void ub_ring_free(struct ub_ring *b)
 {
+	kfree(b->job);
 	vfree(b->cq);
 	vfree(b->sq);
 	vfree(b->last);
@@ -256,6 +282,8 @@ static int ub_ring_release(struct inode *inode, struct file *file)
 	struct ub_ring *b = file->private_data;
 	struct ub_mglru_scope *s = b->scope;
 
+	cancel_delayed_work_sync(&b->timeout);
+	ub_ring_unpublish(b);
 	mutex_lock(&s->region->lock);
 	s->ready = 0;
 	s->ring_open = false;
@@ -293,10 +321,12 @@ static int ub_ring_open(struct file *owner)
 	b->sq = vmalloc_user(PAGE_ALIGN(sizeof(*b->sq)));
 	b->last = vzalloc(sizeof(*b->last));
 	b->next = vzalloc(sizeof(*b->next));
-	if (!b->cq || !b->sq || !b->last || !b->next) {
+	b->job = kzalloc(sizeof(*b->job), GFP_KERNEL);
+	if (!b->cq || !b->sq || !b->last || !b->next || !b->job) {
 		ub_ring_free(b);
 		return -ENOMEM;
 	}
+	INIT_DELAYED_WORK(&b->timeout, ub_ring_expire);
 	b->cq->version = UP_RING_VERSION;
 	b->cq->nid = s->nid;
 	b->generation = READ_ONCE(s->generation);

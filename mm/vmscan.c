@@ -130,6 +130,7 @@ struct scan_control {
 
 	/* Proactive reclaim invoked by userspace */
 	unsigned int proactive:1;
+	unsigned int max_charge:1;
 
 	/*
 	 * Cgroup memory below memory.low is protected as long as we
@@ -6076,6 +6077,22 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 		return;
 	}
 
+#ifdef CONFIG_UPAGER_MGLRU
+	/* A user batch chooses its own positions before the native scan.
+	 * Only actual frees count toward this invocation's reclaim goal.
+	 */
+	if (sc->max_charge && !READ_ONCE(ub_live) && !lru_gen_enabled() &&
+	    sc->nr_reclaimed < nr_to_reclaim) {
+		unsigned long progress = ub_ring_charge(lruvec, sc);
+
+		if (progress) {
+			sc->nr_reclaimed += progress;
+			if (sc->nr_reclaimed >= nr_to_reclaim)
+				return;
+			nr_to_reclaim -= sc->nr_reclaimed;
+		}
+	}
+#endif
 	weighted = get_scan_count(lruvec, sc, nr, caps);
 #if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
 	if (READ_ONCE(ub_live))
@@ -7008,6 +7025,7 @@ unsigned long try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
 		.may_unmap = 1,
 		.may_swap = !!(reclaim_options & MEMCG_RECLAIM_MAY_SWAP),
 		.proactive = !!(reclaim_options & MEMCG_RECLAIM_PROACTIVE),
+		.max_charge = !!(reclaim_options & MEMCG_RECLAIM_MAX_CHARGE),
 	};
 	/*
 	 * Traverse the ZONELIST_FALLBACK zonelist of the current node to put

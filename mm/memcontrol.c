@@ -2426,6 +2426,11 @@ retry:
 	__memcg_memory_event(mem_over_limit, MEMCG_MAX, allow_spinning);
 	raised_max_event = true;
 
+	/* Distinguish a failed v2 charge from memory.high, a limit
+	 * write or an explicit memory.reclaim request.
+	 */
+	if (IS_ENABLED(CONFIG_UPAGER_MGLRU) && cgroup_subsys_on_dfl(memory_cgrp_subsys))
+		reclaim_options |= MEMCG_RECLAIM_MAX_CHARGE;
 	psi_memstall_enter(&pflags);
 	nr_reclaimed = try_to_free_mem_cgroup_pages(mem_over_limit, nr_pages,
 						    gfp_mask, reclaim_options, NULL);

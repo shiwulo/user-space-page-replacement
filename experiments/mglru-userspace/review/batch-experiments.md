@@ -3878,3 +3878,42 @@ AGY-52 修正測試的殘留輸出、錯誤遮罩及匿名頁升代時機。一�
 - mglru-file-cold0 符合序列 `b3d63e4d9541faf3648350304fbb34deb4403a1cc08f12f7fdad06cdce7770f0`
 - mglru-file-cold1 符合序列 `6e7d6ca2c744d048cbc7e188f27005432f1e2661fac9ba956e74b35103116ad0`
 - mglru-ring 符合序列 `e6e8c75b59e0e693465b1c0bf7d561e346d28c53c4897732b25d02412f479638`
+
+### 412–413 · 使用者空間 MGLRU 預選與 memory.max 實際配額回收
+
+AGY-55 共享環函式庫的 C11 和 ASan/UBSan 各 2,969 項檢查通過。本組使用 AGY-57 的獨立客體程式，直接讀寫共享環，將同一個程序內的工作集狀態交給 `upager_mglru.c`。沒有使用獨立常駐 daemon。測試主程式已可跑，尚未註冊為批次套件，使用臨時啟動流程，逐筆檢查原始序列及程式結束碼。重跑時將 `mglru-max-fixture.c` 與 `upager_mglru.c` 一起靜態連結，沿用 mglru-ring 的客體設定與磁碟，建立空的 pagerlab cgroup 後，各以表列參數獨立開機執行。
+
+匿名與檔案各 256 頁。前四輪取樣後先讓使用者程式提名 32 個冷檔案頁，預選再取消。取消前 REFRESH、ENTER、ARM 和 RESYNC 均回 EBUSY。取消只收到一次 ECANCELED，沒有頁面消失。第五輪重新提名，核心先複製命令，測試程式馬上改寫已提交的 SQ 槽。主程序設定 memory.max 為當前使用量加 16 頁，沒有在設定時發生回收。擁有者再逐頁寫入獨立匿名區，直到實際配額回收產生 DONE。
+
+| 案例 | 開機次數 | 檔案冷區 | 提名與 mincore 消失位置 | 每次 pgscan_direct / pgsteal_direct | 熱頁與匿名頁消失 |
+|---|---|---|---|---|---|
+| mglru-max-cold0 | 3 | 0–127 | 32–63 | 32 / 32 | 0 / 0 |
+| mglru-max-cold1 | 3 | 128–255 | 160–191 | 32 / 32 | 0 / 0 |
+
+六次均在額外寫入 40–42 頁後記錄一次 max 事件，隔離、實收及使用者確認皆 32 頁，pageout、recent、額外掃描、額外實收、OOM 均為零。資料與壓力區讀回成功。差額只表示這個觀測窗的合計。這些案例沒有部分成功、超時或持續壓力。
+
+目前只接受單次、至多 32 個已登記的合格檔案位置，觸發者須為同一 mm、記憶體群組和節點。未命中或未達目標時允許原生回收。ARM 到觸發之間不持有頁面引用。未領取的預選經過十秒會逾時，仍保留映射或其他描述符的使用者若要停止預選，應先 CANCEL。計入 PGSCAN 的是實際交給 LRU 隔離檢查的位置，不能靠隔離數推算所有失敗時的掃描數。
+
+- 412–413 映像 SHA-256 `8ba97bc2462794f42f57b878822174b7fa21fc7a383eb69483598a08548a7554`
+- 412 mglru-max-cold0 符合序列 `9ce47d68081b486ba9c75b2b8068221f11fdc22448cf33bfa7dd08e53cf80a89`
+- 412 mglru-max-cold1 符合序列 `9e503f3e6e36ed63a138d3a2b5d934882871dc9e2d9b11dff713de92f5a826b3`
+- 413 mglru-max-cold0 符合序列 `dfb87dddcb3cf90f0b76787536b7baec71cb2bc30738b252ec1953dca867b512`
+- 413 mglru-max-cold0 符合序列 `a1ccd20a33ce74e3289702e690bf514970ec9cc79c5508a671da32021f10ad20`
+- 413 mglru-max-cold1 符合序列 `3b992ef2bfb8ecf40ed381d8bf417aadd223f124dc3b0760893b463aa29c8926`
+- 413 mglru-max-cold1 符合序列 `0b7d46f1ec9763b79efb9456906059cfb43e14145d552f68dba7c8794817d7c1`
+
+### 414–415 · 原生 MGLRU 啟動與回歸
+
+第 414 組取自 kernel.org 的 [Linux 7.0.14](https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.0.14.tar.xz)，原始壓縮檔核對[公開 SHA-256 清單](https://cdn.kernel.org/pub/linux/kernel/v7.x/sha256sums.asc)，未修改來源。以實驗設定執行 olddefconfig，原生 MGLRU 啟動值為 0x0007，沒有 upager_batch 端點。相同硬體探測仍為 max_precise 0、精確事件 errno 6，兩個軟體樣本均無有效資料位址。兩個原始樹的可用設定不同，包含 Ubuntu 特有選項和 MMU notifier 相依性。這只檢查基準映像可開機，沒有測吞吐或延遲。
+
+- 414 原生映像 SHA-256 `15314f3abc0393a510e43f13bc79331b8dc9137e9379999e999b4f2253765e73`
+- 414 stock-perf 符合序列 `dbacd12188dfa2f4168f35a42d47a3d36238cfe34976946e177c1de5c6eb3529`
+
+第 415 組在新增 ARM 後重驗共享環、取樣、兩方向主動回收與 perf 探測。
+
+- 415 映像 SHA-256 `8ba97bc2462794f42f57b878822174b7fa21fc7a383eb69483598a08548a7554`
+- mglru-epoch 符合序列 `b095df0fd461eb055ca011dbb34011b99bd39cadfe812dc51edb3812f3ecc1be`
+- mglru-file-cold0 符合序列 `e71b593aca96b18cde1b8e66ba1ce38e460c540f8eab492959c0b083b40d1bbb`
+- mglru-file-cold1 符合序列 `705f049367a018e891159926a7c3b36ca3ad19bdbbdd64cbf9e1b3c39adabf8d`
+- mglru-perf-probe 符合序列 `bbefafbca8ecb4a1c39b15cff49fea44969a5d012332136be6e3a8d57cd98cd2`
+- mglru-ring 符合序列 `9f5e33d3e84d3083fd6741821196fd0186288dded985eda6c9dd44fa4855c358`

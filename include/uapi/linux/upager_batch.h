@@ -651,6 +651,18 @@ struct up_mglru_result {
 #define UP_RING_REFRESH   _IO(0xb7, 115)
 #define UP_RING_RESYNC    _IO(0xb7, 116)
 #define UP_RING_ENTER     _IO(0xb7, 117)
+/* ARM copies one file-only command into a private one-shot batch for
+ * the next matching owner memory.max charge. Unclaimed commands time
+ * out after 10 seconds. Success advances sq_head and reserves a DONE
+ * slot. There is no waiting for userspace in reclaim. While armed only
+ * CANCEL is accepted. CANCEL posts DONE with -ECANCELED unless already
+ * running (-EBUSY) or absent (-ENOENT). On failed ARM the SQ is intact.
+ * While busy, poll suppresses writable and empty-CQ invalidation hints.
+ * Cancel before closing if a mapping or duplicate fd will survive.
+ * Revocation does not undo an unmap already performed by a running job.
+ */
+#define UP_RING_ARM       _IO(0xb7, 118)
+#define UP_RING_CANCEL    _IO(0xb7, 119)
 #define UP_RING_VERSION 1
 #define UP_RING_CQ_SIZE 32768
 #define UP_RING_SQ_SIZE 32
