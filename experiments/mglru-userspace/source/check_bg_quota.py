@@ -81,8 +81,15 @@ def verify_bg(take, suite):
         return
     check(all(g[k]["isolated"] == g[k]["taken"] > 0 and not idle[k]["dropped"] for k in names), used)
     if deep:
-        check(any(r["priority"] == 1 and r["before_anon"] + r["before_file"] > 1024 and
-                  r["taken_anon"] and r["taken_file"] for r in g["rows"]), suite)
+        check(g["reason"] == "pri" and all(not g[k]["dropped"] for k in names), suite)
+        def deep_row(i, r):
+            if r["priority"] != 1 or r["before_anon"] + r["before_file"] <= 1024:
+                return False
+            if not all(r["taken_" + k] == r["assigned_" + k] > 0 for k in names[:2]):
+                return False
+            return all(x["aged"] == x["taken"] == x["assigned"] > 0
+                       for x in (g["aging"][i], g["aging_anon"][i]))
+        check(any(deep_row(i, r) for i, r in enumerate(g["rows"])), suite)
     if wide:
         check(any(r["before_anon"] + r["before_file"] > 512 for r in g["rows"]), suite)
     check(g["tail"]["calls"] > 0 and used[3] > g["tail"]["taken"], suite)

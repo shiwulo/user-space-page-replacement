@@ -1708,3 +1708,19 @@ CPU 0 發出一次 2 MiB memory.reclaim，各節點同屬一個 cgroup，依序�
 - qd-proactive-dual1 符合序列 `553e62f0154176a1aad77ccc175147e762cef4168e4a8c79f56406b4d876eca1`
 - qd-proactive-n0 符合序列 `3b44e7d0a996c9b7b785a275cef391b349f71dc6e10414a4c63ea604b036c786`
 - qd-proactive-n1 符合序列 `de925b66769db7dfe6947830906989563f8c3c4065a066afe3cc5176cd8372f7`
+
+### 額度寫入邊界及優先級 1 證據
+
+148 在舊核心重現 active file 1793 頁未按預期拒收。原有取用前仍有剩餘量檢查。149 改為兩類 active 都在寫入時限制每類最多 1792 頁，兩次負對照通過，並驗證最大索引、短寫、過期序號、重複提交、空表與重複退役。舊表與主動回收回歸通過。背景檢查也要求優先級 1 的同一輪四類均足額取用、降級完成、無丟棄且以 pri 退役。三份合成反例分別缺少該輪檔案降級、把餘量轉為丟棄或改為計時退役，均拒收。
+
+- 148 映像 SHA-256 `bb256429b96edcfad1b4114aad3bc0f3678edcf5ebf1d8b20a5823d7c6baadf7`
+- qd-deep-guard 失敗序列 `58a6811c496fb48f0a144b98be030182788fc6e9a51854c5801bcd98ff1c160b`
+
+- 149 映像 SHA-256 `23666e50dc9730f0f104b9a82443184a51666539b705d318da1c602235d42411`
+- kswapd-bg-deep 符合序列 `7871085512065413ab4e0d4fe39e77cb3e2dcbe680b2f8fba8dbb89446f8a214`
+- kswapd-bg-wide 符合序列 `e64a19d9a9a65e07526ade4670db330aa251671958d914511ad13e4b144f09bc`
+- qd-bg-guard 符合序列 `7c0b54e324ccf6f41ed9daf671b83cfb92a676d7de5771b3b1d1b7ce8655bc02`
+- qd-deep-guard 符合序列 `dd8c964517ff7a278f6172f3948667600d6deda040f97fb4b6f4168b0caf695b`
+- qd-deep-guard 符合序列 `c3f3acf144c21c396b417239164904632fd186d3c90e1d81c8b918fb73d99894`
+- qd-proactive-half 符合序列 `4b176202bf652805e35168df89bdb47eb4852e14f7938ab619bffaa3a4f3608f`
+- qd-tail-guard 符合序列 `f961da69947d082f265c61be9590e75446473d8f3f21fae4c8d4893ee0eca476`

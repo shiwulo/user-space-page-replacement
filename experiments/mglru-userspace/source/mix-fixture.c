@@ -218,6 +218,7 @@ static void wait_idle(void)
 #include "quota-node.h"
 #include "quota-proactive.h"
 #include "quota-dual.h"
+#include "quota-deep-guard.h"
 
 int main(int argc, char **argv)
 {
@@ -241,7 +242,8 @@ int main(int argc, char **argv)
 		target_node = argv[1][strlen(argv[1]) - 1] - '0';
 	int proactive = target_node >= 0 || pro_guard || (argc == 2 && !strcmp(argv[1], "qd-proactive-half"));
 	int bg_guard = argc == 2 && !strcmp(argv[1], "qd-bg-guard");
-	int quad = proactive || bg_guard || background || stall || restart || long_tail || (argc == 2 && (!strcmp(argv[1], "qd-burst-tail-full") ||
+	int deep_guard = argc == 2 && !strcmp(argv[1], "qd-deep-guard");
+	int quad = deep_guard || proactive || bg_guard || background || stall || restart || long_tail || (argc == 2 && (!strcmp(argv[1], "qd-burst-tail-full") ||
 				 !strcmp(argv[1], "qd-burst-tail-half") ||
 				 !strcmp(argv[1], "qd-burst-quad-full") ||
 				 !strcmp(argv[1], "qd-burst-quad-half")));
@@ -306,7 +308,7 @@ int main(int argc, char **argv)
 		policy = argv[1] + 3;
 	char path[80], limit[32];
 
-	check(argc == 2 && (policy || table || !strcmp(argv[1], "mix-file") || !strcmp(argv[1], "mix-anon") ||
+	check(argc == 2 && (deep_guard || policy || table || !strcmp(argv[1], "mix-file") || !strcmp(argv[1], "mix-anon") ||
 	      !strcmp(argv[1], "mix-noswap")), "mode");
 	check(anon != MAP_FAILED && !pipe2(ready, O_CLOEXEC) && !pipe2(resume, O_CLOEXEC), "setup");
 	unsigned quota = !strcmp(argv[1], "mix-file") ? 24 : 8;
@@ -343,6 +345,13 @@ int main(int argc, char **argv)
 	if (target_node >= 0) {
 		node_placement(target_node, 0);
 		node_guards(ctl, cg, target_node);
+	}
+	if (deep_guard) {
+		deep_guards(ctl, cg);
+		signal_fd(resume[1]);
+		check(join(child), "deep guard readback");
+		puts("MIX_DEEP_READ data_ok=1");
+		return 0;
 	}
 	if (bg_guard)
 		bg_guards(ctl, cg);

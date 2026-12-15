@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: GPL-2.0
+/* Single-node disposable guest. Call before daemon startup and before filling
+ * the zone, after the sleeping four-class mix worker has reached baseline.
+ */
+#include <poll.h>
+
+_Static_assert(_IOC_NR(UP_PRE_BIND_BG_DEEP) == 41, "deep command");
+_Static_assert(sizeof(struct up_bg_deep_reply) == 17544, "deep reply size");
+
+static int deep_open(int ctl, int cg, struct up_bg_deep_reply *q)
+{
+	struct up_batch_offer offers[UP_QUAD_WINDOWS];
+	int fd = ioctl(ctl, UP_PRE_BIND_BG_DEEP, &cg);
+
+	check(fd >= 0 && read(fd, offers, sizeof(offers)) == sizeof(offers), "deep offers");
+	memset(q, 0, sizeof(*q));
+	for (unsigned i = 0; i < UP_QUAD_WINDOWS; i++) {
+		unsigned file = i >= 4 && i < 12;
+		unsigned type = (file ? UP_BATCH_FILE : 0) | (i >= 8 ? UP_BATCH_ACTIVE : 0);
+		unsigned allowed = UP_BATCH_REFERENCED |
+				   (file ? 0 : UP_BATCH_DIRTY | UP_BATCH_UNMAPPED_SWAP);
+
+		check(offers[i].count == 512 && offers[i].limit == 448 &&
+		      offers[0].seq && offers[i].seq == offers[0].seq + i, "deep shape");
+		for (unsigned j = 0; j < 512; j++)
+			check((offers[i].flags[j] & ~allowed) == type, "deep class flags");
+		q->masks[i].seq = offers[i].seq;
+		/* Exercise the last bit of the last word, not only the first 448. */
+		for (unsigned j = 1; j < 8; j++)
+			q->masks[i].mask[j] = UINT64_MAX;
+	}
+	for (unsigned b = 1; b <= 2048; b++)
+		q->age[b] = q->age_anon[b] = (b + 1) / 2;
+	return fd;
+}
+
+static void deep_rejected(int fd, const struct up_bg_deep_reply *q, size_t n,
+			  int expected, const char *what)
+{
+	check(write(fd, q, n) == -1 && errno == expected, what);
+}
+
+static void deep_unused(int fd)
+{
+	struct up_tail_result a, b;
+	const struct up_pre_stats *stats[] = {
+		&a.quad.tri.base.anon, &a.quad.tri.base.file,
+		&a.quad.tri.active, &a.quad.active_anon
+	};
+
+	check(!ioctl(fd, UP_PRE_TAIL_RETIRE, &a) && !ioctl(fd, UP_PRE_TAIL_RETIRE, &b) &&
+	      !memcmp(&a, &b, sizeof(a)), "repeat deep retirement");
+	check(!a.calls && !a.reserved && !a.quad.tri.base.count && !a.quad.tri.base.overflow,
+	      "no deep consumption");
+	for (unsigned i = 0; i < 4; i++) {
+		const struct up_pre_stats *s = stats[i];
+
+		check(s->selected == 1792 && s->queued == 1792 && !s->taken && !s->dropped &&
+		      !s->isolated && !s->reclaimed && !s->direct && !s->kswapd && !s->fallback,
+		      "deep unused class");
+	}
+	check(!close(fd), "deep close");
+}
+
+static void deep_guards(int ctl, int cg)
+{
+	struct up_bg_deep_reply q;
+	struct up_tail_result result;
+	int fd = deep_open(ctl, cg, &q);
+	struct pollfd ev = { .fd = fd, .events = POLLPRI };
+
+	check(ioctl(ctl, UP_PRE_BIND_BG_DEEP, &cg) == -1 && errno == EBUSY, "duplicate bind");
+	check(ioctl(fd, UP_PRE_TAIL_RETIRE, &result) == -1 && errno == EINVAL, "early retire");
+	check(ioctl(fd, UP_PRE_BG_NEXT) == -1 && errno == EOPNOTSUPP, "deep successor");
+	check(ioctl(fd, UP_PRE_QUAD_RETIRE, &result.quad) == -1 && errno == EOPNOTSUPP,
+	      "wrong deep retire");
+	deep_rejected(fd, &q, sizeof(struct up_bg_wide_reply), EMSGSIZE, "wide reply");
+	deep_rejected(fd, &q, sizeof(q) - 1, EMSGSIZE, "truncated reply");
+	q.masks[15].seq--;
+	deep_rejected(fd, &q, sizeof(q), ESTALE, "last sequence");
+	q.masks[15].seq++;
+	q.masks[15].mask[7] ^= 1ULL << 63;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "last window 447");
+	q.masks[14].mask[0] = 1;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "447 plus 449");
+	q.masks[15].mask[7] ^= 1ULL << 63;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "one extra selection");
+	q.masks[14].mask[0] = 0;
+	q.anon[0] = 1;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "zero index");
+	q.anon[0] = 0;
+	q.anon[2048] = 1793;
+	q.file[2048] = 255;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "excess anon");
+	q.anon[2048] = 255;
+	q.file[2048] = 1793;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "excess file");
+	q.anon[2048] = 1792;
+	q.file[2048] = 257;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "sum too large");
+	q.file[2048] = 255;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "sum too small");
+	q.file[2048] = 256;
+	q.age[2047] = 1023;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "odd age floor");
+	q.age[2047] = 1024;
+	q.age_anon[2048] = 2049;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "age anon past input");
+	q.age[2048] = q.age_anon[2048] = 1792;
+	q.age[2048] = 1793;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "active file capacity");
+	q.age[2048] = 1792;
+	q.age_anon[2048] = 1793;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "active anon capacity");
+	q.age_anon[2048] = 1792;
+	check(write(fd, &q, sizeof(q)) == sizeof(q), "deep last index accepted");
+	check(!poll(&ev, 1, 0), "last index keeps ticket live");
+	deep_rejected(fd, &q, sizeof(q), ESTALE, "second commit");
+	deep_unused(fd);
+
+	fd = deep_open(ctl, cg, &q);
+	ev.fd = fd;
+	check(write(fd, &q, sizeof(q)) == sizeof(q) && poll(&ev, 1, 0) == 1 &&
+	      ev.revents == POLLPRI, "empty deep reply releases immediately");
+	deep_unused(fd);
+	puts("MIX_DEEP windows=16 limit=448 budget=2048 capacity=1792 unused=7168");
+}

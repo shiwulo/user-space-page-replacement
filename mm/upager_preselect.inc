@@ -504,6 +504,7 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 		}
 		for (i = 0; age && i <= max_budget; i++)
 			if (age[i] > i || age[i] < DIV_ROUND_UP(i, 2) ||
+			    (deep && max(age[i], age_anon[i]) > per_class * picks_per_window) ||
 			    (age_anon && (age_anon[i] > i || age_anon[i] < DIV_ROUND_UP(i, 2))))
 				goto invalid;
 		if (!ub_quota_valid(anon, file_budget, t->quota, per_class * picks_per_window))
