@@ -13,7 +13,7 @@
  *   and maintains an O(1) page-aligned physical-address -> relative slot table
  *   solely for currently ELIGIBLE slots (never logs or prints PA/PFN/VA).
  * - Supports synchronous UP_RING_ENTER / UP_RING_DRAIN and asynchronous
- *   one-shot UP_RING_ARM / UP_RING_ARM_SWAP / UP_RING_ARM_BG /
+ *   one-shot UP_RING_ARM / UP_RING_ARM_SWAP / UP_RING_ARM_SWAP_SPARE / UP_RING_ARM_BG /
  *   UP_RING_ARM_BG_SWAP and queued UP_RING_ARM_FILE_RUN / UP_RING_CANCEL.
  */
 #ifndef UPAGER_RING_H
@@ -62,6 +62,7 @@ struct up_ring_ops {
 	int (*replace_trim)(void *priv, const struct up_ring_run_replace *req);
 	int (*cool_run)(void *priv, struct up_ring_run_cool *out);
 	int (*replace_spare)(void *priv, const struct up_ring_run_spare *req);
+	int (*arm_swap_spare)(void *priv, const struct up_ring_swap_spare *req);
 };
 
 struct up_ring_stats {
@@ -74,6 +75,7 @@ struct up_ring_stats {
 	uint64_t arm_swaps, arm_bgs, drains;
 	uint64_t arm_bg_swaps;
 	uint64_t arm_file_runs;
+	uint64_t arm_swap_spares;
 };
 
 struct up_ring_client;
@@ -232,6 +234,15 @@ int up_ring_cool_run(struct up_ring_client *r, struct up_ring_run_cool *out);
  * and (DONE.pageout & ~DONE.reclaimed) != 0. */
 int up_ring_arm_swap(struct up_ring_client *r, const struct up_mglru_apply *req);
 
+/* Arm one full direct anonymous batch plus a distinct cold anonymous
+ * slot (unencoded, including zero). An ambiguous acknowledgement leaves
+ * the client armed and returns -EPROTO. Never retry as ordinary ARM_SWAP.
+ * A successful DONE carries zero or UP_RING_ANON_SPARE | slot. In the
+ * latter case bit 31 describes slot in every mask. Use the unencoded
+ * effective slots from pageout & ~reclaimed when submitting DRAIN. */
+int up_ring_arm_swap_spare(struct up_ring_client *r, const struct up_mglru_apply *req,
+			   uint16_t slot);
+
 /* Stage one homogeneous file-only up_mglru_apply (slots 8192..16383) into SQ
  * and issue UP_RING_ARM_BG(0) for background kswapd inactive-file reclaim. */
 int up_ring_arm_bg(struct up_ring_client *r, const struct up_mglru_apply *req);
@@ -243,19 +254,24 @@ int up_ring_arm_bg(struct up_ring_client *r, const struct up_mglru_apply *req);
  * (DONE.pageout & ~DONE.reclaimed) != 0. */
 int up_ring_arm_bg_swap(struct up_ring_client *r, const struct up_mglru_apply *req);
 
-/* True right after an UP_RING_ARM_SWAP or UP_RING_ARM_BG_SWAP batch completes
- * with DONE.status == 0 and (DONE.pageout & ~DONE.reclaimed) != 0, before any
- * REFRESH, RESYNC, ENTER, ARM*, DRAIN or REVOKE. */
+/* Hint after a successful ARM_SWAP, ARM_SWAP_SPARE or ARM_BG_SWAP DONE
+ * with (pageout & ~reclaimed) != 0. REFRESH, RESYNC, ENTER, ARM*, DRAIN
+ * and revocation end it. For ARM_SWAP_SPARE a malformed subset rejected
+ * with -EINVAL leaves the DRAIN opportunity open. The kernel checks
+ * the live receipt and its expiry at submission. */
 bool up_ring_can_drain(const struct up_ring_client *r);
 
-/* Consume one staged SQ command via UP_RING_DRAIN(0) and read its UP_RING_DONE
- * (same synchronous protocol as up_ring_enter(); DONE.status == -ESTALE is a
- * valid non-revoke outcome). */
+/* Consume one staged SQ command via UP_RING_DRAIN(0). Submit any nonempty
+ * subset of pending effective slots without duplicates, in caller-chosen
+ * order. DONE masks index this DRAIN command. The kernel consumes a staged
+ * invalid subset and reports the error through DONE.status. A stale
+ * receipt (-ESTALE) does not establish permanent revocation. */
 int up_ring_drain_enter(struct up_ring_client *r, struct up_mglru_result *res_out,
 			int *done_status_out);
 
-/* Convenience wrapper: validate homogeneous anon request (slots 0..8191),
- * stage one command into SQ, and execute up_ring_drain_enter(). */
+/* Validate an anonymous request (slots 0..8191), stage one SQ command,
+ * and execute up_ring_drain_enter(). During the ARM_SWAP_SPARE window
+ * reject an invalid subset locally before publishing any SQ entry. */
 int up_ring_drain(struct up_ring_client *r, const struct up_mglru_apply *req,
 		  struct up_mglru_result *res_out, int *done_status_out);
 

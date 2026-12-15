@@ -51,6 +51,10 @@ struct fake_kernel {
 	unsigned polls, peeks, replaces, trims, cools;
 	unsigned spares;
 	uint16_t spare_slot;
+	unsigned swap_spares;
+	uint16_t swap_tag;
+	bool swap_switch, swap_immediate;
+	int swap_ack_rc;
 	unsigned bad_cursor;
 	bool no_cold, cool_fixture;
 	bool bad_peek_seq;
@@ -343,6 +347,7 @@ static int fk_arm_common_op(struct fake_kernel *k, int flavor)
 	}
 	k->drain_avail = false;
 	k->armed_req = req;
+	k->swap_tag = 0;
 	k->ready = 0;
 	k->job_phase = 1;
 	k->job_flavor = flavor;
@@ -428,6 +433,10 @@ static void fk_complete_job(struct fake_kernel *k, int status)
 	if (!status) {
 		uint32_t po_unrec;
 
+		if (k->swap_tag && k->swap_switch) {
+			e->spare_slot = k->swap_tag;
+			k->armed_req.slot[31] = k->swap_tag & ~UP_RING_ANON_SPARE;
+		}
 		e->done.isolated = k->next_isolated & valid;
 		e->done.pageout = k->next_pageout & e->done.isolated;
 		e->done.reclaimed = k->next_reclaimed & e->done.isolated;
@@ -449,6 +458,26 @@ static void fk_complete_job(struct fake_kernel *k, int status)
 	k->job_flavor = 0;
 	__atomic_store_n(&k->cq->tail, tail + 1U, __ATOMIC_RELEASE);
 	fk_wake(k);
+}
+
+static int fk_arm_swap_spare(void *priv, const struct up_ring_swap_spare *arg)
+{
+	struct fake_kernel *k = priv;
+	uint32_t head = k->cq->sq_head;
+	int rc;
+
+	k->swap_spares++;
+	CHECK(k->sq->tail - head == 1 && !arg->reserved && arg->slot < UP_MGLRU_PAGES);
+	CHECK(k->sq->cmd[head & (UP_RING_SQ_SIZE - 1)].count == UP_MGLRU_BATCH);
+	rc = fk_arm_common_op(k, 2);
+	if (rc)
+		return rc;
+	k->swap_tag = UP_RING_ANON_SPARE | arg->slot;
+	if (k->bad_ack)
+		k->cq->sq_head = head;
+	if (k->swap_immediate)
+		fk_complete_job(k, 0);
+	return k->swap_ack_rc;
 }
 
 static int fk_drain_op(void *priv)
@@ -712,6 +741,7 @@ static struct up_ring_client *fk_client(struct fake_kernel *k)
 		.replace_trim = fk_replace_trim,
 		.cool_run = fk_cool_run,
 		.replace_spare = fk_replace_spare,
+		.arm_swap_spare = fk_arm_swap_spare,
 	};
 	int err = -1;
 	struct up_ring_client *r = up_ring_open_custom(k->pfd[0], k->cq, k->sq, &ops, &err);
@@ -2474,6 +2504,358 @@ done:
 	fk_free(&k);
 }
 
+/* Slots 1..32 form a full batch. Use 0 or 33 as the alternate. */
+static struct up_ring_client *fk_swap_setup(struct fake_kernel *k, struct up_mglru_apply *req)
+{
+	struct up_ring_client *r;
+
+	fk_init(k);
+	k->pages[0] = 34;
+	k->cq->tail = k->sq->cq_head = UINT32_MAX - 36;
+	k->cq->sq_head = k->sq->tail = UINT32_MAX;
+	for (uint16_t i = 0; i < k->pages[0]; i++) {
+		k->live_state[0][i] = UP_MGLRU_PRESENT | UP_MGLRU_ELIGIBLE | UP_MGLRU_DIRTY;
+		k->live_pa[i] = synth_pa(i + 7);
+	}
+	*req = (struct up_mglru_apply){ .seq = 1, .count = UP_MGLRU_BATCH };
+	for (uint16_t i = 0; i < req->count; i++)
+		req->slot[i] = i + 1;
+	r = fk_client(k);
+	CHECK(up_ring_arm_swap_spare(r, req, 0) == -EAGAIN && !k->swap_spares);
+	CHECK(!up_ring_refresh(r, NULL) && k->sq->cq_head == UINT32_MAX);
+	return r;
+}
+
+static void test_swap_spare_inputs(void)
+{
+	struct fake_kernel k;
+	struct up_mglru_apply req, bad;
+	struct up_ring_client *r = fk_swap_setup(&k, &req);
+	uint16_t good = k.live_state[0][0];
+	uint16_t invalid[] = { UP_MGLRU_PRESENT, UP_MGLRU_ELIGIBLE, good | UP_MGLRU_YOUNG,
+			       good | UP_MGLRU_SWAPPED, good | UP_MGLRU_UNSUPPORTED,
+			       good | UP_MGLRU_WRITEBACK };
+	struct up_ring_ops ops = { .priv = &k, .arm_swap = fk_arm_swap_op };
+
+	CHECK(up_ring_arm_swap_spare(r, NULL, 0) == -EINVAL);
+	CHECK(up_ring_arm_swap_spare(r, &req, 1) == -EINVAL);
+	CHECK(up_ring_arm_swap_spare(r, &req, 32) == -EINVAL);
+	CHECK(up_ring_arm_swap_spare(r, &req, 34) == -EINVAL);
+	CHECK(up_ring_arm_swap_spare(r, &req, UP_MGLRU_PAGES) == -EINVAL);
+	CHECK(up_ring_arm_swap_spare(r, &req, UP_RING_ANON_SPARE) == -EINVAL);
+	bad = req;
+	bad.slot[31] = bad.slot[0];
+	CHECK(up_ring_arm_swap_spare(r, &bad, 0) == -EINVAL);
+	bad.slot[31] = UP_MGLRU_PAGES;
+	CHECK(up_ring_arm_swap_spare(r, &bad, 0) == -EOPNOTSUPP);
+	bad.slot[31] = 0;
+	bad.count--;
+	CHECK(up_ring_arm_swap_spare(r, &bad, 0) == -EINVAL);
+	bad = req;
+	bad.reserved++;
+	CHECK(up_ring_arm_swap_spare(r, &bad, 0) == -EINVAL);
+	for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+		for (unsigned j = 0; j <= 32; j += 16) {
+			k.live_state[0][j] = invalid[i];
+			CHECK(!up_ring_refresh(r, NULL));
+			req.seq = k.ready;
+			CHECK(up_ring_arm_swap_spare(r, &req, 0) == -EINVAL);
+			k.live_state[0][j] = good;
+		}
+	}
+	/* A queued inventory must be consumed before checking the sequence. */
+	CHECK(!fk_refresh_op(&k));
+	CHECK(up_ring_arm_swap_spare(r, &req, 0) == -ESTALE);
+	req.seq = k.ready;
+	CHECK(!k.swap_spares && k.sq->tail == UINT32_MAX && !up_ring_is_armed(r));
+	CHECK(!up_ring_sq_enqueue(r, &req));
+	CHECK(up_ring_arm_swap_spare(r, &req, 0) == -EBUSY && !k.swap_spares);
+	CHECK(!up_ring_resync(r, NULL));
+	up_ring_close(r);
+	r = up_ring_open_custom(k.pfd[0], k.cq, k.sq, &ops, NULL);
+	CHECK(r && up_ring_arm_swap_spare(r, &req, 0) == -ENOTTY);
+	CHECK(!k.job_phase && k.sq->tail == k.cq->sq_head);
+	up_ring_close(r);
+	fk_free(&k);
+}
+
+static void test_swap_spare_drain(bool switched, uint16_t spare)
+{
+	struct fake_kernel k;
+	struct up_mglru_apply req, sub = { .seq = 1, .count = 1 };
+	struct up_ring_client *r = fk_swap_setup(&k, &req);
+	struct up_mglru_result res;
+	const uint32_t last = 1U << 31;
+	uint16_t active = switched ? spare : 32, unused = switched ? 32 : spare, slot;
+	int status;
+	bool got;
+
+	k.swap_switch = switched;
+	k.swap_immediate = true;
+	k.next_isolated = k.next_pageout = last | 3U;
+	k.next_reclaimed = 1;
+	CHECK(!up_ring_arm_swap_spare(r, &req, spare));
+	CHECK(k.sq->tail == 0 && !k.cq->tail && up_ring_is_armed(r));
+	CHECK(k.swap_tag == (UP_RING_ANON_SPARE | spare));
+	CHECK(!up_ring_can_drain(r) && up_ring_arm_swap(r, &req) == -EBUSY);
+	CHECK(up_ring_arm_swap_spare(r, &req, spare) == -EBUSY);
+	CHECK(up_ring_get_stats(r)->arm_swap_spares == 1 && !up_ring_get_stats(r)->arm_swaps);
+	memset(&req, 0xff, sizeof(req));
+	memset(k.sq->cmd, 0xff, sizeof(k.sq->cmd));
+	CHECK(!up_ring_cancel(r, &res, &status) && !status && !up_ring_get_stats(r)->cancels);
+	CHECK(res.spare_slot == (switched ? k.swap_tag : 0) && res.pageout == (last | 3U));
+	CHECK(up_ring_can_drain(r) && res.reclaimed == 1 && !up_ring_slot_since(r, 1, 1));
+	CHECK(up_ring_slot_since(r, 1, active) && up_ring_slot_since(r, 1, unused));
+	sub.slot[0] = unused;
+	CHECK(up_ring_drain(r, &sub, &res, &status) == -EINVAL);
+	sub.slot[0] = 1;
+	CHECK(up_ring_drain(r, &sub, &res, &status) == -EINVAL);
+	sub.slot[0] = active;
+	sub.seq++;
+	CHECK(up_ring_drain(r, &sub, &res, &status) == -ESTALE);
+	sub.seq--;
+	sub.count = 2;
+	sub.slot[1] = active;
+	CHECK(up_ring_drain(r, &sub, &res, &status) == -EINVAL);
+	CHECK(up_ring_can_drain(r) && k.sq->tail == 0 && k.drain_avail);
+	/* Bit 31 at ARM is bit 0 here. Only this DRAIN slot is freed. */
+	sub.slot[1] = 2;
+	k.swapcache_clean[active] = true;
+	CHECK(!up_ring_drain(r, &sub, &res, &status) && !status && !res.spare_slot);
+	CHECK(res.reclaimed == 1 && !up_ring_can_drain(r) && !k.drain_avail);
+	CHECK(!up_ring_slot_since(r, 1, active) && up_ring_slot_since(r, 1, unused));
+	CHECK(up_ring_lookup_pa(r, k.live_pa[active], &slot) == -ENOENT);
+	CHECK(!up_ring_lookup_pa(r, k.live_pa[unused], &slot) && slot == unused);
+	CHECK(!up_ring_refresh(r, NULL));
+	CHECK(up_ring_slot_since(r, 2, active) == 2 && up_ring_slot_since(r, 2, unused) == 1);
+
+	/* Ordinary ARM_SWAP on the same ring still forbids the tagged word. */
+	sub.seq = k.ready;
+	CHECK(!up_ring_arm_swap(r, &sub));
+	fk_complete_job(&k, 0);
+	struct up_ring_event *e = &k.cq->event[k.sq->cq_head & (UP_RING_CQ_SIZE - 1)];
+	e->spare_slot = UP_RING_ANON_SPARE | spare;
+	CHECK(up_ring_poll_armed(r, &res, &status, &got) == -EPROTO && !got);
+	e->spare_slot = 0;
+	CHECK(!up_ring_poll_armed(r, &res, &status, &got) && got && !status);
+	CHECK(up_ring_can_drain(r) && !res.spare_slot);
+	up_ring_close(r);
+	fk_free(&k);
+}
+
+static void test_swap_spare_staged_drain(void)
+{
+	struct fake_kernel k;
+	struct up_mglru_apply req, bad = { .seq = 1, .count = 1, .slot = { 32 } };
+	struct up_mglru_apply valid = { .seq = 1, .count = 2, .slot = { 0, 2 } };
+	struct up_ring_client *r = fk_swap_setup(&k, &req);
+	struct up_mglru_result res;
+	int status;
+	bool got;
+
+	k.swap_switch = true;
+	k.next_isolated = k.next_pageout = (1U << 31) | 6;
+	k.next_reclaimed = 0;
+	CHECK(!up_ring_arm_swap_spare(r, &req, 0));
+	fk_complete_job(&k, 0);
+	CHECK(!up_ring_poll_armed(r, &res, &status, &got) && got && !status);
+	CHECK(res.spare_slot == UP_RING_ANON_SPARE && up_ring_can_drain(r));
+	/* Wrapper rejects before staging. Raw SQ submissions instead need
+	 * a real, empty error DONE to advance both heads. */
+	CHECK(up_ring_drain(r, &bad, &res, &status) == -EINVAL);
+	CHECK(!k.sq->tail && !k.cq->sq_head && up_ring_can_drain(r));
+	CHECK(!up_ring_sq_enqueue(r, &bad));
+	CHECK(!up_ring_drain_enter(r, &res, &status) && status == -EINVAL);
+	CHECK(res.count == 1 && !res.isolated && !res.reclaimed && !res.spare_slot);
+	CHECK(k.cq->sq_head == 1 && k.sq->cq_head == 1 && k.drain_avail && up_ring_can_drain(r));
+	CHECK(up_ring_slot_since(r, 1, 32) && up_ring_slot_since(r, 1, 0));
+	bad.count = 2;
+	bad.slot[0] = bad.slot[1] = 0;
+	CHECK(!up_ring_sq_enqueue(r, &bad));
+	CHECK(!up_ring_drain_enter(r, &res, &status) && status == -EINVAL);
+	CHECK(k.cq->sq_head == 2 && k.sq->cq_head == 2 && up_ring_can_drain(r));
+	/* Reorder the subset and omit slot 3. Only the valid request consumes
+	 * the receipt. DRAIN bit 0 belongs to slot 0, formerly ARM bit 31. */
+	k.swapcache_clean[0] = true;
+	CHECK(!up_ring_drain(r, &valid, &res, &status) && !status && res.reclaimed == 1);
+	CHECK(!up_ring_can_drain(r) && !k.drain_avail && !up_ring_slot_since(r, 1, 0));
+	CHECK(up_ring_slot_since(r, 1, 32) && up_ring_slot_since(r, 1, 2));
+	CHECK(!up_ring_get_stats(r)->resyncs && up_ring_get_stats(r)->drains == 3);
+
+	/* A rejected receipt whose generation changed cannot be reused. */
+	CHECK(!up_ring_refresh(r, NULL));
+	req.seq = valid.seq = k.ready;
+	CHECK(!up_ring_arm_swap_spare(r, &req, 0));
+	fk_complete_job(&k, 0);
+	CHECK(!up_ring_poll_armed(r, &res, &status, &got) && got && !status);
+	k.generation++;
+	CHECK(!up_ring_sq_enqueue(r, &valid));
+	CHECK(!up_ring_drain_enter(r, &res, &status) && status == -ESTALE);
+	CHECK(!up_ring_can_drain(r) && !up_ring_is_revoked(r) && !up_ring_refresh(r, NULL));
+
+	/* Model a broken peer crediting the displaced primary. Reject the
+	 * result before changing PA history. Require a resync for recovery. */
+	req.seq = bad.seq = k.ready;
+	CHECK(!up_ring_arm_swap_spare(r, &req, 0));
+	fk_complete_job(&k, 0);
+	CHECK(!up_ring_poll_armed(r, &res, &status, &got) && got && !status);
+	CHECK(!k.drain_slot_ok[32] && k.drain_slot_ok[0]);
+	k.drain_slot_ok[32] = k.swapcache_clean[32] = true;
+	bad.count = 1;
+	bad.slot[0] = 32;
+	CHECK(!up_ring_sq_enqueue(r, &bad));
+	CHECK(up_ring_drain_enter(r, &res, &status) == -EPROTO);
+	CHECK(up_ring_slot_since(r, req.seq, 32) && !up_ring_can_drain(r));
+	CHECK(up_ring_sq_enqueue(r, &req) == -EAGAIN);
+	CHECK(!up_ring_refresh(r, NULL) && up_ring_last_batch_full(r));
+	CHECK(k.cq->sq_head == k.sq->tail && k.sq->cq_head == k.cq->tail);
+	req.seq = k.ready;
+	CHECK(!up_ring_arm_swap_spare(r, &req, 0));
+	CHECK(!up_ring_cancel(r, &res, &status) && status == -ECANCELED);
+	up_ring_close(r);
+	fk_free(&k);
+}
+
+static void test_swap_spare_protocol(void)
+{
+	struct fake_kernel k;
+	struct up_mglru_apply req;
+	struct up_ring_client *r = fk_swap_setup(&k, &req);
+	struct up_mglru_result res = { .seq = 42 };
+	struct up_ring_event *e, good;
+	const uint32_t last = 1U << 31;
+	uint32_t head;
+	uint16_t slot;
+	int status = 42;
+	bool got;
+
+	k.swap_switch = true;
+	k.next_reclaimed = k.next_isolated = last | 1;
+	CHECK(!up_ring_arm_swap_spare(r, &req, 33));
+	CHECK(!up_ring_poll_armed(r, &res, &status, &got) && !got);
+	CHECK(up_ring_peek(r, &(struct up_ring_peek){ 0 }) == -EOPNOTSUPP);
+	CHECK(up_ring_replace_spare(r, &req, 1, UP_MGLRU_PAGES) == -EOPNOTSUPP);
+	fk_complete_job(&k, 0);
+	head = k.sq->cq_head;
+	e = &k.cq->event[head & (UP_RING_CQ_SIZE - 1)];
+	good = *e;
+	for (unsigned i = 0; i < 15; i++) {
+		*e = good;
+		switch (i) {
+		case 0: e->spare_slot = 33; break;
+		case 1: e->spare_slot = UP_RING_ANON_SPARE; break;
+		case 2: e->spare_slot = UP_RING_ANON_SPARE | 32; break;
+		case 3: e->spare_slot = UP_MGLRU_PAGES + 33; break;
+		case 4: e->spare_slot = UINT16_MAX; break;
+		case 5: e->slot++; break;
+		case 6: e->state++; break;
+		case 7: e->done.status = -ECANCELED; break;
+		case 8: e->done.status = -ETIMEDOUT; e->spare_slot = 0; break;
+		case 9: e->done.count--; break;
+		case 10: e->done.recent = last; break;
+		case 11: e->done.pageout = 2; break;
+		case 12: e->seq++; break;
+		case 13: e->op = UP_RING_BEGIN; break;
+		case 14: k.cq->tail++; break;
+		}
+		CHECK(up_ring_poll_armed(r, &res, &status, &got) == -EPROTO && !got);
+		CHECK(up_ring_is_armed(r) && !up_ring_can_drain(r) && k.sq->cq_head == head);
+		CHECK(res.seq == 42 && status == 42 && !up_ring_get_stats(r)->ev_done);
+		CHECK(up_ring_slot_since(r, 1, 1) && up_ring_slot_since(r, 1, 33));
+	}
+	k.cq->tail--;
+	*e = good;
+	CHECK(!up_ring_poll_armed(r, &res, &status, &got) && got && !status);
+	CHECK(res.spare_slot == (UP_RING_ANON_SPARE | 33) && res.reclaimed == (last | 1));
+	CHECK(!up_ring_slot_since(r, 1, 33) && !up_ring_slot_since(r, 1, 1));
+	CHECK(up_ring_lookup_pa(r, k.live_pa[33], &slot) == -ENOENT);
+	CHECK(!up_ring_lookup_pa(r, k.live_pa[32], &slot) && slot == 32);
+	CHECK(!up_ring_can_drain(r) && !up_ring_is_armed(r));
+
+	/* The next spare is zero. A hot alternate is skipped after switching,
+	 * and a delayed tag from the previous ARM must be rejected. */
+	CHECK(!up_ring_refresh(r, NULL));
+	req.seq = k.ready;
+	CHECK(!up_ring_arm_swap_spare(r, &req, 0));
+	k.next_reclaimed = k.next_isolated = 0;
+	k.next_recent = last;
+	fk_complete_job(&k, 0);
+	e = &k.cq->event[k.sq->cq_head & (UP_RING_CQ_SIZE - 1)];
+	e->spare_slot = good.spare_slot;
+	CHECK(up_ring_cancel(r, &res, &status) == -EPROTO);
+	e->spare_slot = UP_RING_ANON_SPARE;
+	CHECK(!up_ring_cancel(r, &res, &status) && !status && res.spare_slot == UP_RING_ANON_SPARE);
+	CHECK(res.recent == last && !res.isolated && !up_ring_can_drain(r));
+	CHECK(up_ring_slot_since(r, 2, 0) && up_ring_slot_since(r, 2, 32));
+
+	CHECK(!up_ring_refresh(r, NULL));
+	req.seq = k.ready;
+	CHECK(!up_ring_arm_swap_spare(r, &req, 0));
+	fk_complete_job(&k, -ESTALE);
+	e = &k.cq->event[k.sq->cq_head & (UP_RING_CQ_SIZE - 1)];
+	e->spare_slot = UP_RING_ANON_SPARE;
+	CHECK(up_ring_poll_armed(r, &res, &status, &got) == -EPROTO && !got);
+	e->spare_slot = 0;
+	CHECK(!up_ring_poll_armed(r, &res, &status, &got) && got && status == -ESTALE);
+	CHECK(!res.spare_slot && !res.recent && !up_ring_can_drain(r) && !up_ring_is_revoked(r));
+	up_ring_close(r);
+	fk_free(&k);
+}
+
+static void test_swap_spare_ack(void)
+{
+	struct fake_kernel k;
+	struct up_mglru_apply req;
+	struct up_ring_client *r = fk_swap_setup(&k, &req);
+	struct up_mglru_result res;
+	int status;
+	bool got;
+
+	/* A definite rejection can leave an SQ entry awaiting RESYNC. */
+	k.force_arm_rc = -ENOTTY;
+	k.resync_busy = true;
+	CHECK(up_ring_arm_swap_spare(r, &req, 0) == -ENOTTY && !up_ring_is_armed(r));
+	CHECK(up_ring_enter(r, &res, &status) == -EAGAIN);
+	CHECK(up_ring_arm_swap_spare(r, &req, 0) == -EAGAIN);
+	CHECK(up_ring_arm_swap(r, &req) == -EBUSY && !k.job_phase);
+	CHECK(up_ring_refresh(r, NULL) == -EAGAIN && k.swap_spares == 1);
+	k.resync_busy = false;
+	CHECK(!up_ring_refresh(r, NULL) && up_ring_get_stats(r)->sq_discarded == 1);
+	req.seq = k.ready;
+
+	/* The issuer saw an error, but SQ advanced and DONE is already queued. */
+	k.force_arm_rc = 0;
+	k.swap_ack_rc = -EIO;
+	k.swap_immediate = k.swap_switch = true;
+	CHECK(up_ring_arm_swap_spare(r, &req, 0) == -EPROTO && up_ring_is_armed(r));
+	CHECK(up_ring_arm_swap_spare(r, &req, 0) == -EBUSY && k.swap_spares == 2);
+	CHECK(up_ring_resync(r, NULL) == -EBUSY && up_ring_get_stats(r)->resyncs == 1);
+	CHECK(!up_ring_cancel(r, &res, &status) && !status && res.spare_slot == UP_RING_ANON_SPARE);
+	CHECK(!up_ring_slot_since(r, req.seq, 0) && up_ring_slot_since(r, req.seq, 32));
+	CHECK(!up_ring_get_stats(r)->cancels && !up_ring_is_armed(r));
+
+	/* A false positive ACK must not expose the posted command to ENTER. */
+	CHECK(!up_ring_refresh(r, NULL));
+	req.seq = k.ready;
+	k.swap_ack_rc = 0;
+	k.bad_ack = true;
+	k.swap_immediate = false;
+	CHECK(up_ring_arm_swap_spare(r, &req, 0) == -EPROTO && up_ring_is_armed(r));
+	CHECK(up_ring_enter(r, &res, &status) == -EBUSY);
+	CHECK(up_ring_poll_armed(r, &res, &status, &got) == -EPROTO && !got);
+	k.cq->sq_head = k.sq->tail;
+	k.job_phase = 2;
+	CHECK(up_ring_cancel(r, &res, &status) == -EBUSY && up_ring_is_armed(r));
+	k.revoked = true;
+	CHECK(up_ring_poll_armed(r, &res, &status, &got) == -ESTALE && !got);
+	k.job_phase = 1;
+	CHECK(!up_ring_cancel(r, &res, &status) && status == -ECANCELED && !res.spare_slot);
+	CHECK(!up_ring_is_armed(r) && !up_ring_can_drain(r));
+	CHECK(up_ring_arm_swap_spare(r, &req, 0) == -ESTALE);
+	up_ring_close(r);
+	fk_free(&k);
+}
+
 static void test_file_run_protocol(void)
 {
 	struct fake_kernel k;
@@ -2537,6 +2919,13 @@ int main(void)
 	test_direct_file_handoff();
 	test_armed_revoke_cancel_and_running_ebusy();
 	test_arm_swap_bg_and_drain();
+	test_swap_spare_inputs();
+	test_swap_spare_drain(false, 0);
+	test_swap_spare_drain(true, 0);
+	test_swap_spare_drain(true, 33);
+	test_swap_spare_staged_drain();
+	test_swap_spare_protocol();
+	test_swap_spare_ack();
 	test_bg_swap_limits();
 	test_file_run();
 	test_file_run_suffix();

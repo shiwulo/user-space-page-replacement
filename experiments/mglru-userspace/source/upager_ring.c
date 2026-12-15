@@ -27,6 +27,7 @@ enum up_arm_flavor {
 	UPR_ARM_BG = 3,
 	UPR_ARM_BG_SWAP = 4,
 	UPR_ARM_FILE_RUN = 5,
+	UPR_ARM_SWAP_SPARE = 6,
 };
 
 struct up_ring_client {
@@ -36,6 +37,10 @@ struct up_ring_client {
 	enum up_arm_flavor arm_flavor;
 	uint32_t run_count, run_index;
 	uint16_t spare_slot;
+	uint16_t swap_spare_tag;
+	/* Packed effective slots eligible for the current spare ARM's DRAIN.
+	 * A later failed submission may already have reused armed_req[]. */
+	struct up_mglru_apply swap_drain;
 	bool run_replaced, cool_requested;
 	/* ARM releases SQ storage before the corresponding DONEs arrive. */
 	struct up_mglru_apply armed_req[UP_RING_FILE_RUN_MAX];
@@ -428,10 +433,18 @@ static int consume_one_batch(struct up_ring_client *r, uint32_t cq_tail)
 	return 0;
 }
 
+static uint16_t done_slot(const struct up_mglru_apply *req, uint32_t i, uint16_t spare)
+{
+	if (spare && i == UP_MGLRU_BATCH - 1)
+		return spare & ~UP_RING_ANON_SPARE;
+	return req->slot[i];
+}
+
 static int consume_done_event(struct up_ring_client *r, const struct up_mglru_apply *req,
 			      struct up_mglru_result *res_out, int *done_status_out)
 {
 	struct up_ring_event ev = r->cq->event[r->cq_head & (UP_RING_CQ_SIZE - 1U)];
+	uint16_t accepted = 0;
 	uint32_t i, valid_mask;
 
 	if (ev.op != UP_RING_DONE ||
@@ -440,11 +453,20 @@ static int consume_done_event(struct up_ring_client *r, const struct up_mglru_ap
 		r->st.proto_errors++;
 		return -EPROTO;
 	}
-	/* This header word remains reserved everywhere except the final
-	 * successful full command of a run with this exact spare accepted. */
-	if (ev.spare_slot && (r->arm_flavor != UPR_ARM_FILE_RUN ||
-	    r->run_index + 1 != r->run_count || ev.done.status ||
-	    ev.done.count != UP_MGLRU_BATCH || ev.spare_slot != r->spare_slot)) {
+	/* Compare the entire wire value before decoding the slot. Anonymous
+	 * slot zero has a nonzero tag, and file slots never have that tag. */
+	if (r->arm_flavor == UPR_ARM_FILE_RUN && r->run_index + 1 == r->run_count)
+		accepted = r->spare_slot;
+	else if (r->arm_flavor == UPR_ARM_SWAP_SPARE)
+		accepted = r->swap_spare_tag;
+	if (ev.spare_slot && (ev.done.status || ev.done.count != UP_MGLRU_BATCH ||
+			      ev.spare_slot != accepted)) {
+		r->st.proto_errors++;
+		return -EPROTO;
+	}
+	if (r->arm_flavor == UPR_ARM_SWAP_SPARE &&
+	    (ev.slot || ev.state || (ev.done.status && (ev.done.isolated ||
+	     ev.done.pageout || ev.done.reclaimed || ev.done.recent)))) {
 		r->st.proto_errors++;
 		return -EPROTO;
 	}
@@ -476,8 +498,7 @@ static int consume_done_event(struct up_ring_client *r, const struct up_mglru_ap
 		 * an unchanged slot emits no event. Hide it until the next
 		 * inventory, which must be consecutive or a full rebuild. */
 		for (i = 0; i < req->count; i++) {
-			uint16_t slot = ev.spare_slot && i == UP_MGLRU_BATCH - 1 ?
-					ev.spare_slot : req->slot[i];
+			uint16_t slot = done_slot(req, i, ev.spare_slot);
 
 			if (!(ev.done.reclaimed & (1U << i)) || !r->slot_pa[slot])
 				continue;
@@ -989,11 +1010,39 @@ static int validate_apply_class(const struct up_mglru_apply *req, bool want_anon
 	return 0;
 }
 
+/* The caller may reorder or omit DRAIN candidates. For a spare ARM only
+ * the effective list is valid, even when the switched slot was zero. */
+static int validate_swap_drain(const struct up_ring_client *r, const struct up_mglru_apply *req)
+{
+	const struct up_mglru_apply *d = &r->swap_drain;
+	uint32_t seen = 0;
+	int rc;
+
+	if (!r->can_drain || !d->count)
+		return 0;
+	rc = validate_apply_class(req, true);
+	if (rc)
+		return rc;
+	if (req->seq != d->seq)
+		return -ESTALE;
+	for (uint32_t i = 0; i < req->count; i++) {
+		uint32_t j = 0;
+
+		while (j < d->count && d->slot[j] != req->slot[i])
+			j++;
+		if (j == d->count || (seen & (1U << j)))
+			return -EINVAL;
+		seen |= 1U << j;
+	}
+	return 0;
+}
+
 static int enter_common(struct up_ring_client *r, bool is_drain,
 			struct up_mglru_result *res_out, int *done_status_out)
 {
 	struct up_mglru_apply req;
 	uint32_t sq_head_before, cq_tail, sq_head_after;
+	bool spare_drain, denied = false;
 	int rc;
 
 	if (!r || !res_out || !done_status_out)
@@ -1005,7 +1054,9 @@ static int enter_common(struct up_ring_client *r, bool is_drain,
 		return -ESTALE;
 	if (r->discard_pending)
 		return -EAGAIN;
-	r->can_drain = false;
+	spare_drain = is_drain && r->can_drain && r->swap_drain.count;
+	if (!spare_drain)
+		r->can_drain = false;
 	if (load_acq_u32(&r->cq->flags) & UP_RING_OVERFLOW) {
 		r->st.overflows++;
 		rc = up_ring_resync(r, NULL);
@@ -1020,6 +1071,12 @@ static int enter_common(struct up_ring_client *r, bool is_drain,
 	/* ENTER consumes the oldest posted command. DRAIN may reorder the
 	 * subset, so its bit positions refer to this command alone. */
 	req = r->sq->cmd[sq_head_before & (UP_RING_SQ_SIZE - 1U)];
+	if (spare_drain) {
+		/* Only the kernel can advance an already published SQ head.
+		 * Require an error DONE for a disallowed subset. */
+		denied = validate_swap_drain(r, &req) != 0;
+		r->can_drain = false;
+	}
 	rc = is_drain ? call_drain(r) : call_enter(r);
 	if (rc == -ENOSPC || (load_acq_u32(&r->cq->flags) & UP_RING_OVERFLOW)) {
 		int rrc;
@@ -1029,6 +1086,8 @@ static int enter_common(struct up_ring_client *r, bool is_drain,
 		return rrc < 0 ? rrc : -ENOSPC;
 	}
 	if (rc < 0) {
+		if (denied)
+			r->discard_pending = true;
 		if (rc == -ESTALE)
 			mark_revoked(r);
 		return rc;
@@ -1052,7 +1111,22 @@ static int enter_common(struct up_ring_client *r, bool is_drain,
 		r->st.proto_errors++;
 		return -EPROTO;
 	}
-	return consume_done_event(r, &req, res_out, done_status_out);
+	if (spare_drain) {
+		const struct up_ring_event *ev = &r->cq->event[r->cq_head & (UP_RING_CQ_SIZE - 1U)];
+
+		if (ev->slot || ev->state || ev->done.pageout || (denied && !ev->done.status) ||
+		    (ev->done.status && (ev->done.isolated || ev->done.reclaimed || ev->done.recent))) {
+			r->st.proto_errors++;
+			r->discard_pending = true;
+			return -EPROTO;
+		}
+	}
+	rc = consume_done_event(r, &req, res_out, done_status_out);
+	/* ub_drain_validate rejects malformed subsets before consuming the
+	 * receipt. Only -EINVAL establishes that the receipt survived. */
+	if (!rc && spare_drain && *done_status_out == -EINVAL)
+		r->can_drain = true;
+	return rc;
 }
 
 int up_ring_enter(struct up_ring_client *r, struct up_mglru_result *res_out,
@@ -1104,7 +1178,11 @@ int up_ring_drain(struct up_ring_client *r, const struct up_mglru_apply *req,
 	rc = validate_apply_class(req, true);
 	if (rc)
 		return rc;
-	r->can_drain = false;
+	rc = validate_swap_drain(r, req);
+	if (rc)
+		return rc;
+	if (!r->swap_drain.count)
+		r->can_drain = false;
 	if (load_acq_u32(&r->cq->flags) & UP_RING_OVERFLOW) {
 		r->st.overflows++;
 		rc = up_ring_resync(r, NULL);
@@ -1633,6 +1711,105 @@ int up_ring_arm_swap(struct up_ring_client *r, const struct up_mglru_apply *req)
 	return arm_common(r, req, UPR_ARM_SWAP);
 }
 
+static int validate_swap_spare(const struct up_ring_client *r,
+			       const struct up_mglru_apply *req, uint16_t spare)
+{
+	int rc = validate_apply_class(req, true);
+
+	if (rc)
+		return rc;
+	if (req->count != UP_MGLRU_BATCH || spare >= UP_MGLRU_PAGES)
+		return -EINVAL;
+	if (!r->have_epoch)
+		return -EAGAIN;
+	if (!req->seq || req->seq != r->epoch.seq)
+		return -ESTALE;
+	for (uint32_t i = 0; i <= UP_MGLRU_BATCH; i++) {
+		uint16_t slot = i == UP_MGLRU_BATCH ? spare : req->slot[i];
+		uint16_t state;
+
+		if (slot >= r->epoch.pages[0])
+			return -EINVAL;
+		state = r->epoch.state[0][slot];
+		if (!(state & UP_MGLRU_PRESENT) || !(state & UP_MGLRU_ELIGIBLE) ||
+		    (state & (UP_MGLRU_YOUNG | UP_MGLRU_SWAPPED | UP_MGLRU_WRITEBACK |
+			      UP_MGLRU_UNSUPPORTED)))
+			return -EINVAL;
+		for (uint32_t j = 0; j < i; j++)
+			if (req->slot[j] == slot)
+				return -EINVAL;
+	}
+	return 0;
+}
+
+int up_ring_arm_swap_spare(struct up_ring_client *r, const struct up_mglru_apply *req,
+			   uint16_t slot)
+{
+	const struct up_ring_swap_spare reserve = { .slot = slot };
+	uint32_t head, after, tail;
+	int rc;
+
+	if (!r || !req)
+		return -EINVAL;
+	rc = guard_not_armed(r);
+	if (rc)
+		return rc;
+	if (r->revoked)
+		return -ESTALE;
+	if (r->custom_ops && !r->ops.arm_swap_spare)
+		return -ENOTTY;
+	if (r->discard_pending)
+		return -EAGAIN;
+	if (load_acq_u32(&r->cq->flags) & UP_RING_OVERFLOW) {
+		r->st.overflows++;
+		rc = up_ring_resync(r, NULL);
+		return rc < 0 ? rc : -ENOSPC;
+	}
+	rc = drain_batches(r, false, NULL);
+	if (rc)
+		return rc;
+	rc = check_ring_bounds(r, NULL, &head);
+	if (rc)
+		return rc;
+	if (head != r->sq_tail)
+		return -EBUSY;
+	rc = validate_swap_spare(r, req, slot);
+	if (rc)
+		return rc;
+	r->armed_req[0] = *req;
+	rc = up_ring_sq_enqueue(r, &r->armed_req[0]);
+	if (rc)
+		return rc;
+	r->can_drain = false;
+	if (r->custom_ops) {
+		rc = r->ops.arm_swap_spare(r->ops.priv, &reserve);
+	} else {
+		rc = ioctl(r->fd, UP_RING_ARM_SWAP_SPARE, &reserve);
+		if (rc < 0)
+			rc = neg_errno();
+	}
+	/* A completed claim can publish DONE before ioctl returns. Only a
+	 * rejection with both indices unchanged permits discarding the SQ. */
+	tail = load_acq_u32(&r->cq->tail);
+	after = load_acq_u32(&r->cq->sq_head);
+	if (rc < 0 && after == head && tail == r->cq_head) {
+		if (rc == -ENOSPC || (load_acq_u32(&r->cq->flags) & UP_RING_OVERFLOW))
+			r->st.overflows++;
+		r->discard_pending = true;
+		(void)up_ring_resync(r, NULL);
+		return rc;
+	}
+	r->armed = true;
+	r->arm_flavor = UPR_ARM_SWAP_SPARE;
+	r->swap_spare_tag = UP_RING_ANON_SPARE | slot;
+	if (rc || after != r->sq_tail || tail - r->cq_head > 1U) {
+		r->st.proto_errors++;
+		return -EPROTO;
+	}
+	r->st.arm_swap_spares++;
+	return 0;
+}
+
 int up_ring_arm_bg(struct up_ring_client *r, const struct up_mglru_apply *req)
 {
 	return arm_common(r, req, UPR_ARM_BG);
@@ -1665,6 +1842,11 @@ static int try_consume_armed_done(struct up_ring_client *r,
 			return -EPROTO;
 		}
 		index = r->run_index;
+	} else if (r->arm_flavor == UPR_ARM_SWAP_SPARE) {
+		if (cq_tail - r->cq_head > 1U || load_acq_u32(&r->cq->sq_head) != r->sq_tail) {
+			r->st.proto_errors++;
+			return -EPROTO;
+		}
 	} else {
 		rc = drain_batches(r, true, NULL);
 		if (rc)
@@ -1685,9 +1867,22 @@ static int try_consume_armed_done(struct up_ring_client *r,
 	}
 	r->armed = false;
 	r->arm_flavor = UPR_ARM_NONE;
-	r->can_drain = ((flavor == UPR_ARM_SWAP || flavor == UPR_ARM_BG_SWAP) &&
+	r->swap_spare_tag = 0;
+	r->swap_drain.count = 0;
+	r->can_drain = ((flavor == UPR_ARM_SWAP || flavor == UPR_ARM_BG_SWAP ||
+			 flavor == UPR_ARM_SWAP_SPARE) &&
 			*done_status_out == 0 &&
 			(res_out->pageout & ~res_out->reclaimed) != 0);
+	if (r->can_drain && flavor == UPR_ARM_SWAP_SPARE) {
+		uint32_t pending = res_out->pageout & ~res_out->reclaimed;
+		struct up_mglru_apply *d = &r->swap_drain;
+
+		d->seq = res_out->seq;
+		for (uint32_t i = 0; i < res_out->count; i++)
+			if (pending & (1U << i))
+				d->slot[d->count++] = done_slot(&r->armed_req[0], i,
+								res_out->spare_slot);
+	}
 	return 0;
 }
 
