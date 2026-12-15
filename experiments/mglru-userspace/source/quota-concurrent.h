@@ -379,7 +379,7 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 		check(!close(next[1]) && join(pair->pid[peer]), "peer writer exit");
 		if (rebind_pool)
 			retire_replacement(pair, fresh);
-		if (restart_pool) {
+		if (restart_pool && !resume_pool) {
 			check(!kill(pair->replacement, SIGTERM) &&
 			      !waitid(P_PID, pair->replacement, &info, WEXITED | WNOWAIT) &&
 			      info.si_code == CLD_EXITED && !info.si_status, "replacement exit");

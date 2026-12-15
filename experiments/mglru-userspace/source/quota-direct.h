@@ -278,7 +278,8 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 	pid_t daemon[2];
 	unsigned full = first;
 	int split = mode != SCOPE_DIRECT;
-	static struct scope_point later[3];
+	static struct scope_point later[3], third[3];
+	uint64_t begin = 0, finish = 0;
 	static uint64_t first_anon[2][PAGES/64], first_file[2][(PAGES-COLD)/64];
 	struct concurrent_pair follow = { .direct = 1, .follow = 1 };
 	struct concurrent_pair pair = { .direct = 1, .charge = mode >= SCOPE_DIRECT_CHARGE };
@@ -414,6 +415,29 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 		if (rebind_pool)
 			follow.controller = ctl;
 		concurrent_run(&follow, cg, later, w, start, -1, 0);
+		if (resume_pool) {
+			const char *max = full ? CG "memory.max" : SCOPE_B "memory.max";
+			const char *current = full ? CG "memory.current" : SCOPE_B "memory.current";
+			siginfo_t info;
+			char text[32];
+
+			before[0] = value(current);
+			check(before[0] > LEN, "resume baseline");
+			limit[0] = before[0] - 48 * PAGE;
+			snprintf(text, sizeof(text), "%lu", limit[0]);
+			begin = stamp_ns();
+			control(max, text);
+			after[0] = value(current);
+			finish = stamp_ns();
+			control(max, "max");
+			check(!kill(follow.replacement, SIGTERM) &&
+			      !waitid(P_PID, follow.replacement, &info, WEXITED | WNOWAIT) &&
+			      info.si_code == CLD_EXITED && !info.si_status, "resume exit");
+			follow.retired = stamp_ns();
+			wait_idle();
+			scope_sample(&third[1], w);
+			scope_unchanged(&later[1].side[full], &third[1].side[full]);
+		}
 		if (track_file)
 			check(target == file_target(&w[touch_side], rise_file), "target file identity");
 		for (unsigned i = 0; i < 2; i++)
@@ -456,6 +480,17 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 			concurrent_report(&follow);
 			scope_report(2, &later[1]);
 			scope_changes(&later[0], &later[1], -1);
+			if (resume_pool) {
+				printf("MIX_THIRD side=%u before=%lu limit=%lu after=%lu start_ns=%llu end_ns=%llu\n",
+				       1-full, before[0], limit[0], after[0],
+				       (unsigned long long)begin, (unsigned long long)finish);
+				memset(anon_changes, 0, sizeof(anon_changes));
+				memset(demoted, 0, sizeof(demoted));
+				sample_active_files(w, 1);
+				sample_anon_flags(&third[1], 1);
+				direct_presence(&third[1], 1-full, mode);
+				scope_report(4, &third[1]);
+			}
 		}
 	} else {
 		printf("MIX_DIRECT first=%u rejected=5 nid=0\n", first);
@@ -478,7 +513,7 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 			     SCOPE_B "memory.current"), RESTART_LOG);
 	}
 	if (verify_restore)
-		direct_restore(w, second_wave ? later : p);
+		direct_restore(w, resume_pool ? third : second_wave ? later : p);
 	for (unsigned i = 0; i < 2; i++) {
 		signal_fd(w[i].resume);
 		check(join(w[i].pid), "direct data");

@@ -25,6 +25,15 @@ def damaged(raw):
     for replacement in ("", line + "\n" + line, "QD_LANE gen=4 slot=2",
                         f"QD_LANE gen=4 slot={slots[1]}", f"QD_LANE gen=3 slot={slots[0]}"):
         yield raw.replace(line, replacement, 1)
+    if "MIX_THIRD " in raw:
+        for key in ("limit", "before", "after", "start_ns", "end_ns"):
+            yield re.sub(rf"(?m)^(MIX_THIRD .*?\b{key}=)\d+", r"\g<1>0", raw, count=1)
+        head, tail = raw.split("MIX_THIRD ")
+        for kind in ("ANON", "DEMOTED", "ABSENT"):
+            yield head + "MIX_THIRD " + re.sub(
+                rf"(?m)^(MIX_{kind} .*?mask=)([0-9a-f])",
+                lambda m: m[1]+format(int(m[2], 16)^1, "x"), tail, count=1)
+        yield head + "MIX_THIRD " + re.sub(r"(lost=)\d+", r"\g<1>49", tail, count=1)
     if "MIX_RESTART " in raw:
         for key in ("old", "new", "staged_ns", "exit_ns"):
             yield re.sub(rf"(?m)^(MIX_RESTART .*?\b{key}=)\d+", r"\g<1>0", raw, count=1)
@@ -153,7 +162,7 @@ def damaged(raw):
 
 def replay(path):
     raw = path.read_text()
-    suite = re.search(r"(?m)^START (qd-direct-(?:lanes|single|epoch|renew|flush|rearm|readback|window|revisit|return|pool|dense|during|watch|choice|normal|four|spread|renewal|second|extend|tight|ref|stay|rise|override|native|nodes|survive|rebind|restart)[01])$", raw)[1]
+    suite = re.search(r"(?m)^START (qd-direct-(?:lanes|single|epoch|renew|flush|rearm|readback|window|revisit|return|pool|dense|during|watch|choice|normal|four|spread|renewal|second|extend|tight|ref|stay|rise|override|native|nodes|survive|rebind|restart|resume)[01])$", raw)[1]
     with contextlib.redirect_stdout(io.StringIO()):
         verify(Stream(raw), suite)
         count = 0

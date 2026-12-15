@@ -144,7 +144,8 @@ def verify_concurrent(take, suite):
     miss_probe = no_extra or suite in ("qd-direct-miss0", "qd-direct-miss1")
     flush_epoch = suite in ("qd-direct-flush0", "qd-direct-flush1")
     rebind = suite[:-1] == "qd-direct-rebind"
-    restart = suite[:-1] == "qd-direct-restart"
+    resume = suite[:-1] == "qd-direct-resume"
+    restart = resume or suite[:-1] == "qd-direct-restart"
     survive = restart or rebind or suite[:-1] == "qd-direct-survive"
     nodes = survive or suite[:-1] == "qd-direct-nodes"
     actions = nodes or suite[:-1] in ("qd-direct-override", "qd-direct-native")
@@ -320,6 +321,21 @@ def verify_concurrent(take, suite):
             check(d["side"] == side and d["pages"] == 8192 and
                   d["swapped"] == z["swapped"] - a["swapped"] > 0 and
                   d["absent"] == a["resident"] - z["resident"] > 0, d)
+    if resume:
+        side = 1-high
+        third = fields(take("MIX_THIRD "), "side before limit after start_ns end_ns")
+        check(third["side"] == side and third["before"] - third["limit"] == 48*PAGE and
+              0 < third["after"] <= third["limit"] and
+              later[high]["end_ns"] < third["start_ns"] < third["end_ns"] < new["exit_ns"], third)
+        from check_stride import history
+        third_touch = fields(take("MIX_TOUCH "), "side stride reads lost")
+        final_anon = read_transitions(take, side, "ANON", 0)
+        final_demoted = read_transitions(take, side, "DEMOTED", 3072)
+        final_absent = read_transitions(take, side, "ABSENT", 0)
+        check(third_touch["side"] == side and third_touch["stride"] == 0 and third_touch["reads"] == 48 and
+              third_touch["lost"] == len(final_absent & history(side, 48)), third_touch)
+        v3, final = snapshot(take, 4, direct=True, charge=True, nodes=True)
+        check(final[high] == end[high], "peer changed during replacement pressure")
     seq, used, slots = [], [], []
     staged = []
     for side in range(2):
@@ -363,10 +379,10 @@ def verify_concurrent(take, suite):
                 q, h = t["anon_queues"]
                 if tight:
                     check(end_anon[side].isdisjoint(range(1024, 1280)), "additional reads lost")
-                for prior, final, picks in ((anon_delta[side], end_anon[side], q[:ia] + h[:aa]),
+                for prior, changed, picks in ((anon_delta[side], end_anon[side], q[:ia] + h[:aa]),
                                             (absent[side], end_absent[side], removed),
                                             (demoted[side], end_demoted[side], t["active_fifo"][:af])):
-                    check(prior.isdisjoint(picks) and final == prior.union(picks), "second queue")
+                    check(prior.isdisjoint(picks) and changed == prior.union(picks), "second queue")
                 a, z = after[side][1], end[side][1]
                 check(z["pgscan_direct"] - a["pgscan_direct"] == ia + fi and
                       z["pgsteal_direct"] - a["pgsteal_direct"] == fi - keep >= 512 and
@@ -459,8 +475,28 @@ def verify_concurrent(take, suite):
         check(len(rows) == 1, "replacement generation count")
         r = rows[0]
         check(r["slot"] == slots2[side] and r["seq_anon"] >= staged[high]+16 and
-              r["reason"] == "stop" and not r["count"] and not r["tail"]["calls"] and
-              all(r[k]["queued"] == 1536 for k in NAMES), "replacement ticket")
+              r["reason"] == "stop", "replacement ticket")
+        if resume:
+            complete_assignment(r)
+            counts = [r[k]["taken"] for k in NAMES]
+            validate_active(r, counts, "replacement pressure")
+            ia, fi, af, aa = counts
+            q, h = r["anon_queues"]
+            for old, now, picks in ((end_anon[side], final_anon, q[:ia]+h[:aa]),
+                                    (end_absent[side], final_absent, r["fifo"][:fi]),
+                                    (end_demoted[side], final_demoted, r["active_fifo"][:af])):
+                check(old.isdisjoint(picks) and now == old.union(picks), "replacement queue")
+            a, z = end[side][1], final[side][1]
+            check(z["pgscan_direct"] - a["pgscan_direct"] == ia+fi and
+                  z["pgsteal_direct"] - a["pgsteal_direct"] == fi >= 48 and
+                  z["pgrefill"] - a["pgrefill"] == z["pgdeactivate"] - a["pgdeactivate"] == af+aa,
+                  counts)
+            check([v3[k]-v2[k] for k in VM.split()] == [ia, fi, 0, fi, 0, 0], counts)
+            local_result(final[side][0], [sum(v) for v in zip(used[side], extra[side], counts)])
+            print(suite, "replacement consumption", counts, third_touch)
+        else:
+            check(not r["count"] and not r["tail"]["calls"] and
+                  all(r[k]["queued"] == 1536 for k in NAMES), "idle replacement")
         check(fields(take("MIX_EXIT "), "current")["current"] > 0, suite)
     if timed:
         count, joint = intersections(*clusters)
@@ -501,6 +537,10 @@ def verify_concurrent(take, suite):
         check([v2[k] - v1[k] for k in VM.split()] == [a, f, 0, f-int(late_ref), 0, 0], extra)
         after, anon_delta, absent = end, end_anon, end_absent
         print(suite, "second consumption", extra)
+    if resume:
+        after = final
+        anon_delta = {**end_anon, 1-high: final_anon}
+        absent = {**end_absent, 1-high: final_absent}
     if restore:
         previous = {}
         keys = "pgfault pgmajfault workingset_refault_anon workingset_refault_file pswpin pgscan_direct"
@@ -517,7 +557,7 @@ def verify_concurrent(take, suite):
                 if revisit and phase:
                     returned_anon = len({p for p in anon_delta[side] & anon_history(side, 3) if p < 3072})
                     returned_file = len(absent[side] & history(side, 48 if side == high else 192))
-                    if extend:
+                    if extend and not (resume and side != high):
                         check(not returned_anon and not returned_file, "third generation faults")
                 check((r["phase"], r["side"]) == (phase, side) and
                       r["present"] == (8192 if phase >= last-1 else base["present"] + returned_anon) and

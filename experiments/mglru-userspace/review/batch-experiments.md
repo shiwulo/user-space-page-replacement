@@ -3513,3 +3513,21 @@ qd-direct-rebind0、qd-direct-rebind1 雙向通過。延續 370 的中間快照�
 - 373 映像 SHA-256 `8880f6d7fbebc869a20c03bbc8e4c99e31efd4b9d31d6ddf5e7c5efa3a136e63`
 - qd-direct-restart0 符合序列 `06f98af3f221daca072fc4690038a739a4b060370604d4ec8ec23e676a66c2e7`
 - qd-direct-restart1 符合序列 `05c67b4c36f938b1a942e792997ba61555a1ae4526983efc6ee6127ee86d80b2`
+
+### 374–376 · 重啟後單側施壓
+
+在同伴完成第二次寫入之後，單獨調低重啟側 memory.max。374 雙向降低 256 頁，新票在 priority 5 要求檔案 84 頁超過上限 83，以 CAP_FILE 退役。兩次皆有原生回收混入，steal_anon 增加 124，無法把全窗結果歸給新程序。保留失敗。375 改降 48 頁，初判驗證器的 touch、final 被同名區域變數覆寫。修正後兩份原始序列重播通過，各拒絕 133 個變造。376 雙向重新開機通過。
+
+375、376 的新票各換出 9 頁、移除檔案 76 頁、降級檔案 63 頁及匿名 49 頁。四條佇列前綴、頁位圖、群組與全機計數一致，同伴狀態不變。重啟側最近讀過的 48 個檔案頁全部消失，重讀第三代出現 76 個檔案主要缺頁，同伴為零。這是沒有保留歷史的代價。小壓力通過仍留下 374 的配額問題。
+
+- 374 映像 SHA-256 `8880f6d7fbebc869a20c03bbc8e4c99e31efd4b9d31d6ddf5e7c5efa3a136e63`
+- qd-direct-resume0 失敗序列 `951f6c75cbc9c9857484013f002541def4d9e66d2671b2d300692d27dc6fc922`
+- qd-direct-resume1 失敗序列 `73e6dcef6bbe0fc216407d25d65443c6d37a9090c83d61605d89b217eed9b153`
+
+- 375 映像 SHA-256 `8880f6d7fbebc869a20c03bbc8e4c99e31efd4b9d31d6ddf5e7c5efa3a136e63`
+- qd-direct-resume0 初判驗證器區域變數同名而拒收，修正後重播符合，序列 `6cef1072053cb044353a3c672d7839bb80763289b629ea0f1311699fec857db2`
+- qd-direct-resume1 初判驗證器區域變數同名而拒收，修正後重播符合，序列 `617b427adc007f2e95b17a754a381a9ca69d77c207ff5f96d24ab38bb81c2a1b`
+
+- 376 映像 SHA-256 `8880f6d7fbebc869a20c03bbc8e4c99e31efd4b9d31d6ddf5e7c5efa3a136e63`
+- qd-direct-resume0 符合序列 `a909b480ce6f8d858eb2124b3a856918be57c82facb2435d5d975d84f54d4dcf`
+- qd-direct-resume1 符合序列 `d9538884cf86c58a10f4cef5f41a0bb09042048426249652c7bcf019c8bac414`
