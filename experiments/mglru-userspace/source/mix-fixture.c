@@ -201,10 +201,15 @@ int main(int argc, char **argv)
 	struct up_pre_mix m = {};
 	struct up_quota_result ledger = {};
 	enum quota_mode table = argc == 2 ? parse_quota(argv[1]) : Q_NONE;
-	int series = argc == 2 && (!strcmp(argv[1], "qd-series-file") ||
+	int series = argc == 2 && (!strcmp(argv[1], "qd-series-plan-file") ||
+				   !strcmp(argv[1], "qd-series-plan-anon") ||
+				   !strcmp(argv[1], "qd-series-plan-balanced") ||
+				   !strcmp(argv[1], "qd-series-plan-only") ||
+				   !strcmp(argv[1], "qd-series-file") ||
 				   !strcmp(argv[1], "qd-series-anon") ||
 				   !strcmp(argv[1], "qd-series-balanced"));
-	const char *policy = series ? argv[1] + 10 : argc == 2 && (!strcmp(argv[1], "qd-file") || !strcmp(argv[1], "qd-anon") ||
+	int blocked = argc == 2 && !strcmp(argv[1], "qd-blocked");
+	const char *policy = blocked ? "plan-file" : series ? argv[1] + 10 : argc == 2 && (!strcmp(argv[1], "qd-file") || !strcmp(argv[1], "qd-anon") ||
 					!strcmp(argv[1], "qd-balanced")) ? argv[1] + 3 : NULL;
 	char path[80], limit[32];
 
@@ -214,7 +219,7 @@ int main(int argc, char **argv)
 	unsigned quota = !strcmp(argv[1], "mix-file") ? 24 : 8;
 	int noswap = !strcmp(argv[1], "mix-noswap");
 	setvbuf(stdout, NULL, _IOLBF, 0);
-	control("/proc/sys/vm/swappiness", "100");
+	control("/proc/sys/vm/swappiness", blocked ? "200" : "100");
 	pid_t child = fork();
 	check(child >= 0, "fork");
 	if (!child) {

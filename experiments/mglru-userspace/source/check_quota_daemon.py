@@ -8,11 +8,18 @@ from check_quota import ROW, NAMES, split
 from check_repeat import fields, check
 
 POLICIES = ("anon", "file", "balanced")
+PLANS = ("plan-file", "plan-anon", "plan-balanced", "plan-only")
 U64 = (1 << 64) - 1
 UINT = r"([0-9]{1,20})"
 
 
 def amounts(policy, b):
+    if policy == "plan-only":
+        return (0, b) if b <= 384 else (0, 0)
+    if policy in PLANS:
+        policy = policy[5:]
+        if b == 1:
+            return (0, 1) if policy == "file" else (1, 0)
     if b < 2:
         return 0, 0
     if policy == "balanced":
@@ -67,7 +74,7 @@ def pick(line, gen, name):
 
 def verify_daemon(take, policy):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
-    check(policy in POLICIES, policy)
+    check(policy in POLICIES + PLANS, policy)
     result = []
     digest = table_hash(policy)
     while True:
@@ -95,11 +102,13 @@ def verify_daemon(take, policy):
             row = fields(take("QD_ROW "), "gen " + ROW)
             check(row.pop("gen") == gen and row["idx"] == idx and max(row.values()) < 2**32, row)
             b = row["before_anon"] + row["before_file"]
-            check(2 <= b <= 512 and 1 <= row["priority"] <= 12, row)
+            check((1 if policy in PLANS else 2) <= b <= 512 and 1 <= row["priority"] <= 12, row)
+            check(sum(amounts(policy, b)) == b, row)
             for name, n in zip(NAMES, amounts(policy, b)):
                 t = totals[name]
                 cap = row["cap_" + name]
-                check(0 < row["before_" + name] <= cap and row["assigned_" + name] == n
+                check(cap > 0 and (0 if policy in PLANS else 1) <= row["before_" + name] <= cap
+                      and row["assigned_" + name] == n
                       <= min(cap, 384 - t["taken"]), row)
                 check(row["reclaimed_" + name] <= row["isolated_" + name]
                       <= row["taken_" + name] <= n, row)
@@ -135,7 +144,7 @@ def verify_text(text, policy):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in POLICIES:
-        sys.exit("usage: check_quota_daemon.py anon|file|balanced daemon.log")
+    if len(sys.argv) != 3 or sys.argv[1] not in POLICIES + PLANS:
+        sys.exit("usage: check_quota_daemon.py POLICY daemon.log")
     logs = verify_text(Path(sys.argv[2]).read_text(), sys.argv[1])
     print(f"generations={len(logs)} rounds={sum(e['count'] for e in logs)}")

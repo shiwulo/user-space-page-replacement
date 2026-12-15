@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 import unittest
 
-from check_quota_daemon import POLICIES, verify_text
+from check_quota_daemon import POLICIES, PLANS, verify_text
 
 
 class TestQuotaDaemon(unittest.TestCase):
@@ -16,13 +16,20 @@ class TestQuotaDaemon(unittest.TestCase):
             subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                             "-I", str(root / "include"), "-idirafter", str(root / "../../../include/uapi"), str(root / "test-quota-daemon.c"),
                             "-o", str(exe)], check=True)
-            cls.logs = {p: subprocess.check_output([exe, p], text=True) for p in POLICIES}
+            cls.logs = {p: subprocess.check_output([exe, p], text=True) for p in POLICIES + PLANS}
 
     def test_policies(self):
         for policy, log in self.logs.items():
             cases = verify_text(log, policy)
             self.assertEqual([e["count"] for e in cases], [0, 2, 0, 0])
             self.assertEqual(cases[2]["anon"]["dropped"], 384)
+            if policy in PLANS:
+                row = cases[1]["rows"][0]
+                self.assertEqual((row["before_anon"], row["before_file"]), (0, 1))
+                self.assertEqual(row["assigned_anon"], int(policy in ("plan-anon", "plan-balanced")))
+                with self.assertRaises(ValueError):
+                    verify_text(log.replace("cap_anon=1 ", "cap_anon=0 ", 1), policy)
+                continue
             self.assertEqual(cases[1]["rows"][0]["assigned_anon"],
                              {"anon": 5, "file": 1, "balanced": 3}[policy])
 

@@ -15,7 +15,7 @@ struct ub_quota {
 	struct up_quota_reply *table;
 	struct up_quota_result result;
 	struct up_quota_round row;
-	bool running, closing, releasing, released, late;
+	bool plan, running, closing, releasing, released, late;
 };
 
 /* Bounded selection for the guest pressure experiment. */
@@ -416,9 +416,10 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 	if (t->quota) {
 		struct up_quota_reply *table = (struct up_quota_reply *)r;
 
-		if (!ub_quota_valid(table))
+		if (!ub_quota_valid(table, t->quota->plan))
 			goto invalid;
-		empty_table = !memchr_inv(table->anon, 0, sizeof(table->anon));
+		empty_table = !memchr_inv(table->anon, 0, sizeof(table->anon)) &&
+			      !memchr_inv(table->file, 0, sizeof(table->file));
 	}
 	if (t->mixed && (hweight64(r->mask[0]) != 32 ||
 			 !lower_32_bits(r->mask[0]) || !upper_32_bits(r->mask[0])))
@@ -784,7 +785,7 @@ static const struct file_operations ub_bound_ops = {
 };
 
 static int ub_install(struct mem_cgroup *memcg, struct ub_ticket *parent,
-		      enum lru_list lru, bool chain, bool background, unsigned int joint_windows)
+		      enum lru_list lru, bool chain, bool background, unsigned int joint_cmd)
 {
 	struct file *ticket;
 	int fd, rc;
@@ -797,12 +798,18 @@ static int ub_install(struct mem_cgroup *memcg, struct ub_ticket *parent,
 		rc = PTR_ERR(ticket);
 		goto put_fd;
 	}
-	rc = ub_create(ticket, joint_windows ? joint_windows :
+	rc = ub_create(ticket, joint_cmd ? (joint_cmd == UP_PRE_BIND_MIX ? 1 : 2) :
 		       (background || is_active_lru(lru)) ? UP_BG_WINDOWS : UP_PRE_WINDOWS,
 		       background, memcg, parent, lru, chain);
 	if (rc) {
 		fput(ticket);
 		goto put_fd;
+	}
+	/* Only the ioctl caller can commit, after fd_install. */
+	if (joint_cmd == UP_PRE_BIND_PLAN) {
+		struct ub_ticket *t = ticket->private_data;
+
+		t->quota->plan = true;
 	}
 	fd_install(fd, ticket);
 	return fd;
@@ -839,7 +846,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	if (cmd != UP_PRE_BIND && cmd != UP_PRE_BIND_ANON && cmd != UP_PRE_BIND_AGE_FILE &&
 	    cmd != UP_PRE_BIND_CHAIN && cmd != UP_PRE_BIND_CHAIN_ANON &&
 	    cmd != UP_PRE_BIND_BACKGROUND && cmd != UP_PRE_BIND_MIX &&
-	    cmd != UP_PRE_BIND_QUOTA && cmd != UP_PRE_FILE_BUSY)
+	    cmd != UP_PRE_BIND_QUOTA && cmd != UP_PRE_BIND_PLAN && cmd != UP_PRE_FILE_BUSY)
 		return -ENOTTY;
 	if (!(ctl->f_mode & FMODE_WRITE) || !capable(CAP_SYS_ADMIN))
 		return -EPERM;
@@ -860,9 +867,9 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 		goto put_css;
 	switch (cmd) {
 	case UP_PRE_BIND_MIX:
+	case UP_PRE_BIND_PLAN:
 	case UP_PRE_BIND_QUOTA:
-		rc = ub_install(memcg, NULL, LRU_INACTIVE_ANON, false, false,
-				cmd == UP_PRE_BIND_QUOTA ? 2 : 1);
+		rc = ub_install(memcg, NULL, LRU_INACTIVE_ANON, false, false, cmd);
 		break;
 	case UP_PRE_BIND_CHAIN_ANON:
 		rc = ub_install(memcg, NULL, LRU_ACTIVE_ANON, true, false, 0);
@@ -1048,7 +1055,7 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 	if ((!a && !f) || lru_gen_enabled() || sc->proactive || current_is_kswapd() ||
 	    !memcg || sc->target_mem_cgroup != memcg)
 		return NULL;
-	eligible = fractional && a && f && a <= 512 && f <= 512 && a + f <= 512 &&
+	eligible = fractional && caps[0] && caps[1] && a <= 512 && f <= 512 && a + f <= 512 &&
 		   sc->may_swap && sc->may_unmap && sc->may_writepage &&
 		   (sc->gfp_mask & __GFP_IO) &&
 		   mem_cgroup_get_nr_swap_pages(memcg) >= (long)(a + f);
@@ -1063,7 +1070,8 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 	if (t->quota) {
 		if (t->quota->running || t->quota->closing)
 			goto skip;
-		if (!eligible || !ub_quota_take(t, sc, nr, caps)) {
+		if (!eligible || ((!a || !f) && !t->quota->plan) ||
+		    !ub_quota_take(t, sc, nr, caps)) {
 			/* A native pass must not contend with our unused
 			 * nominations for pageout and mapping removal.
 			 */
@@ -1078,7 +1086,7 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 		spin_unlock(&ub_ticket_lock);
 		return t;
 	}
-	if (!eligible || a + f < 4 || a + f > SWAP_CLUSTER_MAX)
+	if (!eligible || !a || !f || a + f < 4 || a + f > SWAP_CLUSTER_MAX)
 		goto skip;
 	m = &t->mix;
 	total = a + f;

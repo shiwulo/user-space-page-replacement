@@ -1193,3 +1193,51 @@ upager-policyd 可並用 --background 和 --prefetch，首票由背景綁定取�
 - qd-series-file 符合序列 `467f5c356372ae986af3511df7a27d5ab95fd37c7815fbf53262c03b5e10f7d1`
 - qd-series-file 符合序列 `36e3e74c27d42ced0568eab140ce474ec430a9fe3e8149967d392d36d559e7cb`
 - quota-anon 符合序列 `cc6044739cd409ff25e3232a5a949051b4d609b0875f55465bbe4864ab7606bf`
+
+### 容許單類與整數捨入的 PLAN 初測（105）
+
+- 105 映像 SHA-256 `3197eee48d23a92adf7429bfe869771b194edd77477b0eebed1216310f5a364d`
+- qd-series-plan-anon 符合序列 `620b743f71ba6627c6431d3a3149f4f4d9ca0517303fe35564b0a2101ce6b223`
+- qd-series-plan-balanced 符合序列 `f7ac8c1999a310adf33671f5302dc06dc14a5b07e04bd4240ba632cfeecece71`
+- qd-series-plan-file 符合序列 `402d1a171f8db59c0daf91edd5fcef4aa13e9c6231d430ab0e1a7c91a3f5baf0`
+- qd-series-plan-only 失敗序列 `14f699dd11f92b7d80815df5ae372afe6ce89df88cc04f5098ebdc59d854f0d7`
+
+新 ioctl UP_PRE_BIND_PLAN 使用既有雙遮罩與逐輪帳格式。保留 SCAN_FRACT 原始兩類權重和兩個保護上限都正、總額 1–512、直接回收及 swap 等限制。若只有整數捨入使一類變零，daemon 仍可改配。每列可全分給一類，總和不變，不能超過各類上限或剩餘數量。雙零拒絕。任一列表耗盡即結束。舊 QUOTA 仍拒絕單類分配。
+
+105 的 plan-file、plan-balanced、plan-anon 三窗符合。偏匿名兩輪由 0/1 改為 1/0。plan-only 在總額 1–384 全分給檔案，其餘拒絕。它第一窗分配並回收 184 個檔案頁，第二窗 PTE 48、pswpout 37，未通過。前代釋放後新代可在同次降限中重取引用，尚無因果證明。
+
+### PLAN 通知後延遲補票（106–107）
+
+daemon 收到 PLAN 退役通知並記帳後，以可被停機訊號中斷的 50 ms 等待降低同次施壓中再取引用的機會。此時間無法保證回收已結束。各策略三次開機，每次三窗，窗間都先等下一代。以下數字為每次三窗合計，依匿名、檔案順序。
+
+- plan-file 取用 141、414，實收 39–42、414。plan-balanced 取用 387、375，實收 165、375。六次都無額外掃描或實收。
+- plan-anon 取用 735、244，實收 198–200、244，另有原生掃描及實收 64、96。
+- plan-only 預選只取檔案 449 並全部實收，每次各見一次一頁額度，另有原生掃描 48、47 和原生實收 0、47。政策只控制已接受輪次。
+- 另三次 qd-blocked 設 swappiness 200，檔案原始權重為零。全部無接受輪次、無檔案掃描，原生匿名掃描 350–638。這是禁止改配的負對照。
+
+106–107 共 21 次開機 29 案符合。另以 96 份變造副本驗證跨窗檢查，初版未拒絕虛高保護上限。補上休眠負載各類最大頁數按 priority 位移的上界後，96 份均拒絕。此檢查排除超出負載的上限，無法還原掃描當下的精確 LRU 長度。
+
+- 106 映像 SHA-256 `3197eee48d23a92adf7429bfe869771b194edd77477b0eebed1216310f5a364d`
+- qd-blocked 符合序列 `a7be05b380fc0837caf8c6fad12578314ac284a71db0d9d279cfdf7b8150e268`
+- qd-series-plan-anon 符合序列 `e2bb7c42339ed2a421e6b88c5af997318f9b77858aee6683ea3a56ade01a53ab`
+- qd-series-plan-balanced 符合序列 `b6e5c33ae1eba013cd3a85823256c41049e5dd9010f72699d2f9eba699351f4a`
+- qd-series-plan-file 符合序列 `467f5a772909dfc8db92a30f09c1b1da18d9576376049a4f744680643058ba84`
+- qd-series-plan-only 符合序列 `7233646455b410dff8444e8a7cdd0e8b1d489202c5d6bf18ed9c9e39650f8aa3`
+
+- 107 映像 SHA-256 `3197eee48d23a92adf7429bfe869771b194edd77477b0eebed1216310f5a364d`
+- mix-noswap 符合序列 `d55b272185f32e94825d519fe1f55b0a625500753c816e1144ab60f491d7237b`
+- qd-blocked 符合序列 `03419a1ac06f620bd729d31e75877bd5e0a968b1c125eb1073bde36c0b3ef2bc`
+- qd-blocked 符合序列 `bd2c062bc81f55d88c88f25bf9f930c697c947fad4a3fc2906555a226499c355`
+- qd-series-balanced 符合序列 `8edbebe0d9f6867bb05ecd16b9f9e457c79b0370c1eaef88d7953ea1631dd5fb`
+- qd-series-plan-anon 符合序列 `9fc2850b3d656e5c07a350390d7d7b5ca3bb8069726fd81714bb10e430512992`
+- qd-series-plan-anon 符合序列 `a80f9a82e818a5d3bb89442d4d067820f403583e4db785c78272ffa27719663a`
+- qd-series-plan-balanced 符合序列 `2ca4cbf9945bced5786c9a9ea25e90488e56e3117bb62b72dafa13b16186c9dd`
+- qd-series-plan-balanced 符合序列 `16d72f40c7a9225889c00d898d414833578740b54f1e82c85348d2d09c02002a`
+- qd-series-plan-file 符合序列 `2d10994e4b92a1ffac1f110f5a7e4647aba42866d536e610cce1410bd5c83953`
+- qd-series-plan-file 符合序列 `850e6428e8e8faece6c28bf7482875a029851b1c0ab0b2401ccd34d569035736`
+- qd-series-plan-only 符合序列 `2148ddf95397dcf2a6ff4c68eb20ef5f801f8f245265af8160d4ccc70b3c3048`
+- qd-series-plan-only 符合序列 `48812a16e0962e0b2864319c20b40aeac251abb3b3aede055655ccd8f718f312`
+- quota-anon 符合序列 `f2436db8b6c55962ffa0845e2e9ca173fdb3af8e7c84c89a59d3613f9faefe03`
+- quota-file 符合序列 `869b00ca3a65f1b15f4057e33ae38dff4b6ab81ec22ecd3b27538cf3ce2e4366`
+- quota-off 符合序列 `f9c18b2d96256c5c130b1092da0e3d8b03a23fef6749121ffc4e57fe7c54184b`
+- small 符合序列 `9e3b1743d805a8ef6286a7c9002bb0155810871da86a277090904b86dc51b064`

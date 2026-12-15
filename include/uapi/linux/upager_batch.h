@@ -105,6 +105,12 @@ struct up_batch_reply {
  * table releases its slots at commit. Retirement reports unused slots
  * as queued even after early release, and expiry as dropped.
  */
+/* PLAN uses the QUOTA wire format and retire command. If both weights
+ * and both protected caps are positive, PLAN may assign the whole
+ * budget to one class, including a total of one. As for QUOTA, either
+ * queue becoming empty ends the ticket.
+ */
+#define UP_PRE_BIND_PLAN _IOW(0xb7, 26, __s32)
 #define UP_PRE_BIND_QUOTA _IOW(0xb7, 24, __s32)
 struct up_quota_reply {
 	struct up_batch_reply masks[2];

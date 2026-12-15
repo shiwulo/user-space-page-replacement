@@ -13,8 +13,10 @@
 #include <unistd.h>
 #include "upager_select_batch.h"
 
-enum policy { ANON, FILE_FIRST, BALANCED };
-static const char *const policies[] = {"anon", "file", "balanced"};
+enum policy { ANON, FILE_FIRST, BALANCED, PLAN_ANON, PLAN_FILE, PLAN_BALANCED, PLAN_ONLY };
+static const char *const policies[] = {
+	"anon", "file", "balanced", "plan-anon", "plan-file", "plan-balanced", "plan-only"
+};
 static const char *const names[] = {"anon", "file"};
 
 static int64_t now_ms(void)
@@ -50,6 +52,16 @@ static int prepare(const struct up_batch_offer q[2], struct up_quota_reply *r,
 			return EPROTO;
 		r->masks[k].seq = q[k].seq;
 		memcpy(r->masks[k].mask, mask, sizeof(mask));
+	}
+	if (policy == PLAN_ONLY) {
+		for (unsigned b = 1; b <= 384; b++)
+			r->file[b] = b;
+		return 0;
+	}
+	if (policy >= PLAN_ANON) {
+		policy -= PLAN_ANON;
+		r->anon[1] = policy != FILE_FIRST;
+		r->file[1] = policy == FILE_FIRST;
 	}
 	for (unsigned b = 2; b <= 512; b++) {
 		unsigned h = (3 * b + 2) / 4;
@@ -225,7 +237,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p)
 		int64_t start = now_ms();
 		if (start < 0)
 			return errno;
-		int fd = ioctl(ctl, UP_PRE_BIND_QUOTA, &cg);
+		int fd = ioctl(ctl, p >= PLAN_ANON ? UP_PRE_BIND_PLAN : UP_PRE_BIND_QUOTA, &cg);
 		if (fd < 0) {
 			if (errno != EAGAIN && errno != EBUSY && errno != EINTR)
 				return errno;
@@ -270,6 +282,15 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p)
 		if (why == STOP)
 			break;
 		next = 0;
+		/* Give the native pass that ended this plan a head start.
+		 * This is a cooldown, not a completion notification.
+		 */
+		if (p >= PLAN_ANON && why == PRI) {
+			next = now_ms();
+			if (next < 0)
+				return errno;
+			next += 50;
+		}
 	}
 	printf("QD_STOP staged=%" PRIu64 " retired=%" PRIu64 " retries=%" PRIu64 "\n",
 	       gen, gen, retries);
@@ -289,12 +310,13 @@ int main(int argc, char **argv)
 		else
 			break;
 	}
-	if (argc != 5 || !path || !name ||
-	    (strcmp(name, "file") && strcmp(name, "anon") && strcmp(name, "balanced"))) {
-		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy file|anon|balanced\n");
+	for (p = ANON; p <= PLAN_ONLY && name && strcmp(name, policies[p]); p++)
+		;
+	if (argc != 5 || !path || !name || p > PLAN_ONLY) {
+		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only\n");
 		return 2;
 	}
-	p = !strcmp(name, "file") ? FILE_FIRST : !strcmp(name, "anon") ? ANON : BALANCED;
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	int sig = stop_pipe();
 	if (sig < 0)

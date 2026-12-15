@@ -2639,7 +2639,7 @@ static unsigned long apply_proportional_protection(struct mem_cgroup *memcg,
  * nr[0] = anon inactive folios to scan; nr[1] = anon active folios to scan
  * nr[2] = file inactive folios to scan; nr[3] = file active folios to scan
  */
-static enum scan_balance get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
+static bool get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
 					unsigned long *nr, unsigned long *caps)
 {
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
@@ -2755,7 +2755,8 @@ out:
 
 		nr[lru] = scan;
 	}
-	return scan_balance;
+	/* Distinguish a rounded zero from a zero pressure weight. */
+	return scan_balance == SCAN_FRACT && fraction[0] && fraction[1];
 }
 
 /*
@@ -5891,7 +5892,7 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 {
 	unsigned long nr[NR_LRU_LISTS];
 	unsigned long targets[NR_LRU_LISTS], caps[ANON_AND_FILE];
-	enum scan_balance balance;
+	bool weighted;
 #if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
 	struct ub_ticket *mixed = NULL;
 #endif
@@ -5907,12 +5908,12 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 		return;
 	}
 
-	balance = get_scan_count(lruvec, sc, nr, caps);
+	weighted = get_scan_count(lruvec, sc, nr, caps);
 #if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
 	if (READ_ONCE(ub_live))
-		mixed = ub_mix_take(lruvec, sc, nr, caps, balance == SCAN_FRACT);
+		mixed = ub_mix_take(lruvec, sc, nr, caps, weighted);
 #else
-	(void)balance;
+	(void)weighted;
 #endif
 #ifdef CONFIG_LRU_GEN
 	if (nr[LRU_INACTIVE_ANON] && up_classic_scope(lruvec, sc)) {

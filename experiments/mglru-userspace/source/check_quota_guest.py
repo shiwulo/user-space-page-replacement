@@ -5,10 +5,11 @@ from check_repeat import check, fields
 
 
 def verify_guest(take, suite):
+    blocked = suite == "qd-blocked"
     a, v0 = baseline(take)
     limit = fields(take("MIX_LIMIT "), "bytes noswap swappiness")
     check(limit == dict(bytes=(a["bytes"] // PAGE - 128) * PAGE,
-                        noswap=0, swappiness=100), limit)
+                        noswap=0, swappiness=200 if blocked else 100), limit)
     waves = []
     series = suite.startswith("qd-series-")
     for i in range(3 if series else 0):
@@ -21,18 +22,33 @@ def verify_guest(take, suite):
         check(w["first"] == (waves[-1][0]["last"] + 1 if waves else 2)
               and w["last"] >= w["first"], w)
         waves.append((w, z, v))
-    gens = verify_daemon(take, suite.split("-")[-1])
+    policy = "plan-file" if blocked else suite[10:] if series else suite[3:]
+    only = policy == "plan-only"
+    gens = verify_daemon(take, policy)
+    # The sleeping worker owns at most 3072 anonymous and 8192 file pages.
+    for g in gens:
+        for r in g["rows"]:
+            check(r["cap_anon"] <= (3072 >> r["priority"]) and
+                  r["cap_file"] <= (8192 >> r["priority"]), r)
     check(len(gens) >= 2 and gens[0]["reason"] == "timer" and
-          not gens[0]["count"] and gens[1]["count"] > 0, suite)
+          not gens[0]["count"] and (blocked or gens[1]["count"] > 0), suite)
     current = fields(take("MIX_EXIT "), "current")["current"]
     check(0 < current <= limit["bytes"], current)
-    used, pageout = totals(gens, series)
+    if blocked:
+        check(gens[1]["reason"] == "pri" and all(not g["count"] for g in gens), suite)
+        check(all(not g[k]["dropped"] for g in gens for k in ("anon", "file")), suite)
+        used = {k: dict(taken=0, reclaimed=0) for k in ("anon", "file")}
+        other = check_pressure(take, suite, a, v0, used, 0, False)
+        check(other["scan_anon"] > 0, other)
+        print(f"{suite} declined={len(gens)} other={other}")
+        return
+    used, pageout = totals(gens, series, only)
     if waves:
         check(current == waves[-1][0]["current"], current)
         prior = {}
         for w, z, v in waves:
             check(w["last"] <= len(gens), w)
-            actual, sent = totals(gens[w["first"] - 1:w["last"]], w["idx"] > 0)
+            actual, sent = totals(gens[w["first"] - 1:w["last"]], w["idx"] > 0, only)
             delta = pressure_delta(a, v0, z, v, 0, False)
             diff = {k: delta[k] - prior.get(k, 0) for k in delta}
             check(min(diff.values()) >= 0 and diff["steal"] > 0, diff)
@@ -44,11 +60,16 @@ def verify_guest(take, suite):
                 check(0 <= free <= scan, (w, diff, actual))
             print(f"{suite} wave={w['idx']} used={actual} scan={diff['scan']} steal={diff['steal']}")
         check(not any(g["count"] for g in gens[waves[-1][0]["last"]:]), suite)
+    if policy.startswith("plan-"):
+        rows = [r for g in gens for r in g["rows"]]
+        tiny = [r for r in rows if r["before_anon"] + r["before_file"] == 1]
+        rounded = [r for r in rows if not min(r["before_anon"], r["before_file"])]
+        print(f"{suite} one_page={len(tiny)} rounded={len(rounded)}")
     other = check_pressure(take, suite, a, v0, used, pageout, False)
     print(f"{suite} rounds={[g['count'] for g in gens]} used={used} other={other}")
 
 
-def totals(gens, allow_cache):
+def totals(gens, allow_cache, only=False):
     for g in gens:
         offset = 0
         for row in g["rows"]:
@@ -68,6 +89,7 @@ def totals(gens, allow_cache):
             check(not t["dropped"] and t["isolated"] == t["taken"], t)
         used[name] = {k: sum(g[name][k] for g in gens) for k in ("taken", "reclaimed")}
     pageout = sum(g["pageout"] for g in gens)
-    check(pageout + used["anon"]["reclaimed"] == used["anon"]["taken"] > 0 and
+    check(pageout + used["anon"]["reclaimed"] == used["anon"]["taken"] and
+          (used["anon"]["taken"] == 0) == only and
           used["file"]["taken"] == used["file"]["reclaimed"] > 0, used)
     return used, pageout

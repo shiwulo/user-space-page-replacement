@@ -31,7 +31,14 @@ static void sample(enum policy p, unsigned gen)
 	assert(prepare(q, &r, p, 0) == EPROTO);
 	q[0].flags[0] &= ~UP_BATCH_ACTIVE;
 	assert(!prepare(q, &r, p, 0));
+	assert(!r.anon[0] && !r.file[0]);
+	assert(r.anon[1] == (p == PLAN_ANON || p == PLAN_BALANCED));
+	assert(r.file[1] == (p == PLAN_FILE || p == PLAN_ONLY));
 	for (unsigned b = 2; b <= 512; b++) {
+		if (p == PLAN_ONLY) {
+			assert(!r.anon[b] && r.file[b] == (b <= 384 ? b : 0));
+			continue;
+		}
 		assert(r.anon[b] && r.file[b] && r.anon[b] + r.file[b] == b);
 		assert(r.anon[b] <= 384 && r.file[b] <= 384);
 	}
@@ -39,7 +46,7 @@ static void sample(enum policy p, unsigned gen)
 	if (gen == 2) {
 		for (unsigned i = 0; i < 2; i++) {
 			struct up_quota_round *row = &z.rows[i];
-			unsigned b = i ? 191 : 6;
+			unsigned b = i ? 191 : p >= PLAN_ANON ? 1 : 6;
 
 			row->before_anon = b / 2;
 			row->before_file = b - row->before_anon;
@@ -47,9 +54,9 @@ static void sample(enum policy p, unsigned gen)
 			row->priority = 9;
 			row->assigned_anon = r.anon[b];
 			row->assigned_file = r.file[b];
-			row->taken_anon = row->assigned_anon - i;
+			row->taken_anon = row->assigned_anon - (i && row->assigned_anon);
 			row->taken_file = row->assigned_file;
-			row->isolated_anon = row->taken_anon - i;
+			row->isolated_anon = row->taken_anon - (i && row->taken_anon);
 			row->isolated_file = row->taken_file;
 			row->pageout = row->isolated_anon;
 			row->reclaimed_file = row->isolated_file - i;
@@ -77,7 +84,7 @@ static void sample(enum policy p, unsigned gen)
 int main(int argc, char **argv)
 {
 	assert(argc == 2);
-	for (unsigned p = 0; p < 3; p++) {
+	for (unsigned p = 0; p <= PLAN_ONLY; p++) {
 		if (strcmp(argv[1], policies[p]))
 			continue;
 		for (unsigned i = 1; i <= 4; i++)

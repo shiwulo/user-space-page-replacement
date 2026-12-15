@@ -73,7 +73,7 @@ static long ub_quota_retire(struct ub_ticket *t, unsigned int cmd, unsigned long
 	return copy_to_user((void __user *)arg, &q->result, sizeof(q->result)) ? -EFAULT : 0;
 }
 
-static bool ub_quota_valid(const struct up_quota_reply *r)
+static bool ub_quota_valid(const struct up_quota_reply *r, bool plan)
 {
 	unsigned int b;
 
@@ -82,7 +82,7 @@ static bool ub_quota_valid(const struct up_quota_reply *r)
 
 		if (!a && !f)
 			continue;
-		if (!a || !f || a + f != b || a > 384 || f > 384)
+		if ((!plan && (!a || !f)) || a + f != b || a > 384 || f > 384)
 			return false;
 	}
 	return true;
@@ -98,7 +98,7 @@ static bool ub_quota_take(struct ub_ticket *t, struct scan_control *sc,
 	unsigned int a = q->table->anon[b], f = q->table->file[b];
 
 	lockdep_assert_held(&ub_ticket_lock);
-	if (q->running || !a || !f || a > caps[0] || f > caps[1] ||
+	if (q->running || (!a && !f) || a > caps[0] || f > caps[1] ||
 	    a > r->anon.queued || f > r->file.queued)
 		return false;
 	if (r->count == ARRAY_SIZE(r->rows)) {
