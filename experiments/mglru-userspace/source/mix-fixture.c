@@ -9,6 +9,25 @@ enum { COLD = 3072, COLD_LEN = COLD * PAGE, DROP = 128 * PAGE };
 
 static int target_node = -1;
 static unsigned anon_pages = COLD;
+static int refresh_bg;
+
+static unsigned refresh_generation(unsigned *done)
+{
+	FILE *log = fopen("/quota.log", "r");
+	char line[1024];
+	unsigned prior = 0;
+
+	*done = 0;
+	check(log != NULL, "refresh log");
+	while (fgets(line, sizeof(line), log)) {
+		if (!strchr(line, '\n'))
+			continue;
+		prior += !strncmp(line, "QD_STAGED ", 10);
+		*done += !strncmp(line, "QD_DONE ", 8);
+	}
+	check(!ferror(log) && !fclose(log), "read refresh log");
+	return prior;
+}
 
 static unsigned long value(const char *path)
 {
@@ -46,6 +65,8 @@ static __attribute__((noinline)) void load_data(unsigned char *anon, unsigned ch
 	*(volatile unsigned char *)scratch = 1;
 	check(!resident(file, PAGES), "fresh data disk");
 	control(procs, "0");
+	unsigned wave = 1;
+reload:
 	for (unsigned i = 0; i < anon_pages * PAGE; i++)
 		anon[i] = tag(offset + i);
 	for (unsigned i = 0; i < LEN; i++)
@@ -62,6 +83,11 @@ static __attribute__((noinline)) void load_data(unsigned char *anon, unsigned ch
 		close(mem);
 	}
 	/* Keep more file pages active than inactive to avoid cache_trim_mode. */
+	if (wave == 2) {
+		/* Drain queued deactivations before heating the verified mapping. */
+		check(!madvise(scratch, PAGE, MADV_COLD), "drain before warm");
+		usleep(50000);
+	}
 	for (unsigned pass = 0; pass < 3; pass++)
 		for (unsigned i = COLD_LEN; i < LEN; i += PAGE)
 			check(pread(disk, scratch, 1, offset + i) == 1 && *scratch == tag(offset + i), "warm");
@@ -74,6 +100,12 @@ static __attribute__((noinline)) void load_data(unsigned char *anon, unsigned ch
 	for (unsigned i = 0; i < LEN; i++)
 		if (file[i] != tag(offset + i))
 			_exit(4);
+	if (refresh_bg && wave == 1) {
+		/* Validate the old data before resetting swap ownership. */
+		check(!madvise(anon, LEN, MADV_DONTNEED), "discard verified anon");
+		wave++;
+		goto reload;
+	}
 	_exit(0);
 }
 
@@ -246,7 +278,8 @@ int main(int argc, char **argv)
 	int stall = expired || (argc == 2 && !strcmp(argv[1], "qd-stall"));
 	int stop = argc == 2 && !strcmp(argv[1], "kswapd-bg-stop");
 	int compact = argc == 2 && !strcmp(argv[1], "kswapd-bg-compact");
-	int alt = compact || (argc == 2 && !strcmp(argv[1], "kswapd-bg-alt"));
+	refresh_bg = argc == 2 && !strcmp(argv[1], "kswapd-bg-refresh");
+	int alt = refresh_bg || compact || (argc == 2 && !strcmp(argv[1], "kswapd-bg-alt"));
 	int reserve = alt || (argc == 2 && !strcmp(argv[1], "kswapd-bg-reserve"));
 	int deep = reserve || stop || (argc == 2 && !strcmp(argv[1], "kswapd-bg-deep"));
 	int bg_wide = argc == 2 && !strcmp(argv[1], "kswapd-bg-wide");
@@ -303,7 +336,7 @@ int main(int argc, char **argv)
 	else if (reverse)
 		policy = "tail-half";
 	else if (deep)
-		policy = alt ? "bg-alt" : reserve ? "bg-reserve" : stop ? "bg-stop" : "bg-deep";
+		policy = refresh_bg ? "bg-refresh" : alt ? "bg-alt" : reserve ? "bg-reserve" : stop ? "bg-stop" : "bg-deep";
 	else if (background || bg_guard)
 		policy = (bg_guard || bg_wide) ? "bg-wide" : "bg-half";
 	else if (restart || stall)
@@ -352,7 +385,7 @@ int main(int argc, char **argv)
 	int cg = open(CG, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	check(pm >= 0 && ctl >= 0 && cg >= 0, "control");
 	if (background)
-		zone_prepare();
+		zone_prepare(1);
 	struct state a = snapshot("before", pm, anon, file);
 	check(a.present == anon_pages && !a.swapped && !a.swap && !a.cache && a.disk == PAGES &&
 	      a.aa == (anon_pages - COLD) * PAGE && a.ia == COLD_LEN && a.af == LEN - COLD_LEN && a.fi == COLD_LEN &&
@@ -385,7 +418,52 @@ int main(int argc, char **argv)
 	if (proactive)
 		return proactive_wave(pro_guard, daemon, pm, anon, file, a, resume[1], child);
 	if (background) {
-		zone_fire();
+		if (refresh_bg) {
+			check(wait_records("QD_DONE ", 1) == 1, "first idle only");
+			puts("MIX_WAVE wave=1 staged=2 retired=1");
+			zone_fire(1);
+			wait_idle();
+			struct state mid = snapshot("after1", pm, anon, file);
+
+			check(mid.scan == a.scan && mid.steal == a.steal && mid.bg > a.bg &&
+			      mid.disk < a.disk && mid.present + mid.swapped == anon_pages &&
+			      mid.swap == mid.swapped * PAGE && mid.in == a.in, "first wave");
+			/* Require completed retirement before the worker resumes. */
+			wait_records("QD_BG_STOP ", 2);
+			if (mid.af < 2048 * PAGE) {
+				check(wait_records("QD_AGAIN after=2", 1) == 1, "insufficient active file probe");
+				puts("MIX_GAP after=2 again=1");
+			}
+			/* Keep the worker asleep through kswapd's short sleep. */
+			usleep(500000);
+			check(counter("/proc/vmstat", "pgscan_kswapd") == mid.bg,
+			      "late background scan");
+			signal_fd(resume[1]);
+			await_fd(ready[0]);
+			for (unsigned i = 0; i < 60; i++) {
+				if (counter(CG "memory.stat", "active_file") == LEN - COLD_LEN &&
+				    counter(CG "memory.stat", "inactive_anon") == COLD_LEN &&
+				    !value(CG "memory.swap.current") && !counter(CG "memory.stat", "swapcached"))
+					break;
+				usleep(50000);
+			}
+			unsigned done, prior = refresh_generation(&done);
+			check(done >= 2 && done <= prior && prior - done <= 1, "reset generation");
+			printf("MIX_RESET data_ok=1 staged=%u retired=%u\n", prior, done);
+			/* A bind could already be in flight at reset. Retire at
+			 * least one complete ticket before using the next offer.
+			 */
+			unsigned gen = wait_staged(prior + (done == prior ? 2 : 1));
+			check(wait_records("QD_DONE ", gen - 1) == gen - 1, "new ticket");
+			zone_prepare(2);
+			a = snapshot("before2", pm, anon, file);
+			check(a.present == PAGES && !a.swapped && !a.swap && !a.cache && a.disk == PAGES &&
+			      a.aa == LEN - COLD_LEN && a.ia == COLD_LEN && a.af == LEN - COLD_LEN &&
+			      a.fi == COLD_LEN && a.bg == mid.bg && a.scan == mid.scan &&
+			      a.steal == mid.steal, "second baseline");
+			printf("MIX_WAVE wave=2 staged=%u retired=%u\n", gen, gen - 1);
+		}
+		zone_fire(refresh_bg ? 2 : 1);
 		if (reverse)
 			check(wait_records("QD_DONE ", 2) == 2, "direct cancellation");
 		stop_quota(daemon, value(CG "memory.current"), 0);

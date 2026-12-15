@@ -1896,3 +1896,35 @@ CPU 0 發出一次 2 MiB memory.reclaim，各節點同屬一個 cgroup，依序�
 - qd-deep-guard 符合序列 `c81cfa7316a7deaa335c06f7905493dad177d646b1a33a15c5526a21a16982dc`
 - qd-long-tail-half 符合序列 `74b86e78a1e77c11a5ded454fa0e796cea811afc5efe1e25ad1391392c12c775`
 - qd-wide-guard 符合序列 `c14492278cb9a0dd833805fbc17c2b50aa540d00d04e53143bb3d49579846988`
+
+### P9 同一 daemon 跨兩次背景壓力（171–175）
+
+第 170 組命令列名稱錯誤，未開機。171 重建工作集後 AF 少 31 頁。加入暖頁前排空及短暫等待後，172 第二波有 16 輪，備用分配尚需 63 頁 IF，當時只有 53 頁，未達兩波都實際採用備用表的門檻。這份紀錄用舊表判讀，換表後雜湊也不同。173 及 174 各有兩次符合、一次失敗。前者兩波之間多掃 10 頁，後者第二波觸發前已有回收。均保留失敗。另測原 ALT 與閒置小清單。
+
+bg-refresh 沿用命令 44。當上一次回收退役時 IF 剩餘少於 IA，daemon 把下一張票的備用 IF 配額從向上取整的 2B/7 調為 B/5（4 至 512 頁），閒置退役保留此決策。判讀器由退役資料重建表雜湊，逐列核對實際選擇和容量限制。記錄 EAGAIN、EBUSY、EINTR 及結束前的重試。兩波之間先確認退役與綁定失敗，保留 500 ms 觀察期，再讀回全部原資料，重建匿名映射內容及四類分布。等待新票後才開始第二次填充，兩次 S0/S1 間核對系統與群組沒有額外掃描或實收，重建時允許降級計數增加。
+
+175 三次各由第 2、5 代接手 18、17 輪，首波之後第 3 代成功前各遇 16 至 17 次 EAGAIN。第二波均使用備用表且有優先級 1 大額列，整窗另有 3151 至 3152 頁實收。均無直接回收或 OOM，讀回成功。這是有空窗且重建工作集的測試，尚未證明持續壓力可無縫換票。
+
+- 171 映像 SHA-256 `546b4ac6f10bb99aa98d7577c6a002b7ade30f8e15a09f1ae4b456512bc649a3`
+- kswapd-bg-compact 符合序列 `e69b94e7b1c9ad2114cdbb16e9adadb2749ee3527d56fe37085036a3f5536d9e`
+- kswapd-bg-refresh 失敗序列 `cdc27171792a68c2d72b9952904a501c94c3d1eee2953cd9321d015953fa2ae9`
+
+- 172 映像 SHA-256 `546b4ac6f10bb99aa98d7577c6a002b7ade30f8e15a09f1ae4b456512bc649a3`
+- kswapd-bg-refresh 失敗序列 `4714ed022d8fb33836d9b172d19c4dbf0e64d8f9f9fcc8a9ad2f4cd9b4fb7fb9`
+
+- 173 映像 SHA-256 `546b4ac6f10bb99aa98d7577c6a002b7ade30f8e15a09f1ae4b456512bc649a3`
+- kswapd-bg-refresh 符合序列 `a95533194aa297695b449457cf804c2100d4bd97d25d4712ec6f80f69abe9f68`
+- kswapd-bg-refresh 失敗序列 `de86886c65c0e44fef0897c012c1f302b607e696485e52e887ef094f534535fc`
+- kswapd-bg-refresh 符合序列 `847fc6fc1b1c29d5273237e9a6dbdf7b2b74d2a32f885ff244d2a7cad2e56e36`
+
+- 174 映像 SHA-256 `546b4ac6f10bb99aa98d7577c6a002b7ade30f8e15a09f1ae4b456512bc649a3`
+- kswapd-bg-alt 符合序列 `bab4baaf3292aebe4689bc9e84b277dd3594898df577c47fd0d81e380fd99cc3`
+- kswapd-bg-compact 符合序列 `ababaf86cf9ff3fb1d9ecdf56bea713ad4f52523bb9cfb893b5dbd1b4e0b1d10`
+- kswapd-bg-refresh 符合序列 `37db54021a73753a4b583d733d62b294ef1efef4ddd271696af69f8e5580048e`
+- kswapd-bg-refresh 符合序列 `df76c67422d24e2b4d2cf0f2ced4707b09e4563c24c7890861de678943f240af`
+- kswapd-bg-refresh 失敗序列 `dcc8e277b0d2192fff2d1239cf6d8d78d3ba570ba85623e7358edfcf8748861c`
+
+- 175 映像 SHA-256 `546b4ac6f10bb99aa98d7577c6a002b7ade30f8e15a09f1ae4b456512bc649a3`
+- kswapd-bg-refresh 符合序列 `ff846f48700257207642a9a5a9269f4d11adf606608bae36bc2d4c473c46c760`
+- kswapd-bg-refresh 符合序列 `ccab9fa663390c319fa1a044e6e0bede15b756c6b2fb52c9f39388fa586fdde0`
+- kswapd-bg-refresh 符合序列 `05bbc63ab44673ab5036615f0ea3a25e00af9a56aafe7fecdbbad0b11412314c`

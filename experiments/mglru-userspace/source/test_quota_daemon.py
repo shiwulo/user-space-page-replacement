@@ -8,6 +8,17 @@ from check_quota_daemon import POLICIES, PLANS, WIDE, TRI, verify_text
 
 
 class TestQuotaDaemon(unittest.TestCase):
+    def test_refresh_shortage(self):
+        from check_quota_daemon import preferred, alternate
+        for b in range(4, 513):
+            self.assertEqual(alternate(b, True), -(-b // 5))
+        caps = [308, 176]
+        left = [188, 53]
+        self.assertEqual(preferred("bg-alt", 219, caps, left), (55, 164))
+        self.assertEqual(preferred("bg-alt", 219, caps, left, True), (175, 44))
+        for cap, remain in (([174, 176], left), (caps, [174, 53]), (caps, [188, 43])):
+            self.assertEqual(preferred("bg-alt", 219, cap, remain, True), (55, 164))
+
     def test_proactive_route(self):
         log = self.logs["proactive-half"]
         for old, new in (("proactive=47", "proactive=46"),

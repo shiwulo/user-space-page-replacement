@@ -101,28 +101,28 @@ def age_budget(policy, b):
     return b if policy in ("tri-full", "tri-early") else (b + 1) // 2
 
 
-def alternate(b):
-    return (2*b + 6)//7 if 4 <= b <= 512 else 0
+def alternate(b, conserve=False):
+    return ((b+4)//5 if conserve else (2*b + 6)//7) if 4 <= b <= 512 else 0
 
 
-def preferred(policy, b, caps, left):
+def preferred(policy, b, caps, left, conserve=False):
     a, f = amounts(policy, b)
     if policy == "bg-alt" and f > left[1] and a <= min(caps[0], left[0]) and f <= caps[1]:
-        other = alternate(b)
+        other = alternate(b, conserve)
         if other and other <= left[1] and b-other <= min(caps[0], left[0]):
             return b-other, other
     return a, f
 
 
-def age_hash(policy, alt=False):
+def age_hash(policy, alt=False, conserve=False):
     h = 0xcbf29ce484222325
     for b in range(max_budget(policy) + 1):
-        for byte in (alternate(b) if alt else age_budget(policy, b)).to_bytes(2, "little"):
+        for byte in (alternate(b, conserve) if alt else age_budget(policy, b)).to_bytes(2, "little"):
             h = (h ^ byte) * 0x100000001b3 & U64
     return f"{h:016x}"
 
 
-def verify_daemon(take, policy, stop=False):
+def verify_daemon(take, policy, stop=False, refresh=False):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI, policy)
     result = []
@@ -140,11 +140,25 @@ def verify_daemon(take, policy, stop=False):
     limit = 448 if policy in ("bg-deep", "bg-reserve", "bg-alt") else 384
     capacity = width * limit
     digest = table_hash(policy)
+    conserve = False
+    retries = 0
     while True:
         line = take("QD_")
+        if refresh:
+            again = line.startswith("QD_AGAIN ")
+            if again:
+                check(line == f"QD_AGAIN after={len(result)}", line)
+                line = take("QD_REFRESH ")
+            check(line.startswith("QD_REFRESH "), line)
+            retry = fields(line, "gen again busy intr")
+            check(again == (retry["again"] > 0), retry)
+            retries += retry["again"] + retry["busy"] + retry["intr"]
+            line = take("QD_")
+            check(retry["gen"] == (0 if line.startswith("QD_STOP ") else len(result) + 1), retry)
         if line.startswith("QD_STOP "):
             end = fields(line, "staged retired retries")
             check(end["staged"] == end["retired"] == len(result), end)
+            check(not refresh or retries == end["retries"], end)
             return result
         gen = len(result) + 1
         selected = []
@@ -166,7 +180,7 @@ def verify_daemon(take, policy, stop=False):
         if policy in QUAD:
             extra += f" seq_active_anon={f+2*width} active_anon={capacity} age_anon_hash={age_hash(anon_age)}"
         if policy == "bg-alt":
-            extra += f" alt_hash={age_hash(policy, True)}"
+            extra += f" alt_hash={age_hash(policy, True, conserve)}"
         check(line == f"QD_STAGED gen={gen} policy={policy} seq_anon={a} seq_file={f} "
               f"hash={digest} anon={capacity} file={capacity}{extra}", line)
         line = take("QD_RETIRE ")
@@ -175,6 +189,8 @@ def verify_daemon(take, policy, stop=False):
         check(m and int(m[2]) <= 2000 and int(m[3]) <= 64, line)
         entry = dict(gen=gen, reason=m[1], waits=int(m[2]), count=int(m[3]), overflow=0,
                      seq_anon=a, seq_file=f, anon_fifo=selected, rows=[], aging=[], aging_anon=[], pageout=0)
+        if refresh:
+            entry["retry"] = retry
         totals = {k: dict(taken=0, isolated=0, reclaimed=0) for k in names}
         for idx in range(entry["count"]):
             check(all(totals[k]["taken"] < capacity for k in names), totals)
@@ -186,7 +202,7 @@ def verify_daemon(take, policy, stop=False):
             check(sum(amounts(policy, b)) == budget(policy, b), row)
             caps = [row["cap_" + k] for k in NAMES]
             left = [capacity - totals[k]["taken"] for k in NAMES]
-            assignment = preferred(policy, b, caps, left)
+            assignment = preferred(policy, b, caps, left, conserve)
             for name, n in zip(NAMES, assignment):
                 t = totals[name]
                 cap = row["cap_" + name]
@@ -237,7 +253,9 @@ def verify_daemon(take, policy, stop=False):
         check(take("QD_DONE ") == f"QD_DONE gen={gen} pageout={entry['pageout']}", gen)
         if stop:
             from check_bg_stop import read_stop
-            entry["stop"] = read_stop(take, entry, policy)
+            entry["stop"] = read_stop(take, entry, policy, conserve)
+            if refresh and entry["reason"] == "pri":
+                conserve = entry["stop"]["left_file"] < entry["stop"]["left_anon"]
         result.append(entry)
 
 

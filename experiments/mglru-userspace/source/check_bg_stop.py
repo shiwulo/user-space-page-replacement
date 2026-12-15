@@ -9,7 +9,7 @@ def keys(prefix):
     return " ".join(prefix + "_" + name for name in NAMES)
 
 
-def read_stop(take, g, policy="bg-deep"):
+def read_stop(take, g, policy="bg-deep", conserve=False):
     r = fields(take("QD_BG_STOP "), "gen reason accepted priority age_mask " +
                keys("before") + " cap_anon cap_file " + keys("want") + " " + keys("left"))
     check(r["gen"] == g["gen"], r)
@@ -28,7 +28,7 @@ def read_stop(take, g, policy="bg-deep"):
     anon_age = (aa+1)//2 if mask & 2 and aa <= 2048 else 0
     check([a, f, file_age, anon_age] == [r["want_" + k] for k in NAMES], r)
     if b <= 2048:
-        a, f = preferred(policy, b, [r["cap_anon"], r["cap_file"]], left)
+        a, f = preferred(policy, b, [r["cap_anon"], r["cap_file"]], left, conserve)
     # This fixture requires a refusal independently visible in the quota
     # inputs. Route, permissions and available swap need separate evidence.
     tests = ((3, b and min(r["cap_anon"], r["cap_file"]) == 0),

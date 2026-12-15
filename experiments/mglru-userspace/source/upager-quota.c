@@ -430,9 +430,18 @@ static void print_bg_stop(uint64_t gen, const struct up_bg_stop *s)
 	putchar('\n');
 }
 
-static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, int nid, int scope, int show_stop)
+static void refresh_log(uint64_t gen, uint64_t errors[3])
+{
+	printf("QD_REFRESH gen=%" PRIu64 " again=%" PRIu64 " busy=%" PRIu64 " intr=%" PRIu64 "\n",
+	       gen, errors[0], errors[1], errors[2]);
+	errors[0] = errors[1] = errors[2] = 0;
+}
+
+static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, int nid, int scope, int show_stop, int refresh)
 {
 	static const char *const reasons[] = {"timer", "stop", "pri"};
+	int conserve_file = 0;
+	uint64_t errors[3] = {};
 	uint64_t gen = 0, last = 0, retries = 0;
 	int64_t next = 0;
 	enum event why;
@@ -470,6 +479,12 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		if (fd < 0) {
 			if (errno != EAGAIN && errno != EBUSY && errno != EINTR)
 				return errno;
+			if (refresh) {
+				unsigned bucket = errno == EAGAIN ? 0 : errno == EBUSY ? 1 : 2;
+
+				if (!errors[bucket]++ && !bucket)
+					printf("QD_AGAIN after=%" PRIu64 "\n", gen);
+			}
 			retries++;
 			next = start + 50;
 			continue;
@@ -479,6 +494,9 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			rc = n < 0 ? errno : EPROTO;
 		if (!rc)
 			rc = prepare(q, r, p, last);
+		if (!rc && conserve_file)
+			for (unsigned b = 4; b <= 512; b++)
+				buf.alt.alt_file[b] = (b + 4) / 5;
 		if (!rc)
 			rc = watch(ep, fd, EPOLLPRI);
 		if (!rc)
@@ -498,6 +516,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		last = q[r.offers - 1].seq;
 		if (!gen && nid >= 0)
 			printf("QD_%s nid=%d\n", scope ? "SCOPE" : "NODE", nid);
+		if (refresh)
+			refresh_log(gen + 1, errors);
 		staged(++gen, q, r, p);
 		rc = wait_event(ep, sig, start + 1400, &why);
 		int err = proactive_mode(p) ? retire_cmd(fd, UP_PRE_PROACTIVE_RETIRE, &result, &waits) :
@@ -524,9 +544,12 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			return rc;
 		if (show_stop)
 			print_bg_stop(gen, &stop);
+		/* Carry the relative shortage across idle generations. */
+		if (refresh && why == PRI)
+			conserve_file = stop.left[1] < stop.left[0];
 		if (why == STOP)
 			break;
-		if ((single || p == BG_COMPACT || p == BG_HALF || p == BG_WIDE || deep_mode(p)) && gen == 2) {
+		if (!refresh && (single || p == BG_COMPACT || p == BG_HALF || p == BG_WIDE || deep_mode(p)) && gen == 2) {
 			rc = wait_stop(sig);
 			if (rc)
 				return rc;
@@ -543,6 +566,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			next += 50;
 		}
 	}
+	if (refresh)
+		refresh_log(0, errors);
 	printf("QD_STOP staged=%" PRIu64 " retired=%" PRIu64 " retries=%" PRIu64 "\n",
 	       gen, gen, retries);
 	return ferror(stdout) ? EIO : 0;
@@ -587,15 +612,18 @@ int main(int argc, char **argv)
 			break;
 		}
 	}
+	int refresh = name && !strcmp(name, "bg-refresh");
+	if (refresh)
+		name = "bg-alt";
 	int show_stop = name && !strcmp(name, "bg-stop");
 	if (show_stop)
 		name = "bg-deep";
 	for (p = ANON; p < POLICY_COUNT && name && strcmp(name, policies[p]); p++)
 		;
-	if (i != argc - single || !path || !name || p >= POLICY_COUNT ||
+	if ((refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|proactive-aa-full|proactive-aa-75 [--node N | --scope N (proactive policies only)] [--single-wave]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N (proactive policies only)] [--single-wave]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -613,7 +641,7 @@ int main(int argc, char **argv)
 		goto fail;
 	int rc = watch(ep, sig, EPOLLIN);
 	if (!rc)
-		rc = serve(ctl, cg, ep, sig, p, single, nid, scope, show_stop || p == BG_RESERVE || p == BG_ALT);
+		rc = serve(ctl, cg, ep, sig, p, single, nid, scope, show_stop || p == BG_RESERVE || p == BG_ALT, refresh);
 	close(ctl);
 	close(cg);
 	close(ep);

@@ -76,18 +76,18 @@ static void quota_zone_control(const char *path, const char *setting)
 	}
 }
 
-static void zone_prepare(void)
+static void zone_prepare(unsigned wave)
 {
 	check(!quota_driver.fill && !getrlimit(RLIMIT_MEMLOCK, &zone_old_limit), "zone setup");
 	for (size_t i = 0; i < ZONE_COUNT(zone_knobs); i++)
 		zone_old[i] = value(zone_knobs[i]);
-	zone_fill(&quota_driver, quota_zone_control, 1, 1, "100");
+	zone_fill(&quota_driver, quota_zone_control, wave, 1, "100");
 	check(value(zone_knobs[0]) == 100 && value(zone_knobs[1]) == 4096 &&
 	      value(zone_knobs[2]) == 10, "zone settings");
 	fflush(stdout);
 }
 
-static void zone_fire(void)
+static void zone_fire(unsigned wave)
 {
 	struct quota_zone_point a, b;
 	struct zone_driver *d = &quota_driver;
@@ -121,7 +121,8 @@ static void zone_fire(void)
 	check(z.free <= target + 64 && z.free > z.min + 1536, "zone top up endpoint");
 	quota_zone_sample(&a);
 	zone_quiet(d);
-	check(a.vm[0] == d->bg && a.vm[2] == d->direct && !a.cg[0] && !a.cg[1],
+	check(a.vm[0] == d->bg && a.vm[2] == d->direct &&
+	      (wave == 1 ? !a.cg[0] && !a.cg[1] : a.cg[0] && a.cg[1]),
 	      "unexpected reclaim before trigger");
 	zone_trigger(d, control, 145, a.cg[1]);
 	quota_zone_sample(&b);
