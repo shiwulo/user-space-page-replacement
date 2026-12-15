@@ -693,6 +693,9 @@ struct up_mglru_result {
  * of submitted but unreclaimed logical slots. The first valid request
  * consumes the entire opportunity, even if pages are busy. It expires
  * after 10 seconds and may become stale earlier on mapping changes.
+ * After DONE, a CLEAR outside all pending pages still invalidates the
+ * inventory but need not invalidate DRAIN. Overlap with any pending
+ * page invalidates the entire receipt, even for a smaller request.
  * As with ENTER, inspect DONE.status. Masks refer to DRAIN order.
  * DRAIN only removes clean swap cache. It issues no I/O, leaves swap
  * PTEs intact and earns no credit toward the preceding reclaim.

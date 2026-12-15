@@ -95,14 +95,14 @@ static void ub_swap_test_remove(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, copy);
 	for (i = 0; i < PAGE_SIZE; i++)
 		data[i] = i * 31 + i / 256 + 1;
-	addr = kunit_vm_mmap(test, NULL, 0, PAGE_SIZE, PROT_READ | PROT_WRITE,
+	addr = kunit_vm_mmap(test, NULL, 0, 2 * PAGE_SIZE, PROT_READ | PROT_WRITE,
 			    MAP_ANONYMOUS | MAP_PRIVATE, 0);
 	KUNIT_ASSERT_NE(test, addr, 0UL);
 	KUNIT_ASSERT_LT(test, addr, (unsigned long)TASK_SIZE);
 	KUNIT_ASSERT_EQ(test, copy_to_user((void __user *)addr, data, PAGE_SIZE), 0UL);
 	s->region->mm = current->mm;
 	s->region->start = addr;
-	s->region->end = addr + PAGE_SIZE;
+	s->region->end = addr + 2 * PAGE_SIZE;
 	s->region->file_start = s->region->file_end = 0;
 	s->notifier.ops = &ub_mglru_notifier_ops;
 	KUNIT_ASSERT_EQ(test, mmu_notifier_register(&s->notifier, current->mm), 0);
@@ -141,6 +141,16 @@ static void ub_swap_test_remove(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, s->generation - b->generation, 1ULL);
 	KUNIT_ASSERT_EQ(test, b->cq->event[3].done.pageout, 1U);
 	KUNIT_ASSERT_EQ(test, b->cq->event[3].done.reclaimed, 0U);
+	/* Create and clear a real, disjoint PTE after the receipt was
+	 * published. The inventory must still see this invalidation.
+	 */
+	if (IS_ENABLED(CONFIG_ADVISE_SYSCALLS)) {
+		KUNIT_ASSERT_EQ(test, put_user(1, (u8 __user *)(addr + PAGE_SIZE)), 0);
+		KUNIT_ASSERT_EQ(test, do_madvise(current->mm, addr + PAGE_SIZE,
+						 PAGE_SIZE, MADV_DONTNEED), 0);
+		KUNIT_ASSERT_GT(test, s->generation - b->generation, 1ULL);
+		KUNIT_ASSERT_EQ(test, s->watch.seq, b->job->req.seq);
+	}
 	b->sq->cq_head = 4;
 	b->sq->cmd[0] = b->job->req;
 	smp_store_release(&b->sq->tail, 1U);
@@ -152,6 +162,7 @@ static void ub_swap_test_remove(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, b->cq->event[4].done.isolated, 1U);
 	KUNIT_EXPECT_EQ(test, b->cq->event[4].done.reclaimed, 1U);
 	KUNIT_EXPECT_EQ(test, b->cq->event[4].done.pageout, 0U);
+	KUNIT_EXPECT_EQ(test, s->watch.seq, 0ULL);
 	b->sq->cmd[1] = b->job->req;
 	smp_store_release(&b->sq->tail, 2U);
 	KUNIT_ASSERT_EQ(test, ub_ring_ioctl(&fixture->file, UP_RING_DRAIN, 0), 0);

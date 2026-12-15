@@ -10,7 +10,7 @@ static bool ub_drain_current(struct ub_ring *b)
 	bool valid;
 
 	spin_lock_irqsave(&s->change_lock, flags);
-	valid = !s->invalidating && s->generation == b->drain.generation &&
+	valid = !s->invalidating && s->watch.seq && s->watch.seq == b->drain.seq &&
 		!READ_ONCE(s->stale) && time_before(jiffies, b->drain.expires);
 	spin_unlock_irqrestore(&s->change_lock, flags);
 	return valid;

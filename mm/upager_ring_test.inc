@@ -537,7 +537,9 @@ static void ub_ring_test_receipt(struct kunit *test, bool background)
 	KUNIT_ASSERT_EQ(test, smp_load_acquire(&b->cq->tail), 1U);
 	KUNIT_ASSERT_EQ(test, b->drain.pending, BIT(31) | BIT(1) | BIT(0));
 	KUNIT_EXPECT_EQ(test, b->drain.seq, 42ULL);
-	KUNIT_EXPECT_EQ(test, b->drain.generation, 19ULL);
+	KUNIT_EXPECT_EQ(test, f->scope.generation, 19ULL);
+	KUNIT_EXPECT_EQ(test, f->scope.watch.seq, 42ULL);
+	KUNIT_EXPECT_EQ(test, f->scope.watch.count, 3U);
 	KUNIT_EXPECT_EQ(test, b->generation, 12ULL);
 	KUNIT_EXPECT_TRUE(test, time_after_eq(b->drain.expires, start + 10 * HZ));
 	KUNIT_EXPECT_TRUE(test, time_before_eq(b->drain.expires, jiffies + 10 * HZ));
@@ -636,15 +638,74 @@ static void ub_ring_test_drain_stale(struct kunit *test)
 	f->scope.seq++;
 	KUNIT_EXPECT_EQ(test, ub_drain_validate(b, req, index), -ESTALE);
 	f->scope.seq--;
-	f->scope.generation++;
+	f->scope.watch.seq++;
 	KUNIT_EXPECT_EQ(test, ub_drain_validate(b, req, index), -ESTALE);
-	f->scope.generation--;
+	f->scope.watch.seq--;
 	f->scope.invalidating = 1;
 	KUNIT_EXPECT_EQ(test, ub_drain_validate(b, req, index), -ESTALE);
 	f->scope.invalidating = 0;
 	KUNIT_ASSERT_EQ(test, ub_drain_validate(b, req, index), 0);
 	b->drain.expires = jiffies;
 	KUNIT_EXPECT_EQ(test, ub_drain_validate(b, req, index), -ESTALE);
+}
+
+static void ub_ring_test_drain_clear(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct ub_mglru_scope *s = &f->scope;
+	struct ub_ring *b = &f->ring;
+	struct up_mglru_apply *req = &f->sq.cmd[0];
+	struct mmu_notifier_range file = {
+		.mm = f->region.mm, .event = MMU_NOTIFY_CLEAR,
+		.start = f->region.file_start, .end = f->region.file_end,
+	};
+	struct mmu_notifier_range hole = {
+		.mm = f->region.mm, .event = MMU_NOTIFY_CLEAR,
+		.start = f->region.start + PAGE_SIZE,
+		.end = f->region.start + 7 * PAGE_SIZE,
+	};
+	u8 index[UP_MGLRU_BATCH];
+
+	ub_ring_test_swap_job(f);
+	ub_ring_complete(b, 0);
+	KUNIT_ASSERT_EQ(test, ub_drain_validate(b, req, index), 0);
+	/* The range ends exactly where pending slot 7 starts. */
+	ub_mglru_invalidate(&s->notifier, &file);
+	ub_mglru_invalidate(&s->notifier, &hole);
+	ub_mglru_invalidated(&s->notifier, &file);
+	KUNIT_EXPECT_EQ(test, ub_drain_validate(b, req, index), -ESTALE);
+	ub_mglru_invalidated(&s->notifier, &hole);
+	KUNIT_EXPECT_EQ(test, s->generation - b->generation, 9ULL);
+	KUNIT_EXPECT_EQ(test, ub_drain_validate(b, req, index), 0);
+
+	/* Slot 7 is pending but omitted from this subset. A nested file
+	 * invalidation cannot restore the receipt lost to the overlap.
+	 */
+	hole.end += PAGE_SIZE;
+	ub_mglru_invalidate(&s->notifier, &hole);
+	ub_mglru_invalidate(&s->notifier, &file);
+	ub_mglru_invalidated(&s->notifier, &file);
+	ub_mglru_invalidated(&s->notifier, &hole);
+	KUNIT_EXPECT_EQ(test, s->watch.seq, 0ULL);
+	KUNIT_EXPECT_EQ(test, ub_drain_validate(b, req, index), -ESTALE);
+}
+
+static void ub_ring_test_drain_protection(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct ub_mglru_scope *s = &f->scope;
+	struct mmu_notifier_range range = {
+		.mm = f->region.mm, .event = MMU_NOTIFY_PROTECTION_PAGE,
+		.start = f->region.file_start, .end = f->region.file_end,
+	};
+	u8 index[UP_MGLRU_BATCH];
+
+	ub_ring_test_swap_job(f);
+	ub_ring_complete(&f->ring, 0);
+	KUNIT_ASSERT_EQ(test, ub_drain_validate(&f->ring, &f->sq.cmd[0], index), 0);
+	ub_mglru_invalidate(&s->notifier, &range);
+	ub_mglru_invalidated(&s->notifier, &range);
+	KUNIT_EXPECT_EQ(test, ub_drain_validate(&f->ring, &f->sq.cmd[0], index), -ESTALE);
 }
 
 static void ub_ring_test_drain_once(struct kunit *test)
@@ -673,6 +734,7 @@ static void ub_ring_test_drain_once(struct kunit *test)
 	ub_ring_test_done(test, 2, -ESTALE);
 	KUNIT_EXPECT_EQ(test, b->cq->sq_head, 2U);
 	KUNIT_EXPECT_EQ(test, b->drain.pending, 0U);
+	KUNIT_EXPECT_EQ(test, f->scope.watch.seq, 0ULL);
 	KUNIT_EXPECT_EQ(test, ub_drain_validate(b, &f->sq.cmd[2], index), -ESTALE);
 	KUNIT_ASSERT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_DRAIN, 0), 0);
 	ub_ring_test_done(test, 3, -ESTALE);
@@ -693,6 +755,7 @@ static void ub_ring_test_drain_overflow(struct kunit *test)
 	b->cq->tail = UP_RING_CQ_SIZE;
 	KUNIT_EXPECT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_DRAIN, 0), -ENOSPC);
 	KUNIT_EXPECT_EQ(test, b->drain.pending, 0U);
+	KUNIT_EXPECT_EQ(test, f->scope.watch.seq, 0ULL);
 	KUNIT_EXPECT_EQ(test, b->cq->flags, UP_RING_OVERFLOW);
 	KUNIT_EXPECT_EQ(test, b->cq->overflows, 1ULL);
 	KUNIT_EXPECT_EQ(test, b->cq->sq_head, 0U);
@@ -983,6 +1046,8 @@ static struct kunit_case ub_ring_test_cases[] = {
 	KUNIT_CASE(ub_ring_test_drain_suppressed),
 	KUNIT_CASE(ub_ring_test_drain_invalid),
 	KUNIT_CASE(ub_ring_test_drain_stale),
+	KUNIT_CASE(ub_ring_test_drain_clear),
+	KUNIT_CASE(ub_ring_test_drain_protection),
 	KUNIT_CASE(ub_ring_test_drain_once),
 	KUNIT_CASE(ub_ring_test_drain_overflow),
 	{}

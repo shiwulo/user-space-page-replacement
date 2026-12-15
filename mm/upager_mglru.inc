@@ -2,6 +2,17 @@
 /* Userspace receives raw observations. Userspace owns generation
  * numbers, tier decisions, refault history and the eviction order.
  */
+/* Only values are visible to the notifier. A receipt watches at most
+ * one batch, including during DRAIN after its pending mask was consumed.
+ * A zero sequence disables the watch. Protected by change_lock.
+ */
+struct ub_drain_watch {
+	u64 seq;
+	unsigned long expires;
+	u16 slot[UP_MGLRU_BATCH];
+	u8 count;
+};
+
 struct ub_mglru_scope {
 	struct mmu_notifier notifier;
 	struct ub_region *region;
@@ -12,6 +23,7 @@ struct ub_mglru_scope {
 	struct up_mglru_result result;
 	wait_queue_head_t changed;
 	spinlock_t change_lock;
+	struct ub_drain_watch watch;
 	u64 generation;
 	unsigned int invalidating;
 	bool stale, ring_open;
@@ -34,6 +46,32 @@ static bool ub_mglru_overlaps(struct ub_region *r, const struct mmu_notifier_ran
 	       (r->file_end && range->start < r->file_end && range->end > r->file_start);
 }
 
+/* A completed swap write identifies a particular set of anonymous PTEs.
+ * Only a disjoint CLEAR can preserve that receipt. Never grant it again
+ * after another notification has invalidated it, even for nested ranges.
+ */
+static void ub_drain_invalidate(struct ub_mglru_scope *s,
+				const struct mmu_notifier_range *range)
+{
+	struct ub_drain_watch *w = &s->watch;
+	unsigned int i;
+
+	lockdep_assert_held(&s->change_lock);
+	if (!w->seq)
+		return;
+	if (range->event != MMU_NOTIFY_CLEAR || time_after_eq(jiffies, w->expires))
+		goto invalidate;
+	for (i = 0; i < w->count; i++) {
+		unsigned long addr = s->region->start + ((unsigned long)w->slot[i] << PAGE_SHIFT);
+
+		if (range->start < addr + PAGE_SIZE && range->end > addr)
+			goto invalidate;
+	}
+	return;
+invalidate:
+	w->seq = 0;
+}
+
 /* Parallel and nested invalidations are possible. CLEAR (e.g. COW)
  * invalidates an address sample while preserving logical registration.
  * Never take the region mutex or access the ring from a notifier.
@@ -49,6 +87,7 @@ static int ub_mglru_invalidate(struct mmu_notifier *mn,
 	spin_lock_irqsave(&s->change_lock, flags);
 	s->invalidating++;
 	s->generation++;
+	ub_drain_invalidate(s, range);
 	spin_unlock_irqrestore(&s->change_lock, flags);
 	if (range->event == MMU_NOTIFY_UNMAP)
 		ub_mglru_revoke(s);

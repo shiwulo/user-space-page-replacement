@@ -135,6 +135,7 @@ static void ub_drain_record(struct ub_ring *b, int status)
 
 	lockdep_assert_held(&s->change_lock);
 	d->pending = 0;
+	s->watch.seq = 0;
 	if (status || !j->anon || READ_ONCE(s->stale) || s->invalidating)
 		return;
 	for (i = 0; i < res->count; i++) {
@@ -150,9 +151,16 @@ static void ub_drain_record(struct ub_ring *b, int status)
 	d->pending &= res->isolated & res->pageout & ~res->reclaimed;
 	if (s->generation - b->generation != removed)
 		d->pending = 0;
-	d->generation = s->generation;
+	if (!d->pending)
+		return;
 	d->seq = res->seq;
 	d->expires = jiffies + 10 * HZ;
+	s->watch.count = 0;
+	for (i = 0; i < res->count; i++)
+		if (d->pending & BIT(i))
+			s->watch.slot[s->watch.count++] = d->slot[i];
+	s->watch.expires = d->expires;
+	s->watch.seq = d->seq;
 }
 
 /* The ARM ioctl reserved this completion slot. A second producer cannot

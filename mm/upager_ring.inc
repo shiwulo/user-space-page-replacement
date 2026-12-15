@@ -39,7 +39,7 @@ enum ub_job_phase {
 
 /* Values only. No swap device, cache or mm_users reference survives. */
 struct ub_drain {
-	u64 seq, generation;
+	u64 seq;
 	unsigned long expires;
 	u32 pending;
 	u16 slot[UP_MGLRU_BATCH];
@@ -144,6 +144,11 @@ static struct up_ring_event *ub_ring_event(struct ub_ring *b, u32 pos, u64 seq, 
 
 static int ub_ring_overflow(struct ub_ring *b)
 {
+	unsigned long flags;
+
+	spin_lock_irqsave(&b->scope->change_lock, flags);
+	b->scope->watch.seq = 0;
+	spin_unlock_irqrestore(&b->scope->change_lock, flags);
 	b->drain.pending = 0;
 	b->scope->ready = 0;
 	b->cq->overflows++;
@@ -164,6 +169,7 @@ static int ub_ring_refresh(struct ub_ring *b, u32 free, bool resync, u32 sq_tail
 
 	b->drain.pending = 0;
 	spin_lock_irqsave(&s->change_lock, flags);
+	s->watch.seq = 0;
 	b->sampling = true;
 	generation = s->generation;
 	rc = s->invalidating ? -EAGAIN : 0;
@@ -263,6 +269,8 @@ static int ub_ring_enter(struct ub_ring *b, u32 free, u32 posted, bool drain)
 		e->done.recent = result->recent;
 	}
 	spin_lock_irqsave(&s->change_lock, flags);
+	if (drain && !b->drain.pending)
+		s->watch.seq = 0;
 	smp_store_release(&b->cq->sq_head, head + 1);
 	smp_store_release(&b->cq->tail, tail + 1);
 	spin_unlock_irqrestore(&s->change_lock, flags);
@@ -336,10 +344,14 @@ static int ub_ring_release(struct inode *inode, struct file *file)
 {
 	struct ub_ring *b = file->private_data;
 	struct ub_mglru_scope *s = b->scope;
+	unsigned long flags;
 
 	cancel_delayed_work_sync(&b->timeout);
 	ub_ring_unpublish(b);
 	mutex_lock(&s->region->lock);
+	spin_lock_irqsave(&s->change_lock, flags);
+	s->watch.seq = 0;
+	spin_unlock_irqrestore(&s->change_lock, flags);
 	s->ready = 0;
 	s->ring_open = false;
 	mutex_unlock(&s->region->lock);
