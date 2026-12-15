@@ -55,6 +55,10 @@ if [ -f /service ]; then
 fi
 if [ -f /policyd ]; then cases=cold; fi
 if [ -f /policyd-random ]; then cases=random; fi
+if [ -f /policyd-even ]; then cases=even; fi
+if [ -f /policyd-odd ]; then cases=odd; fi
+if [ -f /policyd-dual-even ]; then cases=dual-even; fi
+if [ -f /policyd-dual-odd ]; then cases=dual-odd; fi
 if [ -f /stream ]; then cases=stream; fi
 if [ -f /stream-stall ]; then cases=stream-stall; fi
 if [ -f /hint ]; then cases=hint; fi
@@ -87,7 +91,7 @@ for mode in $cases; do
         /bin/handoff-fixture busy || rc=$?
     elif [ -f /handoff ]; then
         /bin/handoff-fixture || rc=$?
-    elif [ -f /stream ] || [ -f /stream-stall ] || [ -f /policyd ] || [ -f /policyd-random ]; then
+    elif [ -f /stream ] || [ -f /stream-stall ] || [ -f /policyd ] || [ -f /policyd-random ] || [ -f /policyd-even ] || [ -f /policyd-odd ] || [ -f /policyd-dual-even ] || [ -f /policyd-dual-odd ]; then
         /bin/policyd-fixture "$mode" || rc=$?
     elif [ -f /service ]; then
         /bin/service-fixture || rc=$?

@@ -4,6 +4,28 @@
 #include <linux/upager_batch.h>
 #include <sys/ioctl.h>
 
+static unsigned char bits[PAGES / 8];
+
+static void read_hot(int fd, int stripe)
+{
+	check(read(fd, bits, sizeof(bits)) == sizeof(bits), "access events");
+	for (unsigned i = 0; i < sizeof(bits); i++)
+		check(bits[i] == (0x11 << stripe), "read set");
+}
+
+static void absent_ids(unsigned char *p, unsigned phase)
+{
+	unsigned char vec[PAGES];
+
+	check(!mincore(p, LEN, vec), "presence");
+	for (unsigned i = 0; i < PAGES; i += 512) {
+		printf("COLD phase=%u start=%u absent=", phase, i);
+		for (unsigned j = i; j < i + 512; j++)
+			putchar((vec[j] & 1) ? '0' : '1');
+		putchar('\n');
+	}
+}
+
 static unsigned stages(void)
 {
 	FILE *f = fopen("/policy.log", "r");
@@ -24,6 +46,9 @@ int main(int argc, char **argv)
 	__u64 start = 0, end;
 
 	check(argc == 2 && !pipe2(ready, O_CLOEXEC) && !pipe2(resume, O_CLOEXEC), "pipes");
+	int dual = !strncmp(argv[1], "dual-", 5);
+	const char *kind = argv[1] + (dual ? 5 : 0);
+	int stripe = !strcmp(kind, "even") ? 0 : !strcmp(kind, "odd") ? 1 : -1;
 	int stall = !strcmp(argv[1], "stream-stall");
 	int stream = stall || !strcmp(argv[1], "stream");
 	pid_t load = fork();
@@ -31,7 +56,7 @@ int main(int argc, char **argv)
 	if (!load) {
 		close(ready[0]);
 		close(resume[1]);
-		_exit(workload(ready[1], resume[0]));
+		_exit(traced_workload(ready[1], resume[0], stripe));
 	}
 	close(ready[1]);
 	close(resume[0]);
@@ -46,22 +71,35 @@ int main(int argc, char **argv)
 		await_fd(ready[0]);
 		check(resident(p, PAGES) == PAGES, "initial load");
 	}
+	if (stripe >= 0) {
+		read_hot(ready[0], stripe);
+		int out = open("/history", O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+
+		check(out >= 0 && write(out, bits, sizeof(bits)) == sizeof(bits) && !close(out), "bitmap");
+	}
 	pid_t daemon = fork();
 	check(daemon >= 0, "policy");
 	if (!daemon) {
 		check(dup2(log, 1) == 1, "stdout");
+		if (stripe >= 0) {
+			execl("/bin/upager-policyd", "upager-policyd", "--cgroup", CG, "--policy",
+			      "skip-hot", "--mapping", "/dev/vdb", "--bitmap", "/history", dual ? "--prefetch" : NULL, NULL);
+			_exit(127);
+		}
 		execl("/bin/upager-policyd", "upager-policyd", "--cgroup", CG,
 		      "--policy", stream ? "random" : argv[1], stream ? "--prefetch" : NULL, NULL);
 		_exit(127);
 	}
 	close(log);
 	for (int i = 0; i < PHASES; i++) {
+		if (i && stripe >= 0)
+			read_hot(ready[0], stripe);
 		if (i || !stream)
 			await_fd(ready[0]);
 		for (int j = 0; j < 60 && counter(CG "memory.stat", "file") != LEN; j++)
 			usleep(50000);
 		check(counter(CG "memory.stat", "file") == LEN, "charge");
-		unsigned goal = !i ? 2 : (stream ? 0 : stages() + 1);
+		unsigned goal = !i ? 2 : (stream ? 0 : stages() + (dual ? 2 : 1));
 		for (int j = 0; goal && j < 400 && stages() < goal; j++)
 			usleep(10000);
 		unsigned gen = stream && i ? 0 : stages();
@@ -83,6 +121,8 @@ int main(int argc, char **argv)
 		control(CG "memory.max", stream ? "29360128" : "31457280");
 		control(CG "memory.max", "max");
 		unsigned absent = PAGES - resident(p, PAGES);
+		if (stripe >= 0)
+			absent_ids(p, i);
 		printf("WAVE phase=%d generation=%u absent=%u\n", i, gen, absent);
 		fflush(stdout);
 		if (i + 1 == PHASES)

@@ -1,0 +1,96 @@
+"""Replay ordered direct file tickets against independent residency snapshots."""
+import re
+
+from check_repeat import check
+
+
+def verify_direct(take, mode):
+    waves = {}
+    missing = {}
+    dual = mode.startswith("dual-")
+    traced = dual or mode in ("even", "odd")
+    stripe = int(mode.endswith("odd"))
+    for i in range(3):
+        lost = set()
+        if traced:
+            for start in range(0, 8192, 512):
+                line = take("COLD ")
+                m = re.fullmatch(rf"COLD phase={i} start={start} absent=([01]{{512}})", line)
+                check(m, line)
+                lost.update(start+j for j, bit in enumerate(m[1]) if bit == "1")
+        line = take("WAVE ")
+        m = re.fullmatch(rf"WAVE phase={i} generation=(\d+) absent=(\d+)", line)
+        check(m, line)
+        gen, absent = map(int, m.groups())
+        check(gen >= max(waves, default=0 if dual else 1) + (2 if dual else 1) and 512 <= absent <= 1024, line)
+        waves[gen] = absent
+        if traced:
+            check(len(lost) == absent and all(index % 4 != stripe for index in lost), line)
+            missing[gen] = lost
+    seq = total = 0
+    gen = 0
+    pending = {}
+    pairs = set()
+    consumed = {}
+    capacity = {}
+    records = ("STAGED ", "STOP ") + (("COLD ",) if traced else ()) + (("RETIRED ",) if dual else ())
+    while True:
+        line = take(records)
+        if line.startswith("STOP "):
+            break
+        if dual and line.startswith("RETIRED "):
+            check(pending, line)
+            retired = min(pending)
+            ids = pending.pop(retired)
+            m = re.fullmatch(rf"RETIRED generation={retired} taken=(\d+) isolated=(\d+) "
+                             r"reclaimed=(\d+) unused=(\d+) expired=0 fallback=0", line)
+            check(m, line)
+            n, isolated, reclaimed, unused = map(int, m.groups())
+            check(n == isolated == reclaimed and n + unused == len(ids), line)
+            consumed[retired] = ids[:n]
+            capacity[retired] = len(ids)
+            total += n
+            continue
+        ids = []
+        ticket = None
+        while line.startswith("COLD "):
+            match = re.fullmatch(rf"COLD seq=(\d+) start={len(ids)} ids=([0-9]+(?:,[0-9]+){{0,31}})", line)
+            check(match and len(ids) < 1024 and len(ids) % 32 == 0, line)
+            check(ticket is None or ticket == int(match[1]), line)
+            ticket = int(match[1])
+            ids.extend(map(int, match[2].split(",")))
+            line = take(("COLD ", "STAGED "))
+        gen += 1
+        m = re.fullmatch(rf"STAGED generation={gen} seq=(\d+) selected=(\d+)", line)
+        check(m, line)
+        nxt, selected = map(int, m.groups())
+        check(nxt >= seq + 4 and 0 < selected <= 1024, line)
+        seq = nxt
+        n = waves.get(gen, 0)
+        check(dual or not n or selected == 1024, line)
+        if traced:
+            check(ticket == nxt and len(ids) == len(set(ids)) == selected, line)
+            check(all(index < 8192 and index % 4 != stripe for index in ids), line)
+            if dual:
+                check(len(pending) < 2 and all(set(ids).isdisjoint(prev) for prev in pending.values()), line)
+                if pending:
+                    check(min(pending) == gen - 1, line)
+                    pairs.add(gen)
+                pending[gen] = ids
+                continue
+            check(set(ids[:n]) == missing.get(gen, set()), (gen, n, "direct FIFO"))
+        total += n
+        result = take("RETIRED ")
+        check(result == f"RETIRED generation={gen} taken={n} isolated={n} reclaimed={n} "
+              f"unused={selected-n} expired=0 fallback=0", result)
+    if dual:
+        check(not pending and missing.keys() <= pairs, "missing pair or unretired tickets")
+        for end, lost in missing.items():
+            first, second = consumed[end-1], consumed[end]
+            check(len(first) + len(second) == len(lost) and set(first + second) == lost, end)
+            check(first and (not second or len(first) == capacity[end-1]), end)
+            print("direct", end, len(first), len(second))
+    check(gen >= max(waves) and total == sum(waves.values()), waves)
+    check(line == f"STOP generations={gen} taken={total} reclaimed={total} error=0", line)
+    check(take("POLICY ") == f"POLICY scan={total} steal={total} bg=0 data_ok=1 oom=0", total)
+    check(take("END ") == f"END {mode} 0", mode)

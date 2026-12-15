@@ -14,6 +14,38 @@
 #include <unistd.h>
 #include "upager_select_batch.h"
 
+/* One 8192-page mapping. Bit i marks a recently read page to skip. */
+static int mapping = -1;
+static unsigned char hot[1024];
+static uint64_t chosen[UP_PRE_WINDOWS * 256];
+
+static int skip_hot(int fd, unsigned w, const struct up_batch_offer *q,
+		    uint64_t *masks, unsigned total, unsigned *selected)
+{
+	for (unsigned start = 0; start < q->count && *selected < q->limit; start += 64) {
+		struct up_pre_indices ids = {
+			.fd = mapping, .seq = q->seq, .window = w, .start = start,
+		};
+		unsigned left = q->count - start;
+
+		if (ioctl(fd, UP_PRE_INDICES, &ids))
+			return errno;
+		if (ids.count != (left < 64 ? left : 64))
+			return EPROTO;
+		for (unsigned i = 0; i < ids.count && *selected < q->limit; i++) {
+			uint64_t index = ids.index[i];
+
+			if (index >= sizeof(hot) * 8)
+				return ERANGE;
+			if (hot[index / 8] & (1u << (index % 8)))
+				continue;
+			up_mask_set(masks, start + i);
+			chosen[total + (*selected)++] = index;
+		}
+	}
+	return 0;
+}
+
 static volatile sig_atomic_t stopping;
 static int anonymous, drain, recycle, aging, chain, cascade, pipeline, background;
 static unsigned notifications, retire_waits, busy_retries;
@@ -57,7 +89,12 @@ static int stage(int fd, enum up_select_policy policy, uint64_t *seq, unsigned *
 			    (anonymous ? (q[w].flags[i] & UP_BATCH_FILE) :
 			     (q[w].flags[i] & (UP_BATCH_FILE | UP_BATCH_DIRTY)) != UP_BATCH_FILE))
 				return EPROTO;
-		if (cache) {
+		if (mapping >= 0) {
+			int rc = skip_hot(fd, w, &q[w], masks, total, &selected);
+
+			if (rc)
+				return rc;
+		} else if (cache) {
 			for (unsigned i = 0; i < q[w].count && selected < q[w].limit; i++)
 				if ((q[w].flags[i] & (UP_BATCH_UNMAPPED_SWAP | UP_BATCH_DIRTY)) ==
 				    UP_BATCH_UNMAPPED_SWAP) {
@@ -105,6 +142,13 @@ static int stage(int fd, enum up_select_policy policy, uint64_t *seq, unsigned *
 	n = write(fd, r, windows * sizeof(*r));
 	if (n < 0 || (size_t)n != windows * sizeof(*r))
 		return n < 0 ? errno : EPROTO;
+	if (mapping >= 0)
+		for (unsigned i = 0; i < total; i += 32) {
+			printf("COLD seq=%" PRIu64 " start=%u ids=", last, i);
+			for (unsigned j = i; j < total && j < i + 32; j++)
+				printf("%s%" PRIu64, j == i ? "" : ",", chosen[j]);
+			putchar('\n');
+		}
 	*seq = last;
 	*count = total;
 	return 0;
@@ -448,6 +492,22 @@ int main(int argc, char **argv)
 
 	int depth = 1;
 
+	if ((argc == 9 || (argc == 10 && !strcmp(argv[9], "--prefetch"))) &&
+	    !strcmp(argv[4], "skip-hot") &&
+	    !strcmp(argv[5], "--mapping") && !strcmp(argv[7], "--bitmap")) {
+		int bits = open(argv[8], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+		unsigned char more;
+
+		if (bits < 0 || read(bits, hot, sizeof(hot)) != sizeof(hot) ||
+		    read(bits, &more, 1) != 0)
+			return 2;
+		close(bits);
+		mapping = open(argv[6], O_RDONLY | O_CLOEXEC);
+		if (mapping < 0)
+			return 2;
+		depth = argc == 10 ? 2 : 1;
+		argc = 5;
+	}
 	while (argc > 5) {
 		if (!background && !strcmp(argv[argc - 1], "--background"))
 			background = 1;
@@ -472,10 +532,10 @@ int main(int argc, char **argv)
 	if (argc != 5 || (background && (anonymous || aging || chain)) ||
 	    (cascade && (!anonymous || chain != 2)) || (chain && (!aging || depth != 1)) || (aging && anonymous && !chain) ||
 	    strcmp(argv[1], "--cgroup") || strcmp(argv[3], "--policy") ||
-	    (!cascade && strcmp(argv[4], "cold") && strcmp(argv[4], "random") &&
+	    (mapping < 0 && !cascade && strcmp(argv[4], "cold") && strcmp(argv[4], "random") &&
 	     (!anonymous || aging || (strcmp(argv[4], "drain") &&
 			     (depth != 2 || strcmp(argv[4], "recycle")))))) {
-		fprintf(stderr, "usage: upager-policyd --cgroup PATH --policy cold|random|drain|recycle|cascade|pipeline [--background] [--prefetch] [--anon|--age-anon|--age-file [--follow-half|--follow-all]]\n");
+		fprintf(stderr, "usage: upager-policyd --cgroup PATH --policy skip-hot --mapping PATH --bitmap PATH [--prefetch] | cold|random|drain|recycle|cascade|pipeline [--background] [--prefetch] [--anon|--age-anon|--age-file [--follow-half|--follow-all]]\n");
 		return 2;
 	}
 	drain = !strcmp(argv[4], "drain");
@@ -494,6 +554,8 @@ int main(int argc, char **argv)
 		      depth);
 	close(ctl);
 	close(cg);
+	if (mapping >= 0)
+		close(mapping);
 	if (err)
 		fprintf(stderr, "upager-policyd: %s\n", strerror(err));
 	return !!err;

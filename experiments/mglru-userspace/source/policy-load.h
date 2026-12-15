@@ -24,7 +24,7 @@ static unsigned char *map_data(int fd)
 	return p;
 }
 
-static inline int workload(int ready, int resume)
+static inline int traced_workload(int ready, int resume, int stripe)
 {
 	prctl(PR_SET_NAME, "page-load");
 	unsigned char *p = map_data(open("/dev/vdb", O_RDONLY));
@@ -43,6 +43,16 @@ static inline int workload(int ready, int resume)
 				return 1;
 		if (phase == PHASES)
 			break;
+		if (stripe >= 0) {
+			unsigned char bits[PAGES / 8] = {};
+
+			for (unsigned i = stripe; i < PAGES; i += 4) {
+				if (((volatile unsigned char *)p)[i * PAGE] != tag(i * PAGE))
+					return 1;
+				bits[i / 8] |= 1u << (i % 8);
+			}
+			check(write(ready, bits, sizeof(bits)) == sizeof(bits), "access bitmap");
+		}
 		check(!madvise(p, LEN, MADV_COLD) && resident(p, PAGES) == PAGES, "reset");
 		signal_fd(ready);
 		await_fd(resume);
@@ -50,4 +60,8 @@ static inline int workload(int ready, int resume)
 	return 0;
 }
 
+static inline int workload(int ready, int resume)
+{
+	return traced_workload(ready, resume, -1);
+}
 #endif

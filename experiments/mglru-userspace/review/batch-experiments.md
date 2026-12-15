@@ -2415,3 +2415,28 @@ bg-lfu-live、bg-lru-live 沿用原有映射與初始歷史。新增 --history-f
 - 226 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
 - kswapd-bg-historyguard 符合序列 `2098175de7ea9a41413f1eef7d0c6693370d04110fc09848a8c1dbf23b3dd429`
 - kswapd-bg-historyguard 符合序列 `1e7c3ca0c32ef9c735bd75a3f29fe4fd3f8b3bfa8959e05f30077939731dd063`
+
+### P9 應用程式熱門頁與直接回收（227–229）
+
+upager-policyd 的 skip-hot 搭配 --mapping PATH --bitmap PATH，可另加 --prefetch。首次讀入剛好 1024 位元組的位圖，對應單一映射的前 8192 頁，每個位元組低位在先。透過既有 UP_PRE_INDICES 核對映射並讀回位置，每窗依候選順序略過標記頁，至多選 256 頁。這只約束使用者空間的提名。票用盡後原生回收仍可選到標記頁。
+
+三輪 memory.max 都從完整 32 MiB 檔案降到 30 MiB 限額，解除後讀回核對。負載每輪額外讀 2048 頁，even 組取索引除以四餘零者，odd 組取餘一者。每輪檢查位圖一致，daemon 採第一次回報。重播依票核對序號、選中位置、兩槽互斥、退役及實收。以每輪 mincore 缺頁集合比對各票先進先出前綴的聯集，檢查 cgroup 掃描、實收、背景差額與資料完整。駐留快照只能驗證集合，無法還原每頁隔離時刻。
+
+227 單槽兩次均拒收。前兩輪各回收 976 頁，缺頁與選擇相符。第三輪可選 780 頁，全數實收，另有七次備援。973 個缺頁中 193 個落在熱門集合，恰等於總實收與 daemon 實收之差。
+
+228–229 雙槽交換執行順序，四次均通過。各次三輪兩張票分別實收 976 加 0、804 加 161、890 加 65。全程共 2896 頁，選擇外的掃描、實收及熱門缺頁均為零。各輪之間等到新票才降限。此結果限於固定熱門集合與有間隔的三輪壓力。
+229 另驗原有 cold、random 各一次，兩者皆通過。離線 C 測試遍歷 512 種長度與 256 種重複位元組組合，另驗跨映射、錯誤數量與超界索引。
+
+- 227 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
+- policyd-even 失敗序列 `4545cde1fdab5490efe87ac734084d73d4338922fbbad9bd7c56b006a54b02db`
+- policyd-odd 失敗序列 `a8a27006c30ac4a72eb987b2d1e811a6f44309024717698405c466b4f49a3c8c`
+
+- 228 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
+- policyd-dual-even 符合序列 `ac9bc6197b3edc921438d6f82ee5f4bf66501482f254c37f7f9af34878cb5c5c`
+- policyd-dual-odd 符合序列 `73bd3c6209dae18e12dcd2370ff6ee164b5ecaf01c393fa1e187327e0a915e98`
+
+- 229 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
+- policyd-dual-even 符合序列 `e9456214bac2e65341c2f848eefb85f5b257c83e104bef5274ba77cb31e86b13`
+- policyd-dual-odd 符合序列 `3a115aec8a07be59b3c22bc5944dafe751e134675f540cad7cb0a47d1c91a4ad`
+- policyd-random 符合序列 `433f90d7918a23c34c8bb05e300928db2e85558637817b2dc40595dc5b222dde`
+- policyd 符合序列 `337c9ee0bb9930bc1fb0808d6aea6c4016036739dde324a6da715bea45358f43`
