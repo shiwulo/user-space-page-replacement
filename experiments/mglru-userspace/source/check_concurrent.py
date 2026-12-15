@@ -136,7 +136,9 @@ def complete_assignment(ticket):
 def verify_concurrent(take, suite):
     retry = suite in ("qd-proactive-retry0", "qd-proactive-retry1")
     retain = suite in ("qd-direct-retain0", "qd-direct-retain1")
-    sample = suite in ("qd-direct-sample0", "qd-direct-sample1")
+    delta_file = suite in ("qd-direct-delta0", "qd-direct-delta1")
+    sample_file = delta_file or suite in ("qd-direct-allpte0", "qd-direct-allpte1")
+    sample = sample_file or suite in ("qd-direct-sample0", "qd-direct-sample1")
     trace_try = sample or suite in ("qd-direct-tries0", "qd-direct-tries1")
     reserve = trace_try or suite in ("qd-direct-reserve0", "qd-direct-reserve1")
     plain = reserve or suite in ("qd-direct-plain0", "qd-direct-plain1")
@@ -193,7 +195,7 @@ def verify_concurrent(take, suite):
                     anon_delta[side] = read_transitions(take, side, "ANON", 0)
                 if page_flags:
                     demoted[side] = read_demotions(take, side)
-                absent[side] = read_absent(take, side, bitmap, reads)
+                absent[side] = read_absent(take, side, bitmap, reads, delta_file)
     v0, before = snapshot(take, 0, direct=direct)
     writers, clusters = [], []
     ns = overlap(take, writers, direct, charge, fixed)
@@ -216,7 +218,7 @@ def verify_concurrent(take, suite):
         if direct:
             policy = "tail-full" if not ratio and side == high else "tail-half"
         gens = verify_daemon(take, policy, timed=timed, audit_file=audit, long_direct=direct_retry or suite[:-1] == "qd-direct-long",
-                             high=high if adaptive else None, shift=shift, auto_volume=auto_scan, auto_age=auto_age, mapped=mapped, region=region, protect=protect, recent=2 if retain else int(recent), observe=observe, reserve=reserve, trace_try=trace_try, sample=sample,
+                             high=high if adaptive else None, shift=shift, auto_volume=auto_scan, auto_age=auto_age, mapped=mapped, region=region, protect=protect, recent=2 if retain else int(recent), observe=observe, reserve=reserve, trace_try=trace_try, sample=sample, sample_file=sample_file, delta_file=delta_file,
                              percent=(25 if side == high or volume else 12) if ratio and not adaptive else 0,
                              volume=(100 if side == high else 75) if volume else 0,
                              stride=side if side in absent else None, bitmap="both" if both else bitmap)

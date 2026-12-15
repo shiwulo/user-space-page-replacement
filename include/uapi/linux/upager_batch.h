@@ -477,6 +477,11 @@ struct up_anon_region {
  */
 #define UP_PRE_YOUNG_FLAG (1ULL << 63)
 #define UP_PRE_REGION_YOUNG _IOWR(0xb7, 89, struct up_pre_indices)
+/* Same owner registers a shared read-only file mapping after REGION_SET.
+ * FILE_YOUNG returns file page indices plus UP_PRE_YOUNG_FLAG.
+ */
+#define UP_PRE_REGION_FILE_SET _IOW(0xb7, 90, struct up_anon_region)
+#define UP_PRE_FILE_YOUNG _IOWR(0xb7, 91, struct up_pre_indices)
 #define UP_PRE_REGION_INDICES _IOWR(0xb7, 86, struct up_pre_indices)
 #define UP_PRE_ACTIVE_INDICES _IOWR(0xb7, 83, struct up_pre_indices)
 /* Same reply as VOLUME. Permit four additional nonblocking lock attempts

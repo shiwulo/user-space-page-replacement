@@ -25,6 +25,19 @@ static void region_guards(int ctl, int ticket, const struct up_batch_offer *q)
 	ix.fd = region_fds[1];
 	check(ioctl(ticket, region_cmd, &ix) == -1 && errno == EXDEV, "peer region");
 	ix.fd = region_fds[0];
+	if (sample_file) {
+		check(ioctl(ticket, UP_PRE_FILE_YOUNG, &ix) == -1 && errno == EOPNOTSUPP, "anon window");
+		ix.window = 4;
+		ix.seq = q[4].seq;
+		ix.fd = ctl;
+		check(ioctl(ticket, UP_PRE_FILE_YOUNG, &ix) == -1 && errno == EACCES, "wrong file region");
+		ix.fd = region_fds[1];
+		check(ioctl(ticket, UP_PRE_FILE_YOUNG, &ix) == -1 && errno == EXDEV, "other mapping");
+		ix.fd = region_fds[0];
+		check(!ioctl(ticket, UP_PRE_FILE_YOUNG, &ix) && ix.count == 64, "file sample");
+		ix.window = 0;
+		ix.seq = q[0].seq;
+	}
 	ix.seq++;
 	check(ioctl(ticket, region_cmd, &ix) == -1 && errno == ESTALE, "stale anon seq");
 	ix.seq = q[4].seq;
@@ -91,6 +104,12 @@ static void volume_guards(int ctl, int cg)
 
 		check(ioctl(fd, sample_anon ? UP_PRE_REGION_YOUNG : UP_PRE_REGION_INDICES, &ix) == -1 && errno == ESTALE,
 		      "region after commit");
+		if (sample_file) {
+			ix.window = 8;
+			ix.seq = q[8].seq;
+			check(ioctl(fd, UP_PRE_FILE_YOUNG, &ix) == -1 && errno == ESTALE,
+			      "file sample after commit");
+		}
 	}
 	check(!close(fd), "close volume");
 }
@@ -168,7 +187,7 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 	direct_guards(ctl, cg);
 	if (volume_test || auto_scan)
 		volume_guards(ctl, cg[0]);
-	if (application_bits)
+	if (application_bits && !sample_file)
 		publish_exclusions();
 	start = stamp_ns();
 	for (unsigned i = 0; i < 2; i++) {
@@ -200,7 +219,8 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 			if (phase == (unsigned)shift_heat)
 				close(w[i].touched);
 		}
-		publish_exclusions();
+		if (!sample_file)
+			publish_exclusions();
 		check(ticket_staged(0, 1) == phase + 1 && ticket_staged(1, 1) == phase + 1,
 		      "publish during idle ticket");
 		while (ticket_staged(0, 1) != phase + 2 || ticket_staged(1, 1) != phase + 2) {

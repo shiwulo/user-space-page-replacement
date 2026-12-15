@@ -8,11 +8,19 @@ def history(side, count=192):
     return {16*i + (3*i*i + 5*i + 7*side + 1) % 16 for i in range(count)}
 
 
+def delta_reads(side, gen, high):
+    touched = set()
+    for g in range(2, gen+1):
+        count = 192 if (side == high) == ((gen-g) % 2 == 0) else 48
+        touched.update(p//16*16 + (p + 4*(g-2)) % 16 for p in history(side, count))
+    return touched
+
+
 def anon_history(side, gen):
     return set() if gen == 1 else set(range({2: 3, 3: 19, 4: 11}[gen]+5*side, 8192, 32))
 
 
-def read_bitmap(take, gen, side, both=False, high=None, mapped=False, protect=False):
+def read_bitmap(take, gen, side, both=False, high=None, mapped=False, protect=False, sample_file=False, delta_file=False):
     buf = bytearray()
     for i in range(0, 4096 if protect else 2048, 256):
         prefix = f"QD_EXCLUDE gen={gen} byte={i} bits="
@@ -27,20 +35,26 @@ def read_bitmap(take, gen, side, both=False, high=None, mapped=False, protect=Fa
     marked = {i-8192*side for i in range(16384) if buf[i//8] >> (i%8) & 1}
     def reads(i):
         pages = history(i, 192 if high is None or high == i else 48)
+        if delta_file:
+            pages = delta_reads(i, gen, high)
         if mapped:
             pages.update(range(3072+13, 8192, 32))
         return pages
 
     expected = set() if gen == 1 else reads(side)
+    if sample_file:
+        return marked, expected
     if both and gen != 1:
         expected.update(i+8192*(1-2*side) for i in reads(1-side))
     check(marked == expected, "application reads")
     return {v for v in marked if 0 <= v < 8192}
 
 
-def read_stride(take, gen, side, picks, bitmap=False, high=None, mapped=False, protect=False):
+def read_stride(take, gen, side, picks, bitmap=False, high=None, mapped=False, protect=False, sample_file=False, delta_file=False, previous_file=None):
     check(len(picks) == (8 if mapped else 4), "file mask count")
-    avoid = read_bitmap(take, gen, side, bitmap == "both", high, mapped, protect) if bitmap else set(range(0, 3072, 16))
+    avoid = read_bitmap(take, gen, side, bitmap == "both", high, mapped, protect, sample_file, delta_file) if bitmap else set(range(0, 3072, 16))
+    if sample_file:
+        avoid, expected_reads = avoid
     seen, fifo, active_fifo = set(), [], []
     for w in range(4, 12 if mapped else 8):
         chosen = bits = 0
@@ -63,13 +77,21 @@ def read_stride(take, gen, side, picks, bitmap=False, high=None, mapped=False, p
         expected = "".join(f"{bits >> i & (2**64-1):016x}" for i in range(0, 512, 64))
         check(picks[w-4] == expected, "submitted file mask")
         check(chosen == 384, w)
+    if sample_file:
+        check(avoid == seen & expected_reads, (gen, len(avoid), len(seen & expected_reads), 'file accessed'))
     inactive = {i for i in seen & avoid if i < 3072}
+    fresh = inactive
+    if delta_file and previous_file is not None:
+        fresh = inactive - previous_file
+        previous_file.clear()
+        previous_file.update(inactive)
+        print("new inactive file", side, gen, len(fresh), "of", len(inactive))
     if mapped:
         active = (seen & avoid) - inactive
         check(bool(active) == (gen > 1), "active intersection")
         print(f"side={side} gen={gen} active excluded={len(active)}")
     if mapped:
-        return fifo, len(inactive), active_fifo
+        return fifo, len(fresh), active_fifo
     return fifo if high is None else (fifo, len(inactive))
 
 
@@ -92,7 +114,7 @@ def read_demotions(take, side):
     return pages
 
 
-def read_absent(take, side, bitmap=False, count=192):
+def read_absent(take, side, bitmap=False, count=192, delta_file=False):
     missing = set()
     for start in range(0, 8192, 512):
         prefix = f"MIX_ABSENT side={side} start={start} mask="
@@ -103,6 +125,8 @@ def read_absent(take, side, bitmap=False, count=192):
             mask = int(m[1][16*k:16*k+16], 16)
             missing.update(start+64*k+b for b in range(64) if mask >> b & 1)
     avoid = history(side, count) if bitmap else set(range(0, 3072, 16))
+    if delta_file:
+        avoid = delta_reads(side, 4, side if count == 192 else 1-side)
     check(all(i < 3072 and i not in avoid for i in missing), "hot or active loss")
     return missing
 

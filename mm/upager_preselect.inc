@@ -1009,7 +1009,12 @@ static long ub_indices(struct ub_ticket *t, void __user *arg, unsigned int cmd)
 		goto free;
 	}
 	/* Keep inactive and active file offsets on separate commands. */
-	if (cmd == UP_PRE_REGION_INDICES || cmd == UP_PRE_REGION_YOUNG) {
+	if (cmd == UP_PRE_FILE_YOUNG) {
+		if (out->window < 4 || out->window >= 12) {
+			rc = -EOPNOTSUPP;
+			goto free;
+		}
+	} else if (cmd == UP_PRE_REGION_INDICES || cmd == UP_PRE_REGION_YOUNG) {
 		if (out->window >= 4 && out->window < 12) {
 			rc = -EOPNOTSUPP;
 			goto free;
@@ -1039,7 +1044,8 @@ static long ub_indices(struct ub_ticket *t, void __user *arg, unsigned int cmd)
 		goto free;
 	}
 	if (!(file->f_mode & FMODE_READ) || !file->f_mapping ||
-	    ((cmd == UP_PRE_REGION_INDICES || cmd == UP_PRE_REGION_YOUNG) && file->f_op != &ub_region_ops)) {
+	    ((cmd == UP_PRE_REGION_INDICES || cmd == UP_PRE_REGION_YOUNG ||
+	      cmd == UP_PRE_FILE_YOUNG) && file->f_op != &ub_region_ops)) {
 		rc = -EACCES;
 		goto put;
 	}
@@ -1061,8 +1067,9 @@ static long ub_indices(struct ub_ticket *t, void __user *arg, unsigned int cmd)
 		folio_get(refs[i]);
 	}
 	spin_unlock(&ub_ticket_lock);
-	if (cmd == UP_PRE_REGION_INDICES || cmd == UP_PRE_REGION_YOUNG) {
-		rc = ub_region_offsets(file, refs, n, out->index, cmd == UP_PRE_REGION_YOUNG);
+	if (cmd == UP_PRE_REGION_INDICES || cmd == UP_PRE_REGION_YOUNG || cmd == UP_PRE_FILE_YOUNG) {
+		rc = ub_region_offsets(file, refs, n, out->index, cmd != UP_PRE_REGION_INDICES,
+				       cmd == UP_PRE_FILE_YOUNG);
 		goto drop;
 	}
 	for (i = 0; i < n; i++) {
@@ -1118,7 +1125,8 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 			return -EAGAIN;
 		return copy_to_user((void __user *)arg, &t->tries, sizeof(t->tries)) ? -EFAULT : 0;
 	}
-	if (cmd == UP_PRE_ACTIVE_INDICES || (cmd == UP_PRE_REGION_INDICES || cmd == UP_PRE_REGION_YOUNG)) {
+	if (cmd == UP_PRE_ACTIVE_INDICES || cmd == UP_PRE_REGION_INDICES ||
+	    cmd == UP_PRE_REGION_YOUNG || cmd == UP_PRE_FILE_YOUNG) {
 		if (!t->quota || !t->quota->file_cap || !t->quota->flexible)
 			return -EOPNOTSUPP;
 		return ub_indices(t, (void __user *)arg, cmd);

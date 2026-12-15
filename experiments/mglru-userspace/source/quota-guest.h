@@ -73,6 +73,13 @@ static pid_t launch_at(const char *policy, int single, int nid, const char *path
 
 			check(!fcntl(region_launch, F_SETFD, 0), "inherit region");
 			snprintf(arg, sizeof(arg), "%d", region_launch);
+			if (sample_file) {
+				execl("/bin/upager-quota", "upager-quota", "--cgroup", group, "--policy", policy,
+				      "--direct-long", "0", "--sample-file", delta_file ? "delta" : "1", "--sample-young", "1",
+				      "--anon-percent", "auto", "--scan-percent", "auto", "--age", "mapped",
+				      "--region-fd", arg, "--lock-tries", "4", "--try-report", "1", NULL);
+				_exit(127);
+			}
 			execl("/bin/upager-quota", "upager-quota", "--cgroup", group, "--policy", policy,
 			      "--direct-long", "0", "--mapping", "/dev/vdb", "--avoid-bitmap", "/exclusions",
 			      "--anon-percent", "auto", "--scan-percent", "auto", "--age", "mapped",

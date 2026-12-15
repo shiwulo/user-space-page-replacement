@@ -3084,3 +3084,28 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - qd-direct-sample0 符合序列 `afca641f513796b18d6a99d182f3457b8bb33471cb3866ab7518d804679d6fee`
 - qd-direct-sample1 符合序列 `a2d5334243dcf975d361aef08b24680555d8bdafa81d151a2a2d4a9a8484602a`
 - qd-direct-tries0 符合序列 `55e3722767342fe77186127209e7900dcdc90a523c2f9204d24ce281b3f72428`
+
+### P10 第 314–317 組　四類 PTE 取樣與取用前綴外的缺頁
+
+工作程序透過同一區域 fd 登記唯讀共享區塊裝置映射。命令 90 要求原 mm，保留檔案參照至關閉。命令 91 核對 VMA、檔案、頁與在場 PTE，回傳檔案位置和 young。查詢未清除位元，映射不符時不猜測冷熱。這裡只測 4 KiB 基頁、已登記的單一映射及兩個各 8192 頁的區間。
+
+工作程序保留讀取位置供測後核對。兩個 daemon 都只接收所屬區域 fd，未提供應用位圖或資料裝置路徑。--sample-young 1 和 --sample-file 1 依候選位元排除四類頁。314–315 固定熱區，兩側非活躍檔案候選各見 128、48 個標記。四窗三過，315 方向 1 側 0 缺 710 頁，707 頁符合取用前綴，另 3 頁位置為 1、25、39。舊匿名取樣回歸通過。
+
+316–317 改用 --sample-file delta，僅依相較前次提交新增的標記計算熱度，保護仍涵蓋當下全部標記。前後候選更替也能形成新增標記，不能解讀為存取頻率。三輪移動讀取區間，高低側互換，兩次方向 0 均過。兩次方向 1 均失敗，側 0 缺 714 頁，706 頁符合取用前綴，另 8 頁均未入選，位置為 1、5、9、17、25、29、39、43。其中 9、17 為最後一輪讀取。可用 audit_file_prefix.py 對完整序列重建最後一代檔案差集。這只核對端點，不足以認定票外缺頁的原因，不改寫完整驗證的失敗結果。
+
+- 314 映像 SHA-256 `bd57cf1dcc28a094f76371055702a6563ef3d2434090118422e4abe04cc33951`
+- qd-direct-allpte0 符合序列 `cb8da947038ac942cbf24b85569b6caf99f651d8530b771a5d65b59ba79e78fd`
+- qd-direct-allpte1 符合序列 `a789c284387019e118661ced260eae97690f5ec5288a21e8054b101c422b0976`
+
+- 315 映像 SHA-256 `bd57cf1dcc28a094f76371055702a6563ef3d2434090118422e4abe04cc33951`
+- qd-direct-allpte0 符合序列 `ee19eeeb51cc55ef53a2095ce7d17b6e9b26f95c433a38f85b9a15b12d2cfee8`
+- qd-direct-allpte1 失敗序列 `709516f8c7356e994a1b06feb0de1db0c259cd600fc50fccde34006c70ae8836`
+- qd-direct-sample1 符合序列 `3e2218c26c48e164a415a4765fb481421a87b2d906cdeba883a211cfcbd2fc4c`
+
+- 316 映像 SHA-256 `bd57cf1dcc28a094f76371055702a6563ef3d2434090118422e4abe04cc33951`
+- qd-direct-delta0 符合序列 `1164564c8bf2f315b4cac4b78414ae242d38515d461d63d4850456927f88d893`
+- qd-direct-delta1 失敗序列 `8cd0191bffe8957e3ceb2fd79a6b0ede8c8cb34faf9504846eaaf2df3a79dc50`
+
+- 317 映像 SHA-256 `bd57cf1dcc28a094f76371055702a6563ef3d2434090118422e4abe04cc33951`
+- qd-direct-delta0 符合序列 `9e93bad5074b61e1e8a87a7ea545779c2c130e3f9d71125c8aa37b6776bb7bba`
+- qd-direct-delta1 失敗序列 `6b5752c660f7429cb18fd2d1d9136003f3c1e220e3d93952c7e88373700078dd`

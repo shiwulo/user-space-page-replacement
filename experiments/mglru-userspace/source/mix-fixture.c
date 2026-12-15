@@ -10,7 +10,7 @@ enum { COLD = 3072, COLD_LEN = COLD * PAGE, DROP = 128 * PAGE };
 static int target_node = -1, touch_side = -1;
 static unsigned char *application_bits;
 static int both_readers, ratio_test, adaptive, shift_heat, direct_burst, volume_test, auto_scan, auto_age, active_map, page_flags, anon_map;
-static int sample_anon, trace_try, reserve_try, plain_writer, cool_anon, retain_anon, observe_anon, recent_anon, protect_anon, use_region, region_fds[2] = {-1, -1}, region_launch = -1;
+static int delta_file, sample_file, sample_anon, trace_try, reserve_try, plain_writer, cool_anon, retain_anon, observe_anon, recent_anon, protect_anon, use_region, region_fds[2] = {-1, -1}, region_launch = -1;
 static unsigned anon_pages = COLD;
 static int refresh_bg, remap_reuse, history_run;
 static unsigned prefix;
@@ -88,6 +88,14 @@ static __attribute__((noinline)) void load_data(unsigned char *anon, unsigned ch
 		region.start = (uintptr_t)anon;
 		check(!ioctl(fd, UP_PRE_REGION_SET, &region) &&
 		      ioctl(fd, UP_PRE_REGION_SET, &region) == -1 && errno == EBUSY, "region bind");
+		if (sample_file) {
+			check(ioctl(fd, UP_PRE_REGION_FILE_SET, &region) == -1 && errno == EINVAL,
+			      "reject anonymous file region");
+			region.start = (uintptr_t)file;
+			check(!ioctl(fd, UP_PRE_REGION_FILE_SET, &region) &&
+			      ioctl(fd, UP_PRE_REGION_FILE_SET, &region) == -1 && errno == EBUSY,
+			      "file region bind");
+		}
 		for (unsigned i = 0; i < 2; i++)
 			if (region_fds[i] >= 0)
 				close(region_fds[i]);
@@ -133,13 +141,13 @@ reload:
 	unsigned phases = both_readers || (touch_side >= 0 && offset == (unsigned)touch_side * LEN) ?
 			  1 + shift_heat : 0;
 	for (unsigned phase = 0; phase < phases; phase++) {
-		unsigned hot = ((shift_heat - phase) & 1) ? 1 - touch_side : touch_side;
+		unsigned hot = (!sample_file || delta_file) && ((shift_heat - phase) & 1) ? 1 - touch_side : touch_side;
 		unsigned reads = adaptive && offset / LEN != hot ? 48 : COLD / 16;
 
 		for (unsigned i = 0; i < reads; i++) {
 			unsigned index = i * 16;
 			if (application_bits)
-				index += (3*i*i + 5*i + 7*(offset / LEN) + 1) % 16;
+				index += (3*i*i + 5*i + 7*(offset / LEN) + 1 + (delta_file ? 4*phase : 0)) % 16;
 			check(((volatile unsigned char *)file)[index * PAGE] == tag(offset + index * PAGE),
 			      "application file read");
 			if (application_bits) {
@@ -469,8 +477,12 @@ int main(int argc, char **argv)
 	volume_test = argc == 2 && (!strcmp(argv[1], "qd-direct-volume0") || !strcmp(argv[1], "qd-direct-volume1"));
 	retain_anon = argc == 2 && (!strcmp(argv[1], "qd-direct-retain0") ||
 				    !strcmp(argv[1], "qd-direct-retain1"));
-	sample_anon = argc == 2 && (!strcmp(argv[1], "qd-direct-sample0") ||
-				    !strcmp(argv[1], "qd-direct-sample1"));
+	delta_file = argc == 2 && (!strcmp(argv[1], "qd-direct-delta0") ||
+				   !strcmp(argv[1], "qd-direct-delta1"));
+	sample_file = delta_file || (argc == 2 && (!strcmp(argv[1], "qd-direct-allpte0") ||
+				    !strcmp(argv[1], "qd-direct-allpte1")));
+	sample_anon = sample_file || (argc == 2 && (!strcmp(argv[1], "qd-direct-sample0") ||
+				    !strcmp(argv[1], "qd-direct-sample1")));
 	trace_try = sample_anon || (argc == 2 && (!strcmp(argv[1], "qd-direct-tries0") ||
 				  !strcmp(argv[1], "qd-direct-tries1")));
 	reserve_try = trace_try || (argc == 2 && (!strcmp(argv[1], "qd-direct-reserve0") ||

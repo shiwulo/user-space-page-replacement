@@ -1034,7 +1034,8 @@ static int log_times(int fd, uint64_t gen, const struct up_quota_result *ledger)
 }
 
 /* Anonymous windows are resolved against the worker's bound region. */
-static int sample_young;
+static int sample_young, sample_file, delta_file;
+static unsigned char previous_file[2048];
 static uint64_t young_masks[8][UP_BATCH_MAX / 64];
 static int region_fd = -1;
 static __u64 region_ids[8][UP_BATCH_MAX];
@@ -1184,7 +1185,8 @@ static unsigned count_marked(void)
 		for (unsigned j = 0; j < UP_BATCH_MAX; j++) {
 			uint64_t page = file_ids[k][j];
 
-			n += (exclusions[page / 8] >> (page % 8)) & 1U;
+			if (!delta_file || !(previous_file[page/8] & (1U << (page%8))))
+				n += (exclusions[page / 8] >> (page % 8)) & 1U;
 		}
 	return n;
 }
@@ -1196,6 +1198,8 @@ static unsigned heat_percent(unsigned marked)
 
 static int select_stride(int fd, int disk, const struct up_batch_offer *q, struct reply r)
 {
+	if (sample_file)
+		memset(exclusions, 0, sizeof(exclusions));
 	for (unsigned k = 0; k < (mapped_age ? 8U : 4U); k++) {
 		unsigned w = k + 4, selected = 0;
 		struct up_batch_reply *m = &r.masks[w];
@@ -1204,10 +1208,22 @@ static int select_stride(int fd, int disk, const struct up_batch_offer *q, struc
 		for (unsigned j = 0; j < UP_BATCH_MAX; j += 64) {
 			struct up_pre_indices ix = { .fd = disk, .window = w, .seq = q[w].seq, .start = j };
 
-			if (ioctl(fd, k >= 4 ? UP_PRE_ACTIVE_INDICES : UP_PRE_INDICES, &ix))
+			if (sample_file)
+				ix.fd = region_fd;
+			if (ioctl(fd, sample_file ? UP_PRE_FILE_YOUNG : k >= 4 ? UP_PRE_ACTIVE_INDICES : UP_PRE_INDICES, &ix))
 				return errno;
 			if (ix.count != 64)
 				return EPROTO;
+			if (sample_file)
+				for (unsigned i = 0; i < ix.count; i++) {
+					uint64_t page = ix.index[i] & ~UP_PRE_YOUNG_FLAG;
+
+					if (page >= 16384)
+						return ERANGE;
+					if (ix.index[i] & UP_PRE_YOUNG_FLAG)
+						exclusions[page/8] |= 1U << (page%8);
+					ix.index[i] = page;
+				}
 			if (avoid_bitmap)
 				for (unsigned i = 0; i < ix.count; i++)
 					if (ix.index[i] >= 16384)
@@ -1217,7 +1233,7 @@ static int select_stride(int fd, int disk, const struct up_batch_offer *q, struc
 		for (unsigned j = k == 4 ? 64 : 0; j < UP_BATCH_MAX && selected < q[w].limit; j++) {
 			uint64_t page = file_ids[k][j];
 
-			if (avoid_bitmap ? (exclusions[page / 8] & (1U << (page % 8))) :
+			if ((sample_file || avoid_bitmap) ? (exclusions[page / 8] & (1U << (page % 8))) :
 			    !(page % avoid_every))
 				continue;
 			m->mask[j / 64] |= UINT64_C(1) << (j % 64);
@@ -1378,7 +1394,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 				return rc;
 			}
 		}
-		if (!rc && (avoid_every || avoid_bitmap))
+		if (!rc && (sample_file || avoid_every || avoid_bitmap))
 			rc = select_stride(fd, disk, q, r);
 		else if (!rc && disk >= 0)
 			rc = file_offsets(fd, disk, q, &r, gen + 1, p, &best);
@@ -1424,13 +1440,17 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		if (refresh)
 			refresh_log(gen + 1, errors);
 		staged(++gen, q, r, p);
-		if (avoid_bitmap)
+		if (sample_file || avoid_bitmap)
 			report_exclusions(gen);
-		if (avoid_every || avoid_bitmap)
+		if (sample_file || avoid_every || avoid_bitmap)
 			log_stride(gen, r);
 		if (region_fd >= 0)
 			log_region(gen);
 		/* Advance only after a successful commit. */
+		if (delta_file) {
+			printf("QD_DELTA gen=%" PRIu64 " previous=%" PRIu64 "\n", gen, gen-1);
+			memcpy(previous_file, exclusions, sizeof(previous_file));
+		}
 		if (retain_bank)
 			memcpy(older_anon, previous_anon, sizeof(older_anon));
 		if (recent_bank)
@@ -1634,6 +1654,10 @@ int main(int argc, char **argv)
 			anon_bank = parse_node(argv[i+1]);
 			if (anon_bank < 0 || anon_bank > 1)
 				return 2;
+		} else if (!strcmp(argv[i], "--sample-file") && !sample_file &&
+			   (!strcmp(argv[i+1], "1") || !strcmp(argv[i+1], "delta"))) {
+			delta_file = !strcmp(argv[i+1], "delta");
+			sample_file = 1;
 		} else if (!strcmp(argv[i], "--sample-young") && !sample_young && !strcmp(argv[i+1], "1")) {
 			sample_young = 1;
 		} else if (!strcmp(argv[i], "--try-report") && !try_report && !strcmp(argv[i+1], "1")) {
@@ -1704,7 +1728,8 @@ int main(int argc, char **argv)
 		;
 	if ((retry_clock && !watch_mode(p)) || (warm_best && !two_mode(p)) || (history_fd >= 0) != live_mode(p) || !!events != history_mode(p) || (events && parse_history(events)) ||
 	    (sample_young && (region_fd < 0 || anon_bank >= 0)) || (try_report && !lock_tries) || (lock_tries && !auto_volume) || (anon_bank >= 0 && region_fd < 0) || (region_fd >= 0 && !mapped_age) || (adaptive_age && (!auto_volume || p != TAIL_HALF)) || (auto_volume && !auto_percent) || (scan_percent && !anon_percent && !auto_percent) ||
-	    ((anon_percent || auto_percent) && scope != 5) || ((avoid_every || avoid_bitmap) && scope < 4) || (scope == 5 && !avoid_bitmap) ||
+	    ((anon_percent || auto_percent) && scope != 5) || ((avoid_every || avoid_bitmap) && scope < 4) || (scope == 5 && !avoid_bitmap && !sample_file) ||
+	    (sample_file && (!sample_young || avoid_every || avoid_bitmap || mapping)) ||
 	    !!mapping != (avoid_bitmap || avoid_every || joint_mode(p) || p == BG_SPAN_FIRST || p == BG_SPAN_LAST) ||
 	    (refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (scope >= 3 ? (p != TAIL_HALF && p != TAIL_FULL) : nid >= 0 && !proactive_mode(p))) {
