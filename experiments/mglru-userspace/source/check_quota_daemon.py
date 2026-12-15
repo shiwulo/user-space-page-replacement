@@ -7,7 +7,8 @@ from check_mix import CLASS
 from check_quota import ROW, NAMES, split
 from check_repeat import fields, check
 
-WATCH = ("bg-watch-cache", "bg-watch-write", "bg-watch-split")
+JOINT = ("bg-keep-low", "bg-keep-high")
+WATCH = ("bg-watch-cache", "bg-watch-write", "bg-watch-split") + JOINT
 ORDER = ("bg-order-cache", "bg-order-write") + WATCH
 REUSE = ("bg-reuse", "bg-reuse-zero", "bg-reuse-new", "bg-reuse-audit") + ORDER
 LOG = ("bg-log",) + REUSE
@@ -185,12 +186,17 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False):
             return result
         gen = len(result) + 1
         indices = []
-        if policy in KEEP:
+        if policy in KEEP + JOINT:
             while line.startswith("QD_INDEX "):
                 item = re.fullmatch(rf"QD_INDEX gen={gen} seq={UINT} start={UINT} ids=([0-9]+(?:,[0-9]+){{0,31}})", line)
                 check(item and len(indices) < 96, "file offsets")
                 indices.append((int(item[1]), int(item[2]), list(map(int, item[3].split(",")))))
                 line = take("QD_")
+        if policy in JOINT:
+            ids = [v for _, _, chunk in indices for v in chunk]
+            check(ids, "missing mixed offsets")
+            extreme = min(ids) if policy == JOINT[0] else max(ids)
+            omitted = divmod(ids.index(extreme), 512)
         selected = []
         sizes = []
         if span or pair:
@@ -211,7 +217,11 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False):
                     capacity += limit
             sizes.append(size)
             omit = None
-            if (policy == KEEP[0] and slot == 0) or (pair and name == "file" and window == 0):
+            if policy in JOINT and name == "file":
+                if window == omitted[0]:
+                    omit = omitted[1]
+                    check(omit < size, "file omission")
+            elif (policy == KEEP[0] and slot == 0) or (pair and name == "file" and window == 0):
                 omit = 0
             if policy == KEEP[1] and slot == width - 1:
                 omit = size - 1
@@ -257,9 +267,10 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False):
                      first_seq=first, seq_anon=a, seq_file=f, anon_fifo=selected, rows=[], aging=[], aging_anon=[], pageout=0)
         if policy in ORDER:
             entry["order"] = order
-        if policy in KEEP:
+        if policy in KEEP + JOINT:
             entry["offsets"] = []
-            for win, size in enumerate(sizes):
+            base = width if pair else 0
+            for win, size in enumerate(sizes[base:], base):
                 for start in range(0, size, 32):
                     check(indices, "missing indices")
                     seq, j, ids = indices.pop(0)

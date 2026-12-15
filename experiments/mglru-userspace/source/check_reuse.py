@@ -48,7 +48,7 @@ def read_order(take, gen, policy, flags):
         order.extend(int(slots[j:j+4], 16) for j in range(0, 512, 4))
     clean = [i for i, f in enumerate(flags) if f & 12 == 8]
     writes = [i for i, f in enumerate(flags) if f & 12 != 8]
-    if policy == "bg-watch-split":
+    if policy in ("bg-watch-split", "bg-keep-low", "bg-keep-high"):
         expected = writes[:1024] + clean + writes[1024:]
     else:
         expected = clean + writes if policy.endswith("-cache") else writes + clean
@@ -94,7 +94,7 @@ def read_reuse(take, g, policy):
               row["isolated_anon"] == initial + len(bits["isolated"].intersection(second)) and
               row["reclaimed_anon"] == initial - len(new) + len(bits["reclaimed"].intersection(second)), row)
         pos = end
-    if policy.startswith("bg-watch-"):
+    if policy.startswith("bg-watch-") or policy in ("bg-keep-low", "bg-keep-high"):
         g["skipped"] = bits["consumed"] - bits["isolated"]
     if policy == "bg-reuse-audit":
         g["expired_slots"] = bits["saved"] - bits["consumed"] if t["dropped"] else set()

@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 import unittest
 
-from check_quota_daemon import KEEP, SPAN, POLICIES, PLANS, WIDE, TRI, verify_text
+from check_quota_daemon import JOINT, KEEP, SPAN, POLICIES, PLANS, WIDE, TRI, verify_text
 
 
 class TestQuotaDaemon(unittest.TestCase):
@@ -80,7 +80,21 @@ class TestQuotaDaemon(unittest.TestCase):
             subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                             "-I", str(root / "include"), "-idirafter", str(root / "../../../include/uapi"), str(root / "test-quota-daemon.c"),
                             "-o", str(exe)], check=True)
-            cls.logs = {p: subprocess.check_output([exe, p], text=True) for p in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",)}
+            cls.logs = {p: subprocess.check_output([exe, p], text=True) for p in POLICIES + PLANS + WIDE + TRI + SPAN + JOINT + ("bg-file",)}
+
+    def test_joint(self):
+        for p in JOINT:
+            log = self.logs[p]
+            records = verify_text(log, p)
+            for r, n in zip(records, (2561, 2893, 3071, 3072)):
+                self.assertEqual(r["offsets"], [(i*997+123) % 8192 for i in range(n)])
+                self.assertEqual(r["file"]["selected"], n - 1)
+            other = JOINT[p == JOINT[0]]
+            for a, b in ((p, other), ("ids=123,1120,", "ids=123,123,"),
+                         ("seq=8 start=0", "seq=7 start=0"), ("seq=13 start=0", "seq=12 start=0")):
+                self.assertIn(a, log)
+                with self.assertRaises(ValueError):
+                    verify_text(log.replace(a, b), other if a == p else p)
 
     def test_offsets(self):
         for policy in KEEP:
@@ -130,7 +144,7 @@ class TestQuotaDaemon(unittest.TestCase):
 
     def test_policies(self):
         for policy, log in self.logs.items():
-            if policy in SPAN + ("bg-file",):
+            if policy in SPAN + JOINT + ("bg-file",):
                 continue
             cases = verify_text(log, policy)
             self.assertEqual([e["count"] for e in cases], [0, 2, 0, 0])

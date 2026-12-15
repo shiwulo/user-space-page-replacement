@@ -319,13 +319,17 @@ int main(int argc, char **argv)
 	int stop = argc == 2 && !strcmp(argv[1], "kswapd-bg-stop");
 	int trim = argc == 2 && !strcmp(argv[1], "kswapd-bg-trim");
 	int file_only = argc == 2 && !strcmp(argv[1], "kswapd-bg-file");
-	int positions = argc == 2 && (!strcmp(argv[1], "kswapd-bg-span-first") ||
+	const char *one = argc == 2 && !strcmp(argv[1], "kswapd-bg-keep-low-one") ? "bg-keep-low" :
+			  argc == 2 && !strcmp(argv[1], "kswapd-bg-keep-high-one") ? "bg-keep-high" : NULL;
+	int positions = argc == 2 && (one || !strcmp(argv[1], "kswapd-bg-keep-low") ||
+					  !strcmp(argv[1], "kswapd-bg-keep-high") ||
+					  !strcmp(argv[1], "kswapd-bg-span-first") ||
 					  !strcmp(argv[1], "kswapd-bg-span-last"));
 	int audit_map = argc == 2 && !strcmp(argv[1], "kswapd-bg-reuse-audit-map");
 	int audit = audit_map || (argc == 2 && !strcmp(argv[1], "kswapd-bg-reuse-audit"));
 	remap_reuse = audit_map || (argc == 2 && !strcmp(argv[1], "kswapd-bg-reuse-remap"));
 	int expire_reuse = audit || remap_reuse || (argc == 2 && !strcmp(argv[1], "kswapd-bg-reuse-expire"));
-	const char *span = audit ? "bg-reuse-audit" : expire_reuse ? "bg-reuse-new" : argc == 2 && (positions || !strcmp(argv[1], "kswapd-bg-log") || !strcmp(argv[1], "kswapd-bg-reuse") || !strcmp(argv[1], "kswapd-bg-reuse-zero") || !strcmp(argv[1], "kswapd-bg-reuse-new") || !strcmp(argv[1], "kswapd-bg-order-cache") || !strcmp(argv[1], "kswapd-bg-order-write") || !strcmp(argv[1], "kswapd-bg-watch-write") || !strcmp(argv[1], "kswapd-bg-watch-split") || !strcmp(argv[1], "kswapd-bg-watch-cache") || !strcmp(argv[1], "kswapd-bg-long") || !strcmp(argv[1], "kswapd-bg-pair") || !strcmp(argv[1], "kswapd-bg-span") ||
+	const char *span = one ? one : audit ? "bg-reuse-audit" : expire_reuse ? "bg-reuse-new" : argc == 2 && (positions || !strcmp(argv[1], "kswapd-bg-log") || !strcmp(argv[1], "kswapd-bg-reuse") || !strcmp(argv[1], "kswapd-bg-reuse-zero") || !strcmp(argv[1], "kswapd-bg-reuse-new") || !strcmp(argv[1], "kswapd-bg-order-cache") || !strcmp(argv[1], "kswapd-bg-order-write") || !strcmp(argv[1], "kswapd-bg-watch-write") || !strcmp(argv[1], "kswapd-bg-watch-split") || !strcmp(argv[1], "kswapd-bg-watch-cache") || !strcmp(argv[1], "kswapd-bg-long") || !strcmp(argv[1], "kswapd-bg-pair") || !strcmp(argv[1], "kswapd-bg-span") ||
 		!strcmp(argv[1], "kswapd-bg-span-half") || !strcmp(argv[1], "kswapd-bg-span-cap")) ?
 		argv[1] + 7 : NULL;
 	int reuseguard = argc == 2 && !strcmp(argv[1], "kswapd-bg-reuseguard");
@@ -546,6 +550,15 @@ int main(int argc, char **argv)
 		if (compact) {
 			check(ioctl(ctl, UP_PRE_BIND_BG_ALT, &cg) == -1 && errno == EAGAIN,
 			      "large ticket unexpectedly available");
+			const char *cluster = "/proc/sys/vm/page-cluster";
+			unsigned long saved_cluster = 0;
+
+			if (one) {
+				saved_cluster = value(cluster);
+				control(cluster, "0");
+				check(saved_cluster && !value(cluster), "disable swap readahead");
+				printf("MIX_CLUSTER before=%lu active=0\n", saved_cluster);
+			}
 			if (positions)
 				file_presence(file, 0);
 			if (orderguard)
@@ -603,6 +616,15 @@ int main(int argc, char **argv)
 
 			if (positions)
 				file_presence(file, 1);
+			if (one) {
+				char setting[32];
+
+				check(!value(cluster), "unexpected swap readahead");
+				snprintf(setting, sizeof(setting), "%lu", saved_cluster);
+				control(cluster, setting);
+				check(value(cluster) == saved_cluster, "restore swap readahead");
+				printf("MIX_CLUSTER active=0 restored=%lu\n", saved_cluster);
+			}
 			if (carry)
 				check(end.bg > z.bg && end.disk < z.disk && end.in == z.in &&
 				      end.present + end.swapped == anon_pages, "compact pressure");

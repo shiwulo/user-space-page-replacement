@@ -39,7 +39,8 @@ static pid_t launch_at(const char *policy, int single, int nid, const char *path
 	check(daemon >= 0, "start daemon");
 	if (!daemon) {
 		check(dup2(log, STDOUT_FILENO) == STDOUT_FILENO, "daemon output");
-		if (!strcmp(policy, "bg-span-first") || !strcmp(policy, "bg-span-last")) {
+		if (!strcmp(policy, "bg-span-first") || !strcmp(policy, "bg-span-last") ||
+		    !strcmp(policy, "bg-keep-low") || !strcmp(policy, "bg-keep-high")) {
 			execl("/bin/upager-quota", "upager-quota", "--cgroup", group, "--policy", policy,
 			      "--mapping", "/dev/vdb", "--single-wave", NULL);
 			_exit(127);

@@ -18,12 +18,12 @@
 enum policy {
 	ANON, FILE_FIRST, BALANCED, PLAN_ANON, PLAN_FILE, PLAN_BALANCED, PLAN_ONLY,
 	WIDE_ANON, WIDE_FILE, WIDE_BALANCED, TRI_FULL, TRI_HALF, TRI_EARLY, TRI_LIGHT, TRI_TRIM, TRI_SLIM,
-	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, BG_WIDE, PROACTIVE_HALF, BG_DEEP, PROACTIVE_AA_FULL, PROACTIVE_AA_75, BG_RESERVE, BG_ALT, BG_COMPACT, BG_TRIM, BG_FILE, BG_SPAN, BG_SPAN_HALF, BG_SPAN_CAP, BG_SPAN_FIRST, BG_SPAN_LAST, BG_PAIR, BG_LONG, BG_LOG, BG_REUSE, BG_REUSE_ZERO, BG_REUSE_NEW, BG_REUSE_AUDIT, BG_ORDER_CACHE, BG_ORDER_WRITE, BG_WATCH_CACHE, BG_WATCH_WRITE, BG_WATCH_SPLIT, POLICY_COUNT
+	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, BG_WIDE, PROACTIVE_HALF, BG_DEEP, PROACTIVE_AA_FULL, PROACTIVE_AA_75, BG_RESERVE, BG_ALT, BG_COMPACT, BG_TRIM, BG_FILE, BG_SPAN, BG_SPAN_HALF, BG_SPAN_CAP, BG_SPAN_FIRST, BG_SPAN_LAST, BG_PAIR, BG_LONG, BG_LOG, BG_REUSE, BG_REUSE_ZERO, BG_REUSE_NEW, BG_REUSE_AUDIT, BG_ORDER_CACHE, BG_ORDER_WRITE, BG_WATCH_CACHE, BG_WATCH_WRITE, BG_WATCH_SPLIT, BG_KEEP_LOW, BG_KEEP_HIGH, POLICY_COUNT
 };
 static const char *const policies[] = {
 	"anon", "file", "balanced", "plan-anon", "plan-file", "plan-balanced", "plan-only",
 	"wide-anon", "wide-file", "wide-balanced", "tri-full", "tri-half", "tri-early", "tri-light", "tri-trim", "tri-slim",
-	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75", "bg-reserve", "bg-alt", "bg-compact", "bg-trim", "bg-file", "bg-span", "bg-span-half", "bg-span-cap", "bg-span-first", "bg-span-last", "bg-pair", "bg-long", "bg-log", "bg-reuse", "bg-reuse-zero", "bg-reuse-new", "bg-reuse-audit", "bg-order-cache", "bg-order-write", "bg-watch-cache", "bg-watch-write", "bg-watch-split"
+	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75", "bg-reserve", "bg-alt", "bg-compact", "bg-trim", "bg-file", "bg-span", "bg-span-half", "bg-span-cap", "bg-span-first", "bg-span-last", "bg-pair", "bg-long", "bg-log", "bg-reuse", "bg-reuse-zero", "bg-reuse-new", "bg-reuse-audit", "bg-order-cache", "bg-order-write", "bg-watch-cache", "bg-watch-write", "bg-watch-split", "bg-keep-low", "bg-keep-high"
 };
 static const char *const names[] = {"anon", "file", "active", "active_anon"};
 
@@ -53,9 +53,19 @@ union wire_reply {
 	struct up_bg_order_reply ordered;
 };
 
+static int joint_mode(enum policy p)
+{
+	return p == BG_KEEP_LOW || p == BG_KEEP_HIGH;
+}
+
+static int split_mode(enum policy p)
+{
+	return joint_mode(p) || p == BG_WATCH_SPLIT;
+}
+
 static int watch_mode(enum policy p)
 {
-	return p == BG_WATCH_CACHE || p == BG_WATCH_WRITE || p == BG_WATCH_SPLIT;
+	return p == BG_WATCH_CACHE || p == BG_WATCH_WRITE || split_mode(p);
 }
 
 static int order_mode(enum policy p)
@@ -96,7 +106,7 @@ static void allow_new(struct up_bg_reuse_reply *reply, const struct up_batch_off
 /* Stable partition across all IA windows. No kernel sort or comparison. */
 static void order_anon(struct up_bg_order_reply *r, const struct up_batch_offer *q, enum policy p)
 {
-	unsigned n = 0, groups = p == BG_WATCH_SPLIT ? 3 : 2;
+	unsigned n = 0, groups = split_mode(p) ? 3 : 2;
 
 	allow_new(&r->base, q);
 	for (unsigned pass = 0; pass < groups; pass++) {
@@ -106,7 +116,7 @@ static void order_anon(struct up_bg_order_reply *r, const struct up_batch_offer 
 
 			unsigned rank = cached != (p == BG_ORDER_CACHE || p == BG_WATCH_CACHE);
 
-			if (p == BG_WATCH_SPLIT) {
+			if (split_mode(p)) {
 				__u64 word = r->base.allow[i / UP_BATCH_MAX][i % UP_BATCH_MAX / 64];
 
 				/* Start eligible writes, then release clean pages before the rest. */
@@ -364,7 +374,8 @@ static void staged(uint64_t gen, const struct up_batch_offer *q, struct reply r,
 		else if (p >= BG_PAIR) {
 			kind = 1;
 			window = k - r.windows;
-			pair_file += q[k].count - (window == 0);
+			for (unsigned i = 0; i < UP_BATCH_WORDS; i++)
+				pair_file += __builtin_popcountll(r.masks[k].mask[i]);
 		}
 		printf("QD_PICK gen=%" PRIu64 " name=%s", gen, names[kind]);
 		if (r.windows > 1)
@@ -675,14 +686,34 @@ static void refresh_log(uint64_t gen, uint64_t errors[3])
 	errors[0] = errors[1] = errors[2] = 0;
 }
 
+/* File coordinates are relative to the supplied mapping. Keep exactly
+ * one extreme even when it is in the middle of a short window. */
+static void keep_offset(const struct up_batch_offer *offers, const struct reply *r,
+			const uint64_t ids[UP_SPAN_WINDOWS][512], enum policy p)
+{
+	unsigned best = 0, slot = 0;
+
+	for (unsigned w = 0; w < UP_SPAN_WINDOWS; w++)
+		for (unsigned i = 0; i < offers[r->windows + w].count; i++)
+			if (p == BG_KEEP_LOW ? ids[w][i] < ids[best][slot] :
+					       ids[w][i] > ids[best][slot]) {
+				best = w;
+				slot = i;
+			}
+	r->masks[r->windows].mask[0] |= 1;
+	r->masks[r->windows + best].mask[slot / 64] &= ~(UINT64_C(1) << (slot % 64));
+}
+
 static int log_offsets(const struct up_batch_offer *offers, const struct reply *reply,
 		       uint64_t gen, const uint64_t ids[UP_SPAN_WINDOWS][512])
 {
-	for (unsigned w = 0; w < reply->offers; w++) {
-		unsigned n = offers[w].count;
+	unsigned base = reply->offers == UP_LONG_WINDOWS ? UP_LONG_ANON_WINDOWS : 0;
+
+	for (unsigned w = 0; w < reply->offers - base; w++) {
+		unsigned n = offers[base + w].count;
 
 		for (unsigned j = 0; j < n; j += 32) {
-			printf("QD_INDEX gen=%" PRIu64 " seq=%llu start=%u ids=", gen, offers[w].seq, j);
+			printf("QD_INDEX gen=%" PRIu64 " seq=%llu start=%u ids=", gen, offers[base + w].seq, j);
 			for (unsigned k = j; k < n && k < j + 32; k++)
 				printf("%s%" PRIu64, k == j ? "" : ",", ids[w][k]);
 			putchar('\n');
@@ -693,16 +724,20 @@ static int log_offsets(const struct up_batch_offer *offers, const struct reply *
 
 /* Resolve indices while the offers are live. Nothing is printed on failure. */
 static int file_offsets(int fd, int disk, const struct up_batch_offer *offers,
-			const struct reply *reply, uint64_t gen)
+			const struct reply *reply, uint64_t gen, enum policy p)
 {
 	uint64_t ids[UP_SPAN_WINDOWS][512];
+	unsigned base = joint_mode(p) ? UP_LONG_ANON_WINDOWS : 0;
 
-	for (unsigned w = 0; w < reply->offers; w++) {
-		unsigned n = offers[w].count;
+	if (reply->offers != base + UP_SPAN_WINDOWS)
+		return EPROTO;
+
+	for (unsigned w = 0; w < UP_SPAN_WINDOWS; w++) {
+		unsigned n = offers[base + w].count;
 
 		for (unsigned j = 0; j < n; j += 64) {
-			struct up_pre_indices ix = { .fd = disk, .window = w,
-				.seq = offers[w].seq, .start = j };
+			struct up_pre_indices ix = { .fd = disk, .window = base + w,
+				.seq = offers[base + w].seq, .start = j };
 
 			if (ioctl(fd, UP_PRE_INDICES, &ix))
 				return errno;
@@ -711,6 +746,8 @@ static int file_offsets(int fd, int disk, const struct up_batch_offer *offers,
 			memcpy(&ids[w][j], ix.index, ix.count * sizeof(ids[w][j]));
 		}
 	}
+	if (joint_mode(p))
+		keep_offset(offers, reply, ids, p);
 	return log_offsets(offers, reply, gen, ids);
 }
 
@@ -821,7 +858,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		if (!rc && (p == BG_REUSE_NEW || p == BG_REUSE_AUDIT))
 			allow_new(&buf.reuse, q);
 		if (!rc && disk >= 0)
-			rc = file_offsets(fd, disk, q, &r, gen + 1);
+			rc = file_offsets(fd, disk, q, &r, gen + 1, p);
 		if (!rc && conserve_file)
 			for (unsigned b = 4; b <= 512; b++)
 				buf.alt.alt_file[b] = (b + 4) / 5;
@@ -992,11 +1029,11 @@ int main(int argc, char **argv)
 	}
 	for (p = ANON; p < POLICY_COUNT && name && strcmp(name, policies[p]); p++)
 		;
-	if (!!mapping != (p == BG_SPAN_FIRST || p == BG_SPAN_LAST) ||
+	if (!!mapping != (joint_mode(p) || p == BG_SPAN_FIRST || p == BG_SPAN_LAST) ||
 	    (refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only)] [--mapping PATH (first/last only)] [--single-wave]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only)] [--mapping PATH (first/last/keep-low/keep-high only)] [--single-wave]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

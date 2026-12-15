@@ -458,6 +458,13 @@ static void order_guards(int ctl, int cg)
 	int fd = ioctl(ctl, UP_PRE_BIND_BG_ORDER, &cg);
 
 	check(fd >= 0 && read(fd, offers, sizeof(offers)) == sizeof(offers), "order offers");
+	struct up_pre_indices ix = { .fd = -1, .window = UP_LONG_ANON_WINDOWS - 1,
+				     .seq = offers[UP_LONG_ANON_WINDOWS - 1].seq };
+
+	check(ioctl(fd, UP_PRE_INDICES, &ix) == -1 && errno == EOPNOTSUPP, "anonymous index");
+	ix.window++;
+	ix.seq++;
+	check(ioctl(fd, UP_PRE_INDICES, &ix) == -1 && errno == EBADF, "first file index");
 	for (unsigned i = 0; i < UP_LONG_WINDOWS; i++) {
 		struct up_batch_reply *m = &q.base.base.masks[i];
 

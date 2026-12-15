@@ -889,6 +889,11 @@ static long ub_indices(struct ub_ticket *t, void __user *arg)
 		rc = -EFAULT;
 		goto free;
 	}
+	/* Mixed ordered tickets expose only the six file windows. */
+	if (t->quota && t->quota->paired && out->window < UP_LONG_ANON_WINDOWS) {
+		rc = -EOPNOTSUPP;
+		goto free;
+	}
 	if (out->window >= t->windows || out->start >= t->offer[out->window].count) {
 		rc = -EINVAL;
 		goto free;
@@ -957,7 +962,8 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 	struct up_pre_stats stats;
 	bool notify = false, complete;
 
-	if (cmd == UP_PRE_INDICES && t->quota && t->quota->file_only)
+	if (cmd == UP_PRE_INDICES && t->quota &&
+	    (t->quota->file_only || (t->quota->reuse && t->quota->reuse->ordered)))
 		return ub_indices(t, (void __user *)arg);
 	if (cmd == UP_PRE_SCOPE_TIMES || cmd == UP_PRE_REUSE_INFO ||
 	    cmd == UP_PRE_REUSE_AUDIT || cmd == UP_PRE_ORDER_MISSES) {

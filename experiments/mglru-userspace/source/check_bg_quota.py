@@ -1,6 +1,6 @@
 """Attribute one global reclaim wave to the target and its single working ticket."""
 from check_mix import PAGE, STATE, VM, tagged
-from check_quota_daemon import KEEP, LOG, LONG, PAIRED, verify_daemon
+from check_quota_daemon import JOINT, KEEP, LOG, LONG, PAIRED, verify_daemon
 from check_repeat import check, fields
 
 
@@ -45,8 +45,11 @@ def verify_bg(take, suite):
     audit = suite in ("kswapd-bg-reuse-audit", "kswapd-bg-reuse-audit-map")
     remap = suite in ("kswapd-bg-reuse-remap", "kswapd-bg-reuse-audit-map")
     expiry = audit or remap or suite == "kswapd-bg-reuse-expire"
+    one = suite in ("kswapd-bg-keep-low-one", "kswapd-bg-keep-high-one")
     policy = "bg-reuse-audit" if audit else "bg-reuse-new" if expiry else suite[7:]
-    keep = policy in KEEP
+    if one:
+        policy = policy[:-4]
+    keep = policy in KEEP + JOINT
     paired = policy in PAIRED
     span = paired or suite.startswith("kswapd-bg-span")
     files = span or suite == "kswapd-bg-file"
@@ -85,6 +88,9 @@ def verify_bg(take, suite):
             n = z["inactive_file"] // PAGE - 2560
             check(0 < n < 512 and take("MIX_SPAN ") ==
                   f"MIX_SPAN final={n} index={n-1} queued=1", suite)
+        if one:
+            knob = fields(take("MIX_CLUSTER "), "before active")
+            check(knob["before"] > 0 and knob["active"] == 0, knob)
         if keep:
             before = resident(take, 0)
         check(take("MIX_COMPACT ") == "MIX_COMPACT large_errno=11", suite)
@@ -104,7 +110,7 @@ def verify_bg(take, suite):
                   timing["end"] >= timing["finished"] + 2_200_000_000, timing)
         fresh = verify_daemon(take, policy if span else "bg-file" if files else "bg-trim" if trim else "bg-compact", stop=carry)
         check(len(fresh) == 2, suite)
-        retired_live = suite[7:] in LONG and fresh[1]["reason"] == "stop"
+        retired_live = not expiry and policy in LONG and fresh[1]["reason"] == "stop"
         reason = "pri" if carry and not retired_live else "stop"
         check([t["reason"] for t in fresh] == ["timer", reason] and
               fresh[0]["first_seq"] >= g["seq_anon"] + 16, suite)
@@ -135,12 +141,17 @@ def verify_bg(take, suite):
             final, vm2 = pre, pre_vm
         if keep:
             after = resident(take, 1)
+            if one:
+                check(take("MIX_CLUSTER ") == f"MIX_CLUSTER active=0 restored={knob['before']}", suite)
             ids = fresh[1]["offsets"]
-            saved = ids[0 if suite.endswith("-first") else -1]
+            if policy in JOINT:
+                saved = min(ids) if policy == JOINT[0] else max(ids)
+            else:
+                saved = ids[0 if suite.endswith("-first") else -1]
             check(len(before) == z["resident"] and len(after) == final["resident"], suite)
             check(all(set(u["offsets"]) <= before for u in fresh), suite)
             check(after == (before - set(ids)) | {saved} and final["inactive_file"] == PAGE, saved)
-            check(fresh[1]["file"]["queued"] == 0 and not fresh[1]["stop"]["reason"], suite)
+            check(fresh[1]["file"]["queued"] == 0 and (paired or not fresh[1]["stop"]["reason"]), suite)
             print("kept offset", saved, "first", ids[0], "last", ids[-1], "removed", len(before-after))
         if carry:
             t = fresh[1]
@@ -155,7 +166,7 @@ def verify_bg(take, suite):
             taken = account("compact second", z, v, final, vm2, w2, c2, t,
                             paired=paired, expired=expiry)
             if retired_live:
-                stopped_long(t, c2, z, final, 96 if suite[7:] in LOG else 64)
+                stopped_long(t, c2, z, final, 96 if policy in LOG else 64)
             if trim or guard:
                 check(not t["tail"]["calls"] and (expiry or all(not t[k]["dropped"] for k in NAMES)), suite)
                 if paired:

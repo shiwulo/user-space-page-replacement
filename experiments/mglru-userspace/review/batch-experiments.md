@@ -2325,3 +2325,32 @@ bg-refresh 沿用命令 44。當上一次回收退役時 IF 剩餘少於 IA，da
 - kswapd-bg-watch-split 符合序列 `793dbc8b583d5a9da1740df1e2fd2d80d1fb969fe3997ae138bedda52004c4c9`
 - kswapd-bg-watch-split 失敗序列 `917839b397810d232f156d28dd0a573c3ccc59e40a9e7ad83354514678fa4433`
 - kswapd-bg-watch-write 符合序列 `400d6b0ed799059d71e245991c3ca93725f936e6d483c86d98dbd062732d9553`
+
+### P9 同票混合匿名排序與檔案位移（218–220）
+
+允許命令 63 的六個檔案窗在提交前，對呼叫端提供的可讀映射核對頁索引。匿名窗不能查詢。daemon 按三段排序匿名頁，再掃六個檔案窗保留最小或最大索引。兩代都列出每一組序號、起點、位移及提交遮罩。重播核對位移唯一性、遮罩及全 8,192 位駐留集合，要求第二波只移除選中的檔案頁。最低索引 3,072 與首槽 3,609 不同。79 項離線測試涵蓋短窗、跨窗錯序、錯誤序號、重複位移及策略錯配。
+
+218 五次中舊檔案首尾對照及排序守衛通過，另兩次各保留 3,072、6,434，卻額外有 6、3 頁 pswpin，拒收。219 兩個原設定窗一個通過，另一個準備時已有背景掃描。額外四窗僅在第二波用客體 page-cluster=0 限制交換預讀，取樣後核對恢復原值 3。三窗符合，一窗有 254 個二取槽寫回中。三窗中兩個初判以變體名判斷票種而誤拒正常停止，改用實際策略重播，仍要求停止時票外無差額。對兩窗改動預讀設定、位圖、策略、序號、排序或讀回結果的 18 個反例均拒收。不同開機的壓力與候選分布會變，不能把前批的交換讀入歸因於特定程序。
+
+220 重新開機四窗三窗符合。通過的三窗各保留一個指定索引、移除 2,892 頁，匿名二取實收 639、775、639 頁，第二波票外皆無差額。另一窗準備時有一次背景掃描而拒收。駐留位圖尚未證明保留頁能少一次裝置讀取。
+
+- 218 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
+- kswapd-bg-keep-high 失敗序列 `a22351f695cf44d145726a5ec337201892951a2a1e14ee9946ca56e06bc88c6c`
+- kswapd-bg-keep-low 失敗序列 `c324fc3992f09c6154c74ebcc75f74be259cc855e2ad7eba8b320ce9ae3b2f33`
+- kswapd-bg-orderguard 符合序列 `528001977da038a032ceb5e509e8531d8d219db696c37867d014e6ce7b4297de`
+- kswapd-bg-span-first 符合序列 `82327f2ebe9c09c27e86a9c4493d89da95379d13dc6ec18185456da9633c811d`
+- kswapd-bg-span-last 符合序列 `6f567deb0d4075d3170083e909b65aa16ac11ada9320e2415cb2969d8121259d`
+
+- 219 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
+- kswapd-bg-keep-high-one 初判用變體名誤拒正常退役，修正後重播符合，序列 `f75a39c50864a6c4a8da10861275e6d838e792f4ddb458ba80e60f97f230a2dc`
+- kswapd-bg-keep-high-one 符合序列 `b4972fb6e0842b9cc2a56362823a40f09410961b550d73f91711c55671ef7e00`
+- kswapd-bg-keep-high 符合序列 `e8fbab96883ea39db2cf83d179ef689d966d41dd032c6416c7ad5a4b3d4038b7`
+- kswapd-bg-keep-low-one 失敗序列 `05c865c5787f25f0cae3131f6debca9a2a2b8af76652522c83bd28da9e575e41`
+- kswapd-bg-keep-low-one 初判用變體名誤拒正常退役，修正後重播符合，序列 `ebfe287ac72d9b89edc31f98a1864e5333c96e74cfaa97dea47226c4e360604d`
+- kswapd-bg-keep-low 失敗序列 `5b6be8e31d50ec1948227f22b5772a7155694b8c7f366bc4b5693fbabe627b7e`
+
+- 220 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
+- kswapd-bg-keep-high-one 失敗序列 `9b2c0fedd938095847658f72582049bfcb63d47a55a6d76198acce5fab97b34d`
+- kswapd-bg-keep-high-one 符合序列 `530e269fe94df3cf930eba0c85a11befae953eb607e664319a918b2b858faf4b`
+- kswapd-bg-keep-low-one 符合序列 `2e67e54e8b892206b8f8633bf0fd7047b07187171f063692b526d4eff3b392b9`
+- kswapd-bg-keep-low-one 符合序列 `bf5da4b5d314b16114364c005856085dcb6529a6f7dd458cd5d89300826196a9`

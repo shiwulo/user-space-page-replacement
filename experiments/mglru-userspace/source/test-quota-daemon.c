@@ -128,7 +128,7 @@ static void pair_sample(enum policy policy, unsigned gen)
 		for (unsigned i = 0; i < UP_ORDER_SLOTS; i++) {
 			unsigned odd = (i < UP_ORDER_SLOTS / 2) == (policy == BG_ORDER_WRITE || policy == BG_WATCH_WRITE);
 
-			if (policy == BG_WATCH_SPLIT) {
+			if (split_mode(policy)) {
 				unsigned halfway = UP_ORDER_SLOTS / 2;
 				unsigned slot = i < 1024 ? 2*i+1 : i < 1024+halfway ?
 						2*(i-1024) : 2*(i-halfway)+1;
@@ -159,6 +159,15 @@ static void pair_sample(enum policy policy, unsigned gen)
 	const __u16 *padding = reuse_mode(policy) ? reuse_wire(&buf, policy)->base.reserved :
 			       policy >= BG_LONG ? buf.longer.reserved : buf.pair.reserved;
 	assert(!padding[0] && !padding[1]);
+	if (joint_mode(policy)) {
+		uint64_t ids[UP_SPAN_WINDOWS][512];
+
+		for (unsigned w = 0; w < UP_SPAN_WINDOWS; w++)
+			for (unsigned j = 0; j < q[r.windows + w].count; j++)
+				ids[w][j] = ((w * 512 + j) * 997 + 123) % 8192;
+		keep_offset(q, &r, ids, policy);
+		assert(!log_offsets(q, &r, gen, ids));
+	}
 	staged(gen, q, r, policy);
 	z->anon.selected = 512 * r.windows;
 	z->file.selected = 2559 + count;
