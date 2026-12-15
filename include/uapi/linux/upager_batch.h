@@ -266,4 +266,11 @@ struct up_bg_stop {
 	__u32 want[4], left[4]; /* disabled or out-of-range wants are zero */
 };
 #define UP_PRE_BG_STOP _IOR(0xb7, 43, struct up_bg_stop)
+/* Four classes with two offers each. Use UP_PRE_TAIL_RETIRE. */
+#define UP_COMPACT_WINDOWS 8
+#define UP_PRE_BIND_BG_COMPACT _IOW(0xb7, 45, __s32)
+struct up_bg_compact_reply {
+	struct up_batch_reply masks[UP_COMPACT_WINDOWS];
+	__u16 anon[513], file[513], age[513], age_anon[513];
+};
 #endif

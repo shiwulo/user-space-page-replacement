@@ -1880,3 +1880,19 @@ CPU 0 發出一次 2 MiB memory.reclaim，各節點同屬一個 cgroup，依序�
 - qd-deep-guard 符合序列 `5c863b3d39dd2375a447229cad927b52c936ad8d5f6d9ce26db3297007d006ed`
 - qd-long-tail-half 符合序列 `23a5c6d23e3334c20090859c132f2993700e94f8bf7a5cda06fd6d85cf2bfac1`
 - qd-proactive-half 符合序列 `f934220946ee271edc8dc629c9cd50cab13608d03f891a59129277ed3f269f7e`
+
+### P9 第一波後縮小候選清單（168、169）
+
+三次獨立開機均在 18 輪後保留原工作集，active file 剩 1,757 頁。原先每類要求 2,048 頁的綁定回傳 EAGAIN。命令 45 改為四類各兩窗，每窗 512 頁由 daemon 選 384 頁，單輪上限 512。新程序連續兩代各排入每類 768 頁，依序由計時器與停止訊號退役。兩代均未取頁，前後四類頁數、PTE、swap、檔案駐留與回收計數一致，未要求總計費位元組固定。讀回正確。這只驗證可重新提交，尚未量到第二波消費或持續服務的空窗。
+
+- 168 映像 SHA-256 `546b4ac6f10bb99aa98d7577c6a002b7ade30f8e15a09f1ae4b456512bc649a3`
+- kswapd-bg-alt 符合序列 `362e7f02787a8ed7f520d1900432ab5318891f3532b67798258ccd3dd56f45a9`
+- kswapd-bg-compact 符合序列 `cd5b4d61c16bd308db5d81886aee2df487489d978937e49926f1065054e20d43`
+
+- 169 映像 SHA-256 `546b4ac6f10bb99aa98d7577c6a002b7ade30f8e15a09f1ae4b456512bc649a3`
+- kswapd-bg-compact 符合序列 `b49d1da95982fefc607f4088d69e3a6411374e97e5d4fecb9153d3c4c20755d3`
+- kswapd-bg-compact 符合序列 `d085bf035e75e12dc48038d23da600ac43f43b23d428b16467a88db0325bc3fc`
+- kswapd-bg-wide 符合序列 `b061351910ca53e73b106ddff675657e4b50ec8e55475d33f0b2c3611604dc81`
+- qd-deep-guard 符合序列 `c81cfa7316a7deaa335c06f7905493dad177d646b1a33a15c5526a21a16982dc`
+- qd-long-tail-half 符合序列 `74b86e78a1e77c11a5ded454fa0e796cea811afc5efe1e25ad1391392c12c775`
+- qd-wide-guard 符合序列 `c14492278cb9a0dd833805fbc17c2b50aa540d00d04e53143bb3d49579846988`

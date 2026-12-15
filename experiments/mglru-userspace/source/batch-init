@@ -77,7 +77,7 @@ for mode in $cases; do
     rc=0
     if [ -f "/$mode" ] && [ "${mode#hot-}" != "$mode" ]; then
         /bin/age-pressure "$mode" || rc=$?
-    elif [ "$mode" = kswapd-tail-half ] || [ "$mode" = kswapd-bg-wide ] || [ "$mode" = kswapd-bg-deep ] || [ "$mode" = kswapd-bg-stop ] || [ "$mode" = kswapd-bg-reserve ] || [ "$mode" = kswapd-bg-alt ] || [ "$mode" = kswapd-direct-guard ] || [ "${mode#qd-}" != "$mode" ] || [ "${mode#mix-}" != "$mode" ] || [ "${mode#quota-}" != "$mode" ]; then
+    elif [ "$mode" = kswapd-tail-half ] || [ "$mode" = kswapd-bg-wide ] || [ "$mode" = kswapd-bg-deep ] || [ "$mode" = kswapd-bg-stop ] || [ "$mode" = kswapd-bg-reserve ] || [ "$mode" = kswapd-bg-alt ] || [ "$mode" = kswapd-bg-compact ] || [ "$mode" = kswapd-direct-guard ] || [ "${mode#qd-}" != "$mode" ] || [ "${mode#mix-}" != "$mode" ] || [ "${mode#quota-}" != "$mode" ]; then
         /bin/mix-fixture "$mode" || rc=$?
     elif [ -f /swap-pipe ] || [ -f /swap-cascade ] || [ -f /swap-hot ] || [ -f /swap-warm ] || [ -f /swap-recycle ] || [ -f /swap-drain ] || [ -f /swap-native ] || [ -f /swap-policy ]; then
         /bin/swap-fixture "$mode" || rc=$?

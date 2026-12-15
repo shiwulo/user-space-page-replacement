@@ -40,7 +40,8 @@ def verify_bg(take, suite):
         check(1024 <= c[k] == c[k+"_kswapd"] <= w[k+"_kswapd"], c)
     check(c["pgscan"] >= c["pgsteal"] and w["pgscan_kswapd"] >= w["pgsteal_kswapd"] ==
           w["pgsteal_file"] + w["pgsteal_anon"], w)
-    alt = suite == "kswapd-bg-alt"
+    compact = suite == "kswapd-bg-compact"
+    alt = compact or suite == "kswapd-bg-alt"
     reserve = alt or suite == "kswapd-bg-reserve"
     stop = reserve or suite == "kswapd-bg-stop"
     deep = stop or suite == "kswapd-bg-deep"
@@ -53,6 +54,18 @@ def verify_bg(take, suite):
     check(fields(take("MIX_EXIT "), "current")["current"] > 0, suite)
     z = tagged(take, "MIX_STATE phase=after", STATE)
     v = tagged(take, "MIX_VM phase=after", VM)
+    if compact:
+        check(take("MIX_COMPACT ") == "MIX_COMPACT large_errno=11", suite)
+        fresh = verify_daemon(take, "bg-compact")
+        check(len(fresh) == 2 and [t["reason"] for t in fresh] == ["timer", "stop"] and
+              fresh[0]["seq_anon"] >= g["seq_anon"] + 16, suite)
+        for t in fresh:
+            check(not t["count"] and not t["tail"]["calls"] and
+                  all(t[k]["queued"] == 768 for k in ("anon", "file", "active", "active_anon")), suite)
+        check(fields(take("MIX_EXIT "), "current")["current"] > 0, suite)
+        final = tagged(take, "MIX_STATE phase=compact", STATE)
+        vm2 = tagged(take, "MIX_VM phase=compact", VM)
+        check(vm2 == v and all(final[k] == z[k] for k in z if k != "bytes"), final)
     check(take("MIX_READ ") == "MIX_READ data_ok=1 oom=0 killed=0", suite)
     check(take("END ") == f"END {suite} 0", suite)
     check(v["refill"] - v0["refill"] == c["pgrefill"] and

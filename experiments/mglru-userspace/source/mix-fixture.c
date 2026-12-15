@@ -245,7 +245,8 @@ int main(int argc, char **argv)
 	int expired = argc == 2 && !strcmp(argv[1], "qd-expire");
 	int stall = expired || (argc == 2 && !strcmp(argv[1], "qd-stall"));
 	int stop = argc == 2 && !strcmp(argv[1], "kswapd-bg-stop");
-	int alt = argc == 2 && !strcmp(argv[1], "kswapd-bg-alt");
+	int compact = argc == 2 && !strcmp(argv[1], "kswapd-bg-compact");
+	int alt = compact || (argc == 2 && !strcmp(argv[1], "kswapd-bg-alt"));
 	int reserve = alt || (argc == 2 && !strcmp(argv[1], "kswapd-bg-reserve"));
 	int deep = reserve || stop || (argc == 2 && !strcmp(argv[1], "kswapd-bg-deep"));
 	int bg_wide = argc == 2 && !strcmp(argv[1], "kswapd-bg-wide");
@@ -394,6 +395,19 @@ int main(int argc, char **argv)
 		check(z.scan == a.scan && z.steal == a.steal && z.bg > a.bg &&
 		      z.disk < a.disk && z.present + z.swapped == anon_pages &&
 		      z.swap == z.swapped * PAGE && z.in == a.in, "background reclaim");
+		if (compact) {
+			check(ioctl(ctl, UP_PRE_BIND_BG_ALT, &cg) == -1 && errno == EAGAIN,
+			      "large ticket unexpectedly available");
+			check(!unlink("/quota.log"), "clear retired log");
+			pid_t follow = start_quota("bg-compact", 1);
+
+			printf("MIX_COMPACT large_errno=%d\n", EAGAIN);
+			stop_quota(follow, value(CG "memory.current"), 0);
+			struct state end = snapshot("compact", pm, anon, file);
+
+			check(end.present == z.present && end.swapped == z.swapped &&
+			      end.disk == z.disk && end.bg == z.bg, "refill disturbed workload");
+		}
 		signal_fd(resume[1]);
 		check(join(child), "background readback");
 		check(!counter(CG "memory.events", "oom") &&

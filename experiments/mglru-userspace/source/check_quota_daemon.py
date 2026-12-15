@@ -12,7 +12,7 @@ PLANS = ("plan-file", "plan-anon", "plan-balanced", "plan-only")
 WIDE = ("wide-anon", "wide-file", "wide-balanced")
 BUDGET = ("tri-trim", "tri-slim")
 EARLY = ("tri-early", "tri-light") + BUDGET
-TAIL = ("tail-full", "tail-half", "bg-half", "bg-wide", "bg-reserve", "bg-alt", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75")
+TAIL = ("bg-compact", "tail-full", "tail-half", "bg-half", "bg-wide", "bg-reserve", "bg-alt", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75")
 QUAD = ("quad-full", "quad-half") + TAIL
 TRI = ("tri-full", "tri-half") + EARLY + QUAD
 U64 = (1 << 64) - 1
@@ -135,7 +135,7 @@ def verify_daemon(take, policy, stop=False):
         "quad-full": "tri-full", "tail-full": "tri-full",
         "bg-wide": "bg-wide", "bg-deep": "bg-deep", "bg-reserve": "bg-deep", "bg-alt": "bg-deep",
     }.get(policy, "tri-half")
-    width = 4 if policy in WIDE + TRI else 1
+    width = 2 if policy == "bg-compact" else 4 if policy in WIDE + TRI else 1
     maximum = max_budget(policy)
     limit = 448 if policy in ("bg-deep", "bg-reserve", "bg-alt") else 384
     capacity = width * limit

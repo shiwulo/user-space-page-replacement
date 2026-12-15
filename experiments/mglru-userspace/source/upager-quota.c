@@ -18,12 +18,12 @@
 enum policy {
 	ANON, FILE_FIRST, BALANCED, PLAN_ANON, PLAN_FILE, PLAN_BALANCED, PLAN_ONLY,
 	WIDE_ANON, WIDE_FILE, WIDE_BALANCED, TRI_FULL, TRI_HALF, TRI_EARLY, TRI_LIGHT, TRI_TRIM, TRI_SLIM,
-	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, BG_WIDE, PROACTIVE_HALF, BG_DEEP, PROACTIVE_AA_FULL, PROACTIVE_AA_75, BG_RESERVE, BG_ALT, POLICY_COUNT
+	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, BG_WIDE, PROACTIVE_HALF, BG_DEEP, PROACTIVE_AA_FULL, PROACTIVE_AA_75, BG_RESERVE, BG_ALT, BG_COMPACT, POLICY_COUNT
 };
 static const char *const policies[] = {
 	"anon", "file", "balanced", "plan-anon", "plan-file", "plan-balanced", "plan-only",
 	"wide-anon", "wide-file", "wide-balanced", "tri-full", "tri-half", "tri-early", "tri-light", "tri-trim", "tri-slim",
-	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75", "bg-reserve", "bg-alt"
+	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75", "bg-reserve", "bg-alt", "bg-compact"
 };
 static const char *const names[] = {"anon", "file", "active", "active_anon"};
 
@@ -44,6 +44,7 @@ union wire_reply {
 	struct up_bg_wide_reply bg;
 	struct up_bg_deep_reply deep;
 	struct up_bg_alt_reply alt;
+	struct up_bg_compact_reply compact;
 };
 
 static int deep_mode(enum policy p)
@@ -69,6 +70,10 @@ struct reply {
 static struct reply reply_for(union wire_reply *buf, enum policy p)
 {
 	memset(buf, 0, sizeof(*buf));
+	if (p == BG_COMPACT)
+		return (struct reply){ buf->compact.masks, buf->compact.anon, buf->compact.file,
+				       sizeof(buf->compact), 2, UP_COMPACT_WINDOWS, 512,
+				       buf->compact.age, buf->compact.age_anon };
 	if (deep_mode(p))
 		return (struct reply){ buf->deep.masks, buf->deep.anon, buf->deep.file,
 				       p == BG_ALT ? sizeof(buf->alt) : sizeof(buf->deep),
@@ -298,7 +303,7 @@ static int report(uint64_t gen, const char *reason, unsigned waits,
 	printf("QD_DONE gen=%" PRIu64 " pageout=%u\n", gen, out);
 	if (ferror(stdout))
 		return EIO;
-	if (p == BG_HALF || p == BG_WIDE || deep_mode(p)) {
+	if (p == BG_COMPACT || p == BG_HALF || p == BG_WIDE || deep_mode(p)) {
 		for (unsigned k = 0; k < classes; k++)
 			if (stats[k]->direct || stats[k]->kswapd != stats[k]->taken)
 				return EPROTO;
@@ -451,6 +456,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		struct up_node_bind node = { .cgfd = cg, .nid = nid };
 		int fd = nid >= 0 ? ioctl(ctl, scope ? UP_PRE_BIND_SCOPE : UP_PRE_BIND_NODE, &node) :
 			 ioctl(ctl, proactive_mode(p) ? UP_PRE_BIND_PROACTIVE :
+			       p == BG_COMPACT ? UP_PRE_BIND_BG_COMPACT :
 			       p == BG_ALT ? UP_PRE_BIND_BG_ALT :
 			       deep_mode(p) ? UP_PRE_BIND_BG_DEEP :
 			       p == BG_WIDE ? UP_PRE_BIND_BG_WIDE :
@@ -520,7 +526,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			print_bg_stop(gen, &stop);
 		if (why == STOP)
 			break;
-		if ((single || p == BG_HALF || p == BG_WIDE || deep_mode(p)) && gen == 2) {
+		if ((single || p == BG_COMPACT || p == BG_HALF || p == BG_WIDE || deep_mode(p)) && gen == 2) {
 			rc = wait_stop(sig);
 			if (rc)
 				return rc;
@@ -589,7 +595,7 @@ int main(int argc, char **argv)
 	if (i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|proactive-aa-full|proactive-aa-75 [--node N | --scope N (proactive policies only)] [--single-wave]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|proactive-aa-full|proactive-aa-75 [--node N | --scope N (proactive policies only)] [--single-wave]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);
