@@ -15,10 +15,12 @@ cp "${BUSYBOX:?set BUSYBOX to static busybox}" "$run/root/bin/busybox"
 cp "$src/batch-init" "$run/root/init"
 cp "$src/../../../include/uapi/linux/upager_batch.h" "$run/include/linux/"
 cd "$run"
-for name in upager-quota mix-fixture batch-daemon batch-fixture pressure-fixture service-fixture upager-policyd policyd-fixture handoff-fixture swap-fixture age-pressure; do
-    "${CC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror -static -Iinclude \
-        "$src/$name.c" -o "root/bin/$name"
-done
+if [[ $suite != access-* ]]; then
+    for name in upager-quota mix-fixture batch-daemon batch-fixture pressure-fixture service-fixture upager-policyd policyd-fixture handoff-fixture swap-fixture age-pressure; do
+        "${CC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror -static -Iinclude \
+            "$src/$name.c" -o "root/bin/$name"
+    done
+fi
 if [[ $suite == mglru-epoch ]]; then
     "${CC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror -static -Iinclude \
         "$src/mglru-epoch-fixture.c" -o "root/bin/mglru-epoch-fixture"
@@ -28,6 +30,20 @@ if [[ $suite == mglru-file-cold0 || $suite == mglru-file-cold1 ]]; then
         "$src/mglru-file-fixture.c" -o "root/bin/mglru-file-fixture"
     "${CC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror -static -Iinclude \
         "$src/upager-mglrud.c" "$src/upager_mglru.c" -o "root/bin/upager-mglrud"
+fi
+if [[ $suite == access-observe ]]; then
+    "${CC:-gcc}" -std=gnu11 -O2 -Wall -Wextra -Werror -static -Iinclude \
+        "$src/access-pmu.c" -o root/bin/access-pmu
+    "${CC:-gcc}" -std=gnu11 -O2 -Wall -Wextra -Werror -static -Iinclude \
+        "$src/access-pte.c" "$src/upager_ring.c" "$src/upager_mglru.c" -o root/bin/access-pte
+elif [[ $suite == access-tie-cold[01] ]]; then
+    seed=${UPAGER_TIE_SEED:-12345}
+    [[ $seed =~ ^(0|[1-9][0-9]{0,9})$ && $seed -le 4294967295 ]] || exit 2
+    echo "$seed" >root/tie-seed
+    "${CC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror -static -Iinclude \
+        "$src/mglru-ringd-fixture.c" -o root/bin/mglru-ringd-fixture
+    "${CC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror -static -Iinclude \
+        "$src/upager-ringd.c" "$src/upager_ring.c" "$src/upager_mglru.c" -o root/bin/upager-ringd
 fi
 if [[ $suite == mglru-perf-probe ]]; then
     "${CC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror -static -Iinclude \
@@ -79,6 +95,9 @@ PY
 fi
 (cd root && find . -print0 | cpio --null -o -H newc --quiet | gzip -1 > ../initrd.gz)
 sha256sum bzImage initrd.gz root/init root/bin/* *.raw > manifest.before
+if [[ -f root/tie-seed ]]; then
+    sha256sum root/tie-seed >> manifest.before
+fi
 memory=(-m 768M)
 if [[ $nodes == 2 && $cpus == 2 ]]; then
     memory=(-m 1024M -object memory-backend-ram,id=m0,size=512M -object memory-backend-ram,id=m1,size=512M
@@ -88,11 +107,28 @@ if [[ $nodes == 2 && $cpus == 4 ]]; then
     memory=(-m 1024M -object memory-backend-ram,id=m0,size=512M -object memory-backend-ram,id=m1,size=512M
             -numa node,nodeid=0,cpus=0,cpus=2,memdev=m0 -numa node,nodeid=1,cpus=1,cpus=3,memdev=m1)
 fi
+# PEBS format is a non-migratable KVM CPU capability on some hosts.
+# Never request a format or MSR that the host has not exposed.
+cpu=host
+case "${UPAGER_QEMU_PEBS:-0}" in
+    0) ;;
+    1) cpu=host,migratable=off,pmu=on ;;
+    *) echo "invalid UPAGER_QEMU_PEBS" >&2; exit 2 ;;
+esac
+if [[ $suite == access-* ]]; then
+    printf 'cpu=%s\n' "$cpu" >qemu-cpu.txt
+fi
 timeout -k 5 120 "${QEMU:-qemu-system-x86_64}" \
-    -machine q35,accel=kvm -cpu host -smp "$cpus,maxcpus=$cpus" "${memory[@]}" \
+    -machine q35,accel=kvm -cpu "$cpu" -smp "$cpus,maxcpus=$cpus" "${memory[@]}" \
     -nographic -monitor none -nic none -nodefaults -no-reboot \
     -kernel bzImage -initrd initrd.gz -serial stdio "${drives[@]}" \
     -append 'console=ttyS0 rdinit=/init loglevel=3 upager_lab_driver=1 upager_pressure_guest=1 transparent_hugepage=never oops=panic panic=1' \
     </dev/null >serial.raw 2>qemu.err
 sha256sum serial.raw > manifest.after
+if [[ $suite == access-* ]]; then
+    sha256sum qemu-cpu.txt >> manifest.after
+fi
+if [[ $suite == access-* ]]; then
+    exec python3 -B "$src/check_access.py" "$suite" serial.raw "${seed:-}"
+fi
 python3 -B "$src/check_batch_run.py" "$suite" serial.raw

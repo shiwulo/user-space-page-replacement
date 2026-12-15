@@ -704,6 +704,15 @@ static void spawn_ringd_daemon(int *ring_fd_inout, struct line_reader *lr_out)
 		    snprintf(dones_str, sizeof(dones_str), "%u", (unsigned)WAVES) <= 0)
 			_exit(126);
 
+		const char *seed = getenv("UPAGER_TIE_SEED");
+		if (seed) {
+			execl("/bin/upager-ringd", "upager-ringd",
+			      "--ring-fd", ring_str, "--interval-ms", int_str,
+			      "--batch", batch_str, "--swappiness", "0",
+			      "--hold-ms", hold_str, "--max-dones", dones_str,
+			      "--tie-seed", seed, (char *)NULL);
+			_exit(127);
+		}
 		execl("/bin/upager-ringd", "upager-ringd",
 		      "--ring-fd", ring_str,
 		      "--interval-ms", int_str,
@@ -998,7 +1007,7 @@ static int run_owner_child(const char *mode, int cold1, int to_parent, int from_
 
 		/* Fault anonymous pressure pages one by one; stop immediately on reclaim. */
 		uint64_t t0 = now_ns();
-		uint64_t elapsed_ms = 0;
+		uint64_t elapsed_ms = 0, pressure_ns = 0;
 		unsigned pages_written = 0;
 		int triggered = 0;
 
@@ -1012,7 +1021,8 @@ static int run_owner_child(const char *mode, int cold1, int to_parent, int from_
 
 			if (!bm_eq(&cur_file, &file_before) || lr_poll_readable(&lr)) {
 				triggered = 1;
-				elapsed_ms = (now_ns() - t0) / UINT64_C(1000000);
+				pressure_ns = now_ns() - t0;
+				elapsed_ms = pressure_ns / UINT64_C(1000000);
 				break;
 			}
 			elapsed_ms = (now_ns() - t0) / UINT64_C(1000000);
@@ -1033,6 +1043,8 @@ static int run_owner_child(const char *mode, int cold1, int to_parent, int from_
 		struct bm256 file_after = resident_bm(file);
 		struct bm256 anon_after = resident_bm(anon);
 
+		if (getenv("UPAGER_TIE_SEED"))
+			printf("ACCESS_PRESSURE wave=%u pressure_ns=%" PRIu64 "\n", w + 1, pressure_ns);
 		/* Read DONE line from upager-ringd. */
 		lrc = lr_read_line(&lr, line, sizeof(line), DAEMON_LINE_TIMEOUT_MS);
 		check_owner(lrc == 1, "read DONE from daemon");
@@ -1207,6 +1219,34 @@ static int run_owner_child(const char *mode, int cold1, int to_parent, int from_
 
 	struct bm256 overlap_bm = bm_and(&wave_evicted_bm[0], &wave_evicted_bm[1]);
 	int waves_disjoint = bm_is_zero(&overlap_bm) ? 1 : 0;
+
+	/* Attribute demand readback to the exact set missing from each wave.
+	 * MADV_RANDOM keeps another wave's pages out of the readahead. */
+	if (getenv("UPAGER_TIE_SEED")) {
+		for (unsigned w = 0; w < 2; w++) {
+			struct bm256 before = resident_bm(file);
+			struct bm256 lost = bm_andnot(&wave_evicted_bm[w], &before);
+			uint64_t start = now_ns();
+
+			check_owner(bm_eq(&lost, &wave_evicted_bm[w]), "missing before refault");
+			for (unsigned p = 0; p < TEST_PAGES; p++) {
+				size_t off = (size_t)p * PAGE;
+
+				if (bm_test(&lost, p))
+					check_owner(((volatile unsigned char *)file)[off] ==
+						    tag(off), "refault data");
+			}
+			uint64_t elapsed = now_ns() - start;
+			struct bm256 after = resident_bm(file);
+			struct bm256 gained = bm_andnot(&after, &before);
+			char hex[65];
+
+			check_owner(bm_eq(&gained, &lost), "unexpected refault pages");
+			bm_fmt(&gained, hex);
+			printf("ACCESS_REFAULT wave=%u refault=%u mask=%s readback_ns=%" PRIu64
+			       "\n", w + 1, bm_popcount(&gained), hex, elapsed);
+		}
+	}
 
 	/* Full byte-by-byte readback verification of anon, file, and pressure pages. */
 	int data_ok = 1;
