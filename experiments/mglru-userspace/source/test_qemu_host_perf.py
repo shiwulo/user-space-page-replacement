@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0
-"""Synthetic HMP replies only. These checks do not measure hardware events."""
+"""Synthetic HMP and serial replies only. These checks do not measure hardware events."""
+from io import BytesIO
+import json
 import re
+import struct
 import unittest
+from unittest.mock import MagicMock, Mock, call, mock_open, patch
 
-from qemu_host_perf import check_layout, hva_to_gpa
+from qemu_host_perf import check_layout, hva_to_gpa, rotation_enabled, session
 
 
 BASE = 0x7F2000000000
@@ -106,7 +110,6 @@ class MonitorLayout(unittest.TestCase):
 
 class WindowAccounting(unittest.TestCase):
     def test_raw_pages_stay_on_private_channel(self):
-        from io import BytesIO
         from types import SimpleNamespace
         from qemu_host_perf import forward, RESULT
         row = (b"RESULT 1 samples=4 exact=4 nonzero=3 ram=1 lost=0 overflow=0 err=0 "
@@ -134,6 +137,98 @@ class WindowAccounting(unittest.TestCase):
                 gpa_report(gpa, epoch, sent, f"access-tie-cold{side}")
         with self.assertRaises(ValueError):
             gpa_report(gpa.replace("young=4", "young=3"), 2, 6, "access-tie-cold0")
+
+
+class Rotation(unittest.TestCase):
+    argv = ["-machine", "q35,accel=tcg,memory-backend=upager.ram,max-ram-below-4g=2G"]
+    requests = b"OPEN 1\nSTART 1\nSTOP 1\nSTART 2\nSTOP 2\nACK 2\n"
+
+    def test_rotation_restrictions(self):
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertFalse(rotation_enabled([]))
+        for mode, feed, argv in [
+                ("bad", "host-protect", self.argv),
+                ("quick", "host-linux", self.argv),
+                ("minute", "host-shadow", ["-machine", "q35,accel=kvm"]),
+                ("minute", "host-protect", self.argv + ["-accel", "kvm"]),
+                ("quick", "host-shadow", ["-machine", "q35,accel=tcg:kvm"])]:
+            with self.subTest(mode=mode, feed=feed, argv=argv), \
+                    patch.dict("os.environ", {"UPAGER_ROTATE": mode, "UPAGER_ACCESS_FEED": feed}), \
+                    self.assertRaises(ValueError):
+                rotation_enabled(argv)
+
+    def simulate(self, mode="minute", feed="host-protect", *, drift=None, missing_ack=False,
+                 failed_setup=False, error=None):
+        conn = MagicMock()
+        conn.getsockopt.return_value = struct.pack("3i", 12, 0, 0)
+        peer = conn.makefile.return_value.__enter__.return_value
+        requests = self.requests * 3
+        if missing_ack:
+            requests = requests.replace(b"ACK 2\n", b"", 1)
+        peer.readline.side_effect = BytesIO(requests).readline
+        machine = Mock()
+        machine.call.return_value = [{"cpu-index": 0, "thread-id": 13}]
+        layouts = [replies(BASE + (4096 if i == drift else 0)) for i in range(6)]
+        machine.hmp.side_effect = [d[cmd] for d in layouts for cmd in d]
+        wire = b"READY errno=0\n"
+        expected = [wire]
+        reverse = {}
+        for i, gpa in ((1, 0x100a07), (2, 0x100b0f)):
+            reverse[f"gpa2hva {gpa:#x}"] = (
+                f"Host virtual address for {gpa:#x} (upager.ram) is {BASE + gpa:#x}\n")
+            start = b"STARTED %d\n" % i
+            row = (b"RESULT %d samples=1 exact=1 nonzero=1 ram=1 lost=0 overflow=0 err=0 "
+                   b"cycles=500 cycles_err=0 sent=1 pages=00100" % i)
+            wire += start + b"TIMES 10 20\nAUDIT %016x\n" % (BASE + gpa) + row + b"\n"
+            expected.extend((start, row + b"%02x\n" % (gpa & 255)))
+        machine.hmp_many.side_effect = lambda lines: {s: reverse[s] for s in lines}
+        monitors = [MagicMock() for _ in range(3)]
+        for i, process in enumerate(monitors):
+            proc = process.__enter__.return_value
+            proc.stdin = BytesIO()
+            proc.stdout = BytesIO(b"READY errno=6\n" if failed_setup and i == 1 else wire)
+            proc.wait.return_value = proc.poll.return_value = 0
+        with patch.dict("os.environ", {"UPAGER_ROTATE": mode, "UPAGER_ACCESS_FEED": feed}), \
+                patch("qemu_host_perf.subprocess.Popen", side_effect=monitors) as popen, \
+                patch("builtins.open", mock_open()) as files, \
+                patch("qemu_host_perf.Path.write_text") as write:
+            self.assertTrue(rotation_enabled(self.argv))
+            if error:
+                with self.assertRaisesRegex(ValueError, error):
+                    session(machine, conn, ["offline"])
+                write.assert_not_called()
+                return
+            session(machine, conn, ["offline"])
+            conn.makefile.assert_called_once_with("rwb")
+            conn.settimeout.assert_called_once_with(90)
+            files.assert_called_once_with("host-perf.log", "xb")
+            self.assertEqual(machine.call.call_args_list, [call("query-cpus-fast")] * 3)
+            self.assertEqual(machine.hmp.call_count, 6 * len(replies()))
+            self.assertEqual(popen.call_count, 3)
+            for process in monitors:
+                proc = process.__enter__.return_value
+                self.assertEqual(proc.stdin.getvalue(), b"SETUP 12 13 %d\n" % BASE +
+                                 b"START 1\nSTOP 1\nSTART 2\nSTOP 2\n")
+                proc.wait.assert_called_once_with(3)
+            self.assertEqual(peer.write.call_args_list, [call(s) for s in expected] * 3)
+            redacted = [call(s.rstrip().split(b" pages=")[0] + b"\n") for s in expected]
+            self.assertEqual(files.return_value.write.call_args_list, (redacted + [call(b"ACK 2\n")]) * 3)
+            write.assert_called_once()
+            self.assertEqual(json.loads(write.call_args.args[0]),
+                             dict(bytes=END, backend="upager.ram", excluded_low_bytes=LOW,
+                                  checks_per_pass=6, passes=6, stable=True, linear=True, vcpu=0))
+
+    def test_three_rounds(self):
+        self.simulate("minute", "host-protect")
+        self.simulate("quick", "host-shadow")
+
+    def test_mapping_drift_between_and_within_rounds(self):
+        self.simulate(drift=2, error="RAM layout changed between rounds")
+        self.simulate(drift=5, error="RAM layout changed")
+
+    def test_incomplete_rotation(self):
+        self.simulate(missing_ack=True, error="unexpected guest perf request")
+        self.simulate(failed_setup=True, error="rotation helper unavailable")
 
 
 if __name__ == "__main__":

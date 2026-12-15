@@ -241,6 +241,47 @@ static int counter_noexit(const char *path, const char *key, unsigned long *out)
 	return -1;
 }
 
+/* The rotation test uses a fresh cgroup and only two direct charges.
+ * A memory.stat read may still precede the periodic per-CPU flush. Wait
+ * only after the timed write. The full snapshot below remains mandatory.
+ */
+static char rotate_report[WAVES][96];
+static unsigned int rotate_count;
+
+static int rotate_stats(unsigned long before)
+{
+	unsigned long first = 0, steal, direct;
+	unsigned int retries = 0;
+
+	for (;;) {
+		if (counter_noexit(CG "memory.stat", "pgsteal", &steal) ||
+		    counter_noexit(CG "memory.stat", "pgsteal_direct", &direct) ||
+		    steal < before || direct < before ||
+		    steal - before > UP_MGLRU_BATCH || direct - before > UP_MGLRU_BATCH)
+			return -1;
+		if (!retries)
+			first = steal;
+		if (steal - before == UP_MGLRU_BATCH && direct == steal)
+			break;
+		if (retries == 96 || usleep(25000))
+			return -1;
+		retries++;
+	}
+	/* The owner and daemon still share stderr. Publish after waitpid so
+	 * a snapshot cannot split one of the daemon's multi-write records.
+	 */
+	if (rotate_count >= WAVES)
+		return -1;
+	int n = snprintf(rotate_report[rotate_count], sizeof(rotate_report[0]),
+			 "ROTATE_STATS before=%lu first=%lu retries=%u after=%lu\n",
+			 before, first, retries, steal);
+
+	if (n < 0 || (size_t)n >= sizeof(rotate_report[0]))
+		return -1;
+	rotate_count++;
+	return 0;
+}
+
 static int write_full_noexit(int fd, const void *buf, size_t n)
 {
 	const unsigned char *p = buf;
@@ -1582,7 +1623,8 @@ int main(int argc, char **argv)
 
 		unsigned long max2 = 0, scan2 = 0, steal2 = 0, dscan2 = 0, dsteal2 = 0;
 
-		if (read_u64_file_noexit(CG "memory.current", &cg.cur_after) != 0 ||
+		if ((getenv("UPAGER_ROTATE") && rotate_stats(steal0)) ||
+		    read_u64_file_noexit(CG "memory.current", &cg.cur_after) != 0 ||
 		    counter_noexit(CG "memory.events", "max", &max2) != 0 ||
 		    counter_noexit(CG "memory.events", "oom", &cg.oom_total) != 0 ||
 		    counter_noexit(CG "memory.events", "oom_kill", &cg.oom_kill_total) != 0 ||
@@ -1630,5 +1672,7 @@ int main(int argc, char **argv)
 		return WEXITSTATUS(status);
 	if (!WIFEXITED(status) || parent_err)
 		return 2;
+	for (unsigned int i = 0; i < rotate_count; i++)
+		fputs(rotate_report[i], stderr);
 	return 0;
 }

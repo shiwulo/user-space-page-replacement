@@ -44,6 +44,15 @@ fi
 echo 0 >/sys/kernel/mm/lru_gen/enabled
 test "$($b cat /sys/kernel/mm/lru_gen/enabled)" = 0x0000
 echo BATCH_BOOT "$($b uname -r)"
+if [ -f /rotate ]; then
+    read -r UPAGER_ROTATE </rotate
+    read -r UPAGER_TIE_SEED </tie-seed
+    read -r UPAGER_ACCESS_FEED </access-feed
+    export UPAGER_ROTATE UPAGER_TIE_SEED UPAGER_ACCESS_FEED
+    /bin/access-rotate "$UPAGER_ROTATE"
+    echo BATCH_COMPLETE failed=0
+    exit 0
+fi
 cases="off zero bad silent disconnect duplicate random cold drain"
 target=128
 if [ -f /large ]; then

@@ -5,6 +5,15 @@ set -euo pipefail
 umask 077
 src=$(cd "$(dirname "$0")" && pwd)
 suite=${1:-}
+rotate=${UPAGER_ROTATE:-}
+timeout_s=120
+if [[ -n $rotate ]]; then
+    [[ ( $rotate == minute || $rotate == quick ) && $suite == access-tie-cold0 &&
+       ${UPAGER_HOST_ACCEL:-} == tcg && ${UPAGER_ACCESS_PATH:-0} == 0 &&
+       ( ${UPAGER_ACCESS_FEED:-} == host-shadow || ${UPAGER_ACCESS_FEED:-} == host-protect ) ]] ||
+        { echo "rotation requires TCG, tagged feed and access-tie-cold0" >&2; exit 2; }
+    timeout_s=260
+fi
 layout=$(python3 -B "$src/batch_suites.py" "$suite")
 read -r disk cpus nodes <<<"$layout"
 run=$(mktemp -d "$PWD/batch-run.XXXXXXXX")
@@ -78,6 +87,11 @@ elif [[ $suite == access-tie-cold[01] ]]; then
     seed=${UPAGER_TIE_SEED:-12345}
     [[ $seed =~ ^(0|[1-9][0-9]{0,9})$ && $seed -le 4294967295 ]] || exit 2
     echo "$seed" >root/tie-seed
+    if [[ -n $rotate ]]; then
+        echo "$rotate" >root/rotate
+        "${CC:-gcc}" -std=gnu11 -O2 -Wall -Wextra -Werror -static \
+            "$src/access-rotate.c" -o root/bin/access-rotate
+    fi
     feed=${UPAGER_ACCESS_FEED:-}
     case "$feed" in
         "") ;;
@@ -143,6 +157,9 @@ fi
 sha256sum bzImage initrd.gz root/init root/bin/* *.raw > manifest.before
 if [[ -f root/tie-seed ]]; then
     sha256sum root/tie-seed >> manifest.before
+    if [[ -n $rotate ]]; then
+        sha256sum root/rotate >> manifest.before
+    fi
     if [[ -f root/access-feed ]]; then
         sha256sum root/access-feed >> manifest.before
     fi
@@ -195,7 +212,7 @@ if [[ $suite == access-* ]]; then
     fi
     printf 'cpu=%s\n' "$cpu" >qemu-cpu.txt
 fi
-timeout -k 5 120 "${launcher[@]}" "${QEMU:-qemu-system-x86_64}" \
+timeout -k 5 "$timeout_s" "${launcher[@]}" "${QEMU:-qemu-system-x86_64}" \
     -machine "$machine" -cpu "$cpu" -smp "$cpus,maxcpus=$cpus" "${memory[@]}" \
     -nographic -monitor none -nic none -nodefaults -no-reboot \
     -kernel bzImage -initrd initrd.gz -serial stdio "${drives[@]}" \
@@ -211,7 +228,9 @@ fi
 if [[ $suite == access-* ]]; then
     sha256sum qemu-cpu.txt >> manifest.after
 fi
-if [[ ${UPAGER_ACCESS_PATH:-0} == 1 ]]; then
+if [[ -n $rotate ]]; then
+    exec python3 -B "$src/check_rotate.py" "$rotate" .
+elif [[ ${UPAGER_ACCESS_PATH:-0} == 1 ]]; then
     exec python3 -B "$src/check_access_matrix.py" --path-case "$suite" .
 elif [[ $suite == access-scan-path ]]; then
     exec python3 -B "$src/check_native_path.py" "$suite" serial.raw "$flow"

@@ -17,6 +17,7 @@ RESULT = (r"RESULT {i} samples=\d+ exact=\d+ nonzero=\d+ ram=\d+ lost=\d+ "
           r"overflow=\d+ err=\d+ cycles=\d+ cycles_err=\d+ sent=\d+ pages=[0-9a-f]*\n")
 MAX_SAMPLES = (256 << 10) // 24  # host-vcpu-perf.c ring and TID + ADDR layout
 MAX_PAGES = 32
+TAGGED_FEEDS = ("host-shadow", "host-protect")
 
 
 def require(ok, reason):
@@ -175,44 +176,73 @@ def forward(proc, peer, command, pattern, log, *, tagged=None):
     return reply
 
 
+def rotation_enabled(argv=None):
+    mode = os.getenv("UPAGER_ROTATE", "")
+    if not mode:
+        return False
+    require(mode in ("minute", "quick"), "unknown rotation mode")
+    require(os.getenv("UPAGER_ACCESS_FEED") in TAGGED_FEEDS, "rotation requires tagged feed")
+    if argv is not None:
+        require(argv.count("-machine") == 1 and "-accel" not in argv and
+                argv.index("-machine") + 1 < len(argv) and
+                [opt for opt in argv[argv.index("-machine") + 1].split(",")
+                 if opt.startswith("accel=")] == ["accel=tcg"], "rotation requires TCG")
+    return True
+
+
+def sample_round(machine, peer, helper, log, tgid, tagged, previous):
+    read_guest(peer, "OPEN 1")
+    # The guest supplies no TID, event, addresses, file paths or QMP commands.
+    vcpu = [c["thread-id"] for c in machine.call("query-cpus-fast") if c["cpu-index"] == 0]
+    require(len(vcpu) == 1 and vcpu[0] != tgid, "vCPU identity")
+    base = check_layout(machine.hmp)
+    require(previous is None or previous == base, "RAM layout changed between rounds")
+    with subprocess.Popen(helper, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as monitor:
+        try:
+            ready = forward(monitor, peer, f"SETUP {tgid} {vcpu[0]} {base}", r"READY errno=\d+\n", log)
+            if ready != b"READY errno=0\n":
+                return None
+            for i in (1, 2):
+                for op in ("START", "STOP"):
+                    cmd = f"{op} {i}"
+                    read_guest(peer, cmd)
+                    pattern = f"STARTED {i}\n" if op == "START" else RESULT.format(i=i)
+                    audit = (machine.hmp, base, i, machine.hmp_many) if tagged and op == "STOP" else None
+                    forward(monitor, peer, cmd, pattern, log, tagged=audit)
+            require(monitor.wait(3) == 0, "host perf helper failed")
+            if tagged:
+                # The ACK confirms the guest UART drained the final response.
+                read_guest(peer, "ACK 2")
+                log.write(b"ACK 2\n")
+                log.flush()
+        finally:
+            if monitor.poll() is None:
+                monitor.terminate()
+    require(check_layout(machine.hmp) == base, "RAM layout changed")
+    return base
+
+
 def session(machine, conn, helper):
-    tagged = os.getenv("UPAGER_ACCESS_FEED") in ("host-shadow", "host-protect")
+    rounds = 3 if rotation_enabled() else 1
+    tagged = os.getenv("UPAGER_ACCESS_FEED") in TAGGED_FEEDS
     tgid, _, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-    conn.settimeout(40)
+    conn.settimeout(90 if rounds > 1 else 40)
+    # Keep one buffered stream so the next OPEN cannot be lost to read-ahead.
     with conn.makefile("rwb") as peer, open("host-perf.log", "xb") as log:
-        read_guest(peer, "OPEN 1")
-        # The guest supplies no TID, event, addresses, file paths or QMP commands.
-        vcpu = [c["thread-id"] for c in machine.call("query-cpus-fast") if c["cpu-index"] == 0]
-        require(len(vcpu) == 1 and vcpu[0] != tgid, "vCPU identity")
-        base = check_layout(machine.hmp)
-        with subprocess.Popen(helper, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as monitor:
-            try:
-                ready = forward(monitor, peer, f"SETUP {tgid} {vcpu[0]} {base}", r"READY errno=\d+\n", log)
-                if ready != b"READY errno=0\n":
-                    return  # let the guest finish the PTE control
-                for i in (1, 2):
-                    for op in ("START", "STOP"):
-                        cmd = f"{op} {i}"
-                        read_guest(peer, cmd)
-                        pattern = f"STARTED {i}\n" if op == "START" else RESULT.format(i=i)
-                        audit = (machine.hmp, base, i, machine.hmp_many) if tagged and op == "STOP" else None
-                        forward(monitor, peer, cmd, pattern, log, tagged=audit)
-                require(monitor.wait(3) == 0, "host perf helper failed")
-                if tagged:
-                    # Closing the socket immediately after the final flush
-                    # can race the guest UART draining the remaining bytes.
-                    read_guest(peer, "ACK 2")
-                    log.write(b"ACK 2\n")
-            finally:
-                if monitor.poll() is None:
-                    monitor.terminate()
-        require(check_layout(machine.hmp) == base, "RAM layout changed")
+        base = None
+        for _ in range(rounds):
+            base = sample_round(machine, peer, helper, log, tgid, tagged, base)
+            if base is None:
+                require(rounds == 1, "rotation helper unavailable")
+                return  # let the guest finish the PTE control
         Path("qemu-ram.json").write_text(json.dumps(
             dict(bytes=SIZE, backend="upager.ram", excluded_low_bytes=LOW, checks_per_pass=len(CHECKS),
-                 passes=2, stable=True, linear=True, vcpu=0), sort_keys=True) + "\n", encoding="ascii")
+                 passes=2 * rounds, stable=True, linear=True, vcpu=0), sort_keys=True) + "\n", encoding="ascii")
 
 
 def main(argv, run_session=session):
+    rotating = rotation_enabled(argv)
+    require(not rotating or run_session is session, "unexpected rotation handler")
     require(not Path.cwd().stat().st_mode & 0o077, "private run directory required")
     require(argv.count("-serial") == 1 and argv[argv.index("-serial") + 1] == "stdio",
             "dedicated second serial port required")
@@ -240,7 +270,7 @@ def main(argv, run_session=session):
                     machine = Qmp(p)
                     with server.accept()[0] as peer:
                         run_session(machine, peer, helper)
-                        require(p.wait(25) == 0, "guest failed")
+                        require(p.wait(90 if rotating else 25) == 0, "guest failed")
                 finally:
                     if p.poll() is None:
                         p.terminate()
@@ -255,7 +285,7 @@ def timeout(signum, frame):
 
 if __name__ == "__main__":
     signal.signal(signal.SIGALRM, timeout)
-    signal.alarm(85)
+    signal.alarm(240 if os.getenv("UPAGER_ROTATE") else 85)
     try:
         main(sys.argv[1:])
     except (ValueError, OSError, subprocess.SubprocessError) as exc:

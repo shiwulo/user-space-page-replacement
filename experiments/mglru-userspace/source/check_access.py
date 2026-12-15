@@ -41,14 +41,19 @@ def csv(values):
     return ",".join(map(str, values))
 
 
-def transcript(path, mode):
+def boot_records(path):
     lines = Path(path).read_bytes().decode("ascii", errors="replace").splitlines()
     require(not any(re.search(r"BUG:|Oops:|WARNING:|Kernel panic", line)
                     for line in lines), "kernel diagnostic")
     start = [i for i, line in enumerate(lines) if line.startswith("BATCH_BOOT ")]
     require(len(start) == 1, "missing or repeated boot")
-    require(not any("ACCESS_" in line for line in lines[:start[0]]), "foreign records")
-    lines = lines[start[0] + 1:]
+    require(not any("ACCESS_" in line or line.startswith(("ROTATE_", "MGLRU_RINGD_"))
+                    for line in lines[:start[0]]), "foreign records")
+    return lines[start[0] + 1:]
+
+
+def transcript(path, mode):
+    lines = boot_records(path)
     require(lines[:1] == [f"START {mode}"] and lines[-3:] == [
         f"END {mode} 0", "BATCH_COMPLETE failed=0", "reboot: Power down"
     ], "incomplete or failed guest")
@@ -130,7 +135,7 @@ def gpa_report(line, seq, sent, mode):
     return matched
 
 
-def host_evidence(run, lines, tagged=False):
+def host_reply(lines, tagged):
     rows = [line for line in lines if line.startswith("ACCESS_HOST ")]
     require(len(rows) == 2, "two host reports required")
     reply = ["READY errno=0"]
@@ -139,11 +144,17 @@ def host_evidence(run, lines, tagged=False):
         reply += [f"STARTED {i}", row.replace("ACCESS_HOST window=", "RESULT ", 1)]
     if tagged:
         reply.append("ACK 2")
+    return reply
+
+
+def host_session(run, phases, tagged):
+    """Join all windows in order to the host log and one VM's RAM audits."""
+    reply = [row for lines in phases for row in host_reply(lines, tagged)]
     require((run / "host-perf.log").read_text("ascii").splitlines() == reply,
             "host and guest window reports differ")
     layout = json.loads((run / "qemu-ram.json").read_text("ascii"))
     require(layout == dict(bytes=2 << 30, backend="upager.ram", excluded_low_bytes=1 << 20,
-                           checks_per_pass=6, passes=2, stable=True, linear=True, vcpu=0),
+                           checks_per_pass=6, passes=2 * len(phases), stable=True, linear=True, vcpu=0),
             "unverified RAM layout")
     memory = (run / "qemu-memory.txt").read_text("ascii")
     accel = "tcg" if memory.startswith("q35,accel=tcg,") else "kvm"
@@ -154,6 +165,11 @@ def host_evidence(run, lines, tagged=False):
     cpu = (run / "qemu-cpu.txt").read_text("ascii")
     require(cpu in (("cpu=max\n",) if accel == "tcg" else
                     ("cpu=host\n", "cpu=host,migratable=off,pmu=on\n")), "CPU/accelerator pair")
+    return accel
+
+
+def host_evidence(run, lines, tagged=False):
+    accel = host_session(run, [lines], tagged)
     matches = [int(r.split("matched=")[1].split()[0]) for r in lines if r.startswith("ACCESS_GPA ")]
     require(len(matches) == 2, "GPA window count")
     if accel == "tcg":
@@ -247,7 +263,7 @@ def tagged_window(lines, ordered, seq, feed, first, previous=0):
     return previous
 
 
-def ties(lines, mode, seed, feed="", *, regular=False):
+def ties(lines, mode, seed, feed="", *, regular=False, sample_window=None):
     prefix = "regular-" if regular else "access-tie-"
     require(mode in (prefix + "cold0", prefix + "cold1"), "invalid tie direction")
     require(not (regular and feed), "regular-file replay requires PTE-only samples")
@@ -261,6 +277,10 @@ def ties(lines, mode, seed, feed="", *, regular=False):
     waves = []
     setup = []
     previous = 0
+    if sample_window is not None:
+        begin, end = sample_window
+        require(feed in TAGGED and 0 < begin < end <= MASK, "invalid sampling interval")
+        previous = begin - 1
     for seq in range(1, 5):
         if feed == "host-linux" and seq in (2, 3):
             require(len(lines) > len(ordered), "missing host report")
@@ -300,6 +320,8 @@ def ties(lines, mode, seed, feed="", *, regular=False):
         waves.append(slots)
         candidates.difference_update(slots)
         seed += 1
+    if sample_window is not None:
+        require(previous <= end, "tagged window beyond phase")
     if setup and setup[0][0] != "missing_window":
         require(len(set(setup)) == 1, "feed initialization changed")
     elif setup and feed != "host-linux":
