@@ -52,3 +52,7 @@ qd-direct-window0 與 qd-direct-window1 將 --range-epoch 設為 2。daemon 以�
 ## 重讀前輪的配對測量
 
 以相同核心分別執行 qd-direct-revisit0、qd-direct-return0、qd-direct-revisit1、qd-direct-return1。revisit 只看當輪，return 看兩輪。將四個 runner 輸出目錄交給 `python3 -B "$s/compare_revisit.py" "$A" "$B" "$C" "$D"`。程式重播每窗，核對輸出目錄裡的核心、工作程序、daemon、資料磁碟指紋，同方向逐筆比較候選頁序、取樣、政策參數與各類實取總量。程序與 cgroup 各自核對缺頁，並在完整讀回前單列重讀成本。逐次核心供給上限可不同。保留原始執行目錄才可進行配對。
+
+## 同類跨窗選頁
+
+qd-direct-pool0、qd-direct-pool1 使用 --range-epoch pool，把匿名兩類分別視為 2048 個候選，依提供的順序選 1536 個合格頁。qd-direct-dense0、qd-direct-dense1 使用 --range-epoch all，檔案兩類也這樣選。每類首個活躍窗的前 64 個位置仍保留。這兩個選項均保留前輪取樣，需搭配單次取鎖。命令 98 允許單窗 0 至 512 頁，逐類驗總額後才壓縮，既有命令 94 仍限制每窗 384 頁。合格總量不足時 daemon 回報 ENOSPC，未覆蓋的請求沿用核心備援。

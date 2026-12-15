@@ -141,6 +141,49 @@ int main(void)
 	assert(select_stride(37, -1, q, r) == ERANGE);
 	short_result = 1;
 	assert(select_stride(37, -1, q, r) == EPROTO);
+	/* Direct pooled mode may leave a window empty, never a class short. */
+	short_result = 0;
+	delta_file = 0;
+	range_epoch = 2;
+	shift = 0;
+	assert(!region_offsets(37, q));
+	memset(previous_anon, 0, sizeof(previous_anon));
+	memset(young_masks, 0, sizeof(young_masks));
+	memset(young_masks[0], 255, sizeof(young_masks[0]));
+	assert(select_anon(r) == ENOSPC);
+	pooled = 1;
+	for (unsigned i = 0; i < 16; i++)
+		q[i].limit = 512;
+	assert(!select_anon(r));
+	for (unsigned j = 0; j < 8; j++) {
+		assert(!r.masks[0].mask[j]);
+		for (unsigned k = 1; k <= 3; k++)
+			assert(r.masks[k].mask[j] == UINT64_MAX);
+	}
+	previous_anon[512/8] = 1;
+	assert(select_anon(r) == ENOSPC);
+	previous_anon[512/8] = 0;
+	memset(young_masks[4], 255, sizeof(young_masks[4]));
+	assert(!select_anon(r));
+	young_masks[5][0] = 1;
+	assert(select_anon(r) == ENOSPC);
+
+	/* The mock marks offset 1 in every 16. Excluding [0,410) removes
+	 * 384 more pages in addition to those 128 current observations.
+	 */
+	memset(previous_file, 0, sizeof(previous_file));
+	memset(previous_file, 255, 51);
+	previous_file[51] = 3;
+	assert(select_stride(37, -1, q, r) == ENOSPC);
+	pool_files = 1;
+	assert(!select_stride(37, -1, q, r));
+	unsigned picked = 0;
+	for (unsigned k = 4; k < 8; k++)
+		for (unsigned j = 0; j < 8; j++)
+			picked += __builtin_popcountll(r.masks[k].mask[j]);
+	assert(picked == 1536);
+	previous_file[51] |= 4;
+	assert(select_stride(37, -1, q, r) == ENOSPC);
 	assert(!close(fd) && !unlink(name));
 	assert(read_exclusions(name) == ENOENT);
 	return 0;

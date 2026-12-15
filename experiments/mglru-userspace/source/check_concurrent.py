@@ -139,7 +139,9 @@ def verify_concurrent(take, suite):
     no_extra = suite in ("qd-direct-noextra0", "qd-direct-noextra1")
     miss_probe = no_extra or suite in ("qd-direct-miss0", "qd-direct-miss1")
     flush_epoch = suite in ("qd-direct-flush0", "qd-direct-flush1")
-    retained = suite in ("qd-direct-return0", "qd-direct-return1")
+    dense = suite in ("qd-direct-dense0", "qd-direct-dense1")
+    pooled = dense or suite in ("qd-direct-pool0", "qd-direct-pool1")
+    retained = pooled or suite in ("qd-direct-return0", "qd-direct-return1")
     revisit = retained or suite in ("qd-direct-revisit0", "qd-direct-revisit1")
     window = retained or suite in ("qd-direct-window0", "qd-direct-window1")
     restore = revisit or window or suite in ("qd-direct-readback0", "qd-direct-readback1")
@@ -196,13 +198,14 @@ def verify_concurrent(take, suite):
     if touch or stride:
         for side in range(2) if both else (high,):
             reads = 48 if adaptive and side != high else 192
+            touched = 372 if dense and side == high else reads
             if reset_refs and not renew:
                 check(take("MIX_EPOCH ") == f"MIX_EPOCH side={side} resets=3", suite)
             if cool and not sample:
                 check(take("MIX_COLD ") ==
                       f"MIX_COLD side={side} phase=2 first={3+5*side} stride=32 pages=96", suite)
             check(take("MIX_TOUCH ") ==
-                  f"MIX_TOUCH side={side} stride={0 if bitmap else 16} reads={reads} lost=0", suite)
+                  f"MIX_TOUCH side={side} stride={0 if bitmap else 16} reads={touched} lost=0", suite)
             if stride:
                 from check_stride import read_absent, read_demotions
                 if anon_map:
@@ -211,6 +214,11 @@ def verify_concurrent(take, suite):
                 if page_flags:
                     demoted[side] = read_demotions(take, side)
                 absent[side] = read_absent(take, side, bitmap, reads, delta_file)
+                if dense:
+                    check(demoted[side].isdisjoint(range(3136, 3328)), "dense file demotions")
+                    check(anon_delta[side].isdisjoint(range(7936, 8128)), "dense anonymous demotions")
+                    if side == high:
+                        check(absent[side].isdisjoint(range(192)), "dense file losses")
     v0, before = snapshot(take, 0, direct=direct)
     writers, clusters = [], []
     ns = overlap(take, writers, direct, charge, fixed)
@@ -233,7 +241,7 @@ def verify_concurrent(take, suite):
         if direct:
             policy = "tail-full" if not ratio and side == high else "tail-half"
         gens = verify_daemon(take, policy, timed=timed, audit_file=audit, long_direct=direct_retry or suite[:-1] == "qd-direct-long",
-                             high=high if adaptive else None, shift=shift, auto_volume=auto_scan, auto_age=auto_age, mapped=mapped, region=region, protect=protect, recent=2 if retain else int(recent), observe=observe, reserve=reserve and not no_extra, trace_try=trace_try and not no_extra, sample=sample, sample_file=sample_file, delta_file=delta_file, meter=meter, lanes=lanes, single_try=single_try, reset_refs=reset_refs, renew=renew and not rearm, flush_epoch=flush_epoch, rearm=rearm, keep_window=window,
+                             high=high if adaptive else None, shift=shift, auto_volume=auto_scan, auto_age=auto_age, mapped=mapped, region=region, protect=protect, recent=2 if retain else int(recent), observe=observe, reserve=reserve and not no_extra, trace_try=trace_try and not no_extra, sample=sample, sample_file=sample_file, delta_file=delta_file, meter=meter, lanes=lanes, single_try=single_try, reset_refs=reset_refs, renew=renew and not rearm, flush_epoch=flush_epoch, rearm=rearm, keep_window=window, pooled=pooled, dense=dense,
                              percent=(25 if side == high or volume else 12) if ratio and not adaptive else 0,
                              volume=(100 if side == high else 75) if volume else 0,
                              stride=side if side in absent else None, bitmap="both" if both else bitmap)
@@ -267,6 +275,8 @@ def verify_concurrent(take, suite):
                         check(anon_delta[side].isdisjoint(anon_history(side, len(gens)-2)), "older anonymous read")
                     if window or (recent and not reset_refs):
                         check(anon_delta[side].isdisjoint(anon_history(side, len(gens)-1)), "prior anonymous read")
+                    if pooled:
+                        check(anon_delta[side].isdisjoint(range(192)), "dense reads lost")
                     check(anon_delta[side].isdisjoint(anon_history(side, len(gens))), "protected anonymous page")
                 ia, aa = live["anon_queues"]
                 if reset_refs or (cool and not sample):

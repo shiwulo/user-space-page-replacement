@@ -497,6 +497,8 @@ struct up_region_epoch {
 /* Same reply as VOLUME. Permit four additional nonblocking lock attempts
  * only for this direct-reclaim target while its policy is committed.
  */
+/* DIRECT_ONCE with a 1536-page total per class across four masks. */
+#define UP_PRE_BIND_DIRECT_POOL _IOW(0xb7, 98, struct up_node_bind)
 /* Same lanes and meters as DIRECT_TRY, no additional lock attempts. */
 #define UP_PRE_BIND_DIRECT_ONCE _IOW(0xb7, 94, struct up_node_bind)
 #define UP_PRE_BIND_DIRECT_TRY _IOW(0xb7, 87, struct up_node_bind)

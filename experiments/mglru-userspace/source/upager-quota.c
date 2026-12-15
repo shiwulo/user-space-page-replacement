@@ -336,6 +336,8 @@ static unsigned file_picks(enum policy p, unsigned n)
 	return p == BG_SPAN_HALF ? (n + 1) / 2 : n;
 }
 
+static int pooled, pool_files;
+
 static int prepare(const struct up_batch_offer *q, struct reply r,
 		   enum policy policy, uint64_t last)
 {
@@ -359,7 +361,7 @@ static int prepare(const struct up_batch_offer *q, struct reply r,
 
 		if (q[k].seq != q[0].seq + k || !count || count > 512 ||
 		    (count != 512 && (!span || k + 1 != r.offers)) ||
-		    q[k].limit != (span ? count : limit))
+		    q[k].limit != (pooled || span ? count : limit))
 			return EPROTO;
 		for (unsigned i = 0; i < count; i++) {
 			unsigned f = q[k].flags[i];
@@ -1155,12 +1157,16 @@ static void remember_window(void)
 
 static int select_anon(struct reply r)
 {
+	unsigned left = 0;
+
 	for (unsigned k = 0; k < 8; k++) {
 		struct up_batch_reply *m = &r.masks[k < 4 ? k : k+8];
 		unsigned picked = 0;
 
+		if (k % 4 == 0)
+			left = 1536;
 		memset(m->mask, 0, sizeof(m->mask));
-		for (unsigned j = k == 4 ? 64 : 0; j < 512 && picked < 384; j++) {
+		for (unsigned j = k == 4 ? 64 : 0; j < 512 && picked < (pooled ? left : 384); j++) {
 			unsigned page = region_ids[k][j];
 
 			if (sample_young) {
@@ -1174,7 +1180,9 @@ static int select_anon(struct reply r)
 			m->mask[j/64] |= UINT64_C(1) << (j%64);
 			picked++;
 		}
-		if (picked != 384)
+		if (pooled)
+			left -= picked;
+		if (pooled ? (k % 4 == 3 && left) : picked != 384)
 			return ENOSPC;
 	}
 	return 0;
@@ -1232,10 +1240,15 @@ static unsigned heat_percent(unsigned marked)
 
 static int select_stride(int fd, int disk, const struct up_batch_offer *q, struct reply r)
 {
+	unsigned left = 0;
+
 	if (sample_file)
 		memset(exclusions, 0, sizeof(exclusions));
 	for (unsigned k = 0; k < (mapped_age ? 8U : 4U); k++) {
 		unsigned w = k + 4, selected = 0;
+		if (k % 4 == 0)
+			left = 1536;
+		unsigned target = pool_files ? left : pooled ? 384 : q[w].limit;
 		struct up_batch_reply *m = &r.masks[w];
 
 		memset(m->mask, 0, sizeof(m->mask));
@@ -1264,7 +1277,7 @@ static int select_stride(int fd, int disk, const struct up_batch_offer *q, struc
 						return ERANGE;
 			memcpy(&file_ids[k][j], ix.index, sizeof(ix.index));
 		}
-		for (unsigned j = k == 4 ? 64 : 0; j < UP_BATCH_MAX && selected < q[w].limit; j++) {
+		for (unsigned j = k == 4 ? 64 : 0; j < UP_BATCH_MAX && selected < target; j++) {
 			uint64_t page = file_ids[k][j];
 
 			if (range_epoch == 2 && (previous_file[page/8] & (1U << (page%8))))
@@ -1275,7 +1288,9 @@ static int select_stride(int fd, int disk, const struct up_batch_offer *q, struc
 			m->mask[j / 64] |= UINT64_C(1) << (j % 64);
 			selected++;
 		}
-		if (selected != q[w].limit)
+		if (pool_files)
+			left -= selected;
+		if (pool_files ? (k % 4 == 3 && left) : selected != target)
 			return ENOSPC;
 	}
 	return 0;
@@ -1333,7 +1348,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 				return rc;
 		}
 		struct up_node_bind node = { .cgfd = cg, .nid = nid };
-		int fd = nid >= 0 ? ioctl(ctl, lock_tries == 0 ? UP_PRE_BIND_DIRECT_ONCE :
+		int fd = nid >= 0 ? ioctl(ctl, pooled ? UP_PRE_BIND_DIRECT_POOL :
+				       lock_tries == 0 ? UP_PRE_BIND_DIRECT_ONCE :
 				       lock_tries > 0 ? UP_PRE_BIND_DIRECT_TRY :
 				       (auto_volume || scan_percent) ? UP_PRE_BIND_DIRECT_VOLUME :
 				       scope == 5 ? UP_PRE_BIND_DIRECT_LONG :
@@ -1467,6 +1483,19 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		if (!rc && conserve_file)
 			for (unsigned b = 4; b <= 512; b++)
 				buf.alt.alt_file[b] = (b + 4) / 5;
+		if (!rc && pooled && !gen) {
+			/* Same grand total, wrong boundaries for both file queues. */
+			if (!(r.masks[4].mask[0] & 1) || (r.masks[8].mask[0] & 1))
+				rc = EPROTO;
+			else {
+				r.masks[4].mask[0] ^= 1;
+				r.masks[8].mask[0] ^= 1;
+				if (write(fd, &buf, r.size) != -1 || errno != EINVAL)
+					rc = EPROTO;
+				r.masks[4].mask[0] ^= 1;
+				r.masks[8].mask[0] ^= 1;
+			}
+		}
 		if (!rc)
 			rc = watch(ep, fd, EPOLLPRI);
 		if (!rc)
@@ -1532,6 +1561,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		if (region_fd >= 0)
 			log_region(gen);
 		/* Advance only after a successful commit. */
+		if (pooled && gen == 1)
+			puts("QD_POOL classes=4 budget=1536 rejected=1");
 		if (range_epoch == 2) {
 			remember_window();
 			printf("QD_WINDOW gen=%" PRIu64 " previous=%" PRIu64 "\n", gen, gen-1);
@@ -1776,8 +1807,11 @@ int main(int argc, char **argv)
 			   (!strcmp(argv[i+1], "4") || !strcmp(argv[i+1], "0"))) {
 			lock_tries = argv[i+1][0] - '0';
 		} else if (!strcmp(argv[i], "--range-epoch") && !range_epoch &&
-			   (!strcmp(argv[i+1], "1") || !strcmp(argv[i+1], "2"))) {
-			range_epoch = argv[i+1][0] - '0';
+			   (!strcmp(argv[i+1], "1") || !strcmp(argv[i+1], "2") ||
+			    !strcmp(argv[i+1], "pool") || !strcmp(argv[i+1], "all"))) {
+			pool_files = !strcmp(argv[i+1], "all");
+			pooled = pool_files || !strcmp(argv[i+1], "pool");
+			range_epoch = pooled ? 2 : argv[i+1][0] - '0';
 		} else if (!strcmp(argv[i], "--flush-epoch") && !flush_epoch && !strcmp(argv[i+1], "1")) {
 			flush_epoch = 1;
 		} else if (!strcmp(argv[i], "--epoch-fd") && epoch_fd < 0) {
@@ -1847,7 +1881,7 @@ int main(int argc, char **argv)
 	for (p = ANON; p < POLICY_COUNT && name && strcmp(name, policies[p]); p++)
 		;
 	if ((retry_clock && !watch_mode(p)) || (warm_best && !two_mode(p)) || (history_fd >= 0) != live_mode(p) || !!events != history_mode(p) || (events && parse_history(events)) ||
-	    (range_epoch && (epoch_fd >= 0 || !sample_file || delta_file)) || (flush_epoch && epoch_fd < 0) || (epoch_fd >= 0 && (!sample_file || delta_file || epoch_fd == region_fd)) ||
+	    (pooled && lock_tries != 0) || (range_epoch && (epoch_fd >= 0 || !sample_file || delta_file)) || (flush_epoch && epoch_fd < 0) || (epoch_fd >= 0 && (!sample_file || delta_file || epoch_fd == region_fd)) ||
 	    (sample_young && (region_fd < 0 || anon_bank >= 0)) || (try_report && lock_tries < 0) || (lock_tries >= 0 && !auto_volume) || (anon_bank >= 0 && region_fd < 0) || (region_fd >= 0 && !mapped_age) || (adaptive_age && (!auto_volume || p != TAIL_HALF)) || (auto_volume && !auto_percent) || (scan_percent && !anon_percent && !auto_percent) ||
 	    ((anon_percent || auto_percent) && scope != 5) || ((avoid_every || avoid_bitmap) && scope < 4) || (scope == 5 && !avoid_bitmap && !sample_file) ||
 	    (sample_file && (!sample_young || avoid_every || avoid_bitmap || mapping)) ||

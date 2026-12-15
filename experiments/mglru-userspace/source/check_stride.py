@@ -50,11 +50,15 @@ def read_bitmap(take, gen, side, both=False, high=None, mapped=False, protect=Fa
     return {v for v in marked if 0 <= v < 8192}
 
 
-def read_stride(take, gen, side, picks, bitmap=False, high=None, mapped=False, protect=False, sample_file=False, delta_file=False, previous_file=None, window=None):
+def read_stride(take, gen, side, picks, bitmap=False, high=None, mapped=False, protect=False, sample_file=False, delta_file=False, previous_file=None, window=None, dense=False):
     check(len(picks) == (8 if mapped else 4), "file mask count")
     avoid = read_bitmap(take, gen, side, bitmap == "both", high, mapped, protect, sample_file, delta_file) if bitmap else set(range(0, 3072, 16))
     if sample_file:
         avoid, expected_reads = avoid
+        if dense and gen == 4:
+            expected_reads.update(range(3136, 3328))
+            if side == high:
+                expected_reads.update(range(192))
     seen, fifo, active_fifo = set(), [], []
     for w in range(4, 12 if mapped else 8):
         chosen = bits = 0
@@ -68,7 +72,8 @@ def read_stride(take, gen, side, picks, bitmap=False, high=None, mapped=False, p
                 page = int(m[2][16*b:16*b+16], 16) - 8192*side
                 check((0 <= page < 3072 if w < 8 else 3072 <= page < 8192) and page not in seen, page)
                 seen.add(page)
-                if (chosen < 384 and page not in avoid and (window is None or page not in window)
+                room = len(fifo if w < 8 else active_fifo) < 1536 if dense else chosen < 384
+                if (room and page not in avoid and (window is None or page not in window)
                         and (w != 8 or j+b >= 64)):
                     mask |= 1 << b
                     (fifo if w < 8 else active_fifo).append(page)
@@ -77,7 +82,13 @@ def read_stride(take, gen, side, picks, bitmap=False, high=None, mapped=False, p
             bits |= mask << j
         expected = "".join(f"{bits >> i & (2**64-1):016x}" for i in range(0, 512, 64))
         check(picks[w-4] == expected, "submitted file mask")
-        check(chosen == 384, w)
+        if not dense:
+            check(chosen == 384, w)
+        elif gen == 4 and (w == 8 or (side == high and w == 4)):
+            check(chosen < 384, "dense file capacity")
+            print("dense file window", side, w, chosen)
+    if dense:
+        check(len(fifo) == len(active_fifo) == 1536, "dense file quota")
     if sample_file:
         check(avoid == seen & expected_reads, (gen, len(avoid), len(seen & expected_reads), 'file accessed'))
     if window is not None:
@@ -135,7 +146,7 @@ def read_absent(take, side, bitmap=False, count=192, delta_file=False):
     return missing
 
 
-def read_region(take, gen, masks, bank=None, recent=False, observe=False, sample=False, reset_refs=False, window=None):
+def read_region(take, gen, masks, bank=None, recent=False, observe=False, sample=False, reset_refs=False, window=None, pooled=False, dense=False):
     """Resolve the two anonymous queues without exporting guest frame numbers."""
     seen = set()
     current = set()
@@ -144,6 +155,10 @@ def read_region(take, gen, masks, bank=None, recent=False, observe=False, sample
         active = int(w >= 12)
         picked = 0
         avoid = anon_history(bank, gen) if bank is not None and not observe else set()
+        if pooled and gen == 4:
+            avoid.update(range(192))
+            if dense:
+                avoid.update(range(7936, 8128))
         for prior in range(gen if reset_refs else 1 if sample else max(1, gen-recent), gen):
             avoid |= anon_history(bank, prior)
         for j in range(0, 512, 64):
@@ -167,13 +182,18 @@ def read_region(take, gen, masks, bank=None, recent=False, observe=False, sample
                 seen.add(page)
                 marked = bool(mask >> k & 1)
                 if bank is not None:
-                    expected = (picked < 384 and page not in avoid and (window is None or page not in window)
+                    room = len(queues[active]) < 1536 if pooled else picked < 384
+                    expected = (room and page not in avoid and (window is None or page not in window)
                                 and (w != 12 or j+k >= 64))
                     check(marked == expected, "anonymous mask mismatch")
                 if marked:
                     queues[active].append(page)
                     picked += 1
-        check(picked == 384, w)
+        if not pooled:
+            check(picked == 384, w)
+        elif gen == 4 and (w == 0 or (dense and w == 12)):
+            check(picked < 384, "dense offer did not constrain selection")
+            print("dense first window", bank, picked)
     check(all(len(q) == 1536 for q in queues), "anonymous selection size")
     if window is not None:
         window.clear()

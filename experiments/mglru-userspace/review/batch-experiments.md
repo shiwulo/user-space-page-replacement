@@ -3272,3 +3272,26 @@ audit_file_prefix.py 另外列出配置差額，不會放寬完整檢查。六�
 - qd-direct-return1 符合序列 `294e8956867ed925fca65470552c8843ecc970cafc315dc5315ed24166089916`
 - qd-direct-revisit0 符合序列 `c225ea37d86807767ac4fb63150abbeed659534fe8709149533d3b5590dd7655`
 - qd-direct-revisit1 符合序列 `3b7b60e227ccabf3a61052267a6eb1c5c026cf62d9e6fcddb90c464b291ff09d`
+
+### 340–341 · 同類跨窗補足
+
+第 340 組兩窗皆過。第 98 號命令沿用單次取鎖，允許同類四窗不均分，核心在壓縮前驗每類 1536 頁。首票先把一個非活躍檔案名額移到活躍檔案，總量不變，收到 EINVAL 後原票正常提交。兩側最後一輪第一個匿名窗各剩 300 頁可選，改由其餘窗補足，上一輪重讀皆零缺頁。
+
+第 341 組舊命令回歸過，四類集中讀取兩窗未滿足情境。活躍匿名候選首窗從區間尾端倒序列出，測試卻在低位址製造熱點，沒有造成預期的首窗短缺。保留原始失敗。
+
+- 340 映像 SHA-256 `86ee0e35f7019b30b57865389558270ab3a4f78a6e4fa1bcbf09b7a2eca2bb1d`
+- qd-direct-pool0 符合序列 `5e0b45279f5bc4ba8fb565769386c6ec6f3b66f320feed0d668acf0e66fb5c78`
+- qd-direct-pool1 符合序列 `665bef57407c41779867b23303b08146a045d7a17afe0146dbdc79abb03af4e9`
+
+- 341 映像 SHA-256 `e5ac1ee8307dee64787a4eefbbd98dc4b015055379a0f4592e40bbf04e14ac06`
+- qd-direct-dense0 失敗序列 `fb9f8f657ebbe327b1b7edfb14b66a95c282db799fcb90140de748fe1fa14738`
+- qd-direct-dense1 失敗序列 `ef6e2b4bca131b0b7bcad0452695bccebfa76a3dedd8bda138b70853654783a4`
+- qd-direct-return1 符合序列 `fd8afd24371f88539a9aca2202f8c9ea1adcbfc3b18a740391bd390feb153748`
+
+### 342 · 四類集中存取與跨窗選頁
+
+調整活躍匿名頁讀取區為相對頁號 7936 至 8127。雙向各一窗通過。最後一輪第一窗實選數為非活躍匿名 300、活躍匿名 240、活躍檔案 248、較多讀檔側非活躍檔案 300。各類仍提交 1536 頁。每側清除 628 個匿名 young 位元，檔案為 718 或 394 個。前輪重讀四側均零缺頁。針對匿名與檔案的單元測試另驗足額、少一頁與匿名整窗不選，檢查器由候選逐位重算跨窗遮罩。測試期間工作程序在壓力窗暫停。
+
+- 342 映像 SHA-256 `e5ac1ee8307dee64787a4eefbbd98dc4b015055379a0f4592e40bbf04e14ac06`
+- qd-direct-dense0 符合序列 `058688bb131bfc4030c69d4e1cdfece159d165639b9210827495e46c3350bab3`
+- qd-direct-dense1 符合序列 `31d1a22f15c1e03682fbbbd79badc84db7d40f26fba617f61844ccbc5a7dae01`

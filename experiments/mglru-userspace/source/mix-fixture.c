@@ -15,7 +15,7 @@ static unsigned prior_index(unsigned side, unsigned i)
 static int target_node = -1, touch_side = -1;
 static unsigned char *application_bits;
 static int both_readers, ratio_test, adaptive, shift_heat, direct_burst, volume_test, auto_scan, auto_age, active_map, page_flags, anon_map;
-static int revisit, keep_window, verify_restore, rearm, flush_epoch, renew, epoch_fd = -1, reset_refs, single_try, show_lane, meter_try, no_extra, miss_probe, delta_file, sample_file, sample_anon, trace_try, reserve_try, plain_writer, cool_anon, retain_anon, observe_anon, recent_anon, protect_anon, use_region, region_fds[2] = {-1, -1}, region_launch = -1;
+static int dense, pool_mode, revisit, keep_window, verify_restore, rearm, flush_epoch, renew, epoch_fd = -1, reset_refs, single_try, show_lane, meter_try, no_extra, miss_probe, delta_file, sample_file, sample_anon, trace_try, reserve_try, plain_writer, cool_anon, retain_anon, observe_anon, recent_anon, protect_anon, use_region, region_fds[2] = {-1, -1}, region_launch = -1;
 static unsigned anon_pages = COLD;
 static int refresh_bg, remap_reuse, history_run;
 static unsigned prefix;
@@ -195,6 +195,28 @@ reload:
 					application_bits[2048 + page / 8] |= 1U << (page % 8);
 			}
 		}
+		if (dense && phase == 2) {
+			for (unsigned j = COLD+64; j < COLD+256; j++) {
+				unsigned a = PAGES - 1 - (j - COLD);
+
+				check(((volatile unsigned char *)anon)[a * PAGE] == tag(offset + a * PAGE),
+				      "dense active anon");
+				check(((volatile unsigned char *)file)[j * PAGE] == tag(offset + j * PAGE),
+				      "dense active file");
+			}
+			if (offset / LEN == hot)
+				for (unsigned j = 0; j < 192; j++) {
+					unsigned page = offset / PAGE + j;
+
+					check(((volatile unsigned char *)file)[j * PAGE] == tag(offset + j * PAGE),
+					      "dense file read");
+					application_bits[page / 8] |= 1U << (page % 8);
+				}
+		}
+		if (pool_mode && phase == 2)
+			for (unsigned j = 0; j < 192; j++)
+				check(((volatile unsigned char *)anon)[j * PAGE] == tag(offset + j * PAGE),
+				      "dense anonymous read");
 		if (active_map) {
 			for (unsigned j = COLD + 13; j < PAGES; j += 32) {
 				unsigned page = offset / PAGE + j;
@@ -530,8 +552,12 @@ int main(int argc, char **argv)
 				   !strcmp(argv[1], "qd-direct-miss1")));
 	flush_epoch = argc == 2 && (!strcmp(argv[1], "qd-direct-flush0") ||
 				    !strcmp(argv[1], "qd-direct-flush1"));
-	int return_window = argc == 2 && (!strcmp(argv[1], "qd-direct-return0") ||
-					  !strcmp(argv[1], "qd-direct-return1"));
+	dense = argc == 2 && (!strcmp(argv[1], "qd-direct-dense0") ||
+				!strcmp(argv[1], "qd-direct-dense1"));
+	pool_mode = dense || (argc == 2 && (!strcmp(argv[1], "qd-direct-pool0") ||
+				  !strcmp(argv[1], "qd-direct-pool1")));
+	int return_window = pool_mode || (argc == 2 && (!strcmp(argv[1], "qd-direct-return0") ||
+					  !strcmp(argv[1], "qd-direct-return1")));
 	revisit = return_window || (argc == 2 && (!strcmp(argv[1], "qd-direct-revisit0") ||
 						 !strcmp(argv[1], "qd-direct-revisit1")));
 	keep_window = return_window || (argc == 2 && (!strcmp(argv[1], "qd-direct-window0") ||

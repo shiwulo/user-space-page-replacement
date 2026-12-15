@@ -181,7 +181,7 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False, single_try=False, reset_refs=False, renew=False, flush_epoch=False, rearm=False, keep_window=False):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False, single_try=False, reset_refs=False, renew=False, flush_epoch=False, rearm=False, keep_window=False, pooled=False, dense=False):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     prior_file, prior_anon = (set(), set()) if keep_window else (None, None)
@@ -353,20 +353,23 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             if rearm:
                 epoch = fields(take("QD_REARM "), "gen anon file young_anon young_file")
                 check(epoch["gen"] == gen and epoch["anon"] == epoch["file"] == 8192 and
-                      epoch["young_anon"] == (256 if gen > 1 else 0) and
-                      epoch["young_file"] == (0 if gen == 1 else 352 if phase_high == stride else 208), epoch)
+                      epoch["young_anon"] == (628 if dense and gen == 4 else 442 if pooled and gen == 4 else 256 if gen > 1 else 0) and
+                      epoch["young_file"] == ((0 if gen == 1 else 352 if phase_high == stride else 208) +
+                                              (366 if phase_high == stride else 186) * (dense and gen == 4)), epoch)
             if renew:
                 check(take("QD_EPOCH ") == f"QD_EPOCH gen={gen} written=1", "worker epoch")
             if flush_epoch:
                 check(take("QD_FLUSH ") == f"QD_FLUSH gen={gen} ranges=2", "translation flush")
-            fifo = read_stride(take, gen, stride, stride_masks, bitmap, phase_high if high is not None else None, mapped, protect and not sample, sample_file, delta_file, previous_file, prior_file)
+            fifo = read_stride(take, gen, stride, stride_masks, bitmap, phase_high if high is not None else None, mapped, protect and not sample, sample_file, delta_file, previous_file, prior_file, dense)
             if mapped:
                 fifo, marked, active_fifo = fifo
             elif high is not None:
                 fifo, marked = fifo
         if region:
             from check_stride import read_region
-            anon_queues = read_region(take, gen, region_masks, stride if protect else None, recent, observe, sample, reset_refs, prior_anon)
+            anon_queues = read_region(take, gen, region_masks, stride if protect else None, recent, observe, sample, reset_refs, prior_anon, pooled, dense)
+        if pooled and gen == 1:
+            check(take("QD_POOL ") == "QD_POOL classes=4 budget=1536 rejected=1", "class boundary")
         if keep_window:
             check(take("QD_WINDOW ") == f"QD_WINDOW gen={gen} previous={gen-1}", "window order")
         if delta_file:
