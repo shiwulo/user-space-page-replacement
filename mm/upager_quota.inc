@@ -364,6 +364,37 @@ static void ub_reuse_record(struct ub_reuse *u, unsigned int offset, struct foli
 	}
 }
 
+/* The sole running owner holds both unused references. The first pass
+ * is complete before any retry. Pairing is disjoint and never touches
+ * a consumed slot. Keep timestamps in original save and actual try order.
+ * Writeback is a hint only. Isolation still performs all locked checks.
+ */
+static void ub_pair_retry(struct ub_reuse *u, unsigned int start, unsigned int n)
+{
+	struct up_retry_pairs *p = u->pairs;
+	unsigned int i;
+
+	for (i = start; i < start + n && i < UP_REUSE_MAX / 2; i++) {
+		unsigned int j = i + UP_REUSE_MAX / 2;
+		u64 bit = BIT_ULL(i % 64);
+
+		if (j >= u->info.retry.selected)
+			break;
+		p->checked[i / 64] |= bit;
+		if (!folio_test_writeback(u->held[i]))
+			continue;
+		p->blocked[i / 64] |= bit;
+		if (folio_test_writeback(u->held[j])) {
+			p->both[i / 64] |= bit;
+			continue;
+		}
+		swap(u->held[i], u->held[j]);
+		swap(u->entries[i], u->entries[j]);
+		swap(u->origin[i], u->origin[j]);
+		p->switched[i / 64] |= bit;
+	}
+}
+
 static noinline unsigned long ub_quota_cluster(struct ub_ticket *t, struct lruvec *lv,
 					   struct scan_control *sc, enum lru_list lru,
 					   unsigned long n, bool retry)
@@ -387,6 +418,8 @@ static noinline unsigned long ub_quota_cluster(struct ub_ticket *t, struct lruve
 	}
 	if (WARN_ON_ONCE(!n || n > s->queued || n > SWAP_CLUSTER_MAX))
 		return 0;
+	if (retry && u->pairs)
+		ub_pair_retry(u, offset, n);
 	/* Only the running owner writes, prior to publication at finish. */
 	if (t->quota->times && !row->taken_anon && !row->taken_file) {
 		sample = &t->quota->times->first[r->count];

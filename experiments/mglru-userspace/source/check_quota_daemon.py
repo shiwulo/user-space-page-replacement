@@ -156,7 +156,7 @@ def retained(ids, policy, history):
     return max(ids, key=lambda v: (history.count(v) if policy.startswith("bg-lfu") else 0, last.get(v, -1)))
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     result = []
@@ -289,6 +289,10 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
         reuse = policy in REUSE
         if reuse and policy != "bg-reuse-zero":
             capacities["anon"] += 1024
+        if partner:
+            check(clocked and policy in WATCH, policy)
+            from check_reuse import read_pairs
+            pairs = read_pairs(take, gen)
         if policy in ORDER:
             from check_reuse import read_order
             order = read_order(take, gen, policy, selected)
@@ -397,7 +401,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                    any(entry[k]["queued"] for k in names)), entry)
         if reuse:
             from check_reuse import read_reuse
-            read_reuse(take, entry, policy)
+            read_reuse(take, entry, policy, pairs if partner else None)
         check(take("QD_DONE ") == f"QD_DONE gen={gen} pageout={entry['pageout']}", gen)
         if stop or pair:
             from check_bg_stop import read_stop

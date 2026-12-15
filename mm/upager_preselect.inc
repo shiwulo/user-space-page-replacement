@@ -17,6 +17,7 @@ struct ub_reuse {
 	struct up_reuse_audit *audit;
 	struct up_order_misses *misses;
 	struct up_retry_stamps *stamps;
+	struct up_retry_pairs *pairs;
 	const u16 *order;
 	bool ordered;
 	struct ub_capture cap;
@@ -966,13 +967,14 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 	if (cmd == UP_PRE_INDICES && t->quota &&
 	    (t->quota->file_only || (t->quota->reuse && t->quota->reuse->ordered)))
 		return ub_indices(t, (void __user *)arg);
-	if (cmd == UP_PRE_SAVED_NS || cmd == UP_PRE_RETRY_NS ||
+	if (cmd == UP_PRE_RETRY_PAIRS || cmd == UP_PRE_SAVED_NS || cmd == UP_PRE_RETRY_NS ||
 	    cmd == UP_PRE_SCOPE_TIMES || cmd == UP_PRE_REUSE_INFO ||
 	    cmd == UP_PRE_REUSE_AUDIT || cmd == UP_PRE_ORDER_MISSES) {
 		struct ub_quota *q = t->quota;
 
 		if (!q || (cmd == UP_PRE_SCOPE_TIMES ? !q->times : !q->reuse) ||
 		    ((cmd == UP_PRE_SAVED_NS || cmd == UP_PRE_RETRY_NS) && !q->reuse->stamps) ||
+		    (cmd == UP_PRE_RETRY_PAIRS && !q->reuse->pairs) ||
 		    (cmd == UP_PRE_REUSE_AUDIT && !q->reuse->audit) ||
 		    (cmd == UP_PRE_ORDER_MISSES && !q->reuse->misses))
 			return -EOPNOTSUPP;
@@ -981,6 +983,9 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 		spin_unlock(&ub_ticket_lock);
 		if (!complete)
 			return -EAGAIN;
+		if (cmd == UP_PRE_RETRY_PAIRS)
+			return copy_to_user((void __user *)arg, q->reuse->pairs,
+					    sizeof(*q->reuse->pairs)) ? -EFAULT : 0;
 		if (cmd == UP_PRE_SAVED_NS || cmd == UP_PRE_RETRY_NS)
 			return copy_to_user((void __user *)arg, &q->reuse->stamps[cmd == UP_PRE_RETRY_NS],
 					    sizeof(struct up_retry_stamps)) ? -EFAULT : 0;
@@ -1189,7 +1194,8 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 		      enum lru_list lru, bool chain, bool background, unsigned int joint_cmd)
 {
 	bool audit = joint_cmd == UP_PRE_BIND_BG_AUDIT;
-	bool clocked = joint_cmd == UP_PRE_BIND_BG_CLOCK;
+	bool partner = joint_cmd == UP_PRE_BIND_BG_PARTNER;
+	bool clocked = partner || joint_cmd == UP_PRE_BIND_BG_CLOCK;
 	bool ordered = clocked || joint_cmd == UP_PRE_BIND_BG_ORDER;
 	bool reuse = ordered || audit || joint_cmd == UP_PRE_BIND_BG_REUSE;
 	bool log = reuse || joint_cmd == UP_PRE_BIND_BG_LOG;
@@ -1249,6 +1255,8 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 				len += sizeof(struct up_order_misses);
 			if (clocked)
 				len += 2 * sizeof(struct up_retry_stamps);
+			if (partner)
+				len += sizeof(struct up_retry_pairs);
 			t->quota->reuse = kvzalloc(len, GFP_KERNEL);
 			if (!t->quota->reuse) {
 				fput(ticket);
@@ -1260,6 +1268,8 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 				t->quota->reuse->misses = (void *)(t->quota->reuse + 1);
 			if (clocked)
 				t->quota->reuse->stamps = (void *)(t->quota->reuse->misses + 1);
+			if (partner)
+				t->quota->reuse->pairs = (void *)(t->quota->reuse->stamps + 2);
 			if (audit)
 				t->quota->reuse->audit = (void *)(t->quota->reuse + 1);
 		}
@@ -1338,6 +1348,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    cmd != UP_PRE_BIND_EARLY && cmd != UP_PRE_BIND_BUDGET &&
 	    cmd != UP_PRE_BIND_QUAD && cmd != UP_PRE_BIND_TAIL &&
 	    cmd != UP_PRE_BIND_BG_TAIL && cmd != UP_PRE_BIND_BG_WIDE &&
+	    cmd != UP_PRE_BIND_BG_PARTNER &&
 	    cmd != UP_PRE_BIND_BG_CLOCK && cmd != UP_PRE_BIND_BG_ORDER && cmd != UP_PRE_BIND_BG_AUDIT && cmd != UP_PRE_BIND_BG_REUSE &&
 	    cmd != UP_PRE_BIND_BG_LOG && cmd != UP_PRE_BIND_BG_LONG && cmd != UP_PRE_BIND_BG_PAIR && cmd != UP_PRE_BIND_BG_SPAN &&
 	    cmd != UP_PRE_BIND_BG_FILE && cmd != UP_PRE_BIND_BG_COMPACT && cmd != UP_PRE_BIND_BG_TRIM &&
@@ -1387,6 +1398,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	case UP_PRE_BIND_BG_FILE:
 		rc = ub_install(memcg, NULL, LRU_INACTIVE_FILE, false, true, cmd);
 		break;
+	case UP_PRE_BIND_BG_PARTNER:
 	case UP_PRE_BIND_BG_CLOCK:
 	case UP_PRE_BIND_BG_ORDER:
 	case UP_PRE_BIND_BG_AUDIT:

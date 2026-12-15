@@ -413,6 +413,16 @@ struct up_retry_stamps {
 #define UP_PRE_SAVED_NS _IOR(0xb7, 66, struct up_retry_stamps)
 #define UP_PRE_RETRY_NS _IOR(0xb7, 67, struct up_retry_stamps)
 
+/* Explicit alternative to strict retry FIFO. Try saved slot i+512 first
+ * only when i is under writeback and its partner is not. No extra retry.
+ * All four maps use original saved FIFO positions i in [0,512).
+ */
+struct up_retry_pairs {
+	__aligned_u64 checked[8], blocked[8], both[8], switched[8];
+};
+#define UP_PRE_BIND_BG_PARTNER _IOW(0xb7, 68, __s32)
+#define UP_PRE_RETRY_PAIRS _IOR(0xb7, 69, struct up_retry_pairs)
+
 
 struct up_bg_compact_reply {
 	struct up_batch_reply masks[UP_COMPACT_WINDOWS];

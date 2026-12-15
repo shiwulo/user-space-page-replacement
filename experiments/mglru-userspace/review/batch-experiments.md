@@ -2578,3 +2578,21 @@ bg-lfu-two 與 bg-lru-two 依既有規則在所有檔案候選中先後選出兩
 - kswapd-bg-lru-two-time 失敗序列 `4575513f0c4a94626ea8536582572d5717356cf05deab4927215b0af4bbf5c9e`
 - kswapd-bg-lru-two-time 失敗序列 `6224512ae0afbf6c41932241a3a1921d6cbe9f48e8b09bb51f4e265177deb4ca`
 - kswapd-bg-orderguard 符合序列 `f47db19e79dbe9c0c223dd41ec28a6d197920733fb86b636a36ebc6860dbbe1e`
+
+### 245–246　匿名頁二取的候選配對
+
+daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序編號，前半第 i 頁仍寫回且第 i+512 頁已可用時，僅交換這兩個未消費位置。判斷只取樣寫回旗標，仍須在隔離時重驗。每對最多看一次，無等待、無追加票額。69 在退役後回傳四張位圖，重建實際二取順序及間隔，分列交換與提前後實收。固定寫回旗標的 C 測試以 ASan/UBSan 執行原函式，覆蓋保留數 0 到 1024、跨批與四種配對狀態，檢查引用、交換區項目與來源一致。離線共 94 項通過。
+
+245 四窗僅 LFU 一窗完整通過且無二取。LRU 配對窗檢查 361 對，事件頁未全部出現在候選，拒收。另兩窗（含舊計時對照）在準備期即有背景回收。246 反向交替 LFU/LRU 四窗全過，檢查數依序為 0、318、512、512。兩組共檢查 1703 對，首位仍寫回為零，沒有實機交換或提前實收證據。合成測試只驗證交換邏輯。後續由 daemon 提交可驗證的配對順序。
+
+- 245 映像 SHA-256 `76f59da6622ed558dce71c7618666ca17ebfe6690004c7454c2bb795743535fd`
+- kswapd-bg-lfu-two-pair 符合序列 `6b00383abecdbcafff1a1609822dd1de8a861eaacbbd1ba930f42ebb19da6df2`
+- kswapd-bg-lfu-two-pair 失敗序列 `cee57204eb93b065aa09c613f6bfce7fa3e6575c1a8afe6655977f72f5e172f7`
+- kswapd-bg-lru-two-pair 失敗序列 `d6779faee369e113dd32bf1dc6c84a183d13849f9c9f9aaf930cdba23ecba2b5`
+- kswapd-bg-lru-two-time 失敗序列 `6d8598885a86a5555e09b046245dfb33a2c16b0290bb5a2390ba652f3c2bda3f`
+
+- 246 映像 SHA-256 `76f59da6622ed558dce71c7618666ca17ebfe6690004c7454c2bb795743535fd`
+- kswapd-bg-lfu-two-pair 符合序列 `ca329bcc7e0de1d3e09c2303ba6e459efef6218491c7d51c8bbfbe60573efe18`
+- kswapd-bg-lfu-two-pair 符合序列 `d5a07fd33dee0d14fa45f42b71a4a7eb9af8cf9cbec230429ddf02b9736e6dd2`
+- kswapd-bg-lru-two-pair 符合序列 `34f789b9439267557f7a337c5e7cfbf52b27011ae4172d2c844e35f87f4ac5c9`
+- kswapd-bg-lru-two-pair 符合序列 `719843cbb699251b92ea19dc35145647d6719160ceb48cf69886f28ccad9dd37`

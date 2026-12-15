@@ -48,6 +48,8 @@ def read_stamps(take, g, writeback):
     check(not attempted or (saved and saved[-1] <= attempted[0]), "retry chronology")
     origin = g.pop("saved_fifo")
     check(len(origin) == len(saved) and len(attempted) <= len(saved), "retry dimensions")
+    if "retry_order" in g:
+        saved = [saved[i] for i in g["retry_order"]]
     for label, test in (("writeback", True), ("other", False)):
         gaps = [ns - saved[i] for i, ns in enumerate(attempted) if (origin[i] in writeback) == test]
         if gaps:
@@ -81,7 +83,29 @@ def read_order(take, gen, policy, flags):
     return order
 
 
-def read_reuse(take, g, policy):
+def read_pairs(take, gen):
+    line = take("QD_PAIRS ")
+    names = ("checked", "blocked", "both", "switched")
+    m = re.fullmatch(f"QD_PAIRS gen={gen}" + "".join(f" {k}=([a-f0-9]{{128}})" for k in names), line)
+    check(m, line)
+    return {k: {64*j+i for j in range(8) for i in range(64)
+                if int(mask[16*j:16*j+16], 16) >> i & 1}
+            for k, mask in zip(names, m.groups())}
+
+
+def pair_order(pairs, count, taken):
+    checked, blocked = pairs["checked"], pairs["blocked"]
+    both, switched = pairs["both"], pairs["switched"]
+    check(0 <= taken <= count <= 1024, "pair bounds")
+    check(checked == set(range(min(taken, max(0, count-512)))) and blocked <= checked and
+          both | switched == blocked and both.isdisjoint(switched), "pair decisions")
+    order = list(range(count))
+    for i in switched:
+        order[i], order[i+512] = order[i+512], order[i]
+    return order
+
+
+def read_reuse(take, g, policy, pairs=None):
     gen = g["gen"]
     bits = read_masks(take, "QD_REUSE", gen, "allow sent saved consumed isolated reclaimed")
     t = fields(take("QD_RETRY "), "gen " + CLASS)
@@ -101,6 +125,13 @@ def read_reuse(take, g, policy):
     check(bits["reclaimed"] <= bits["isolated"] <= bits["consumed"] <= bits["saved"]
           <= bits["sent"] & bits["allow"], "reuse ancestry")
     saved = [i for i in order if i in bits["saved"]]
+    if pairs is not None:
+        permutation = pair_order(pairs, len(saved), t["taken"])
+        saved = [saved[i] for i in permutation]
+        g["retry_order"] = permutation
+        promoted = {saved[i] for i in pairs["switched"]}
+        print("partner", {k: len(v) for k, v in pairs.items()},
+              "promoted reclaimed", len(promoted & bits["reclaimed"]))
     g["saved_fifo"] = saved
     check(bits["consumed"] == set(saved[:t["taken"]]), "reuse FIFO")
     check(t["selected"] == len(saved) == a["selected"] - 3584 and
