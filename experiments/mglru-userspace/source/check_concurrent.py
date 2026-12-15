@@ -139,8 +139,10 @@ def verify_concurrent(take, suite):
     no_extra = suite in ("qd-direct-noextra0", "qd-direct-noextra1")
     miss_probe = no_extra or suite in ("qd-direct-miss0", "qd-direct-miss1")
     flush_epoch = suite in ("qd-direct-flush0", "qd-direct-flush1")
-    window = suite in ("qd-direct-window0", "qd-direct-window1")
-    restore = window or suite in ("qd-direct-readback0", "qd-direct-readback1")
+    retained = suite in ("qd-direct-return0", "qd-direct-return1")
+    revisit = retained or suite in ("qd-direct-revisit0", "qd-direct-revisit1")
+    window = retained or suite in ("qd-direct-window0", "qd-direct-window1")
+    restore = revisit or window or suite in ("qd-direct-readback0", "qd-direct-readback1")
     rearm = restore or suite in ("qd-direct-rearm0", "qd-direct-rearm1")
     renew = rearm or flush_epoch or suite in ("qd-direct-renew0", "qd-direct-renew1")
     reset_refs = renew or suite in ("qd-direct-epoch0", "qd-direct-epoch1")
@@ -315,23 +317,37 @@ def verify_concurrent(take, suite):
     if restore:
         previous = {}
         keys = "pgfault pgmajfault workingset_refault_anon workingset_refault_file pswpin pgscan_direct"
-        for phase in range(3):
+        tasks = {}
+        last = 2 + int(revisit)
+        for phase in range(last+1):
             for side in range(2):
+                if revisit:
+                    task = fields(take("MIX_TASK "), "phase side minor major")
+                    check((task["phase"], task["side"]) == (phase, side), task)
                 r = fields(take("MIX_RESTORE "), "phase side present resident " + keys)
                 base = after[side][0]
+                returned_anon = returned_file = 0
+                if revisit and phase:
+                    returned_anon = len({p for p in anon_delta[side] & anon_history(side, 3) if p < 3072})
+                    returned_file = len(absent[side] & history(side, 48 if side == high else 192))
                 check((r["phase"], r["side"]) == (phase, side) and
-                      r["present"] == (8192 if phase else base["present"]) and
-                      r["resident"] == (8192 if phase == 2 else base["resident"]), r)
+                      r["present"] == (8192 if phase >= last-1 else base["present"] + returned_anon) and
+                      r["resident"] == (8192 if phase == last else base["resident"] + returned_file), r)
                 check(r["pgscan_direct"] == after[side][1]["pgscan_direct"] and
                       r["pswpin"] == base["in"] == 0, r)
                 if phase:
                     delta = [r[k] - previous[side][k] for k in keys.split()]
                     # Strict signature of this swapcache and MADV_RANDOM fixture only.
-                    lost = 8192 - base["resident"]
-                    expected = ([base["swapped"], 0, 0, 0, 0, 0] if phase == 1 else
-                                [lost, lost, 0, lost, 0, 0])
+                    a = r["present"] - previous[side]["present"]
+                    f = r["resident"] - previous[side]["resident"]
+                    if revisit:
+                        check(task["minor"] - tasks[side]["minor"] == a and
+                              task["major"] - tasks[side]["major"] == f, (task, tasks[side], a, f))
+                    expected = [a+f, f, 0, f, 0, 0]
                     check(delta == expected, (side, phase, delta, expected))
                     print(suite, "readback", phase, side, delta)
+                if revisit:
+                    tasks[side] = task
                 previous[side] = r
     for side in range(2):
         check(take("MIX_SCOPE_READ ") == f"MIX_SCOPE_READ side={side} data_ok=1", suite)

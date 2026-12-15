@@ -7,10 +7,15 @@
 
 enum { COLD = 3072, COLD_LEN = COLD * PAGE, DROP = 128 * PAGE };
 
+static unsigned prior_index(unsigned side, unsigned i)
+{
+	return 16*i + (3*i*i + 5*i + 7*side + 1) % 16;
+}
+
 static int target_node = -1, touch_side = -1;
 static unsigned char *application_bits;
 static int both_readers, ratio_test, adaptive, shift_heat, direct_burst, volume_test, auto_scan, auto_age, active_map, page_flags, anon_map;
-static int keep_window, verify_restore, rearm, flush_epoch, renew, epoch_fd = -1, reset_refs, single_try, show_lane, meter_try, no_extra, miss_probe, delta_file, sample_file, sample_anon, trace_try, reserve_try, plain_writer, cool_anon, retain_anon, observe_anon, recent_anon, protect_anon, use_region, region_fds[2] = {-1, -1}, region_launch = -1;
+static int revisit, keep_window, verify_restore, rearm, flush_epoch, renew, epoch_fd = -1, reset_refs, single_try, show_lane, meter_try, no_extra, miss_probe, delta_file, sample_file, sample_anon, trace_try, reserve_try, plain_writer, cool_anon, retain_anon, observe_anon, recent_anon, protect_anon, use_region, region_fds[2] = {-1, -1}, region_launch = -1;
 static unsigned anon_pages = COLD;
 static int refresh_bg, remap_reuse, history_run;
 static unsigned prefix;
@@ -216,6 +221,23 @@ reload:
 		for (unsigned i = 0; i < PAGES; i++)
 			if ((remap_vec[i] & 1) && anon[i * PAGE] != tag(offset + i * PAGE))
 				_exit(5);
+		signal_fd(ready);
+		await_fd(resume);
+	}
+	/* Repeat the penultimate reads before the full integrity pass. */
+	if (revisit) {
+		unsigned side = offset / LEN;
+		unsigned count = side == (unsigned)touch_side ? 48 : COLD / 16;
+
+		for (unsigned j = 19 + 5*side; j < PAGES; j += 32)
+			check(((volatile unsigned char *)anon)[j * PAGE] == tag(offset + j * PAGE), "reuse anon");
+		for (unsigned i = 0; i < count; i++) {
+			unsigned j = prior_index(side, i);
+
+			check(((volatile unsigned char *)file)[j * PAGE] == tag(offset + j * PAGE), "reuse file");
+		}
+		for (unsigned j = COLD + 13; j < PAGES; j += 32)
+			check(((volatile unsigned char *)file)[j * PAGE] == tag(offset + j * PAGE), "reuse active");
 		signal_fd(ready);
 		await_fd(resume);
 	}
@@ -508,9 +530,13 @@ int main(int argc, char **argv)
 				   !strcmp(argv[1], "qd-direct-miss1")));
 	flush_epoch = argc == 2 && (!strcmp(argv[1], "qd-direct-flush0") ||
 				    !strcmp(argv[1], "qd-direct-flush1"));
-	keep_window = argc == 2 && (!strcmp(argv[1], "qd-direct-window0") ||
-				    !strcmp(argv[1], "qd-direct-window1"));
-	verify_restore = keep_window || (argc == 2 && (!strcmp(argv[1], "qd-direct-readback0") ||
+	int return_window = argc == 2 && (!strcmp(argv[1], "qd-direct-return0") ||
+					  !strcmp(argv[1], "qd-direct-return1"));
+	revisit = return_window || (argc == 2 && (!strcmp(argv[1], "qd-direct-revisit0") ||
+						 !strcmp(argv[1], "qd-direct-revisit1")));
+	keep_window = return_window || (argc == 2 && (!strcmp(argv[1], "qd-direct-window0") ||
+				    !strcmp(argv[1], "qd-direct-window1")));
+	verify_restore = revisit || keep_window || (argc == 2 && (!strcmp(argv[1], "qd-direct-readback0") ||
 				       !strcmp(argv[1], "qd-direct-readback1")));
 	rearm = verify_restore || (argc == 2 && (!strcmp(argv[1], "qd-direct-rearm0") ||
 			      !strcmp(argv[1], "qd-direct-rearm1")));

@@ -3250,3 +3250,25 @@ audit_file_prefix.py 另外列出配置差額，不會放寬完整檢查。六�
 - qd-direct-readback1 符合序列 `abde3740b21cf6d8da9bd6e40088e3e89701197db5693399d7e48be7989c6fee`
 - qd-direct-window0 符合序列 `10966950736b930bb3f7dec0d4ff87b2c6e5c745049b70a8830af99830b1e908`
 - qd-direct-window1 符合序列 `9fd637232082eee7db7322552bf3d8d6239108720b45c8fffe5bfc3c5c70d35d`
+
+### 338 · 重讀前輪頁的初版對照
+
+單輪兩窗在重讀後的匿名全讀階段失敗。測試端錯把已重讀的檔案頁仍當作缺頁，且少量缺頁尚未反映於當下的 memory.stat。兩輪保護兩窗通過初版判據。以下狀態依初版重播，未記錄個別程序的缺頁數，不能用於修正後的比較。
+
+- 338 映像 SHA-256 `dfb93aa043cb14ce096d94862fd31a795ab8a4a8179d8afe30de978f896c87df`
+- qd-direct-return0 符合序列 `038e6ea0bd7a7a65fffae978fb97ff20d6c1289885decbf7655712e9a786a542`
+- qd-direct-return1 符合序列 `eace305f8de8bd7c07c7aee2191752e913ac9ab2fd0f4223e706645f7083023c`
+- qd-direct-revisit0 失敗序列 `3fe36a5bc0ceddf93d3853b5788b82b851aea24fa536564a961fc2ca96ad8318`
+- qd-direct-revisit1 失敗序列 `5254d722d50069f5e482c0d103378021ab0ca411ea289d3b7153a4fec93ffd40`
+
+### 339 · 已重讀頁延續至完整讀回
+
+修正檔案駐留預期，並以 /proc/PID/stat 交叉核對每個工作程序。少量變更時 mem_cgroup_flush_stats 可跳過彙整，另有兩秒週期的延後工作。重讀完成時先固定暫停 2.5 秒再取樣，未保證延後工作必然及時執行，計數不符仍判失敗。
+
+四窗通過。兩程序合計，兩個方向的單輪政策在重讀前輪時各有 10 次輕微缺頁，重大缺頁分別為 5、6 次。兩輪政策四項均為零。含後續完整逐位元組讀回時，各窗總計 337 次輕微和 1424 次重大缺頁。配對重播核對相同映像、測試程式、daemon、磁碟、同方向的候選順序、存取位元與各類實取量。這是固定回訪模式，未測一般工作負載的命中率或延遲。
+
+- 339 映像 SHA-256 `dfb93aa043cb14ce096d94862fd31a795ab8a4a8179d8afe30de978f896c87df`
+- qd-direct-return0 符合序列 `1595f0b2425a7dd6a2388eb973a1669b3be9392b2e66ddcc075b86720c099922`
+- qd-direct-return1 符合序列 `294e8956867ed925fca65470552c8843ecc970cafc315dc5315ed24166089916`
+- qd-direct-revisit0 符合序列 `c225ea37d86807767ac4fb63150abbeed659534fe8709149533d3b5590dd7655`
+- qd-direct-revisit1 符合序列 `3b7b60e227ccabf3a61052267a6eb1c5c026cf62d9e6fcddb90c464b291ff09d`

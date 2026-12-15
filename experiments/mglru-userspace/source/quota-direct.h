@@ -185,6 +185,24 @@ static void direct_presence(const struct scope_point *point, unsigned side, enum
 	}
 }
 
+/* The fixture owns a single-threaded child sleeping on the resume pipe.
+ * Parse /proc/PID/stat after the final ')' to skip the comm field.
+ */
+static void direct_faults(pid_t pid, unsigned phase, unsigned side)
+{
+	char path[64], line[1024], *end;
+	unsigned long minor, major;
+	FILE *f;
+
+	snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+	f = fopen(path, "r");
+	check(f && fgets(line, sizeof(line), f) && !fclose(f), "worker stat");
+	end = strrchr(line, ')');
+	check(end && sscanf(end+1, " %*c %*s %*s %*s %*s %*s %*s %lu %*s %lu",
+			    &minor, &major) == 2, "worker faults");
+	printf("MIX_TASK phase=%u side=%u minor=%lu major=%lu\n", phase, side, minor, major);
+}
+
 /* Both workers pause after each byte-checked mapping. */
 static void direct_restore(struct dual_worker w[2], struct scope_point p[3])
 {
@@ -193,14 +211,19 @@ static void direct_restore(struct dual_worker w[2], struct scope_point p[3])
 		"workingset_refault_file", "pswpin", "pgscan_direct",
 	};
 
-	for (unsigned phase = 0; phase <= 2; phase++) {
+	unsigned last = 2 + revisit;
+
+	for (unsigned phase = 0; phase <= last; phase++) {
 		for (unsigned i = 0; phase && i < 2; i++) {
 			signal_fd(w[i].resume);
 			await_fd(w[i].touched);
-			if (phase == 2)
+			if (phase == last)
 				close(w[i].touched);
 		}
 		wait_idle();
+		/* Small deltas can stay per-CPU until periodic memcg flush. */
+		if (revisit && phase == 1)
+			usleep(2500000);
 		memset(&p[2], 0, sizeof(p[2]));
 		scope_sample(&p[2], w);
 		for (unsigned i = 0; i < 2; i++) {
@@ -208,11 +231,19 @@ static void direct_restore(struct dual_worker w[2], struct scope_point p[3])
 			unsigned long stats[SCOPE_N(keys)];
 
 			for (unsigned j = 0; j < PAGES; j++) {
-				check(phase ? now->pte[j] >> 62 == 2 : now->pte[j] == before->pte[j],
+				unsigned reads = i == (unsigned)touch_side ? 48 : COLD / 16;
+				int repeat = revisit && phase >= 1;
+				int anon_read = phase >= last-1 || (repeat && j % 32 == 19 + 5*i);
+				int file_read = phase == last ||
+					(repeat && j/16 < reads && j == prior_index(i, j/16));
+
+				check(anon_read ? now->pte[j] >> 62 == 2 : now->pte[j] == before->pte[j],
 				      "readback anonymous position");
-				check(now->file[j] == (phase == 2 ? 1 : before->file[j]),
+				check(now->file[j] == (file_read ? 1 : before->file[j]),
 				      "readback file position");
 			}
+			if (revisit)
+				direct_faults(w[i].pid, phase, i);
 			zone_keys(i ? SCOPE_B "memory.stat" : CG "memory.stat", keys, SCOPE_N(keys), stats);
 			printf("MIX_RESTORE phase=%u side=%u present=%u resident=%u",
 			       phase, i, now->present, now->resident);

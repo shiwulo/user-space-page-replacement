@@ -48,3 +48,7 @@ qd-direct-readback0 與 qd-direct-readback1 在壓力結束、上限解除且 da
 ## 兩輪選頁
 
 qd-direct-window0 與 qd-direct-window1 將 --range-epoch 設為 2。daemon 以匿名登記區的相對頁號與檔案頁索引，分別保留 1024、2048 位元組的上輪取樣。當輪或前一輪在候選中觀察到存取的頁不送入回收或降級遮罩。前輪資料在新票提交和清除成功後替換。熱度、掃描量與四類預算依舊只採計當輪。每窗找不到足額候選時以 ENOSPC 結束。若映射替換，位置歷史不能證明頁面身分延續。
+
+## 重讀前輪的配對測量
+
+以相同核心分別執行 qd-direct-revisit0、qd-direct-return0、qd-direct-revisit1、qd-direct-return1。revisit 只看當輪，return 看兩輪。將四個 runner 輸出目錄交給 `python3 -B "$s/compare_revisit.py" "$A" "$B" "$C" "$D"`。程式重播每窗，核對輸出目錄裡的核心、工作程序、daemon、資料磁碟指紋，同方向逐筆比較候選頁序、取樣、政策參數與各類實取總量。程序與 cgroup 各自核對缺頁，並在完整讀回前單列重讀成本。逐次核心供給上限可不同。保留原始執行目錄才可進行配對。
