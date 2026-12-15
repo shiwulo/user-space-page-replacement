@@ -4489,6 +4489,8 @@ static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
  *                          rmap/PT walk feedback
  ******************************************************************************/
 
+#include "upager_lru_flow.inc"
+
 /*
  * This function exploits spatial locality when shrink_folio_list() walks the
  * rmap. It scans the adjacent PTEs of a young PTE and promotes hot pages. If
@@ -4509,6 +4511,7 @@ bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 	unsigned long addr = pvmw->address;
 	struct vm_area_struct *vma = pvmw->vma;
 	struct folio *folio = pfn_folio(pvmw->pfn);
+	struct folio *subject = folio;
 	struct mem_cgroup *memcg = folio_memcg(folio);
 	struct pglist_data *pgdat = folio_pgdat(folio);
 	struct lruvec *lruvec = mem_cgroup_lruvec(memcg, pgdat);
@@ -4520,14 +4523,14 @@ bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 	VM_WARN_ON_ONCE_FOLIO(folio_test_lru(folio), folio);
 
 	if (!ptep_clear_young_notify(vma, addr, pte))
-		return false;
+		return up_flow_return(lruvec, subject, UF_COLD, false, 0);
 
 	if (spin_is_contended(pvmw->ptl))
-		return true;
+		return up_flow_return(lruvec, subject, UF_CONTENDED, true, 0);
 
 	/* exclude special VMAs containing anon pages from COW */
 	if (vma->vm_flags & VM_SPECIAL)
-		return true;
+		return up_flow_return(lruvec, subject, UF_SPECIAL, true, 0);
 
 	/* avoid taking the LRU lock under the PTL when possible */
 	walk = current->reclaim_state ? current->reclaim_state->mm_walk : NULL;
@@ -4536,7 +4539,7 @@ bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 	end = min(addr | ~PMD_MASK, vma->vm_end - 1) + 1;
 
 	if (end - start == PAGE_SIZE)
-		return true;
+		return up_flow_return(lruvec, subject, UF_SINGLE, true, 0);
 
 	if (end - start > MIN_LRU_BATCH * PAGE_SIZE) {
 		if (addr - start < MIN_LRU_BATCH * PAGE_SIZE / 2)
@@ -4589,7 +4592,7 @@ bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 	if (mm_state && suitable_to_scan(i, young))
 		update_bloom_filter(mm_state, max_seq, pvmw->pmd);
 
-	return true;
+	return up_flow_return(lruvec, subject, UF_WALK, true, young - 1);
 }
 
 /******************************************************************************
@@ -4804,6 +4807,7 @@ static bool isolate_folio(struct lruvec *lruvec, struct folio *folio, struct sca
 		set_mask_bits(&folio->flags.f, LRU_REFS_MASK, 0);
 
 	success = lru_gen_del_folio(lruvec, folio, true);
+	up_flow_return(lruvec, folio, success ? UF_ISOLATE : UF_FAILED, success, 0);
 	VM_WARN_ON_ONCE_FOLIO(!success, folio);
 
 	return true;
@@ -5491,6 +5495,7 @@ static bool fill_evictable(struct lruvec *lruvec)
 
 			lruvec_del_folio(lruvec, folio);
 			success = lru_gen_add_folio(lruvec, folio, false);
+			up_flow_return(lruvec, folio, success ? UF_FILL : UF_FAILED, success, 0);
 			VM_WARN_ON_ONCE(!success);
 
 			if (!--remaining)
@@ -5519,6 +5524,7 @@ static bool drain_evictable(struct lruvec *lruvec)
 			VM_WARN_ON_ONCE_FOLIO(folio_zonenum(folio) != zone, folio);
 
 			success = lru_gen_del_folio(lruvec, folio, false);
+			up_flow_return(lruvec, folio, success ? UF_DRAIN : UF_FAILED, success, 0);
 			VM_WARN_ON_ONCE(!success);
 			lruvec_add_folio(lruvec, folio);
 
@@ -6120,6 +6126,8 @@ static int __init init_lru_gen(void)
 	debugfs_create_file("upager_stats", 0400, NULL, NULL, &up_stats_fops);
 #ifdef CONFIG_UPAGER_MGLRU
 	debugfs_create_file("upager_scan", 0400, NULL, NULL, &up_scan_fops);
+	if (static_branch_unlikely(&up_flow_enabled))
+		debugfs_create_file("upager_lru_flow", 0400, NULL, NULL, &up_flow_fops);
 #endif
 	debugfs_create_file_aux_num("lru_gen", 0644, NULL, NULL, false,
 				    &lru_gen_rw_fops);

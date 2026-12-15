@@ -22,6 +22,11 @@
 #ifndef FIRST_REQUEST
 #define FIRST_REQUEST 128
 #endif
+#ifndef UPAGER_FLOW
+#define UPAGER_FLOW 0
+#elif UPAGER_FLOW != 1 && UPAGER_FLOW != 2
+#error UPAGER_FLOW must be 1 or 2 when specified
+#endif
 enum { PAGE = 4096, PAGES = NATIVE_PAGES, BYTES = PAGE * PAGES, WAVES = 4, REQUEST = 128 };
 
 static void check(int ok, const char *why)
@@ -95,6 +100,83 @@ static unsigned resident(unsigned char *area)
 	return count;
 }
 
+#if UPAGER_FLOW
+#define ENABLED "/sys/kernel/mm/lru_gen/enabled"
+
+/* Verify the exact partition and file offsets both before and after fork.
+ * DONTDUMP only changes a VMA flag. It leaves the read and fork paths intact.
+ */
+static unsigned flow_layout(unsigned char *area)
+{
+	uintptr_t first = (uintptr_t)area, next = first, last = first + BYTES;
+	size_t length = UPAGER_FLOW == 2 ? PAGE : BYTES;
+	unsigned count = 0;
+	char *line = NULL;
+	size_t cap = 0;
+	FILE *maps;
+
+	maps = fopen("/proc/self/maps", "r");
+	check(maps != NULL, "maps");
+	while (getline(&line, &cap, maps) >= 0) {
+		uintptr_t lo, hi, offset;
+		char perms[5];
+
+		require(sscanf(line, "%" SCNxPTR "-%" SCNxPTR " %4s %" SCNxPTR,
+			       &lo, &hi, perms, &offset) == 4, "maps record");
+		if (hi <= first || lo >= last)
+			continue;
+		require(lo == next && hi - lo == length && offset == lo - first &&
+			!strcmp(perms, "r--s"), "unexpected disk VMA");
+		next = hi;
+		count++;
+	}
+	check(feof(maps) && !ferror(maps), "read maps");
+	fclose(maps);
+	free(line);
+	require(next == last && count == BYTES / length, "incomplete disk layout");
+	return count;
+}
+
+static int flow_enabled(unsigned expected)
+{
+	unsigned mask;
+	FILE *f = fopen(ENABLED, "r");
+
+	if (!f)
+		return 0;
+	int ok = fscanf(f, "%x", &mask) == 1 && mask == expected;
+
+	fclose(f);
+	return ok;
+}
+
+/* The owner stays asleep. Restore the switch before reporting any failure
+ * in the disabled state. Compare each residency bit, not only the totals.
+ */
+static void flow_toggle(unsigned char *area, unsigned left, unsigned enabled)
+{
+	unsigned char before[PAGES], off[PAGES], after[PAGES];
+	unsigned count = 0;
+
+	require(flow_enabled(enabled), "MGLRU changed during reclaim");
+	check(!mincore(area, BYTES, before), "mincore before disable");
+	for (unsigned i = 0; i < PAGES; i++)
+		count += before[i] & 1;
+	require(count == left, "residency changed before disable");
+	control(ENABLED, "n");
+	int disabled = flow_enabled(0);
+	int measured = !mincore(area, BYTES, off);
+
+	control(ENABLED, "y");
+	require(disabled && flow_enabled(enabled), "MGLRU switch readback");
+	require(measured, "mincore while disabled");
+	check(!mincore(area, BYTES, after), "mincore after restore");
+	for (unsigned i = 0; i < PAGES; i++)
+		require(!(((before[i] ^ off[i]) | (before[i] ^ after[i])) & 1),
+			"residency changed across MGLRU switch");
+}
+#endif
+
 static unsigned char tag(unsigned i)
 {
 	return 1 + (i / PAGE * 13 + i / 251) % 251;
@@ -110,6 +192,13 @@ static void owner(volatile unsigned char *area, int ready, int resume)
 	control(CG "cgroup.procs", "0");
 	for (unsigned i = 0; i < BYTES; i += PAGE)
 		require(area[i] == tag(i), "initial disk tag");
+#if UPAGER_FLOW
+	/* MADV_RANDOM controls readahead during warmup but also excludes this
+	 * VMA from folio_referenced(). Restore recency for the measured scan.
+	 */
+	check(!madvise((void *)area, BYTES, MADV_NORMAL), "enable recency");
+	flow_layout((unsigned char *)area);
+#endif
 	check(write(ready, "R", 1) == 1, "ready");
 	require(read(resume, &token, 1) == 1 && token == 'G', "resume");
 	for (unsigned i = 0; i < BYTES; i++) {
@@ -184,6 +273,13 @@ int main(void)
 	unsigned char *area = mmap(NULL, BYTES, PROT_READ, MAP_SHARED, disk, 0);
 	check(area != MAP_FAILED && !madvise(area, BYTES, MADV_RANDOM), "disk mapping");
 	close(disk);
+#if UPAGER_FLOW == 2
+	for (unsigned i = 0; i < PAGES; i += 2)
+		check(!madvise(area + i * PAGE, PAGE, MADV_DONTDUMP), "split VMA");
+#endif
+#if UPAGER_FLOW
+	unsigned vmas = flow_layout(area);
+#endif
 	require(!resident(area), "initial cache not empty");
 	check(!pipe(ready) && !pipe(resume), "pipe");
 	pid_t pid = fork();
@@ -211,6 +307,9 @@ int main(void)
 		left = n;
 	}
 	unsigned missing = PAGES - left;
+#if UPAGER_FLOW
+	flow_toggle(area, left, enabled);
+#endif
 	check(write(resume[1], "G", 1) == 1, "resume");
 	close(resume[1]);
 	check(waitpid(pid, &status, 0) == pid, "waitpid");
@@ -235,5 +334,9 @@ int main(void)
 		!events[SCAN_DIR] && !events[STEAL_DIR] && !events[SCAN_BG] && !events[STEAL_BG],
 		"unexpected reclaim source");
 	require(!events[OOM] && !events[KILL], "oom");
+#if UPAGER_FLOW
+	printf("NATIVE_FLOW mode=%u vmas=%u resident=%u disabled=1 restored=1\n",
+	       (unsigned)UPAGER_FLOW, vmas, left);
+#endif
 	return 0;
 }

@@ -111,6 +111,11 @@ static void up_scan_log(unsigned int records)
 	static atomic_t logged = ATOMIC_INIT(0);
 	unsigned int i, limit = min(records, 128U);
 
+	/* A first visit to each of 8192 single-page VMAs can defer eviction.
+	 * In this opt-in test, include the second pass within the same array.
+	 */
+	if (static_branch_unlikely(&up_flow_enabled))
+		limit = min_t(unsigned int, records, ARRAY_SIZE(up_scans));
 	if (atomic_xchg(&logged, 1))
 		return;
 	for (i = 0; i < limit; i++) {

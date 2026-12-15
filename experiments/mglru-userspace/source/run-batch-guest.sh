@@ -32,6 +32,9 @@ if [[ $suite == mglru-file-cold0 || $suite == mglru-file-cold1 ]]; then
         "$src/upager-mglrud.c" "$src/upager_mglru.c" -o "root/bin/upager-mglrud"
 fi
 scan_arg=
+flow=${UPAGER_LRU_FLOW:-0}
+[[ $flow == 0 || ( $suite == access-scan-path && $flow == [12] ) ]] ||
+    { echo "UPAGER_LRU_FLOW=1 or 2 requires access-scan-path" >&2; exit 2; }
 case "${UPAGER_ACCESS_PATH:-0}" in
     0) ;;
     1)
@@ -47,14 +50,21 @@ if [[ $suite == access-scan-* ]]; then
     scan_arg=" upager_scan=${suite#access-scan-}"
     pages=8192
     first=128
+    flow_flags=()
     if [[ $suite == access-scan-path ]]; then
         pages=${UPAGER_PATH_PAGES:-8192}
         first=${UPAGER_PATH_FIRST:-128}
         [[ $pages == 2048 || $pages == 8192 ]] || exit 2
         [[ $first == 128 || ($pages == 8192 && $first == 768) ]] || exit 2
+        if [[ $flow != 0 ]]; then
+            [[ $pages == 8192 && $first == 128 ]] || exit 2
+            flow_flags=(-DUPAGER_FLOW="$flow")
+            scan_arg+=" upager_lru_flow=1"
+            echo "$flow" >root/native-flow
+        fi
     fi
     "${CC:-gcc}" -std=gnu11 -O2 -Wall -Wextra -Werror -static -Iinclude \
-        -DNATIVE_PAGES="$pages" -DFIRST_REQUEST="$first" \
+        -DNATIVE_PAGES="$pages" -DFIRST_REQUEST="$first" "${flow_flags[@]}" \
         "$src/native-scan-load.c" -o root/bin/native-scan-load
 elif [[ $suite == access-scope ]]; then
     "${CC:-gcc}" -std=gnu11 -O2 -Wall -Wextra -Werror -static -Iinclude \
@@ -204,7 +214,7 @@ fi
 if [[ ${UPAGER_ACCESS_PATH:-0} == 1 ]]; then
     exec python3 -B "$src/check_access_matrix.py" --path-case "$suite" .
 elif [[ $suite == access-scan-path ]]; then
-    exec python3 -B "$src/check_native_path.py" "$suite" serial.raw
+    exec python3 -B "$src/check_native_path.py" "$suite" serial.raw "$flow"
 elif [[ $suite == access-scan-* ]]; then
     exec python3 -B "$src/check_native_scan.py" "$suite" serial.raw
 elif [[ $suite == access-* ]]; then

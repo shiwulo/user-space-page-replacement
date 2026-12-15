@@ -7,7 +7,7 @@ from unittest.mock import patch
 from check_native_path import MODE, verify
 
 
-def fixture(pages=8192, zero=False, count=16):
+def fixture(pages=8192, zero=False, count=16, flow=0):
     scans, paths = [], []
     for seq in range(1, count + 1 + zero):
         head = (f"UP_SCAN seq={seq} cgid=14 nid=0 proactive=1 max_charge=0 "
@@ -29,31 +29,99 @@ def fixture(pages=8192, zero=False, count=16):
                          "isolate_folio=32 isolated=32 skipped=0 raw=32 advanced=0 forced=0")
     n = len(scans)
     freed = count * 32
+    scanned = freed
+    layout, reports = [], []
+    if flow:
+        # Half of the 64 examined pages in the first pass survive.
+        scans[0] = scans[0].replace("=32", "=64").replace("reclaimed=64", "reclaimed=32")
+        paths[0] = paths[0].replace("=32", "=64")
+        scanned += 32
+        resident = pages - freed
+        vmas = 1 if flow == 1 else pages
+        branch = "single=0 walk=32 adjacent=14" if flow == 1 else "single=32 walk=0 adjacent=0"
+        layout = [f"NATIVE_FLOW mode={flow} vmas={vmas} resident={resident} disabled=1 restored=1"]
+        reports = [f"UP_LRU_FLOW cgid=14 fill_add={resident} drain_del={resident} "
+                   f"isolate_del={scanned} failed=0 cold={freed} contended=0 special=0 "
+                   f"{branch} foreign=0 large=0"] * 2
     return "\r\n".join([
         "BATCH_BOOT guest", f"START {MODE}",
         f"NATIVE_SCAN_SETUP cgid=14 pages={pages} waves=4 request_pages=128 swappiness=0",
         *(f"NATIVE_SCAN_WAVE wave={i} requested=128 latency_ns=500 rc=0" for i in range(1, 5)),
-        f"NATIVE_SCAN_RESULT pgscan={freed} pgsteal={freed} pgscan_proactive={freed} "
+        f"NATIVE_SCAN_RESULT pgscan={scanned} pgsteal={freed} pgscan_proactive={scanned} "
         f"pgsteal_proactive={freed} pgscan_direct=0 pgsteal_direct=0 pgscan_kswapd=0 "
         f"pgsteal_kswapd=0 oom=0 oom_kill=0 missing={freed} checked_bytes={pages * 4096} "
-        f"data_ok=1 post={pages}", *scans,
+        f"data_ok=1 post={pages}", *layout, *scans,
         f"UP_SCAN_TOTAL capacity=256 attempted={n} records={n} dropped=0 pending=0", *paths,
-        f"UP_SCAN_PATH_TOTAL records={n} omitted=0", f"END {MODE} 0",
+        f"UP_SCAN_PATH_TOTAL records={n} omitted=0", *reports, f"END {MODE} 0",
         "BATCH_COMPLETE failed=0", "reboot: Power down", ""])
 
 
-def check(raw):
+def check(raw, flow=0):
     with patch.object(Path, "read_bytes", return_value=raw.encode("ascii")):
-        return verify(MODE, "serial.raw")
+        return verify(MODE, "serial.raw", flow)
 
 
 class NativePath(TestCase):
-    def reject_changes(self, raw, changes):
+    def reject_changes(self, raw, changes, flow=0, copies=1):
         for before, after in changes:
             with self.subTest(change=(before, after)):
                 self.assertIn(before, raw)
                 with self.assertRaises(ValueError):
-                    check(raw.replace(before, after, 1))
+                    check(raw.replace(before, after, copies), flow)
+
+    def test_flow_layouts(self):
+        for mode, vmas in [(1, 1), (2, 8192)]:
+            raw = fixture(flow=mode)
+            self.assertIn(f"flow={mode} vmas={vmas} resident=7680", check(raw, mode))
+            self.assertIn("records=128", check(fixture(count=128, flow=mode), mode))
+            self.assertIn("records=193", check(fixture(count=193, flow=mode), mode))
+            with self.assertRaises(ValueError):
+                check(fixture(count=257, flow=mode), mode)
+            self.reject_changes(raw, [
+                (f"vmas={vmas}", "vmas=2"), ("resident=7680", "resident=7681"),
+                ("disabled=1", "disabled=0"), ("restored=1", "restored=0"),
+                ("cold=512", "cold=513"), ("pending=0", "pending=1"),
+                ("isolated=32", "isolated=31"), ("omitted=0", "omitted=1")], mode)
+            for invalid in (0, 3 - mode, -1, 3, True):
+                with self.subTest(mode=mode, invalid=invalid), self.assertRaises(ValueError):
+                    check(raw, invalid)
+            for wrong in (fixture(), fixture(2048, zero=True, flow=mode)):
+                with self.assertRaises(ValueError):
+                    check(wrong, mode)
+
+    def test_flow_repeated_errors(self):
+        # Mutate both snapshots identically so equality alone cannot pass.
+        self.reject_changes(fixture(flow=1), [
+            ("UP_LRU_FLOW cgid=14", "UP_LRU_FLOW cgid=15"),
+            ("fill_add=7680", "fill_add=7679"), ("drain_del=7680", "drain_del=7679"),
+            ("isolate_del=544", "isolate_del=511"), ("failed=0 cold", "failed=1 cold"),
+            ("foreign=0", "foreign=1"), ("large=0", "large=1"), ("walk=32", "walk=31"),
+            ("adjacent=14", "adjacent=0"), ("cold=512", "cold=18446744073709551616"),
+            ("adjacent=14", "adjacent=2017"), ("cold=512", "cold=511"),
+            ("contended=0", "contended=-1"), ("special=0", "special=01")], 1, 2)
+        self.reject_changes(fixture(flow=2), [
+            ("single=32", "single=0"), ("walk=0", "walk=1"), ("adjacent=0", "adjacent=1")],
+            2, 2)
+
+    def test_flow_record_order(self):
+        raw = fixture(flow=1)
+        rows = raw.split("\r\n")
+        for marker in ("NATIVE_FLOW ", "UP_LRU_FLOW "):
+            i = next(i for i, row in enumerate(rows) if row.startswith(marker))
+            line = rows[i] + "\r\n"
+            prev = rows[i - 1] + "\r\n"
+            self.reject_changes(raw, [(line, ""), (line, line * 2), (prev + line, line + prev)], 1)
+
+    def test_flow_scan_and_steal_differ(self):
+        # One more isolated page survives. It stays resident through both switches.
+        raw = (fixture(flow=1).replace("reclaimed=32", "reclaimed=31", 1)
+               .replace("pgsteal=512", "pgsteal=511")
+               .replace("pgsteal_proactive=512", "pgsteal_proactive=511")
+               .replace("missing=512", "missing=511").replace("=7680", "=7681")
+               .replace("cold=512", "cold=511").replace("walk=32", "walk=33"))
+        self.assertIn("resident=7681", check(raw, 1))
+        self.reject_changes(raw, [("isolate_del=544", "isolate_del=511"),
+                                  ("=7681", "=7680")], 1, 3)
 
     def test_full_and_capped(self):
         result = check(fixture())

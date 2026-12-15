@@ -69,19 +69,52 @@ def detail(seq, row, line, counts, generation):
     return epoch
 
 
-def verify(mode, path):
+def flow_report(flow, setup, debugfs, printk, cgid, scan, steal):
+    vmas = 1 if flow == 1 else 8192
+    resident = 8192 - steal
+    require(setup == f"NATIVE_FLOW mode={flow} vmas={vmas} resident={resident} "
+            "disabled=1 restored=1", "flow layout, residency or switch")
+    require(debugfs == printk, "flow debugfs and printk disagree")
+    cold, contended, special, single, walk, adjacent = numbers(
+        debugfs, rf"UP_LRU_FLOW cgid={cgid} fill_add={resident} drain_del={resident} "
+        rf"isolate_del={scan} failed=0 cold={UINT} contended={UINT} special={UINT} "
+        rf"single={UINT} walk={UINT} adjacent={UINT} foreign=0 large=0",
+        "flow scope and counters")
+    # In this isolated workload every file folio has exactly one resident
+    # PTE in the target cgroup, no writeback and no concurrent access.
+    require(cold == steal and cold + contended + special + single + walk == scan,
+            "look-around calls disagree with scan or steal")
+    require(not (contended or special), "unexpected early return")
+    if flow == 1:
+        require(0 < adjacent <= 63 * walk, "missing or impossible adjacent walk")
+    else:
+        require(single > 0 and walk == adjacent == 0, "single-page VMA walk")
+    return f" flow={flow} vmas={vmas} resident={resident} " + debugfs.split(" ", 2)[2]
+
+
+def verify(mode, path, flow=0):
     require(mode == MODE, "expected access-scan-path")
+    require(type(flow) is int and flow in (0, 1, 2), "invalid flow mode")
     lines = transcript(path, mode)
     start = WAVES + 2
-    require(start + 3 <= len(lines) <= start + 3 + 2 * MAX_DETAIL
+    base = start + 3 + (3 if flow else 0)
+    limit = 256 if flow else MAX_DETAIL
+    require(base <= len(lines) <= base + 2 * limit
             and lines[-1] == f"END {mode} 0", "record count or end marker")
     size = re.search(r" pages=(8192|2048) waves=4 request_pages=(128|768) ", lines[0])
     require(size, "unsupported page count")
     pages, first = map(int, size.groups())
     require(first == 128 or pages == 8192, "unsupported scan combination")
     cgid, scan, steal, times = workload(lines, pages=pages, first=first)
+    report = ""
+    if flow:
+        require((pages, first) == (8192, 128), "flow requires 8192 pages with 128-page requests")
+        report = flow_report(flow, lines[start], lines[-3], lines[-2], cgid, scan, steal)
+        # Remove only the three verified records, keeping the original path
+        # order and all checks on the scan trace and its two totals.
+        lines = lines[:start] + lines[start + 1:-3] + lines[-1:]
     n, = numbers(lines[-2], rf"UP_SCAN_PATH_TOTAL records={UINT} omitted=0", "path totals")
-    require(WAVES <= n <= MAX_DETAIL and len(lines) == start + 3 + 2 * n,
+    require(WAVES <= n <= limit and len(lines) == start + 3 + 2 * n,
             "missing, truncated or extra records")
     require(lines[start + n] == f"UP_SCAN_TOTAL capacity=256 attempted={n} records={n} "
             "dropped=0 pending=0", "incomplete debugfs snapshot")
@@ -103,13 +136,14 @@ def verify(mode, path):
             f"should_abort_scan_calls={counts['continue']} "
             f"try_to_shrink_lruvec_returns={n - counts['continue']} "
             f"rotate_true={counts['rotate_true']} stop_budget={counts['budget']} "
-            f"stop_no_progress={counts['no_progress']} stop_nonpositive={counts['nonpositive']}")
+            f"stop_no_progress={counts['no_progress']} stop_nonpositive={counts['nonpositive']}"
+            f"{report}")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        sys.exit("usage: check_native_path.py access-scan-path SERIAL")
+    if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] not in ("0", "1", "2")):
+        sys.exit("usage: check_native_path.py access-scan-path SERIAL [0|1|2]")
     try:
-        print(verify(*sys.argv[1:]))
+        print(verify(sys.argv[1], sys.argv[2], int(sys.argv[3]) if len(sys.argv) == 4 else 0))
     except (ValueError, OSError) as exc:
         sys.exit(f"native path verification failed: {exc}")

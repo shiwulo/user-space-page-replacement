@@ -32,6 +32,10 @@ if [ -f /access-scan ]; then
     $b cat /sys/kernel/debug/upager_scan
     if [ "$mode" = access-scan-path ]; then
         $b dmesg -s 131072 | $b sed -n '/^vmscan: UP_SCAN_PATH/s/^vmscan: //p'
+        if [ -f /native-flow ]; then
+            $b cat /sys/kernel/debug/upager_lru_flow
+            $b dmesg -s 131072 | $b sed -n '/^vmscan: UP_LRU_FLOW /s/^vmscan: //p'
+        fi
     fi
     echo END "$mode" 0
     echo BATCH_COMPLETE failed=0
