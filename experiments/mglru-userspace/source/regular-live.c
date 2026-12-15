@@ -115,10 +115,16 @@ static int shortage(const char *mode)
 	return !strcmp(mode, "short") || !strcmp(mode, "trim");
 }
 
+static int spare_last(const char *mode)
+{
+	return !strcmp(mode, "spare") || !strcmp(mode, "partial") || !strcmp(mode, "double");
+}
+
 static int cooling(const char *mode)
 {
 	return !strcmp(mode, "rest") || !strcmp(mode, "steady") ||
-	       !strcmp(mode, "cool") || !strcmp(mode, "reheat");
+	       !strcmp(mode, "cool") || !strcmp(mode, "reheat") ||
+	       !strcmp(mode, "single") || spare_last(mode);
 }
 
 static int twice(const char *mode)
@@ -147,12 +153,13 @@ static pid_t launch(int ring, const char *seed, int renew, int replace, const ch
 		const char *trim = !strcmp(mode, "trim") || cooling(mode) ? "--trim-last" : NULL;
 		const char *cool = cooling(mode) && strcmp(mode, "rest") ?
 				   "--cool-ms" : NULL;
+		const char *spare = spare_last(mode) ? "--spare-last" : NULL;
 
 		execl("/bin/upager-ringd", "upager-ringd", "--ring-fd", "3",
 		      "--interval-ms", "250", "--hold-ms", "3000", "--swappiness", "0",
 		      "--batch", "32", "--max-dones", "4", "--tie-seed", seed,
 		      "--file-batches", "4", option, "500", repeat, "2", trim, "1",
-		      cool, "500", (char *)NULL);
+		      cool, "500", spare, "1", (char *)NULL);
 		_exit(127);
 	}
 	if (renew) {
@@ -200,7 +207,10 @@ static int series(int rx, int tx, const char *mode, int cold, const char *seed,
 	unsigned more = 0, more_passes = 0;
 	unsigned rested = 0, rest_passes = 0;
 	unsigned pause = cooling(mode) && strcmp(mode, "steady");
-	unsigned reheat = !strcmp(mode, "reheat"), resumed = 0, resume_passes = 0;
+	/* Fixed read ranges, never derived from either nominated slot. */
+	unsigned reheat = !strcmp(mode, "single") || !strcmp(mode, "partial") ? 8 :
+			  !strcmp(mode, "reheat") || !strcmp(mode, "double") ? 16 : 0;
+	unsigned resumed = 0, resume_passes = 0;
 	unsigned reads[16] = { 0 }, rereads[16] = { 0 };
 	uint64_t rest = 0, resume = 0;
 
@@ -260,7 +270,7 @@ static int series(int rx, int tx, const char *mode, int cold, const char *seed,
 				passes++;
 			}
 			if (reheat && ms >= 1580) {
-				for (unsigned j = 0; j < 16; j++) {
+				for (unsigned j = 0; j < reheat; j++) {
 					unsigned i = cold_start + j;
 
 					if (steps[1].mask[i / 64] & (UINT64_C(1) << (i % 64)))
@@ -326,7 +336,7 @@ static int series(int rx, int tx, const char *mode, int cold, const char *seed,
 			uint64_t lost = steps[0].mask[i / 64] & (UINT64_C(1) << (i % 64));
 
 			CHECK(reads[j] == (lost ? 0 : rest_passes));
-			CHECK(rereads[j] == (lost ? 0 : resume_passes));
+			CHECK(rereads[j] == (lost || j >= reheat ? 0 : resume_passes));
 		}
 	}
 	for (unsigned i = 0; i < n; i++) {
@@ -607,7 +617,8 @@ int main(int argc, char **argv)
 	    argv[3][0] < '0' || argv[3][0] > '9' ||
 	    strtoull(argv[3], &end, 10) > UINT32_MAX || *end) {
 		fprintf(stderr, "usage: regular-live live|off|late|flip|renew|empty|replace|"
-			"race|hot|series|sprint|plain|follow|short|trim|rest|steady|cool|reheat 0|1 SEED\n");
+			"race|hot|series|sprint|plain|follow|short|trim|rest|steady|cool|reheat|"
+			"single|spare|partial|double 0|1 SEED\n");
 		return 2;
 	}
 	CHECK(!control(ROOT "cgroup.procs", "0"));

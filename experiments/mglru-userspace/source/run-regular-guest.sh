@@ -6,6 +6,10 @@ umask 077
 src=$(cd "$(dirname "$0")" && pwd)
 mode=${1:-}
 seed=${UPAGER_TIE_SEED:-12345}
+spare_test=0
+case "$mode" in
+    regular-single[01]|regular-spare[01]|regular-partial[01]|regular-double[01]) spare_test=1 ;;
+esac
 [[ $# == 1 && ( $mode == regular-scope || $mode == regular-cold[01] ||
     $mode == regular-rejoin || $mode == regular-rejoin-off ||
     $mode == regular-rejoin-close || $mode == regular-rejoin-quiet ||
@@ -16,9 +20,10 @@ seed=${UPAGER_TIE_SEED:-12345}
     $mode == regular-series[01] || $mode == regular-sprint[01] || $mode == regular-plain[01] ||
     $mode == regular-follow[01] || $mode == regular-short[01] || $mode == regular-trim[01] ||
     $mode == regular-rest[01] || $mode == regular-cool[01] || $mode == regular-steady[01] ||
-    $mode == regular-reheat[01] ) ]] || exit 2
+    $mode == regular-reheat[01] || $spare_test == 1 ) ]] || exit 2
 if [[ $mode == regular-short* || $mode == regular-trim* || $mode == regular-cool* ||
-      $mode == regular-rest* || $mode == regular-steady* || $mode == regular-reheat* ]]; then
+      $mode == regular-rest* || $mode == regular-steady* || $mode == regular-reheat* ||
+      $spare_test == 1 ]]; then
     seed=${UPAGER_TIE_SEED:-15}
     [[ $seed == 15 ]] || exit 2
 fi
@@ -62,7 +67,8 @@ else
         if [[ $mode == regular-series* || $mode == regular-sprint* ||
               $mode == regular-plain* || $mode == regular-follow* ||
               $mode == regular-short* || $mode == regular-trim* || $mode == regular-cool* ||
-              $mode == regular-rest* || $mode == regular-steady* || $mode == regular-reheat* ]]; then
+              $mode == regular-rest* || $mode == regular-steady* || $mode == regular-reheat* ||
+              $spare_test == 1 ]]; then
             extra=" upager_charge_trace=1"
             pages=514
             if [[ $mode == regular-sprint* ]]; then
@@ -93,6 +99,9 @@ timeout -k 5 90 "${QEMU:-qemu-system-x86_64}" \
     -append "console=ttyS0 rdinit=/init loglevel=3 upager_lab_driver=1 upager_pressure_guest=1 transparent_hugepage=never oops=panic panic=1 upager_reclaim_trace=1$extra" \
     </dev/null >serial.raw 2>qemu.err
 sha256sum serial.raw kernel.dump >manifest.after
+if (( spare_test )); then
+    exec python3 -B "$src/check_regular_spare.py" .
+fi
 case "$mode" in
     regular-rejoin*) exec python3 -B "$src/check_regular_rejoin.py" . ;;
     regular-series*|regular-sprint*|regular-plain*|regular-follow*)

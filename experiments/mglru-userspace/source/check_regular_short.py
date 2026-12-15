@@ -4,6 +4,7 @@
 from pathlib import Path
 import re
 import sys
+from typing import NamedTuple
 
 from check_access import MASK, SLOT, csv, draw, require, transcript
 from check_access_matrix import digest
@@ -12,10 +13,23 @@ from check_charge_decision import ARM, BRANCH, CHARGE, CLAIM, DIRECT, LIMIT, _st
 from check_regular_live import pressure_ledger
 from check_regular_series import MS, joined, replay, series_volume
 
-FILLED = ("cool", "reheat")
+COOLING = ("cool", "reheat", "steady", "rest")
+WITH_SPARE = ("spare", "partial", "double")
+SPARE_CASES = ("single",) + WITH_SPARE
+RESUMED = {"single": 7, "partial": 7, "reheat": 15, "double": 15}
+FILLED = ("cool", "reheat") + SPARE_CASES
 POLICY = FILLED + ("steady",)
 PAUSE = FILLED + ("rest",)
-COOLING = POLICY + ("rest",)
+OBSERVED = COOLING + SPARE_CASES
+
+
+class Spare(NamedTuple):
+    primary: int
+    slot: int
+    used: bool
+
+    def fields(self):
+        return f"primary={self.primary} spare={self.slot} used={int(self.used)}"
 
 
 def nominations(cold, trim):
@@ -64,12 +78,30 @@ def file_mask(slots):
     return sum(1 << (slot - SLOT) for slot in slots)
 
 
-def daemon(lines, old, first, pending, recent, mode, window, marked, cooled):
+def last_slot(cold, mode, cooled):
+    """Replay both draws and the owner's resumed reads before examining DONE."""
+    primary = draw(cooled, 23, 1)[0]
+    base = SLOT + 256 * cold
+    resumed = set()
+    if mode in RESUMED:
+        span = 8 if mode in ("single", "partial") else 16
+        resumed = cooled.intersection(range(base, base + span))
+        require(len(resumed) == RESUMED[mode], "unexpected resumed population")
+    spare = None
+    if mode in WITH_SPARE:
+        # A new seeded draw on the remaining 14, not a second pick with seed 23.
+        spare = Spare(primary, draw(cooled - {primary}, 24, 1)[0], primary in resumed)
+    effective = spare.slot if spare and spare.used else primary
+    return primary, spare, None if effective in resumed else effective
+
+
+def daemon(lines, old, first, pending, recent, mode, window, marked, cooled, spare):
     trim_enabled = mode != "short"
     log = []
     stdout = ["READY status=ok window=4 ring_fd=3 interval_ms=250 hold_ms=3000 swappiness=0 "
               "batch=32 slots=16384 file_batches=4 replace_ms=500 replace_rounds=2" +
-              (" trim_last=1" if trim_enabled else "") + (" cool_ms=500" if mode in POLICY else "")]
+              (" trim_last=1" if trim_enabled else "") + (" cool_ms=500" if mode in POLICY else "") +
+              (" spare_last=1" if spare else "")]
     for n, young in enumerate((512, 256, 256), 1):
         log.append(f"ACCESS_SAMPLE source=pte epoch={n} young={young} unknown=0 "
                    f"fresh={512 if n == 1 else 0} available={512-young} missed=0 gap=0 "
@@ -98,8 +130,15 @@ def daemon(lines, old, first, pending, recent, mode, window, marked, cooled):
             suffix = (f" window_ns={window} cooled={len(cooled)} added={int(mode in FILLED)} "
                       f"mask={file_mask(cooled):0128x}"
                       if mode in POLICY else "")
+            if spare:
+                suffix += f" spare={spare.slot} spare_seed=24"
             stdout.append(f"HANDOFF seq=3 cold={63+len(cooled)} pool=63 seed=22 {result} index=2 batches=4"
                           + suffix)
+        if i == 3 and spare:
+            stdout.append("SPARE " + spare.fields())
+            if spare.used:
+                # HANDOFF names the primary. Only bit 31 of this DONE changes owner.
+                picks = picks[:-1] + [spare.slot]
         freed = ((1 << len(picks)) - 1) ^ recent[i]
         count = freed.bit_count()
         stdout.append(f"DONE status=ok code=0 epoch=3 count={len(picks)} slots={csv(picks)} "
@@ -109,14 +148,17 @@ def daemon(lines, old, first, pending, recent, mode, window, marked, cooled):
     require(lines[:-1] == log + stdout, "short-pool trace or FIFO mismatch")
     submitted = sum(map(len, pending))
     rejected = sum(bits.bit_count() for bits in recent)
-    totals = f"confirmed={submitted-rejected} rejected={rejected}"
+    # A switched primary is rejected separately from the 32 effective slots.
+    # Withdrawing an unused spare does not count as a rejection.
+    switched = int(spare.used) if spare else 0
+    totals = f"confirmed={submitted-rejected} rejected={rejected+switched}"
     require(re.fullmatch(r"EXIT status=ok reason=max_dones samples=3 armed=4 dones=4 canceled=0 "
                          rf"{totals} resets=0 resyncs=0 empty_wakeups=\d+ runs=1" +
                          (f" trimmed={128-submitted}" if trim_enabled else ""),
                          lines[-1]), "short-pool settlement")
 
 
-def verify_dump(dump, cold, cgid, recent, native_scan, mode):
+def verify_dump(dump, cold, cgid, recent, native_scan, mode, spare):
     trim = mode in ("trim", "rest", "steady")
     commands = [i for i, s in enumerate(dump) if s.startswith("Kernel command line:")]
     events = [i for i, s in enumerate(dump) if re.search(r"UP_(?:PATH|CHARGE|DECISION|SERIES)", s)
@@ -159,6 +201,8 @@ def verify_dump(dump, cold, cgid, recent, native_scan, mode):
         size = 31 if trim and n == 4 else 32
         freed = ((1 << size) - 1) ^ hot
         count = freed.bit_count()
+        if n == 4 and spare:
+            take("vmscan: UP_CHARGE spare seq=3 index=3 " + spare.fields(), CLAIM, worker)
         take(reclaim + f"{n} route=claim bg=0 anon=0 seq=3 index={n-1} run=4 count={size} "
              f"rc=0 scanned={count} isolated={freed:08x} recent={hot:08x} sent=00000000 "
              f"freed={freed:08x} budget=0", CLAIM if n == 1 else (), worker)
@@ -180,7 +224,7 @@ def verify_dump(dump, cold, cgid, recent, native_scan, mode):
     marker = f"UP_SERIES mode={mode} cold={cold} step="
     charge(1, claim(1))
     take(marker + f"late tid={worker}")
-    if mode in COOLING:
+    if mode in OBSERVED:
         take(marker + f"rest tid={worker}")
     take(ring + f"5 {subject} op=130 seq=3 rc=0 index=1 batches=4")
     take(ring + f"6 {subject} op=131 seq=3 rc=0 index=1 batches=4")
@@ -192,17 +236,17 @@ def verify_dump(dump, cold, cgid, recent, native_scan, mode):
     n = 8 if mode in POLICY else 7
     take(ring + f"{n} {subject} op=130 seq=3 rc=0 index=2 batches=4")
     if trim or mode in FILLED:
-        op = 132 if trim else 131
+        op = 134 if spare else 132 if trim else 131
         take(ring + f"{n+1} {subject} op={op} seq=3 rc=0 index=2 batches=4")
-    if mode == "reheat":
+    if mode in RESUMED:
         take(marker + f"resume tid={worker}")
     take(marker + f"burst tid={worker}")
-    if mode == "cool":
+    if mode in FILLED and not recent[3]:
         charge(3, claim(3))
         charge(4, claim(4))
         require(not native_scan and pos == len(events) - 1, "unexpected native cooling fallback")
         return outcomes, 0
-    if trim or mode == "reheat":
+    if trim or mode in FILLED:
         charge(3, claim(3))
         user = claim(4)
     else:
@@ -228,34 +272,35 @@ def verify_dump(dump, cold, cgid, recent, native_scan, mode):
 
 
 def verify_short(lines, dump, cold, mode="short"):
-    require(mode in ("short", "trim") + COOLING, "wrong short control")
+    require(mode in ("short", "trim") + OBSERVED, "wrong short control")
     trim_enabled = mode != "short"
     old, first, pending, recent, masks = nominations(cold, trim_enabled)
     marked, cooled = cooling_groups(cold, old, mode)
     label = f"mode={mode} cold={cold}"
     user, native = (127, 1) if trim_enabled else (117, 45)
+    spare = None
     if mode in FILLED:
         # Never interleave the lower-priority cohort with the original
         # 63 picks. The second draw fills just the one remaining slot.
-        extra = draw(cooled, 23, 1)[0]
+        extra, spare, freed = last_slot(cold, mode, cooled)
         pending[3].append(extra)
-        if mode == "reheat":
+        if freed is None:
             # A valid selection can become young before the claim. Exclude
             # it from user credit even if native later reclaims that page.
             recent[3] = 1 << 31
         else:
-            masks = (*masks[:3], masks[3] | (1 << (extra - SLOT)))
+            masks = (*masks[:3], masks[3] | (1 << (freed - SLOT)))
             user, native = 128, 0
     total = user + native
     require(len(lines) > 7 and lines[0] == f"REGULAR_SERIES_SETUP {label} seed=15 pages=512 "
             "offset=4096 interval_ms=10 headroom=16 capacity=256"
             and lines[-1] == f"END regular-{mode}{cold} 0", "incomplete short transcript")
     suffix = ""
-    if mode in COOLING:
+    if mode in OBSERVED:
         stopped = mode in PAUSE
         suffix = rf" rest_ns=(\d+) rested={15 if stopped else 0} rest_passes={5 if stopped else 75}"
-        if mode == "reheat":
-            suffix += r" resume_ns=(\d+) resumed=15 resume_passes=7"
+        if mode in RESUMED:
+            suffix += rf" resume_ns=(\d+) resumed={RESUMED[mode]} resume_passes=7"
     result = re.fullmatch(f"REGULAR_SERIES_RESULT {label} touches=165 " + r"late_ns=(\d+) "
                           rf"extra=116 extra_touches=75 cgid=([1-9]\d*) before=512 after={512-total} "
                           r"data_ok=1 pressure_ok=1 post=512 daemon_rc=0 again_ns=(\d+) "
@@ -287,12 +332,12 @@ def verify_short(lines, dump, cold, mode="short"):
     require(sum(times[0]) <= late and sum(times[1]) <= again and end < times[0][0] + 3000*MS,
             "pressure crossed a deadline")
     window = None
-    if mode in COOLING:
+    if mode in OBSERVED:
         rest = int(result[4])
         require(max(late, 950*MS) <= rest < 1000*MS, "rest outside first heating")
         if mode in POLICY:
             deadline = times[2][0]
-            if mode == "reheat":
+            if mode in RESUMED:
                 deadline = int(result[5])
                 require(1580*MS <= deadline < 1650*MS, "resume outside last heating")
             windows = [int(s) for row in lines[7:-1] for s in re.findall(r" window_ns=(\d+)", row)]
@@ -301,8 +346,8 @@ def verify_short(lines, dump, cold, mode="short"):
             window = windows[0]
     events, scan, steal, reads = pressure_ledger(lines[6], total, require_readback=True)
     require(events == 4 and steal == total and scan <= MASK, "wrong short charge totals")
-    daemon(lines[7:-1], old, first, pending, recent, mode, window, marked, cooled)
-    outcomes, misses = verify_dump(dump, cold, cgid, recent, scan - user, mode)
+    daemon(lines[7:-1], old, first, pending, recent, mode, window, marked, cooled, spare)
+    outcomes, misses = verify_dump(dump, cold, cgid, recent, scan - user, mode, spare)
     return masks, misses, outcomes, reads, [duration for _, duration in times], scan - user
 
 
@@ -317,25 +362,45 @@ def native_regions(cold, missing, confirmed):
     return tuple(((native >> start) & ((1 << size) - 1)).bit_count() for start, size in spans)
 
 
+def page_result(page, missing, confirmed):
+    require(0 <= page < 512, "unexpected supplemental page")
+    bit = 1 << page
+    return "user" if confirmed & bit else "native" if missing & bit else "resident"
+
+
 def supplemental_loss(lines, missing, confirmed):
     """Report the last nomination separately, including possible native fallback."""
     last = next(row for row in lines if row.startswith("DONE ") and " run_index=3 " in row)
     page = int(last.split(" slots=")[1].split()[0].split(",")[-1]) - SLOT
-    require(0 <= page < 512, "unexpected supplemental page")
-    bit = 1 << page
-    source = "user" if confirmed & bit else "native" if missing & bit else "resident"
-    return page, source
+    return page, page_result(page, missing, confirmed)
 
 
-def check(run, *, cooling=False):
+def spare_detail(lines, mode, missing, confirmed):
+    """Distinguish the submitted primary from DONE's effective final nomination."""
+    handoff = next(s for s in lines if s.startswith("HANDOFF ") and " index=2 " in s)
+    primary = int(handoff.split(" slots=")[1].split()[0].split(",")[-1]) - SLOT
+
+    def report(label, page):
+        return (f" {label}_page={page} {label}_offset={(page+1)*4096} "
+                f"{label}_result={page_result(page, missing, confirmed)}")
+
+    detail = report("primary", primary)
+    if mode in WITH_SPARE:
+        row = next(s for s in lines if s.startswith("SPARE "))
+        spare = int(row.split(" spare=")[1].split()[0]) - SLOT
+        detail += report("spare", spare) + " " + row.split()[-1]
+    return detail
+
+
+def check(run, *, cooling=False, spare=False):
     for name in ("root/run-case", "initrd.gz", "data.raw"):
         digest(run, name)
     build = tuple(digest(run, name) for name in ("root/init", "bzImage", "root/bin/busybox",
                   "root/bin/regular-live", "root/bin/upager-ringd", "volume/pages.bin"))
     require((run / "volume/pages.bin").stat().st_size == 514 * 4096, "wrong volume length")
     case = re.fullmatch(r"regular-([a-z]+)([01]) 15\n", (run / "root/run-case").read_text("ascii"))
-    require(case and case[1] in (COOLING if cooling else ("short", "trim")),
-            "wrong pressure control or seed")
+    modes = SPARE_CASES if spare else COOLING if cooling else ("short", "trim")
+    require(case and case[1] in modes, "wrong pressure control or seed")
     mode, cold = case[1], int(case[2])
     name = f"regular-{mode}{cold}"
     sha = digest(run, "serial.raw", "manifest.after")
@@ -346,15 +411,14 @@ def check(run, *, cooling=False):
     series_volume(run, dump)
     lines = transcript(run / "serial.raw", name)
     start = next(i for i, row in enumerate(serial) if row.startswith("BATCH_BOOT "))
-    require(not any(row.startswith(("REGULAR_", "READY ", "SAMPLE ", "ARMED ", "HANDOFF ",
-                                    "COOL ", "DONE ", "EXIT ", "START ", "END ")) for row in serial[:start]),
-            "unexpected records before boot")
+    records = ("REGULAR_", "READY ", "SAMPLE ", "ARMED ", "HANDOFF ", "COOL ", "SPARE ",
+               "DONE ", "EXIT ", "START ", "END ")
+    require(not any(row.startswith(records) for row in serial[:start]), "unexpected records before boot")
     masks, misses, retry, reads, times, scan = verify_short(lines, dump, cold, mode)
-    rc, user, rejected, native = (0, 127, 0, 1) if mode != "short" else (-61, 117, 11, 45)
-    if mode == "cool":
-        user, native = 128, 0
-    elif mode == "reheat":
-        rejected = 1
+    rc = -61 if mode == "short" else 0
+    user = masks[-1].bit_count()
+    rejected = int(lines[-2].split(" rejected=")[1].split()[0])
+    native = (162 if mode == "short" else 128) - user
     missing = int(lines[4].split("mask=")[1], 16)
     regions = native_regions(cold, missing, masks[-1])
     require(sum(regions) == native, "inconsistent native region counts")
@@ -362,7 +426,9 @@ def check(run, *, cooling=False):
     if mode in POLICY:
         detail = " window_ns=" + next(row.split(" window_ns=")[1].split(" mask=")[0]
                                       for row in lines if " window_ns=" in row)
-    if mode in FILLED:
+    if mode in SPARE_CASES:
+        detail += spare_detail(lines, mode, missing, masks[-1])
+    elif mode in FILLED:
         page, source = supplemental_loss(lines, missing, masks[-1])
         detail += f" added_page={page} added_result={source}"
     print(f"{name} seed=15 pool=63{detail} second_rc={rc} claims=4 user={user} rejected={rejected} "
