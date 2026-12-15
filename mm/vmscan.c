@@ -74,6 +74,7 @@
 #include "internal.h"
 #include "upager_unmap.h"
 #include "swap.h"
+#include "upager_path.inc"
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/vmscan.h>
@@ -5161,10 +5162,14 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 		int delta;
 
 		nr_to_scan = get_nr_to_scan(lruvec, sc, swappiness);
+		ub_path(sc->max_charge, "route=native budget=%ld priority=%d swappiness=%d",
+			nr_to_scan, sc->priority, swappiness);
 		if (nr_to_scan <= 0)
 			break;
 
 		delta = evict_folios(nr_to_scan, lruvec, sc, swappiness);
+		ub_path(sc->max_charge, "route=native_scan delta=%d reclaimed=%lu",
+			delta, sc->nr_reclaimed);
 		if (!delta)
 			break;
 
@@ -6097,6 +6102,9 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	    sc->nr_reclaimed < nr_to_reclaim) {
 		unsigned long progress = ub_ring_reclaim(lruvec, sc, NULL);
 
+		ub_path(true, "route=direct prior=%lu goal=%lu freed=%lu satisfied=%u",
+			sc->nr_reclaimed, nr_to_reclaim, progress,
+			progress >= nr_to_reclaim - sc->nr_reclaimed);
 		if (progress) {
 			sc->nr_reclaimed += progress;
 			if (sc->nr_reclaimed >= nr_to_reclaim)
@@ -7065,6 +7073,8 @@ unsigned long try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
 
 	nr_reclaimed = do_try_to_free_pages(zonelist, &sc);
 
+	ub_path(sc.max_charge, "route=charge request=%lu goal=%lu returned=%lu",
+		nr_pages, sc.nr_to_reclaim, nr_reclaimed);
 	memalloc_noreclaim_restore(noreclaim_flag);
 	trace_mm_vmscan_memcg_reclaim_end(nr_reclaimed);
 	set_task_reclaim_state(current, NULL);

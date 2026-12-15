@@ -574,8 +574,11 @@ static noinline unsigned long ub_ring_reclaim(struct lruvec *lv, struct scan_con
 		return 0;
 	}
 	file = ub_ring_take(lv, bg ? bg->nr : NULL);
-	if (!file)
+	if (!file) {
+		ub_path(bg, "route=bg_miss nid=%d anon_budget=%lu file_budget=%lu",
+			pgdat->node_id, bg->nr[LRU_INACTIVE_ANON], bg->nr[LRU_INACTIVE_FILE]);
 		return 0;
+	}
 	b = file->private_data;
 	j = b->job;
 	is_file = !j->anon;
@@ -657,6 +660,11 @@ static noinline unsigned long ub_ring_reclaim(struct lruvec *lv, struct scan_con
 finish:
 	if (held)
 		mmput_async(held);
+	ub_path(true, "route=claim bg=%u anon=%u seq=%llu index=%u run=%u count=%u "
+		"rc=%d scanned=%u isolated=%08x recent=%08x sent=%08x freed=%08x budget=%lu",
+		!!bg, j->anon, j->req.seq, j->run.index, j->run.nr, j->req.count, rc,
+		j->scanned, j->result.isolated, j->result.recent, j->result.pageout,
+		j->result.reclaimed, bg ? bg->nr[ub_job_inactive(j)] : 0UL);
 	ub_ring_complete(b, rc);
 	fput(file);
 	return freed;

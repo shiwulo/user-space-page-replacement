@@ -252,6 +252,9 @@ static int ub_ring_enter(struct ub_ring *b, u32 free, u32 posted, bool drain)
 	barrier();
 	if (drain) {
 		rc = ub_ring_drain(b, &req);
+		ub_path(true, "route=drain seq=%llu count=%u rc=%d isolated=%08x freed=%08x",
+			req.seq, req.count, rc, rc ? 0 : result->isolated,
+			rc ? 0 : result->reclaimed);
 	} else {
 		spin_lock_irqsave(&s->change_lock, flags);
 		rc = (s->invalidating || b->generation != s->generation) ? -ESTALE : 0;
@@ -320,6 +323,7 @@ static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		rc = -ENOSPC;
 	} else if (arm) {
 		rc = ub_ring_arm(file, UP_RING_CQ_SIZE - used, posted, cmd);
+		ub_path(true, "route=arm op=%u posted=%u rc=%d", _IOC_NR(cmd), posted, rc);
 	} else if (cmd == UP_RING_ENTER || cmd == UP_RING_DRAIN) {
 		rc = ub_ring_enter(b, UP_RING_CQ_SIZE - used, posted, cmd == UP_RING_DRAIN);
 	} else {
