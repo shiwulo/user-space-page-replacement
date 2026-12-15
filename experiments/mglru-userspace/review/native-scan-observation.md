@@ -38,6 +38,8 @@ done
 
 on 組序號 1–60 均為 `cgid=14 nid=0 proactive=1 max_charge=0 kswapd=0 root=0`，`max_seq=3`，priority 8–12 各 12 筆。實測僅見 `stop=budget`，未覆蓋 `nonpositive`、`no_progress`、`continue` 或 `abort`。drop 組僅能核對首筆及丟棄帳務。每模式一次開機、四次寫入，無法推論整體效能或其他回收路徑的成本。
 
+後續[即時回傳值與核心日誌](native-scan-returns.md)使用較小的工作集與較大的首次回收量，分別補到非正預算和實際執行停止判斷的證據。
+
 ## 原始證據
 
 三份 `manifest.after` 及 `manifest.before` 中的唯讀輸入均已核對。客體會初始化 `swap.raw`，故排除該映像的事後比對。

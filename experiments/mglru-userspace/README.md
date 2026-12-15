@@ -9,8 +9,10 @@ with zero data addresses. The [daemon](review/daemon-access-feed.md) uses
 PTE young and randomizes ties. Separate [host Linux PEBS measurements](review/qemu-host-pebs.md)
 identified hot pages in TCG. The [three-minute test](review/qemu-pebs-minute.md)
 checks page identity and byte offsets as the guest switches hot pages every minute.
-The [native MGLRU trace](review/native-scan-observation.md) documents which
-kernel decisions require immediate return values.
+In a separate [paired memory.max test](review/host-pebs-selection.md),
+the daemon uses corroborated host PEBS hits to protect hot file pages
+accessed through a second mapping. The [native MGLRU kernel log](review/native-scan-returns.md)
+shows which calls returned immediately and which branches skipped eviction.
 No guest images, runtime binaries, raw host logs or credentials are included. Lab runners require the original runtime layout.
 
 ## Build the isolated ring guest
