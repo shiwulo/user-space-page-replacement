@@ -7,8 +7,10 @@
  *                [--hold-ms H] [--max-samples K] [--max-dones K] \
  *                [--mode file|anon|bg|bg-anon] [--drain-ms D] [--file-batches 1..4]
  *
- * With --tie-seed N, --access-feed accepts a
- * sealed owner registration on fd 4. Success adds positive evidence only.
+ * With --tie-seed N, --access-feed accepts a sealed owner registration
+ * on fd 4. Success adds positive evidence only. In the resident file
+ * experiment --offer-ms and --start-ns set the period and CLOCK_MONOTONIC
+ * origin. The workload never supplies the hot half or a list of victims.
  * No stdin prompt.  Attaches to an inherited ring_fd opened by the non-root
  * memcg owner after ENABLE.  Uses timerfd + select() to refresh delta state,
  * feeds anon & file observations into user-space MGLRU (window=4), pre-arms
@@ -78,6 +80,8 @@ struct rd_cfg {
 	uint32_t drain_ms;
 	bool random_ties;
 	uint32_t tie_seed;
+	uint32_t offer_ms;
+	uint64_t start_ns;
 	const char *feed_mode;
 	uint64_t scope[3]; /* parent pid, anonymous start, file start */
 };
@@ -96,6 +100,7 @@ struct rd_ctx {
 	bool have_epoch;
 	uint32_t epochs_since_reset;
 	uint64_t missed_ticks, draws;
+	uint64_t grid_index;
 	bool sampling_gap;
 	bool scope_checked;
 	uint64_t scope_generation;
@@ -234,6 +239,94 @@ static int set_timer_ms(int tfd, uint64_t first_ns, uint32_t period_ms)
 	return timerfd_settime(tfd, 0, &its, NULL);
 }
 
+/* One absolute timer grid for the lifetime of a paced file daemon.
+ * Keep taking PTE observations between offers. The feeder only spans
+ * the two intervals that immediately precede an offer. A completed or
+ * expired ARM returns to the next future tick without replaying old ones.
+ */
+#define RD_TICK_NS UINT64_C(250000000)
+#define RD_FIRST_FEED 12U
+#define RD_OFFER_TICK (RD_FIRST_FEED + 2U)
+
+static bool rd_grid_valid(const struct rd_cfg *cfg)
+{
+	if (!cfg->offer_ms)
+		return !cfg->start_ns;
+	return cfg->start_ns && cfg->start_ns <= INT64_MAX - RD_TICK_NS &&
+	       cfg->offer_ms >= 8000 && cfg->offer_ms <= 60000 && !(cfg->offer_ms % 1000) &&
+	       cfg->interval_ms == 250 && cfg->mode == RD_MODE_FILE && !cfg->drain_enabled &&
+	       cfg->file_batches <= 1 && cfg->random_ties && cfg->feed_mode &&
+	       (ap_host_tagged(cfg->feed_mode) || !strcmp(cfg->feed_mode, "disabled"));
+}
+
+static int rd_grid_timer(struct rd_ctx *c, bool initial)
+{
+	uint64_t first = c->cfg.start_ns + RD_TICK_NS / 2;
+	uint64_t now = mono_ns();
+	struct itimerspec its = { .it_interval.tv_nsec = RD_TICK_NS };
+
+	if (first <= now) {
+		if (initial)
+			return -1;
+		first += ((now - first) / RD_TICK_NS + 1) * RD_TICK_NS;
+	}
+	its.it_value.tv_sec = first / UINT64_C(1000000000);
+	its.it_value.tv_nsec = first % UINT64_C(1000000000);
+	return timerfd_settime(c->timer_fd, TFD_TIMER_ABSTIME, &its, NULL);
+}
+
+static int rd_grid_sample(struct rd_ctx *c, uint64_t now)
+{
+	uint64_t first = c->cfg.start_ns + RD_TICK_NS / 2;
+	uint64_t index;
+
+	if (now < first)
+		return -1;
+	index = (now - first) / RD_TICK_NS;
+	if (c->samples && index <= c->grid_index)
+		return -1;
+	c->grid_index = index;
+	return index % (c->cfg.offer_ms / 250U);
+}
+
+static void rd_grid_feed(struct rd_ctx *c, int tick)
+{
+	struct rd_cfg *cfg = &c->cfg;
+
+	if (!ap_host_tagged(cfg->feed_mode))
+		return;
+	if (tick == RD_FIRST_FEED) {
+		ap_feed_close(c->feed);
+		if (ap_feed_open(c->feed, cfg->feed_mode, (pid_t)cfg->scope[0],
+				 cfg->scope[1], cfg->scope[2]))
+			return;
+	}
+	if ((tick == RD_FIRST_FEED || tick == RD_FIRST_FEED + 1) && c->feed->host)
+		(void)ap_feed_start(c->feed);
+}
+
+/* At an offer, report the eligible oldest generation before the selector
+ * mutates it. Four words cover the registered file slots in this mode.
+ */
+static void rd_grid_pool(struct rd_ctx *c)
+{
+	uint64_t mask[4] = { 0 };
+	uint64_t seq = upm_min_seq(c->v, UPM_FILE);
+	unsigned int tier = upm_get_tier_idx(c->v, UPM_FILE);
+
+	for (unsigned int i = 0; i < AP_FEED_HALF; i++) {
+		struct upm_page_info p;
+
+		if (upm_page_info(c->v, UP_MGLRU_PAGES + i, &p) == UPM_OK &&
+		    p.seq == seq && p.eligible && p.tier <= tier &&
+		    p.refs + p.workingset != UPM_REFS_MAX + 1)
+			mask[i / 64] |= UINT64_C(1) << (i % 64);
+	}
+	fprintf(stderr, "PACE_POOL epoch=%" PRIu64 " generation=%" PRIu64
+		" tier=%u mask=%016" PRIx64 "%016" PRIx64 "%016" PRIx64 "%016" PRIx64 "\n",
+		c->last_seq, seq, tier, mask[3], mask[2], mask[1], mask[0]);
+}
+
 static void drain_fd(int fd)
 {
 	uint8_t buf[64];
@@ -294,7 +387,8 @@ static int rd_init(struct rd_ctx *c, const struct rd_cfg *cfg,
 	int err = 0;
 
 	memset(c, 0, sizeof(*c));
-	if (!cfg || (cfg->feed_mode && !cfg->random_ties) || cfg->file_batches > UP_RING_FILE_RUN_MAX ||
+	if (!cfg || !rd_grid_valid(cfg) || (cfg->feed_mode && !cfg->random_ties) ||
+	    cfg->file_batches > UP_RING_FILE_RUN_MAX ||
 	    (ap_host_tagged(cfg->feed_mode) && cfg->mode != RD_MODE_FILE) ||
 	    (cfg->file_batches > 1U && cfg->mode != RD_MODE_FILE) ||
 	    !cfg->batch || cfg->batch > UP_MGLRU_BATCH ||
@@ -361,9 +455,12 @@ static int rd_init(struct rd_ctx *c, const struct rd_cfg *cfg,
 			err = -ENOMEM;
 			goto fail;
 		}
+		c->feed->fd = -1;
+		c->feed->reason = "missing_window";
 		if (cfg->scope[0] != (uint64_t)getppid() ||
-		    ap_feed_open(c->feed, cfg->feed_mode, (pid_t)cfg->scope[0],
-				 cfg->scope[1], cfg->scope[2]) ||
+		    (!(cfg->offer_ms && ap_host_tagged(cfg->feed_mode)) &&
+		     ap_feed_open(c->feed, cfg->feed_mode, (pid_t)cfg->scope[0],
+				  cfg->scope[1], cfg->scope[2])) ||
 		    cfg->scope[0] != (uint64_t)getppid()) {
 			err = -EINVAL;
 			goto fail;
@@ -753,6 +850,9 @@ static int rd_submit_picks(struct rd_ctx *c, FILE *out)
 		c->cancel_busy_retries = 0;
 		c->arm_deadline_ns = mono_ns() + (uint64_t)c->cfg.hold_ms * 1000000ULL;
 		c->armed_total += c->run_count;
+		if (c->cfg.offer_ms)
+			fprintf(stderr, "PACE_ARM epoch=%" PRIu64 " at_ns=%" PRIu64 "\n",
+				c->armed_seq, mono_ns());
 		if (rd_file_run(c))
 			c->runs++;
 	}
@@ -831,6 +931,13 @@ static int rd_process_epoch(struct rd_ctx *c, FILE *out, struct ap_report *repor
 			  c->feed && c->cfg.scope[0] == (uint64_t)getppid();
 	char slots[RD_SLOT_TEXT];
 
+	bool paced = c->cfg.offer_ms != 0;
+	uint64_t now = paced ? mono_ns() : 0;
+	int tick = paced ? rd_grid_sample(c, now) : 0;
+	unsigned int low = 0, high = 0;
+
+	if (paced && (!periodic || !registered || tick < 0))
+		return -1;
 	if (c->have_epoch && (full || e->seq != c->last_seq + 1U ||
 			      e->nid != c->last_nid || c->sampling_gap)) {
 		gap = true;
@@ -924,6 +1031,10 @@ static int rd_process_epoch(struct rd_ctx *c, FILE *out, struct ap_report *repor
 			struct upm_page_info pi;
 			bool known = upm_page_info(c->v, slot, &pi) == UPM_OK;
 
+			if (paced && yg && kind == UPM_FILE) {
+				low += i < AP_FEED_HALF / 2;
+				high += i >= AP_FEED_HALF / 2;
+			}
 			if (c->cfg.random_ties) {
 				uint64_t since = up_ring_slot_since(c->ring, e->seq, slot);
 
@@ -1050,19 +1161,34 @@ static int rd_process_epoch(struct rd_ctx *c, FILE *out, struct ap_report *repor
 	{
 		uint32_t pol_sw = rd_policy_swappiness(c);
 
-		if (upm_should_age(c->v, pol_sw, NULL)) {
-			(void)upm_age(c->v, pol_sw);
+		if ((paced && tick % 4 == 3) || upm_should_age(c->v, pol_sw, NULL)) {
+			if (upm_age(c->v, pol_sw) != UPM_OK)
+				return -1;
 			aged = true;
 		}
 
-		upm = rd_select_picks(c, pol_sw);
+		if (paced)
+			fprintf(stderr, "PACE epoch=%" PRIu64 " tick=%" PRIu64
+				" at_ns=%" PRIu64 " low=%u high=%u\n",
+				c->last_seq, c->grid_index, now, low, high);
+		if (!paced || tick == RD_OFFER_TICK) {
+			if (paced)
+				rd_grid_pool(c);
+			upm = rd_select_picks(c, pol_sw);
+		} else {
+			upm = "observing";
+		}
 	}
 
 	/* Start before the owner sees SAMPLE and can begin its next accesses.
 	 * No event spans ARM, cancellation or DRAIN. After any such transition
 	 * the next timer rebuilds the baseline before restarting the feed. */
-	if (registered && periodic && !c->npicks && strcmp(upm, "error"))
-		(void)ap_feed_start(c->feed);
+	if (registered && periodic && !c->npicks && strcmp(upm, "error")) {
+		if (paced)
+			rd_grid_feed(c, tick);
+		else
+			(void)ap_feed_start(c->feed);
+	}
 	fmt_slots(slots, sizeof(slots), c->picks, c->npicks);
 	fprintf(out, "SAMPLE status=ok errno=0 sample=%" PRIu64 " epoch=%" PRIu64 " nid=%u "
 		"full=%d anon_pages=%u file_pages=%u anon_present=%u file_present=%u "
@@ -1119,6 +1245,8 @@ static int rd_step_unarmed(struct rd_ctx *c, bool via_readable, FILE *out)
 
 static int rearm_periodic_timer(struct rd_ctx *c)
 {
+	if (c->cfg.offer_ms)
+		return rd_grid_timer(c, false);
 	return set_timer_ms(c->timer_fd,
 			    (uint64_t)c->cfg.interval_ms * 1000000ULL,
 			    c->cfg.interval_ms);
@@ -1317,8 +1445,11 @@ static int rd_run_loop(struct rd_ctx *c, FILE *out)
 	}
 	fflush(out);
 
-	/* Trigger sample #1 immediately via timerfd, then repeat every interval_ms. */
-	if (set_timer_ms(c->timer_fd, 1000ULL, c->cfg.interval_ms) < 0) {
+	if (c->cfg.offer_ms)
+		fprintf(stderr, "PACE_START pid=%ld owner=%ld origin_ns=%" PRIu64 " offer_ms=%u\n",
+			(long)getpid(), (long)getppid(), c->cfg.start_ns, c->cfg.offer_ms);
+	if ((c->cfg.offer_ms ? rd_grid_timer(c, true) :
+	     set_timer_ms(c->timer_fd, 1000ULL, c->cfg.interval_ms)) < 0) {
 		exit_status = "error";
 		exit_reason = "fatal";
 		exit_code = 1;
@@ -1328,7 +1459,12 @@ static int rd_run_loop(struct rd_ctx *c, FILE *out)
 	for (;;) {
 		fd_set rfds, xfds;
 		int max_fd;
-		bool watch_ring = !c->drain_pending && (!c->armed || !c->ring_poll_muted);
+		/* Paced mode coalesces unarmed invalidation hints into the next
+		 * REFRESH. No decisions rely on the previous snapshot. Still
+		 * service completion and cancellation promptly while armed.
+		 */
+		bool watch_ring = !c->drain_pending &&
+			(c->armed ? !c->ring_poll_muted : !c->cfg.offer_ms);
 		bool ring_ready, timer_ready;
 		int n, rc;
 
@@ -1486,6 +1622,7 @@ static int usage_err(FILE *out)
 		"--batch 1..32 --swappiness 0..201 [--hold-ms 5..9000] [--max-samples K] "
 		"[--max-dones K] [--mode file|anon|bg|bg-anon] [--drain-ms 0..9000] "
 		"[--file-batches 1..4] [--tie-seed 0..4294967295] "
+		"[--offer-ms 8000..60000 --start-ns N] "
 		"[--access-feed disabled|auto|all-loads|host-linux|host-shadow|host-protect]\n");
 	fflush(out);
 	return 2;
@@ -1530,6 +1667,20 @@ static int rd_parse_cli(int argc, const char *const *argv, struct rd_cfg *cfg_ou
 			if (cfg.random_ties || parse_u32(argv[i + 1], 0, UINT32_MAX, &cfg.tie_seed))
 				return usage_err(out);
 			cfg.random_ties = true;
+		} else if (!strcmp(argv[i], "--offer-ms")) {
+			if (cfg.offer_ms || parse_u32(argv[i + 1], 8000, 60000, &cfg.offer_ms) ||
+			    cfg.offer_ms % 1000)
+				return usage_err(out);
+		} else if (!strcmp(argv[i], "--start-ns")) {
+			const char *s = argv[i + 1];
+			char *end;
+
+			if (cfg.start_ns || !s || *s < '1' || *s > '9')
+				return usage_err(out);
+			errno = 0;
+			cfg.start_ns = strtoull(s, &end, 10);
+			if (errno || *end || cfg.start_ns > INT64_MAX - RD_TICK_NS)
+				return usage_err(out);
 		} else if (!strcmp(argv[i], "--access-feed")) {
 			const char *mode = argv[i + 1];
 
@@ -1571,6 +1722,7 @@ static int rd_parse_cli(int argc, const char *const *argv, struct rd_cfg *cfg_ou
 		}
 	}
 	if (!got_fd || !got_int || !got_batch || !got_sw ||
+	    !rd_grid_valid(&cfg) ||
 	    (cfg.feed_mode && (!cfg.random_ties || cfg.ring_fd == RD_SCOPE_FD)) ||
 	    (got_file_batches && cfg.mode != RD_MODE_FILE) ||
 	    (cfg.drain_enabled && !rd_mode_is_anon(cfg.mode)) ||

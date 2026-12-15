@@ -1,0 +1,53 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: GPL-2.0
+# Only boot with the launcher's disposable swap and read-only data images.
+set -eu
+b=/bin/busybox
+trap '$b poweroff -f' EXIT
+$b mount -t devtmpfs devtmpfs /dev
+$b mount -t proc proc /proc
+$b mount -t sysfs sysfs /sys
+$b mount -t debugfs debugfs /sys/kernel/debug
+$b mount -t cgroup2 none /sys/fs/cgroup
+echo +memory >/sys/fs/cgroup/cgroup.subtree_control
+$b mkswap /dev/vda
+$b swapon /dev/vda
+read -r access_boot </proc/sys/kernel/random/boot_id
+echo UP_PATH_BOOT "$access_boot"
+trap '{ echo UP_PATH_BOOT "$access_boot"; $b dmesg -s 262144 && echo UP_ACCESS_END; } >/dev/ttyS2 || true; $b poweroff -f' EXIT
+echo 0 >/sys/kernel/mm/lru_gen/enabled
+test "$($b cat /sys/kernel/mm/lru_gen/enabled)" = 0x0000
+$b mkdir /sys/fs/cgroup/pagerlab
+read -r kind </rotate
+read -r seed </tie-seed
+read -r UPAGER_ACCESS_FEED </access-feed
+export UPAGER_ACCESS_FEED
+read -r drain </local-drain
+if [ "$drain" = 1 ]; then export UPAGER_LOCAL_DRAIN=1; fi
+echo BATCH_BOOT "$($b uname -r)"
+echo START access-resident
+
+# Keep all console traffic out of the timed phases. Replay even a failed worker.
+rc=0
+/bin/access-resident "$kind" "$seed" >/worker.out 2>/worker.err || rc=$?
+replay() {
+    if $b cat "$1"; then
+        # A short final write must not merge the following marker with the log.
+        if [ -s "$1" ] && [ -n "$($b tail -c 1 "$1")" ]; then
+            echo
+        fi
+    elif [ "$rc" -eq 0 ]; then
+        rc=1
+    fi
+}
+replay /worker.err
+for log in worker.out daemon.err daemon.out; do
+    echo RESIDENT_BEGIN "$log"
+    replay "/$log"
+    echo RESIDENT_END "$log"
+done
+echo END access-resident "$rc"
+failed=0
+if [ "$rc" -ne 0 ]; then failed=1; fi
+echo BATCH_COMPLETE failed="$failed"
+exit "$rc"

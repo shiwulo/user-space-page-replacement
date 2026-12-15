@@ -2400,8 +2400,198 @@ static void test_access_join(void)
 	fclose(out);
 }
 
+static void test_grid_cli(void)
+{
+	struct rd_cfg cfg;
+	const char *args[] = {
+		"upager-ringd", "--ring-fd", "0", "--batch", "32", "--interval-ms", "250",
+		"--swappiness", "0", "--tie-seed", "1", "--access-feed", "disabled",
+		"--offer-ms", "8000", "--start-ns", "12345678901", "--mode", "file",
+	};
+	const char *feeds[] = { "disabled", "host-shadow", "host-protect" };
+	const char *bad_offer[] = { "0", "249", "7999", "8250", "60001", "-8000", "8000ms" };
+	const char *bad_start[] = { "", "0", "01", "-1", "+2", "3x", "18446744073709551616" };
+	char max_start[32], overflow[32];
+	FILE *out = tmpfile();
+
+	CHECK(out != NULL);
+	if (!out)
+		return;
+	/* Neither the ordinary daemon nor a seeded feed opts into the grid. */
+	CHECK(rd_parse_cli(9, args, &cfg, out) == 0 && !cfg.offer_ms && !cfg.start_ns);
+	for (unsigned i = 0; i < sizeof(feeds) / sizeof(feeds[0]); i++) {
+		args[12] = feeds[i];
+		CHECK(rd_parse_cli(13, args, &cfg, out) == 0 && !cfg.offer_ms && !cfg.start_ns);
+		CHECK(rd_parse_cli(17, args, &cfg, out) == 0 && cfg.offer_ms == 8000 &&
+		      cfg.start_ns == UINT64_C(12345678901) && !strcmp(cfg.feed_mode, feeds[i]));
+	}
+	args[12] = "disabled";
+	CHECK(rd_parse_cli(15, args, &cfg, out) == 2);
+	args[13] = "--start-ns";
+	CHECK(rd_parse_cli(15, args, &cfg, out) == 2);
+	args[13] = "--offer-ms";
+	for (unsigned i = 0; i < sizeof(bad_offer) / sizeof(bad_offer[0]); i++) {
+		args[14] = bad_offer[i];
+		CHECK(rd_parse_cli(17, args, &cfg, out) == 2);
+	}
+	args[14] = "60000";
+	for (unsigned i = 0; i < sizeof(bad_start) / sizeof(bad_start[0]); i++) {
+		args[16] = bad_start[i];
+		CHECK(rd_parse_cli(17, args, &cfg, out) == 2);
+	}
+	snprintf(max_start, sizeof(max_start), "%" PRIu64, INT64_MAX - RD_TICK_NS);
+	snprintf(overflow, sizeof(overflow), "%" PRIu64, INT64_MAX - RD_TICK_NS + 1);
+	args[16] = overflow;
+	CHECK(rd_parse_cli(17, args, &cfg, out) == 2);
+	args[16] = max_start;
+	CHECK(rd_parse_cli(19, args, &cfg, out) == 0 && cfg.offer_ms == 60000 &&
+	      cfg.start_ns == INT64_MAX - RD_TICK_NS);
+
+	/* Change exactly one option pair from the complete, valid file command. */
+	const struct { int pos; const char *name, *value; } bad[] = {
+		{ 17, "--offer-ms", "8000" }, { 17, "--start-ns", "1" },
+		{ 17, "--mode", "anon" }, { 17, "--mode", "bg" }, { 17, "--mode", "bg-anon" },
+		{ 17, "--file-batches", "2" }, { 5, "--interval-ms", "251" },
+		{ 9, "--hold-ms", "3000" }, { 11, "--hold-ms", "3000" },
+		{ 11, "--access-feed", "auto" }, { 11, "--access-feed", "all-loads" },
+		{ 11, "--access-feed", "host-linux" },
+	};
+	for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		int pos = bad[i].pos;
+		const char *name = args[pos], *value = args[pos + 1];
+
+		args[pos] = bad[i].name;
+		args[pos + 1] = bad[i].value;
+		CHECK(rd_parse_cli(19, args, &cfg, out) == 2);
+		args[pos] = name;
+		args[pos + 1] = value;
+	}
+	fclose(out);
+}
+
+static void test_grid_sample(void)
+{
+	for (unsigned n = 0; n < 2; n++) {
+		struct rd_ctx c = { .cfg = { .start_ns = 1000000000, .offer_ms = n ? 60000 : 8000 } };
+		uint64_t first = UINT64_C(1125000000), period = n ? 240 : 32;
+
+		CHECK(rd_grid_sample(&c, first - 1) == -1);
+		CHECK(rd_grid_sample(&c, first) == 0 && c.grid_index == 0);
+		c.samples++;
+		CHECK(rd_grid_sample(&c, first + RD_TICK_NS - 1) == -1);
+		CHECK(rd_grid_sample(&c, first + RD_TICK_NS) == 1);
+		CHECK(rd_grid_sample(&c, first) == -1 && c.grid_index == 1);
+		/* A delayed wakeup can skip ticks. A wrapped phase keeps its
+		 * absolute index so old offers cannot be replayed.
+		 */
+		CHECK(rd_grid_sample(&c, first + 12 * RD_TICK_NS) == RD_FIRST_FEED);
+		CHECK(rd_grid_sample(&c, first + 14 * RD_TICK_NS) == RD_OFFER_TICK);
+		CHECK(rd_grid_sample(&c, first + period * RD_TICK_NS - 1) == (int)period - 1);
+		CHECK(rd_grid_sample(&c, first + period * RD_TICK_NS) == 0 &&
+		      c.grid_index == period);
+		CHECK(rd_grid_sample(&c, first + (2 * period + 14) * RD_TICK_NS) ==
+		      RD_OFFER_TICK && c.grid_index == 2 * period + 14);
+	}
+}
+
+static void test_grid_timer(void)
+{
+	struct rd_ctx c = { .cfg = { .interval_ms = 250, .offer_ms = 8000, .start_ns = 1 } };
+	struct itimerspec its = { 0 };
+	uint64_t before, after, remaining, deadline;
+
+	c.timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+	CHECK(c.timer_fd >= 0);
+	if (c.timer_fd < 0)
+		return;
+	/* A stale origin must not start a new workload or replay old offers. */
+	CHECK(rd_grid_timer(&c, true) == -1);
+	CHECK(!timerfd_gettime(c.timer_fd, &its) && !its.it_value.tv_sec &&
+	      !its.it_value.tv_nsec && !its.it_interval.tv_sec && !its.it_interval.tv_nsec);
+	CHECK(!rearm_periodic_timer(&c));
+	before = mono_ns();
+	CHECK(!timerfd_gettime(c.timer_fd, &its));
+	after = mono_ns();
+	CHECK(!its.it_interval.tv_sec && its.it_interval.tv_nsec == 250000000L);
+	CHECK(!its.it_value.tv_sec && its.it_value.tv_nsec <= 250000000L);
+	/* The expiry bracket must contain a point on the original 250 ms grid.
+	 * Use the observed syscall duration instead of a sleep or jitter bound.
+	 */
+	remaining = its.it_value.tv_nsec;
+	deadline = 1 + RD_TICK_NS / 2;
+	deadline += (after + remaining - deadline) / RD_TICK_NS * RD_TICK_NS;
+	CHECK(before + remaining <= deadline && deadline <= after + remaining);
+
+	c.cfg.start_ns = mono_ns() + UINT64_C(10000000000);
+	CHECK(!rd_grid_timer(&c, true));
+	before = mono_ns();
+	CHECK(!timerfd_gettime(c.timer_fd, &its));
+	after = mono_ns();
+	remaining = its.it_value.tv_sec * UINT64_C(1000000000) + its.it_value.tv_nsec;
+	deadline = c.cfg.start_ns + RD_TICK_NS / 2;
+	CHECK(before + remaining <= deadline && deadline <= after + remaining);
+	CHECK(!its.it_interval.tv_sec && its.it_interval.tv_nsec == 250000000L);
+
+	c.cfg.offer_ms = 0;
+	c.cfg.start_ns = 0;
+	c.cfg.interval_ms = 17;
+	CHECK(!rearm_periodic_timer(&c) && !timerfd_gettime(c.timer_fd, &its));
+	CHECK(!its.it_interval.tv_sec && its.it_interval.tv_nsec == 17000000L);
+	CHECK(!close(c.timer_fd));
+	c.timer_fd = -1;
+	CHECK(rd_grid_timer(&c, false) == -1);
+}
+
+/* Custom clients bypass the CLI. Test them without opening hardware feeds. */
+static void test_grid_init(void)
+{
+	struct rd_cfg valid = {
+		.interval_ms = 250, .batch = 32, .offer_ms = 8000, .start_ns = 1,
+		.random_ties = true, .feed_mode = "disabled",
+		.scope = { getppid(), 0x4000000, 0x6000000 },
+	};
+	struct sim_kernel k;
+	struct rd_ctx c;
+	int err, rc;
+
+	sim_init(&k, CHG_IMMEDIATE_OK);
+	struct up_ring_client *ring = sim_client(&k);
+	rc = rd_init(&c, &valid, ring, k.sig_pfd[0], &err);
+	CHECK(!rc && !err && c.cfg.file_batches == 1 && c.feed && !c.feed->active);
+	if (!rc)
+		rd_free(&c);
+	struct rd_cfg bad[12];
+
+	for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+		bad[i] = valid;
+	bad[0].offer_ms = 249;	/* A sub-tick period would give a zero divisor. */
+	bad[1].offer_ms = 0;
+	bad[2].start_ns = 0;
+	bad[3].start_ns = INT64_MAX - RD_TICK_NS + 1;
+	bad[4].offer_ms = 8250;
+	bad[5].offer_ms = 61000;
+	bad[6].interval_ms = 249;
+	bad[7].mode = RD_MODE_ANON;
+	bad[8].mode = RD_MODE_BG;
+	bad[9].file_batches = 2;
+	bad[10].feed_mode = NULL;
+	bad[11].drain_enabled = true;
+	for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		rc = rd_init(&c, &bad[i], ring, k.sig_pfd[0], &err);
+		CHECK(rc == -1 && err == -EINVAL);
+		if (!rc)
+			rd_free(&c);
+	}
+	up_ring_close(ring);
+	sim_free(&k);
+}
+
 int main(void)
 {
+	test_grid_cli();
+	test_grid_init();
+	test_grid_sample();
+	test_grid_timer();
 	test_access_cli();
 	test_access_scope();
 	test_access_join();

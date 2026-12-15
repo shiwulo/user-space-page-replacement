@@ -52,8 +52,14 @@ def dump_boot(serial, dump):
 def verify_dump(serial, dump, *, waves=2):
     """Only for a single workload, one or two waves and no other claims."""
     require(waves in (1, 2), "invalid claim count")
-    boot = dump_boot(serial, dump)
     done = [DONE_RE.fullmatch(x) for x in serial if x.startswith("MGLRU_RINGD_DONE")]
+    return verify_claims(serial, dump, range(3, 3 + waves), done)
+
+
+def verify_claims(serial, dump, epochs, done):
+    """Join parsed DONE records and expected epochs to the four kernel sites."""
+    boot = dump_boot(serial, dump)
+    waves = len(epochs)
     require(len(done) == waves and all(done), "missing DONE")
     positions = [i for i, x in enumerate(dump) if "UP_PATH " in x]
     require(len(positions) == 1 + waves * len(STACKS) and
@@ -63,7 +69,7 @@ def verify_dump(serial, dump, *, waves=2):
     expected = []
     for n, row in enumerate(done, 1):
         epoch, _, isolated, sent, freed, recent, confirmed, rejected = row.groups()
-        require(epoch == str(n + 2) and (isolated, sent, freed, recent, confirmed, rejected)
+        require(epoch == str(epochs[n - 1]) and (isolated, sent, freed, recent, confirmed, rejected)
                 == ("ffffffff", "00000000", "ffffffff", "00000000", "32", "0"),
                 "unexpected DONE masks")
         expected.extend([
@@ -81,7 +87,7 @@ def verify_dump(serial, dump, *, waves=2):
             # has no stack of its own and can land inside the first charge
             # dump. Check that event separately in its original position.
             # The worker cannot trigger its next claim until charge returns.
-            end = positions[i + 2] if waves == 2 and i == len(STACKS) - 1 else b
+            end = positions[i + 2] if waves > 1 and i == len(STACKS) - 1 else b
             stack(dump[a + 1:end], STACKS[i])
         else:
             require(not any("Call Trace:" in x for x in dump[a + 1:b]), "extra stack")
