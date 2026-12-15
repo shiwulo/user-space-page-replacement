@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Included by quota-scope.h after the common sampling helpers. */
 struct concurrent_write {
-	struct up_writer_busy busy;
+	struct up_writer_retry record;
+	int retry;
 	uint64_t ready, start, end;
 	ssize_t n;
 	int error;
@@ -15,7 +16,7 @@ struct concurrent_pair {
 };
 
 static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
-			   struct scope_point points[3], struct dual_worker w[2], uint64_t start, int ctl)
+			   struct scope_point points[3], struct dual_worker w[2], uint64_t start, int ctl, int retry)
 {
 	static const char request[] = "2097152 swappiness=100";
 	int ready[2], go[2];
@@ -44,7 +45,7 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 
 			check(fd >= 0 && sched_getcpu() == (int)i, "writer ready");
 			if (ctl >= 0)
-				check(!ioctl(ctl, UP_PRE_BUSY_BEGIN), "begin writer probe");
+				check(!ioctl(ctl, retry ? UP_PRE_RETRY_BEGIN : UP_PRE_BUSY_BEGIN), "begin writer probe");
 			r->ready = stamp_ns();
 			signal_fd(ready[1]);
 			close(ready[1]);
@@ -55,11 +56,15 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 			uint64_t end = stamp_ns();
 
 			if (ctl >= 0) {
-				struct up_writer_busy empty;
+				struct up_writer_retry empty;
+				unsigned long cmd = retry ? UP_PRE_RETRY_END : UP_PRE_BUSY_END;
+				unsigned long wrong = retry ? UP_PRE_BUSY_END : UP_PRE_RETRY_END;
+				r->retry = retry;
 
-				check(!ioctl(ctl, UP_PRE_BUSY_END, &r->busy) &&
-				      r->busy.pid == (unsigned)getpid() && r->busy.cpu == i &&
-				      ioctl(ctl, UP_PRE_BUSY_END, &empty) == -1 && errno == ESTALE,
+				check(ioctl(ctl, wrong, &empty) == -1 && errno == ESTALE &&
+				      !ioctl(ctl, cmd, &r->record) &&
+				      r->record.busy.pid == (unsigned)getpid() && r->record.busy.cpu == i &&
+				      ioctl(ctl, cmd, &empty) == -1 && errno == ESTALE,
 				      "end writer probe");
 			}
 			r->start = begin;
@@ -104,7 +109,12 @@ static void concurrent_report(const struct concurrent_pair *pair)
 		      r[i].start < r[i].end && r[i].n == (ssize_t)strlen("2097152 swappiness=100") &&
 		      !r[i].error, "concurrent write");
 	for (unsigned i = 0; i < 2; i++) {
-		const struct up_writer_busy *b = &r[i].busy;
+		const struct up_writer_retry *t = &r[i].record;
+		const struct up_writer_busy *b = &t->busy;
+
+		if (r[i].retry)
+			printf("MIX_RETRY side=%u passes=%u tails=%u first_ns=%llu last_ns=%llu\n",
+			       i, t->passes, t->tails, t->first_ns, t->last_ns);
 
 		if (b->pid)
 			printf("MIX_BUSY side=%u pid=%u cpu=%u passes=%u tails=%u anon=%llu file=%llu "

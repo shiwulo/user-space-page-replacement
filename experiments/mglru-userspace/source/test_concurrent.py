@@ -87,3 +87,20 @@ class BusyWindow(unittest.TestCase):
         for key, v in dict(pid=54, cpu=0, side=0, passes=0, start_ns=9, end_ns=61).items():
             with self.subTest(key=key), self.assertRaises(ValueError):
                 replay(**{key:v})
+
+    def test_recovery(self):
+        from check_concurrent import read_busy
+        writer = dict(cpu=1, pid=55, start_ns=10, end_ns=60)
+
+        def replay(passes=1, start=12, end=20, misses=0):
+            rows = [f"MIX_RETRY side=1 passes={passes} tails=0 first_ns={start} last_ns={end}",
+                    f"MIX_BUSY side=1 pid=55 cpu=1 passes={misses} tails=0 anon={misses} "
+                    f"file=0 active=0 active_anon=0 start_ns={25*misses} end_ns={25*misses}"]
+            return read_busy(lambda _: rows.pop(0), writer, True)
+
+        self.assertEqual(replay(), [0]*4)
+        self.assertEqual(replay(misses=1), [1, 0, 0, 0])
+        for options in (dict(passes=0), dict(start=9), dict(end=61), dict(misses=2),
+                        dict(start=26, end=29, misses=1)):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                replay(**options)

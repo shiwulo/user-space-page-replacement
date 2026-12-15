@@ -242,6 +242,16 @@ struct up_writer_busy {
 };
 #define UP_PRE_BUSY_BEGIN _IO(0xb7, 55)
 #define UP_PRE_BUSY_END _IOR(0xb7, 56, struct up_writer_busy)
+/* Same diagnostic, one additional nonblocking reservation attempt after
+ * contention. The existing busy fields count only unresolved misses.
+ */
+struct up_writer_retry {
+	struct up_writer_busy busy;
+	__aligned_u64 first_ns, last_ns;
+	__u32 passes, tails;
+};
+#define UP_PRE_RETRY_BEGIN _IO(0xb7, 57)
+#define UP_PRE_RETRY_END _IOR(0xb7, 58, struct up_writer_retry)
 #define UP_PRE_BIND_NODE _IOW(0xb7, 40, struct up_node_bind)
 /* Same 16 offers as BG_WIDE, exactly 448 picks per window. */
 #define UP_PRE_BIND_BG_DEEP _IOW(0xb7, 41, __s32)

@@ -161,7 +161,8 @@ static void ub_ticket_put(struct kref *ref)
  * the pinned task can complete its sample. A new begin resets the CPU.
  */
 struct ub_writer_probe {
-	struct up_writer_busy data;
+	struct up_writer_retry data;
+	bool retry;
 	u64 birth;
 	pid_t owner;
 };
@@ -176,40 +177,57 @@ static bool ub_writer_owner(struct ub_writer_probe *p)
 static long ub_writer_window(unsigned int cmd, unsigned long arg)
 {
 	struct ub_writer_probe *p;
-	struct up_writer_busy out;
+	struct up_writer_retry out;
 
 	if (current->nr_cpus_allowed != 1)
 		return -EINVAL;
 	p = get_cpu_ptr(&ub_writer_probes);
-	if (cmd == UP_PRE_BUSY_BEGIN) {
+	if (cmd == UP_PRE_BUSY_BEGIN || cmd == UP_PRE_RETRY_BEGIN) {
 		memset(p, 0, sizeof(*p));
 		p->owner = current->pid;
 		p->birth = current->start_boottime;
-		p->data.pid = task_pid_vnr(current);
-		p->data.cpu = smp_processor_id();
+		p->retry = cmd == UP_PRE_RETRY_BEGIN;
+		p->data.busy.pid = task_pid_vnr(current);
+		p->data.busy.cpu = smp_processor_id();
 		put_cpu_ptr(&ub_writer_probes);
 		return 0;
 	}
-	if (!ub_writer_owner(p)) {
+	if (!ub_writer_owner(p) || p->retry != (cmd == UP_PRE_RETRY_END)) {
 		put_cpu_ptr(&ub_writer_probes);
 		return -ESTALE;
 	}
 	out = p->data;
 	p->owner = 0;
 	put_cpu_ptr(&ub_writer_probes);
+	if (cmd == UP_PRE_BUSY_END)
+		return copy_to_user((void __user *)arg, &out.busy, sizeof(out.busy)) ? -EFAULT : 0;
 	return copy_to_user((void __user *)arg, &out, sizeof(out)) ? -EFAULT : 0;
 }
 
-static void ub_writer_busy(struct scan_control *sc, const unsigned long *nr)
+static bool ub_retry_reservation(struct scan_control *sc, const unsigned long *nr)
 {
 	struct ub_writer_probe *p;
 	struct up_writer_busy *s;
 
-	if (!sc->proactive)
-		return;
+	if (!sc->proactive || current_is_kswapd())
+		return false;
 	p = get_cpu_ptr(&ub_writer_probes);
 	if (ub_writer_owner(p)) {
-		s = &p->data;
+		if (p->retry) {
+			p->data.last_ns = ktime_get_ns();
+			if (!p->data.first_ns)
+				p->data.first_ns = p->data.last_ns;
+			if (nr)
+				p->data.passes++;
+			else
+				p->data.tails++;
+			/* Do not retain ticket state from the failed attempt. */
+			if (spin_trylock(&ub_ticket_lock)) {
+				put_cpu_ptr(&ub_writer_probes);
+				return true;
+			}
+		}
+		s = &p->data.busy;
 		s->end_ns = ktime_get_ns();
 		if (!s->start_ns)
 			s->start_ns = s->end_ns;
@@ -226,6 +244,7 @@ static void ub_writer_busy(struct scan_control *sc, const unsigned long *nr)
 		}
 	}
 	put_cpu_ptr(&ub_writer_probes);
+	return false;
 }
 
 #include "upager_quota.inc"
@@ -1206,7 +1225,8 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	struct mem_cgroup *memcg;
 	int cgfd, rc, nid = NUMA_NO_NODE;
 
-	if (cmd != UP_PRE_BUSY_BEGIN && cmd != UP_PRE_BUSY_END &&
+	if (cmd != UP_PRE_RETRY_BEGIN && cmd != UP_PRE_RETRY_END &&
+	    cmd != UP_PRE_BUSY_BEGIN && cmd != UP_PRE_BUSY_END &&
 	    cmd != UP_PRE_BIND && cmd != UP_PRE_BIND_ANON && cmd != UP_PRE_BIND_AGE_FILE &&
 	    cmd != UP_PRE_BIND_CHAIN && cmd != UP_PRE_BIND_CHAIN_ANON &&
 	    cmd != UP_PRE_BIND_BACKGROUND && cmd != UP_PRE_BIND_MIX &&
@@ -1222,7 +1242,8 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 		return -ENOTTY;
 	if (!(ctl->f_mode & FMODE_WRITE) || !capable(CAP_SYS_ADMIN))
 		return -EPERM;
-	if (cmd == UP_PRE_BUSY_BEGIN || cmd == UP_PRE_BUSY_END)
+	if (cmd == UP_PRE_RETRY_BEGIN || cmd == UP_PRE_RETRY_END ||
+	    cmd == UP_PRE_BUSY_BEGIN || cmd == UP_PRE_BUSY_END)
 		return ub_writer_window(cmd, arg);
 	if (cmd == UP_PRE_FILE_BUSY)
 		return put_user((u64)atomic64_read(&ub_file_busy), (u64 __user *)arg);
@@ -1490,10 +1511,8 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 		reason = UP_BG_STOP_PERMISSION;
 	else if (mem_cgroup_get_nr_swap_pages(memcg) < (long)max(a + f, 1UL))
 		reason = UP_BG_STOP_SWAP;
-	if (!spin_trylock(&ub_ticket_lock)) {
-		ub_writer_busy(sc, nr);
+	if (!spin_trylock(&ub_ticket_lock) && !ub_retry_reservation(sc, nr))
 		return NULL;
-	}
 	t = ub_for_node(lv);
 	if (!t || (!t->mixed && !t->quota) || !t->committed || !t->stats.queued ||
 	    t->memcg != memcg || t->nid != lruvec_pgdat(lv)->node_id ||

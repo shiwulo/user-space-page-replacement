@@ -242,7 +242,7 @@ static int scope_wave(int disk, unsigned high, int concurrent)
 
 	/* Defer serial output until both writes, samples and stops. */
 	if (concurrent) {
-		concurrent_run(&pair, cg, p, w, start, concurrent == 3 ? ctl : -1);
+		concurrent_run(&pair, cg, p, w, start, concurrent >= 3 ? ctl : -1, concurrent == 4);
 	} else {
 		scope_sample(&p[0], w);
 		for (unsigned i = 0; i < 2; i++) {

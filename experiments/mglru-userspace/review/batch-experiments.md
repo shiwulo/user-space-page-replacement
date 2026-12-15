@@ -2174,3 +2174,29 @@ bg-refresh 沿用命令 44。當上一次回收退役時 IF 剩餘少於 IA，da
 - qd-proactive-lock1 符合序列 `58a946192d2d8bd0fb3018339104c662a7717b0550b131c74ec929dec6e8921d`
 - qd-proactive-lock1 符合序列 `88b8b53af8f2c573ff32adf5b6a47782e15401d6fcedc7b4a34c46b2ac75aad8`
 - qd-proactive-lock1 符合序列 `d2216408c548d60cc9c827d48c6dd51e44b524ae4fcc6d22568d4d99665a8e93`
+
+### P10 明確啟用一次非阻塞重試（204–205）
+
+指令 57–58 限定綁定單一 CPU 的 proactive 寫入程序。只在首次票鎖失敗時額外試一次，成功仍從頭查詢有效票、期限、身分與權限。沒有重試迴圈，直接壓力與背景路徑不啟用。分開記錄重試及仍跳過的掃描和尾端降級，錯誤結束指令或重複讀取皆拒絕。
+
+十四次重試模式中十三次整窗符合。只有一次第一次取鎖失敗，額外一次取得鎖，兩側完整對帳。另一次沒有鎖忙，第一組隔離 517 頁檔案而實收 516，依全數實收門檻拒收。另兩次原單次取鎖對照符合且沒遇到鎖忙。資料只驗證一次成功重試，不能估計改善幅度，仍需重試也失敗的實例。
+
+- 204 映像 SHA-256 `751ff71123bc6bcab27f3a3a03e1da02f506ce2e820f570ff21d9710fa4f9139`
+- qd-proactive-lock0 符合序列 `bda1fa95b1ca40a678cebcdeb115881c3bd178fd0d8e5a3841c157cacbc4be1a`
+- qd-proactive-lock1 符合序列 `d90a87f95875fc949f71552e520b35164f16aa7cc7eda18a0ce02525b61a21d2`
+- qd-proactive-retry0 符合序列 `2fe0f007f98ed37e78f00992306798eb295ffa5ab390b63f1b4cfc36b434dfa6`
+- qd-proactive-retry0 符合序列 `2403ffdfaa078f73f0f227de2398d64f4cba094a315839f53cfe91394ef952de`
+- qd-proactive-retry0 符合序列 `9d0e3676549f032c9a0c745361ffdfc351d8ab52701d5fb384847f1eff972f68`
+- qd-proactive-retry1 符合序列 `a2f9e24922464cb238b141789c376626364bd1f7f063ab544e3300f38e0cd16e`
+- qd-proactive-retry1 符合序列 `ce536bc489a6252374028398f60c65056627b8481e5f56176081a4614891ea93`
+- qd-proactive-retry1 符合序列 `de06364998f0d6af8c3077c15c2ffb855759ce60710e8d98102cef1c855315ce`
+
+- 205 映像 SHA-256 `751ff71123bc6bcab27f3a3a03e1da02f506ce2e820f570ff21d9710fa4f9139`
+- qd-proactive-retry0 符合序列 `a9914a976c0a6ab81e45707211b3d172cbb04cbe3543b5838e54b1869187e66a`
+- qd-proactive-retry0 符合序列 `34f2baeeb6a0b45f46a9fd8a647adaa81b2c717bec3014390f5bb7a597a30ea0`
+- qd-proactive-retry0 符合序列 `df60d4066e890ded2f5459f01a52af3dc95e6fc8f51cfcdd999d1372456a369e`
+- qd-proactive-retry0 符合序列 `3c63c91fe1ec384a4e6c48c24fb1eb41b210c753bf4cb6023d77f30d53158424`
+- qd-proactive-retry1 符合序列 `8de5db559f23694fbcf8adfab3f6e4eb90875c36093c34b857d08980be4f235f`
+- qd-proactive-retry1 符合序列 `ebd91b799799edd2a6b690e70480bfc1a8a5c97e64e986b34aa9c7713b01de65`
+- qd-proactive-retry1 失敗序列 `ddf52e77b968262c0f1559c9c6af5063665ce20cd33aa837bcb80b7596c78487`
+- qd-proactive-retry1 符合序列 `9680ded741f93e6689f054c1908d3c509aa2886909cee42ad7d6507f76edbc74`

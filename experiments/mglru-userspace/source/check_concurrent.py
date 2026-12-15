@@ -79,9 +79,20 @@ def intersections(first, second):
     return len(widths), sum(widths)
 
 
-def read_busy(take, writer):
+def read_busy(take, writer, retry=False):
+    if retry:
+        r = fields(take("MIX_RETRY "), "side passes tails first_ns last_ns")
     b = fields(take("MIX_BUSY "), "side pid cpu passes tails anon file active active_anon start_ns end_ns")
     check(b["side"] == b["cpu"] == writer["cpu"] and b["pid"] == writer["pid"], b)
+    if retry:
+        attempts = r["passes"] + r["tails"]
+        check(r["side"] == b["side"] and r["passes"] >= b["passes"] and r["tails"] >= b["tails"], r)
+        if attempts:
+            check(writer["start_ns"] <= r["first_ns"] <= r["last_ns"] <= writer["end_ns"], r)
+            check(not b["start_ns"] or r["first_ns"] <= b["start_ns"], b)
+        else:
+            check(not (r["first_ns"] or r["last_ns"]), r)
+        print(f"side={r['side']} retries={attempts} recovered={attempts-b['passes']-b['tails']}")
     n = [b[k] for k in NAMES]
     if b["passes"] or b["tails"]:
         check(writer["start_ns"] <= b["start_ns"] <= b["end_ns"] <= writer["end_ns"], b)
@@ -93,7 +104,8 @@ def read_busy(take, writer):
 
 
 def verify_concurrent(take, suite):
-    probe = suite in ("qd-proactive-lock0", "qd-proactive-lock1")
+    retry = suite in ("qd-proactive-retry0", "qd-proactive-retry1")
+    probe = retry or suite in ("qd-proactive-lock0", "qd-proactive-lock1")
     timed = probe or suite in ("qd-proactive-timed0", "qd-proactive-timed1")
     check(timed or suite in ("qd-proactive-concurrent0", "qd-proactive-concurrent1"), suite)
     high = int(suite[-1])
@@ -104,7 +116,7 @@ def verify_concurrent(take, suite):
     ns = overlap(take, writers)
     requested = [[0] * 4 for _ in range(2)]
     if probe:
-        requested = [read_busy(take, w) for w in writers]
+        requested = [read_busy(take, w, retry) for w in writers]
         print(f"{suite} skipped_requests={requested}")
     v1, after = snapshot(take, 1)
     for side in range(2):
