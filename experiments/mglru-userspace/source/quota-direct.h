@@ -160,7 +160,7 @@ static void direct_presence(const struct scope_point *point, unsigned side, enum
 			reads++;
 			lost += !point->side[side].file[i];
 		}
-		if (reset_refs)
+		if (reset_refs && !renew)
 			printf("MIX_EPOCH side=%u resets=%d\n", side, shift_heat+1);
 		if (cool_anon && !sample_anon)
 			printf("MIX_COLD side=%u phase=2 first=%u stride=32 pages=%u\n",
@@ -205,6 +205,16 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 	start = stamp_ns();
 	for (unsigned i = 0; i < 2; i++) {
 		region_launch = region_fds[i];
+		if (rearm)
+			check(ioctl(region_launch, UP_PRE_REGION_ALLOW_EPOCH) == -1 && errno == EXDEV,
+			      "foreign epoch owner");
+		if (renew && !rearm) {
+			char path[64];
+
+			snprintf(path, sizeof(path), "/proc/%d/clear_refs", w[i].pid);
+			epoch_fd = open(path, O_WRONLY | O_CLOEXEC);
+			check(epoch_fd >= 0, "open worker epoch");
+		}
 		daemon[i] = launch_at(!ratio_test && split && i == full ? "tail-full" : "tail-half", 1, 0,
 				      pair_logs[i], scope_group[i],
 				      auto_scan ? "--volume-auto" :
@@ -215,6 +225,8 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 				      mode >= SCOPE_DIRECT_BITMAP && (both_readers || i == full) ? "--direct-bitmap" :
 				      mode == SCOPE_DIRECT_STRIDE && i == full ? "--direct-stride" :
 				      mode >= SCOPE_DIRECT_AUDIT ? "--direct-audit" : "--direct-scope");
+		if (renew && !rearm)
+			check(!close(epoch_fd), "parent close epoch");
 		if (use_region)
 			check(!close(region_fds[i]), "parent close region");
 		while (!ticket_staged(i, 1)) {

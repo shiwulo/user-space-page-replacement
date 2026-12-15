@@ -10,7 +10,7 @@ enum { COLD = 3072, COLD_LEN = COLD * PAGE, DROP = 128 * PAGE };
 static int target_node = -1, touch_side = -1;
 static unsigned char *application_bits;
 static int both_readers, ratio_test, adaptive, shift_heat, direct_burst, volume_test, auto_scan, auto_age, active_map, page_flags, anon_map;
-static int reset_refs, single_try, show_lane, meter_try, no_extra, miss_probe, delta_file, sample_file, sample_anon, trace_try, reserve_try, plain_writer, cool_anon, retain_anon, observe_anon, recent_anon, protect_anon, use_region, region_fds[2] = {-1, -1}, region_launch = -1;
+static int rearm, flush_epoch, renew, epoch_fd = -1, reset_refs, single_try, show_lane, meter_try, no_extra, miss_probe, delta_file, sample_file, sample_anon, trace_try, reserve_try, plain_writer, cool_anon, retain_anon, observe_anon, recent_anon, protect_anon, use_region, region_fds[2] = {-1, -1}, region_launch = -1;
 static unsigned anon_pages = COLD;
 static int refresh_bg, remap_reuse, history_run;
 static unsigned prefix;
@@ -89,12 +89,26 @@ static __attribute__((noinline)) void load_data(unsigned char *anon, unsigned ch
 		check(!ioctl(fd, UP_PRE_REGION_SET, &region) &&
 		      ioctl(fd, UP_PRE_REGION_SET, &region) == -1 && errno == EBUSY, "region bind");
 		if (sample_file) {
+			if (flush_epoch)
+				check(ioctl(fd, UP_PRE_REGION_FLUSH) == -1 && errno == ESTALE, "missing mapping");
 			check(ioctl(fd, UP_PRE_REGION_FILE_SET, &region) == -1 && errno == EINVAL,
 			      "reject anonymous file region");
 			region.start = (uintptr_t)file;
 			check(!ioctl(fd, UP_PRE_REGION_FILE_SET, &region) &&
 			      ioctl(fd, UP_PRE_REGION_FILE_SET, &region) == -1 && errno == EBUSY,
 			      "file region bind");
+			if (rearm) {
+				struct up_region_epoch early;
+
+				check(ioctl(fd, UP_PRE_REGION_EPOCH, &early) == -1 && errno == EACCES &&
+				      !ioctl(fd, UP_PRE_REGION_ALLOW_EPOCH), "allow range epoch");
+				/* Same fd and addresses, wrong block range. No data loaded yet. */
+				check(mmap(file, LEN, PROT_READ, MAP_SHARED | MAP_FIXED, disk, offset ^ LEN) == file &&
+				      ioctl(fd, UP_PRE_REGION_EPOCH, &early) == -1 && errno == EXDEV,
+				      "replaced mapping offset");
+				check(mmap(file, LEN, PROT_READ, MAP_SHARED | MAP_FIXED, disk, offset) == file &&
+				      !madvise(file, LEN, MADV_RANDOM), "restore file interval");
+			}
 		}
 		for (unsigned i = 0; i < 2; i++)
 			if (region_fds[i] >= 0)
@@ -145,7 +159,7 @@ reload:
 		unsigned reads = adaptive && offset / LEN != hot ? 48 : COLD / 16;
 
 		/* This isolated worker owns all affected mappings. */
-		if (reset_refs)
+		if (reset_refs && !renew)
 			control("/proc/self/clear_refs", "1");
 		for (unsigned i = 0; i < reads; i++) {
 			unsigned index = i * 16;
@@ -484,8 +498,14 @@ int main(int argc, char **argv)
 				 !strcmp(argv[1], "qd-direct-noextra1"));
 	miss_probe = no_extra || (argc == 2 && (!strcmp(argv[1], "qd-direct-miss0") ||
 				   !strcmp(argv[1], "qd-direct-miss1")));
-	reset_refs = argc == 2 && (!strcmp(argv[1], "qd-direct-epoch0") ||
-				   !strcmp(argv[1], "qd-direct-epoch1"));
+	flush_epoch = argc == 2 && (!strcmp(argv[1], "qd-direct-flush0") ||
+				    !strcmp(argv[1], "qd-direct-flush1"));
+	rearm = argc == 2 && (!strcmp(argv[1], "qd-direct-rearm0") ||
+			      !strcmp(argv[1], "qd-direct-rearm1"));
+	renew = rearm || flush_epoch || (argc == 2 && (!strcmp(argv[1], "qd-direct-renew0") ||
+			      !strcmp(argv[1], "qd-direct-renew1")));
+	reset_refs = renew || (argc == 2 && (!strcmp(argv[1], "qd-direct-epoch0") ||
+				   !strcmp(argv[1], "qd-direct-epoch1")));
 	single_try = reset_refs || (argc == 2 && (!strcmp(argv[1], "qd-direct-single0") ||
 				   !strcmp(argv[1], "qd-direct-single1")));
 	show_lane = single_try || (argc == 2 && (!strcmp(argv[1], "qd-direct-lanes0") ||

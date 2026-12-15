@@ -480,6 +480,16 @@ struct up_anon_region {
 /* Same owner registers a shared read-only file mapping after REGION_SET.
  * FILE_YOUNG returns file page indices plus UP_PRE_YOUNG_FLAG.
  */
+/* After a separate accessed-bit reset, invalidate translations in the
+ * two registered ranges. This operation does not clear accessed bits.
+ */
+#define UP_PRE_REGION_FLUSH _IO(0xb7, 95)
+/* Owner authorizes range-only PTE sampling resets. Holes are not counted. */
+struct up_region_epoch {
+	__u32 present[2], young[2]; /* anon, file */
+};
+#define UP_PRE_REGION_ALLOW_EPOCH _IO(0xb7, 96)
+#define UP_PRE_REGION_EPOCH _IOR(0xb7, 97, struct up_region_epoch)
 #define UP_PRE_REGION_FILE_SET _IOW(0xb7, 90, struct up_anon_region)
 #define UP_PRE_FILE_YOUNG _IOWR(0xb7, 91, struct up_pre_indices)
 #define UP_PRE_REGION_INDICES _IOWR(0xb7, 86, struct up_pre_indices)

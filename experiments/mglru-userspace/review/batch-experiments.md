@@ -3198,3 +3198,27 @@ audit_file_prefix.py 另外列出配置差額，不會放寬完整檢查。六�
 - qd-direct-epoch1 符合序列 `8d982c11ff94701525e769a3874233370a2d88ab770671d12cc8739bc1233f49`
 - qd-direct-single0 符合序列 `f7bccb5d6022cf24e7813e6d6e322d2ea8469a4d609f979452406b21ea35d2f2`
 - qd-direct-single1 符合序列 `e77bc7f541b4e72d1fa496cb57dd24d59fd60dd34cd77f6ca17785c9df726e2d`
+
+### P10 第 330–333 組　由 daemon 啟動取樣輪次
+
+330 委派整個 guest 工作程序的 clear_refs 給 daemon。兩窗都失敗，側 1 末代非活躍檔案候選只見 2、126 頁標記，實際讀取應見 48、128 頁，分別失去當輪讀取頁 40、2 頁。此版 fs/proc/task_mmu.c 的模式 1 路徑不強制刷新 TLB。331 增加兩段映射刷新後兩窗過，省略刷新又失去 2 頁。觀察符合轉譯快取殘留的解釋，沒有逐頁追蹤 TLB。
+
+332–333 改用工作程序授權的範圍操作。每側每代兩段各見 8192 個普通在場 PTE，初代 young 全零。三輪讀取各見匿名 256、檔案 352 或 208，與實際負載交替一致。兩方向四窗過。333 加驗同一檔案同址不同起始偏移時拒絕操作，恢復原區間才繼續。另驗整個工作程序清除再刷新一窗過。三個刷新窗與四個範圍窗合計拒絕 215 份變體。刷新粒度、部分失敗及同步限制見 [操作說明](pte-policy.md)。
+
+- 330 映像 SHA-256 `76cf397dd8ef544a8947d67f772a50bdb1c6aa0c5cac8e461b1c431b8610dfc8`
+- qd-direct-renew0 失敗序列 `62a08c30b7006ceff686c410417ea3d1928240e777762e70e09e0f90544622cb`
+- qd-direct-renew1 失敗序列 `1c21690212737ce5285ad19e8f6c459cfc579566727700557c48fb0cc62e451b`
+
+- 331 映像 SHA-256 `8503532f6749e6b431aaf1391a0da8430144f96aa72759f21c279f22be3afff1`
+- qd-direct-flush0 符合序列 `f131dde2f539e5a724a5591fbc4825c81b1ab5489abe0805fe3813a59b75effd`
+- qd-direct-flush1 符合序列 `393c301dd174bb2c886f1b7a2f464acd1976f61317af910a92ba6ddcd2f41f0c`
+- qd-direct-renew0 失敗序列 `f3545a693af68e49ed7fb6599897978b7a3075dfcf6df733978a41bba22c8238`
+
+- 332 映像 SHA-256 `64f09acf90759377c79c3f66a94641add99de648a0fccbf1bec8088c67e222e3`
+- qd-direct-rearm0 符合序列 `f963966e2875da680ca8c4cc0f09c07bfff69fa6b82e738072aad8961a5b5cdc`
+- qd-direct-rearm1 符合序列 `5ec7f346c71d56069d28c69b5c13e3a0842e41947ed9c468fde71f0700a93b78`
+
+- 333 映像 SHA-256 `dfb93aa043cb14ce096d94862fd31a795ab8a4a8179d8afe30de978f896c87df`
+- qd-direct-flush1 符合序列 `b9c2fb20b1f03a032b9b5066fd0c736522b05182c6d542352f24eb36264655fa`
+- qd-direct-rearm0 符合序列 `6274340bd5ea7c53f2e2550996193c9a7b42bc69aa2c18ec9e35e3a275945963`
+- qd-direct-rearm1 符合序列 `a8de9056e50d8252eefccd49ccd69d2e7a4ace456a4ff9e26fc60a0bb60d4aa4`

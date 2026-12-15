@@ -8,6 +8,8 @@ struct ub_region {
 	struct mm_struct *mm;
 	unsigned long start, end, file_start, file_end;
 	struct file *mapping_file;
+	pgoff_t file_index;
+	bool allow_epoch;
 };
 
 static bool ub_private_range(struct vm_area_struct *vma, unsigned long end)
@@ -24,6 +26,84 @@ static bool ub_read_mapping(struct vm_area_struct *vma, unsigned long end)
 	       S_ISBLK(file_inode(vma->vm_file)->i_mode);
 }
 
+struct ub_epoch_walk {
+	struct up_region_epoch result;
+	unsigned int kind;
+};
+
+static int ub_epoch_pmd(pmd_t *pmd, unsigned long addr, unsigned long end,
+			struct mm_walk *walk)
+{
+	pmd_t value = pmdp_get_lockless(pmd);
+
+	return pmd_present(value) && !pmd_leaf(value) ? 0 : -EOPNOTSUPP;
+}
+
+static int ub_epoch_pte(pte_t *pte, unsigned long addr, unsigned long end,
+			struct mm_walk *walk)
+{
+	struct ub_epoch_walk *state = walk->private;
+	pte_t value = ptep_get(pte);
+
+	if (pte_present(value) && vm_normal_page(walk->vma, addr, value)) {
+		state->result.present[state->kind]++;
+		if (ptep_test_and_clear_young(walk->vma, addr, pte))
+			state->result.young[state->kind]++;
+	}
+	return 0;
+}
+
+static const struct mm_walk_ops ub_epoch_ops = {
+	.pmd_entry = ub_epoch_pmd,
+	.pte_entry = ub_epoch_pte,
+	.walk_lock = PGWALK_RDLOCK,
+};
+
+/* Cold control path, never invoked by reclaim. Both VMAs must still
+ * match the registration before either invalidation is issued.
+ */
+static long ub_region_flush(struct ub_region *r, bool reset, unsigned long arg)
+{
+	struct file *mapped = smp_load_acquire(&r->mapping_file);
+	struct mm_struct *mm;
+	struct ub_epoch_walk state = {};
+	struct vm_area_struct *anon, *disk;
+	int rc = -EXDEV;
+
+	if (reset && !smp_load_acquire(&r->allow_epoch))
+		return -EACCES;
+	if (!mapped)
+		return -ESTALE;
+	mm = smp_load_acquire(&r->mm);
+	if (!mm || !mmget_not_zero(mm))
+		return -ESTALE;
+	mutex_lock(&r->lock);
+	mmap_read_lock(mm);
+	anon = vma_lookup(mm, r->start);
+	disk = vma_lookup(mm, r->file_start);
+	if (ub_private_range(anon, r->end) && ub_read_mapping(disk, r->file_end) &&
+	    disk->vm_file == mapped && linear_page_index(disk, r->file_start) == r->file_index) {
+		rc = 0;
+		if (reset) {
+			rc = walk_page_range(mm, r->start, r->end, &ub_epoch_ops, &state);
+			state.kind = 1;
+			if (!rc)
+				rc = walk_page_range(mm, r->file_start, r->file_end, &ub_epoch_ops, &state);
+		}
+		/* A walk can fail after a partial reset. Flush both ranges
+		 * before returning, even when the caller must discard the epoch.
+		 */
+		flush_tlb_range(anon, r->start, r->end);
+		flush_tlb_range(disk, r->file_start, r->file_end);
+	}
+	mmap_read_unlock(mm);
+	mutex_unlock(&r->lock);
+	mmput(mm);
+	if (!rc && reset && copy_to_user((void __user *)arg, &state.result, sizeof(state.result)))
+		return -EFAULT;
+	return rc;
+}
+
 static long ub_region_set(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct ub_region *r = file->private_data;
@@ -32,6 +112,17 @@ static long ub_region_set(struct file *file, unsigned int cmd, unsigned long arg
 	unsigned long end;
 	bool valid;
 
+	if (cmd == UP_PRE_REGION_ALLOW_EPOCH) {
+		if (!capable(CAP_SYS_ADMIN))
+			return -EPERM;
+		if (!smp_load_acquire(&r->mapping_file) || r->mm != current->mm)
+			return -EXDEV;
+		smp_store_release(&r->allow_epoch, true);
+		return 0;
+	}
+	if (cmd == UP_PRE_REGION_FLUSH || cmd == UP_PRE_REGION_EPOCH)
+		return capable(CAP_SYS_ADMIN) ?
+			ub_region_flush(r, cmd == UP_PRE_REGION_EPOCH, arg) : -EPERM;
 	if (cmd != UP_PRE_REGION_SET && cmd != UP_PRE_REGION_FILE_SET)
 		return -ENOTTY;
 	if (!mm || !capable(CAP_SYS_ADMIN))
@@ -58,6 +149,7 @@ static long ub_region_set(struct file *file, unsigned int cmd, unsigned long arg
 		else {
 			r->file_start = in.start;
 			r->file_end = end;
+			r->file_index = linear_page_index(vma, in.start);
 			smp_store_release(&r->mapping_file, get_file(vma->vm_file));
 		}
 		mmap_read_unlock(mm);
@@ -131,7 +223,8 @@ static int ub_region_offsets(struct file *file, struct folio **refs, unsigned in
 	end = disk ? r->file_end : r->end;
 	vma = vma_lookup(mm, start);
 	rc = -EXDEV;
-	if (disk ? (!ub_read_mapping(vma, end) || vma->vm_file != mapped) :
+	if (disk ? (!ub_read_mapping(vma, end) || vma->vm_file != mapped ||
+		    linear_page_index(vma, start) != r->file_index) :
 		   !ub_private_range(vma, end))
 		goto unlock;
 	for (i = 0; i < n; i++) {

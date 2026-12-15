@@ -74,10 +74,17 @@ static pid_t launch_at(const char *policy, int single, int nid, const char *path
 			check(!fcntl(region_launch, F_SETFD, 0), "inherit region");
 			snprintf(arg, sizeof(arg), "%d", region_launch);
 			if (sample_file) {
+				char epoch[24];
+
+				if (renew && !rearm) {
+					check(!fcntl(epoch_fd, F_SETFD, 0), "inherit worker epoch");
+					snprintf(epoch, sizeof(epoch), "%d", epoch_fd);
+				}
 				execl("/bin/upager-quota", "upager-quota", "--cgroup", group, "--policy", policy,
 				      "--direct-long", "0", "--sample-file", delta_file ? "delta" : "1", "--sample-young", "1",
 				      "--anon-percent", "auto", "--scan-percent", "auto", "--age", "mapped",
-				      "--region-fd", arg, no_extra ? NULL : "--lock-tries", single_try ? "0" : "4", "--try-report", show_lane ? "lane" : meter_try ? "both" : "1", NULL);
+				      "--region-fd", arg, no_extra ? NULL : "--lock-tries", single_try ? "0" : "4", "--try-report", show_lane ? "lane" : meter_try ? "both" : "1",
+				      rearm ? "--range-epoch" : renew ? "--epoch-fd" : NULL, rearm ? "1" : renew ? epoch : NULL, flush_epoch ? "--flush-epoch" : NULL, "1", NULL);
 				_exit(127);
 			}
 			execl("/bin/upager-quota", "upager-quota", "--cgroup", group, "--policy", policy,

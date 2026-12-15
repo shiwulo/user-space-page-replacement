@@ -1037,7 +1037,25 @@ static int log_times(int fd, uint64_t gen, const struct up_quota_result *ledger)
 static int sample_young, sample_file, delta_file;
 static unsigned char previous_file[2048];
 static uint64_t young_masks[8][UP_BATCH_MAX / 64];
+static int epoch_fd = -1, flush_epoch, range_epoch;
 static int region_fd = -1;
+
+static int valid_epoch_fd(int fd)
+{
+	char path[64], target[80];
+	int len, end = 0, pid;
+
+	if (fd < 3 || (fcntl(fd, F_GETFL) & O_ACCMODE) != O_WRONLY)
+		return 0;
+	snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+	len = readlink(path, target, sizeof(target)-1);
+	if (len < 1 || len >= (int)sizeof(target)-1)
+		return 0;
+	target[len] = 0;
+	return sscanf(target, "/proc/%9d/clear_refs%n", &pid, &end) == 1 &&
+	       end == len && pid > 1 && pid != getpid();
+}
+
 static __u64 region_ids[8][UP_BATCH_MAX];
 
 static int region_offsets(int fd, const struct up_batch_offer *q)
@@ -1453,12 +1471,42 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			close(fd);
 			return EPROTO;
 		}
+		if (epoch_fd >= 0) {
+			ssize_t wrote = write(epoch_fd, "1", 1);
+
+			if (wrote != 1) {
+				int error = wrote < 0 ? errno : EIO;
+
+				close(fd);
+				return error;
+			}
+		}
+		if (flush_epoch && ioctl(region_fd, UP_PRE_REGION_FLUSH, NULL)) {
+			int error = errno;
+
+			close(fd);
+			return error;
+		}
+		struct up_region_epoch epoch = {};
+		if (range_epoch && ioctl(region_fd, UP_PRE_REGION_EPOCH, &epoch)) {
+			int error = errno;
+
+			close(fd);
+			return error;
+		}
 		last = q[r.offers - 1].seq;
 		if (!gen && nid >= 0)
 			printf("QD_%s nid=%d\n", scope ? "SCOPE" : "NODE", nid);
 		if (refresh)
 			refresh_log(gen + 1, errors);
 		staged(++gen, q, r, p);
+		if (range_epoch)
+			printf("QD_REARM gen=%" PRIu64 " anon=%u file=%u young_anon=%u young_file=%u\n",
+			       gen, epoch.present[0], epoch.present[1], epoch.young[0], epoch.young[1]);
+		if (epoch_fd >= 0)
+			printf("QD_EPOCH gen=%" PRIu64 " written=1\n", gen);
+		if (flush_epoch)
+			printf("QD_FLUSH gen=%" PRIu64 " ranges=2\n", gen);
 		if (sample_file || avoid_bitmap)
 			report_exclusions(gen);
 		if (sample_file || avoid_every || avoid_bitmap)
@@ -1705,6 +1753,14 @@ int main(int argc, char **argv)
 		} else if (!strcmp(argv[i], "--lock-tries") && lock_tries < 0 &&
 			   (!strcmp(argv[i+1], "4") || !strcmp(argv[i+1], "0"))) {
 			lock_tries = argv[i+1][0] - '0';
+		} else if (!strcmp(argv[i], "--range-epoch") && !range_epoch && !strcmp(argv[i+1], "1")) {
+			range_epoch = 1;
+		} else if (!strcmp(argv[i], "--flush-epoch") && !flush_epoch && !strcmp(argv[i+1], "1")) {
+			flush_epoch = 1;
+		} else if (!strcmp(argv[i], "--epoch-fd") && epoch_fd < 0) {
+			epoch_fd = parse_node(argv[i+1]);
+			if (!valid_epoch_fd(epoch_fd))
+				return 2;
 		} else if (!strcmp(argv[i], "--region-fd") && region_fd < 0) {
 			region_fd = parse_node(argv[i+1]);
 			if (region_fd < 0)
@@ -1768,6 +1824,7 @@ int main(int argc, char **argv)
 	for (p = ANON; p < POLICY_COUNT && name && strcmp(name, policies[p]); p++)
 		;
 	if ((retry_clock && !watch_mode(p)) || (warm_best && !two_mode(p)) || (history_fd >= 0) != live_mode(p) || !!events != history_mode(p) || (events && parse_history(events)) ||
+	    (range_epoch && (epoch_fd >= 0 || !sample_file || delta_file)) || (flush_epoch && epoch_fd < 0) || (epoch_fd >= 0 && (!sample_file || delta_file || epoch_fd == region_fd)) ||
 	    (sample_young && (region_fd < 0 || anon_bank >= 0)) || (try_report && lock_tries < 0) || (lock_tries >= 0 && !auto_volume) || (anon_bank >= 0 && region_fd < 0) || (region_fd >= 0 && !mapped_age) || (adaptive_age && (!auto_volume || p != TAIL_HALF)) || (auto_volume && !auto_percent) || (scan_percent && !anon_percent && !auto_percent) ||
 	    ((anon_percent || auto_percent) && scope != 5) || ((avoid_every || avoid_bitmap) && scope < 4) || (scope == 5 && !avoid_bitmap && !sample_file) ||
 	    (sample_file && (!sample_young || avoid_every || avoid_bitmap || mapping)) ||
