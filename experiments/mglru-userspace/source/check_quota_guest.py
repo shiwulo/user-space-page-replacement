@@ -5,7 +5,7 @@ from check_repeat import check, fields
 
 
 def verify_guest(take, suite):
-    tri_guard = suite == "qd-tri-guard"
+    tri_guard = suite in ("qd-tri-guard", "qd-early-guard")
     wide_guard = suite == "qd-wide-guard"
     blocked = wide_guard or suite == "qd-blocked"
     a, v0 = baseline(take)
@@ -43,11 +43,16 @@ def verify_guest(take, suite):
     if burst:
         policy = suite[9:]
     if tri_guard:
-        policy = "tri-half"
+        policy = "tri-light" if suite == "qd-early-guard" else "tri-half"
     only = policy == "plan-only"
     gens = verify_daemon(take, policy)
     # The sleeping worker owns at most 3072 anonymous and 8192 file pages.
     for g in gens:
+        # Both active and inactive file weights are strictly fractional.
+        # The sleeping worker cannot promote additional active file pages.
+        for r, x in zip(g["rows"], g["aging"]):
+            bound = (a["active_file"] // PAGE) >> r["priority"]
+            check(x["before"] <= max(0, bound - 1), (r, x))
         for r in g["rows"]:
             check(r["cap_anon"] <= (3072 >> r["priority"]) and
                   r["cap_file"] <= (8192 >> r["priority"]), r)
@@ -103,9 +108,17 @@ def verify_guest(take, suite):
         aging = {k: sum(x[k] for x in rows) for k in ("before", "assigned", "taken", "isolated", "aged")}
         check(all(not g["active"]["dropped"] for g in gens), suite)
         check(aging["taken"] == aging["isolated"] == aging["aged"] > 0, aging)
-        if policy == "tri-half":
+        if policy in ("tri-early", "tri-light"):
+            early = [x for g in gens for r, x in zip(g["rows"], g["aging"])
+                     if not r["before_anon"] and not r["before_file"]]
+            check(early, suite)
+            print(f"{suite} age_only={len(early)} taken={sum(x['taken'] for x in early)}")
+            check(aging["assigned"] == aging["taken"], aging)
+        if policy in ("tri-half", "tri-light"):
             check(aging["assigned"] < aging["before"], aging)
     other = check_pressure(take, suite, a, v0, used, pageout, False, aging)
+    if policy in ("tri-early", "tri-light"):
+        check(not any(other.values()), other)
     print(f"{suite} rounds={[g['count'] for g in gens]} used={used} other={other}")
 
 

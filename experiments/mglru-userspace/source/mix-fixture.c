@@ -208,10 +208,13 @@ int main(int argc, char **argv)
 				   !strcmp(argv[1], "qd-series-file") ||
 				   !strcmp(argv[1], "qd-series-anon") ||
 				   !strcmp(argv[1], "qd-series-balanced"));
-	int tri_guard = argc == 2 && !strcmp(argv[1], "qd-tri-guard");
+	int early_guard = argc == 2 && !strcmp(argv[1], "qd-early-guard");
+	int tri_guard = early_guard || (argc == 2 && !strcmp(argv[1], "qd-tri-guard"));
 	int wide_guard = argc == 2 && !strcmp(argv[1], "qd-wide-guard");
 	int blocked = wide_guard || (argc == 2 && !strcmp(argv[1], "qd-blocked"));
-	int burst = argc == 2 && (!strcmp(argv[1], "qd-burst-tri-full") ||
+	int burst = argc == 2 && (!strcmp(argv[1], "qd-burst-tri-early") ||
+				  !strcmp(argv[1], "qd-burst-tri-light") ||
+				  !strcmp(argv[1], "qd-burst-tri-full") ||
 				  !strcmp(argv[1], "qd-burst-tri-half") ||
 				  !strcmp(argv[1], "qd-burst-wide-file") ||
 				  !strcmp(argv[1], "qd-burst-wide-anon") ||
@@ -223,7 +226,7 @@ int main(int argc, char **argv)
 	const char *policy = NULL;
 
 	if (tri_guard)
-		policy = "tri-half";
+		policy = early_guard ? "tri-light" : "tri-half";
 	else if (blocked)
 		policy = wide_guard ? "wide-file" : "plan-file";
 	else if (series || burst)
@@ -266,7 +269,7 @@ int main(int argc, char **argv)
 	      !a.aa && a.ia == COLD_LEN && a.af == LEN - COLD_LEN && a.fi == COLD_LEN &&
 	      a.bytes > DROP, "baseline");
 	if (tri_guard)
-		tri_guards(ctl, cg);
+		tri_guards(ctl, cg, early_guard);
 	if (wide_guard)
 		wide_guards(ctl, cg);
 	if (table == Q_OFF)

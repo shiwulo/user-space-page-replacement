@@ -76,7 +76,7 @@ static void sample(enum policy p, unsigned gen)
 	if (p >= TRI_FULL) {
 		assert(buf.tri.masks[11].seq == q[11].seq);
 		for (unsigned b = 0; b <= 512; b++) {
-			assert(buf.tri.age[b] == (p == TRI_FULL ? b : (b + 1) / 2));
+			assert(buf.tri.age[b] == ((p == TRI_FULL || p == TRI_EARLY) ? b : (b + 1) / 2));
 			unsigned a = b < 2 ? 0 : b < 3 ? 1 : (b + 1) / 4;
 
 			assert(buf.tri.anon[b] == a && buf.tri.file[b] == b - a);
@@ -114,7 +114,7 @@ static void sample(enum policy p, unsigned gen)
 			row->priority = 9;
 			row->assigned_anon = r.anon[b];
 			row->assigned_file = r.file[b];
-			row->taken_anon = row->assigned_anon - (i && row->assigned_anon);
+			row->taken_anon = row->assigned_anon - (i && row->assigned_anon > 32);
 			row->taken_file = row->assigned_file;
 			row->isolated_anon = row->taken_anon - (i && row->taken_anon);
 			row->isolated_file = row->taken_file;

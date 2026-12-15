@@ -15,11 +15,11 @@
 
 enum policy {
 	ANON, FILE_FIRST, BALANCED, PLAN_ANON, PLAN_FILE, PLAN_BALANCED, PLAN_ONLY,
-	WIDE_ANON, WIDE_FILE, WIDE_BALANCED, TRI_FULL, TRI_HALF, POLICY_COUNT
+	WIDE_ANON, WIDE_FILE, WIDE_BALANCED, TRI_FULL, TRI_HALF, TRI_EARLY, TRI_LIGHT, POLICY_COUNT
 };
 static const char *const policies[] = {
 	"anon", "file", "balanced", "plan-anon", "plan-file", "plan-balanced", "plan-only",
-	"wide-anon", "wide-file", "wide-balanced", "tri-full", "tri-half"
+	"wide-anon", "wide-file", "wide-balanced", "tri-full", "tri-half", "tri-early", "tri-light"
 };
 static const char *const names[] = {"anon", "file", "active"};
 
@@ -95,7 +95,7 @@ static int prepare(const struct up_batch_offer *q, struct reply r,
 	}
 	if (r.age) {
 		for (unsigned b = 1; b <= 512; b++)
-			r.age[b] = policy == TRI_FULL ? b : (b + 1) / 2;
+			r.age[b] = (policy == TRI_FULL || policy == TRI_EARLY) ? b : (b + 1) / 2;
 		policy = WIDE_FILE;
 	}
 	if (policy == PLAN_ONLY) {
@@ -311,7 +311,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p)
 		int64_t start = now_ms();
 		if (start < 0)
 			return errno;
-		int fd = ioctl(ctl, r.age ? UP_PRE_BIND_TRI : p >= WIDE_ANON ? UP_PRE_BIND_WIDE :
+		int fd = ioctl(ctl, p >= TRI_EARLY ? UP_PRE_BIND_EARLY :
+			       r.age ? UP_PRE_BIND_TRI : p >= WIDE_ANON ? UP_PRE_BIND_WIDE :
 			       p >= PLAN_ANON ? UP_PRE_BIND_PLAN : UP_PRE_BIND_QUOTA, &cg);
 		if (fd < 0) {
 			if (errno != EAGAIN && errno != EBUSY && errno != EINTR)
@@ -390,7 +391,7 @@ int main(int argc, char **argv)
 		;
 	if (argc != 5 || !path || !name || p >= POLICY_COUNT) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

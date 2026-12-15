@@ -10,7 +10,8 @@ from check_repeat import fields, check
 POLICIES = ("anon", "file", "balanced")
 PLANS = ("plan-file", "plan-anon", "plan-balanced", "plan-only")
 WIDE = ("wide-anon", "wide-file", "wide-balanced")
-TRI = ("tri-full", "tri-half")
+EARLY = ("tri-early", "tri-light")
+TRI = ("tri-full", "tri-half") + EARLY
 U64 = (1 << 64) - 1
 UINT = r"([0-9]{1,20})"
 
@@ -77,7 +78,7 @@ def pick(line, gen, name, window=None):
 
 
 def age_budget(policy, b):
-    return b if policy == "tri-full" else (b + 1) // 2
+    return b if policy in ("tri-full", "tri-early") else (b + 1) // 2
 
 
 def age_hash(policy):
@@ -130,17 +131,20 @@ def verify_daemon(take, policy):
                      seq_anon=a, seq_file=f, anon_fifo=selected, rows=[], aging=[], pageout=0)
         totals = {k: dict(taken=0, isolated=0, reclaimed=0) for k in names}
         for idx in range(entry["count"]):
+            check(all(totals[k]["taken"] < capacity for k in names), totals)
             row = fields(take("QD_ROW "), "gen " + ROW)
             check(row.pop("gen") == gen and row["idx"] == idx and max(row.values()) < 2**32, row)
             b = row["before_anon"] + row["before_file"]
-            check((1 if policy in PLANS + WIDE + TRI else 2) <= b <= 512 and 1 <= row["priority"] <= 12, row)
+            minimum = 0 if policy in EARLY else 2 if policy in POLICIES else 1
+            check(minimum <= b <= 512 and 1 <= row["priority"] <= 12, row)
             check(sum(amounts(policy, b)) == b, row)
             for name, n in zip(NAMES, amounts(policy, b)):
                 t = totals[name]
                 cap = row["cap_" + name]
-                check(cap > 0 and (0 if policy in PLANS + WIDE + TRI else 1) <= row["before_" + name] <= cap
+                check((not b or cap > 0) and (0 if policy in PLANS + WIDE + TRI else 1) <= row["before_" + name] <= cap
                       and row["assigned_" + name] == n
                       <= min(cap, capacity - t["taken"]), row)
+                check(row["taken_" + name] >= min(n, 32), row)
                 check(row["reclaimed_" + name] <= row["isolated_" + name]
                       <= row["taken_" + name] <= n, row)
                 for key in t:
@@ -154,6 +158,9 @@ def verify_daemon(take, policy):
                 check(x["gen"] == gen and x["idx"] == idx and x["before"] <= 512 and
                       x["aged"] <= x["isolated"] <= x["taken"] <= x["assigned"] ==
                       age_budget(policy, x["before"]) <= capacity - active["taken"], x)
+                if not b:
+                    check(0 < x["taken"] == x["assigned"], x)
+                check(x["taken"] >= min(x["assigned"], 32), x)
                 active["taken"] += x["taken"]
                 active["isolated"] += x["isolated"]
                 entry["aging"].append(x)

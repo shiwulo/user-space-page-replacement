@@ -237,12 +237,12 @@ static void wide_guards(int ctl, int cg)
 	printf("MIX_WIDE guards=26 unused=3072\n");
 }
 
-static void tri_guards(int ctl, int cg)
+static void tri_guards(int ctl, int cg, int early)
 {
 	struct up_batch_offer offers[UP_TRI_WINDOWS];
 	struct up_tri_reply r = {};
 	struct up_tri_result result, again;
-	int fd = ioctl(ctl, UP_PRE_BIND_TRI, &cg);
+	int fd = ioctl(ctl, early ? UP_PRE_BIND_EARLY : UP_PRE_BIND_TRI, &cg);
 
 	check(fd >= 0 && read(fd, offers, sizeof(offers)) == sizeof(offers), "tri offers");
 	for (unsigned i = 0; i < UP_TRI_WINDOWS; i++) {

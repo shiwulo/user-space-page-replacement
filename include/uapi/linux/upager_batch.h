@@ -158,4 +158,9 @@ struct up_tri_result {
 	struct up_age_row aging[64];
 };
 #define UP_PRE_TRI_RETIRE _IOR(0xb7, 29, struct up_tri_result)
+/* EARLY also consumes a positive active-file budget on passes with
+ * neither inactive class scheduled. Such rows have zero inactive totals.
+ * The TRI wire format and retire command are unchanged.
+ */
+#define UP_PRE_BIND_EARLY _IOW(0xb7, 30, __s32)
 #endif

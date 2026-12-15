@@ -16,7 +16,7 @@ struct ub_quota {
 	const u16 *anon, *file, *age;
 	struct up_tri_result ledger;
 	struct up_quota_round row;
-	bool plan, running, closing, releasing, released, late;
+	bool early, plan, running, closing, releasing, released, late;
 };
 
 /* Bounded selection for the guest pressure experiment. */
@@ -837,7 +837,7 @@ static int ub_install(struct mem_cgroup *memcg, struct ub_ticket *parent,
 		rc = PTR_ERR(ticket);
 		goto put_fd;
 	}
-	rc = ub_create(ticket, joint_cmd == UP_PRE_BIND_TRI ? UP_TRI_WINDOWS :
+	rc = ub_create(ticket, (joint_cmd == UP_PRE_BIND_TRI || joint_cmd == UP_PRE_BIND_EARLY) ? UP_TRI_WINDOWS :
 		       joint_cmd == UP_PRE_BIND_WIDE ? UP_WIDE_WINDOWS :
 		       joint_cmd ? (joint_cmd == UP_PRE_BIND_MIX ? 1 : 2) :
 		       (background || is_active_lru(lru)) ? UP_BG_WINDOWS : UP_PRE_WINDOWS,
@@ -848,10 +848,11 @@ static int ub_install(struct mem_cgroup *memcg, struct ub_ticket *parent,
 	}
 	/* Only the ioctl caller can commit, after fd_install. */
 	if (joint_cmd == UP_PRE_BIND_PLAN || joint_cmd == UP_PRE_BIND_WIDE ||
-	    joint_cmd == UP_PRE_BIND_TRI) {
+	    joint_cmd == UP_PRE_BIND_TRI || joint_cmd == UP_PRE_BIND_EARLY) {
 		struct ub_ticket *t = ticket->private_data;
 
 		t->quota->plan = true;
+		t->quota->early = joint_cmd == UP_PRE_BIND_EARLY;
 	}
 	fd_install(fd, ticket);
 	return fd;
@@ -889,7 +890,8 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    cmd != UP_PRE_BIND_CHAIN && cmd != UP_PRE_BIND_CHAIN_ANON &&
 	    cmd != UP_PRE_BIND_BACKGROUND && cmd != UP_PRE_BIND_MIX &&
 	    cmd != UP_PRE_BIND_QUOTA && cmd != UP_PRE_BIND_PLAN &&
-	    cmd != UP_PRE_BIND_WIDE && cmd != UP_PRE_BIND_TRI && cmd != UP_PRE_FILE_BUSY)
+	    cmd != UP_PRE_BIND_WIDE && cmd != UP_PRE_BIND_TRI &&
+	    cmd != UP_PRE_BIND_EARLY && cmd != UP_PRE_FILE_BUSY)
 		return -ENOTTY;
 	if (!(ctl->f_mode & FMODE_WRITE) || !capable(CAP_SYS_ADMIN))
 		return -EPERM;
@@ -910,6 +912,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 		goto put_css;
 	switch (cmd) {
 	case UP_PRE_BIND_MIX:
+	case UP_PRE_BIND_EARLY:
 	case UP_PRE_BIND_TRI:
 	case UP_PRE_BIND_WIDE:
 	case UP_PRE_BIND_PLAN:
@@ -1095,15 +1098,19 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 	unsigned int total, anon, file, i;
 	struct ub_ticket *t;
 	struct up_pre_mix *m;
+	bool age_only = !a && !f;
 	bool eligible;
 
-	if ((!a && !f) || lru_gen_enabled() || sc->proactive || current_is_kswapd() ||
+	if (age_only && (!nr[LRU_ACTIVE_FILE] || !(sc->may_deactivate & DEACTIVATE_FILE)))
+		return NULL;
+	if (lru_gen_enabled() || sc->proactive || current_is_kswapd() ||
 	    !memcg || sc->target_mem_cgroup != memcg)
 		return NULL;
-	eligible = fractional && caps[0] && caps[1] && a <= 512 && f <= 512 && a + f <= 512 &&
+	eligible = fractional && (age_only || (caps[0] && caps[1])) &&
+		   a <= 512 && f <= 512 && a + f <= 512 &&
 		   sc->may_swap && sc->may_unmap && sc->may_writepage &&
 		   (sc->gfp_mask & __GFP_IO) &&
-		   mem_cgroup_get_nr_swap_pages(memcg) >= (long)(a + f);
+		   mem_cgroup_get_nr_swap_pages(memcg) >= (long)max(a + f, 1UL);
 	if (!spin_trylock(&ub_ticket_lock))
 		return NULL;
 	t = ub_live;
@@ -1112,6 +1119,8 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 	    t->expired || time_after_eq(jiffies, t->deadline))
 		goto skip;
 
+	if (age_only && (!t->quota || !t->quota->early))
+		goto skip;
 	if (t->quota) {
 		if (t->quota->running || t->quota->closing)
 			goto skip;

@@ -100,7 +100,10 @@ static bool ub_quota_take(struct ub_ticket *t, struct scan_control *sc,
 	unsigned int a = q->anon[b], f = q->file[b];
 
 	lockdep_assert_held(&ub_ticket_lock);
-	if (q->running || (!a && !f) || a > caps[0] || f > caps[1] ||
+	if (!b && (!q->early || !q->age || !nr[LRU_ACTIVE_FILE] ||
+		   !(sc->may_deactivate & DEACTIVATE_FILE)))
+		return false;
+	if (q->running || (b && !a && !f) || a > caps[0] || f > caps[1] ||
 	    a > r->anon.queued || f > r->file.queued)
 		return false;
 	if (r->count == ARRAY_SIZE(r->rows)) {
