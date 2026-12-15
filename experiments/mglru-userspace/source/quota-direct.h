@@ -299,6 +299,10 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 		if (survive && n)
 			usleep(150000);
 		region_launch = region_fds[i];
+		if (restart_pool && i != full) {
+			follow.saved_region = fcntl(region_launch, F_DUPFD_CLOEXEC, 3);
+			check(follow.saved_region >= 0, "preserve authorized region");
+		}
 		if (rearm)
 			check(ioctl(region_launch, UP_PRE_REGION_ALLOW_EPOCH) == -1 && errno == EXDEV,
 			      "foreign epoch owner");
@@ -467,6 +471,11 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 		printf("MIX_SCOPE_LOG side=%u\n", i);
 		report_quota(daemon[i], value(i ? SCOPE_B "memory.current" : CG "memory.current"), pair_logs[i]);
 		check(!close(cg[i]), "direct close cgroup");
+	}
+	if (restart_pool) {
+		printf("MIX_RESTART_LOG side=%u\n", 1-full);
+		report_quota(follow.replacement, value(full ? CG "memory.current" :
+			     SCOPE_B "memory.current"), RESTART_LOG);
 	}
 	if (verify_restore)
 		direct_restore(w, second_wave ? later : p);

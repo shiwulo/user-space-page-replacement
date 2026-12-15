@@ -144,7 +144,8 @@ def verify_concurrent(take, suite):
     miss_probe = no_extra or suite in ("qd-direct-miss0", "qd-direct-miss1")
     flush_epoch = suite in ("qd-direct-flush0", "qd-direct-flush1")
     rebind = suite[:-1] == "qd-direct-rebind"
-    survive = rebind or suite[:-1] == "qd-direct-survive"
+    restart = suite[:-1] == "qd-direct-restart"
+    survive = restart or rebind or suite[:-1] == "qd-direct-survive"
     nodes = survive or suite[:-1] == "qd-direct-nodes"
     actions = nodes or suite[:-1] in ("qd-direct-override", "qd-direct-native")
     rise = nodes or suite[:-1] in ("qd-direct-rise", "qd-direct-override")
@@ -296,6 +297,11 @@ def verify_concurrent(take, suite):
                 fresh = fields(take("MIX_REBIND "), "stale fresh slot commit_ns close_ns queued taken rejected")
                 check(handoff["exit_ns"] < fresh["commit_ns"] < handoff["resume_ns"] and
                       fresh["queued"] == 6144 and not fresh["taken"] and fresh["rejected"] == 1, fresh)
+            if restart:
+                new = fields(take("MIX_RESTART "), "side old new staged_ns exit_ns")
+                check(new["side"] == 1-high and new["old"] != new["new"] and
+                      min(new["old"], new["new"]) > 1 and
+                      handoff["exit_ns"] < new["staged_ns"] < handoff["resume_ns"], new)
             vmid, mid = snapshot(take, 3, direct=True, charge=True, nodes=True)
             check(mid[high] == after[high], "peer changed before release")
         overlap(take, later, True, handoff=handoff)
@@ -303,6 +309,8 @@ def verify_concurrent(take, suite):
         v2, end = snapshot(take, 2, direct=True, charge=True, nodes=nodes)
         if rebind:
             check(later[high]["end_ns"] < fresh["close_ns"], fresh)
+        if restart:
+            check(later[high]["end_ns"] < new["exit_ns"], new)
         if survive:
             check(mid[1-high] == end[1-high], "retired side changed")
         for side in range(2):
@@ -435,6 +443,24 @@ def verify_concurrent(take, suite):
             used.append(touch_result(before[side], after[side], live, suite))
         else:
             used.append(side_result(before[side], after[side], live, suite, requested[side], direct, charge))
+        check(fields(take("MIX_EXIT "), "current")["current"] > 0, suite)
+    if restart:
+        side = 1-high
+        check(take("MIX_RESTART_LOG ") == f"MIX_RESTART_LOG side={side}" and
+              take("QD_SCOPE ") == f"QD_SCOPE nid={side}", "replacement scope")
+        state = (end[side][0], end_anon[side], end_absent[side], end_demoted[side])
+        rows = verify_daemon(take, "tail-half", audit_file=True, long_direct=True,
+                             high=high, shift=shift, auto_volume=True, auto_age=True, mapped=True,
+                             region=True, protect=True, sample=True, sample_file=True, lanes=True,
+                             single_try=True, reset_refs=True, rearm=True, keep_window=True, pooled=True,
+                             dense=True, watch_pool=True, choice=True, normal=True, feedback=True,
+                             extend=True, late_ref=True, rise=True, actions=True, restart=True,
+                             renewed=state, stride=side, bitmap="both", meter=True, trace_try=True, reserve=True)
+        check(len(rows) == 1, "replacement generation count")
+        r = rows[0]
+        check(r["slot"] == slots2[side] and r["seq_anon"] >= staged[high]+16 and
+              r["reason"] == "stop" and not r["count"] and not r["tail"]["calls"] and
+              all(r[k]["queued"] == 1536 for k in NAMES), "replacement ticket")
         check(fields(take("MIX_EXIT "), "current")["current"] > 0, suite)
     if timed:
         count, joint = intersections(*clusters)

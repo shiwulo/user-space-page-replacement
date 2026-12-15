@@ -4,12 +4,12 @@
  */
 static const char *const pair_logs[2] = { "/quota-0.log", "/quota-1.log" };
 
-static unsigned ticket_staged(int side, int scope)
+static unsigned staged_in(const char *path, int side, int scope)
 {
 	char line[1024];
 	unsigned staged = 0, retired = 0, done = 0;
 	int node = -1, nid = scope && !split_nodes ? 0 : side;
-	FILE *f = fopen(pair_logs[side], "r");
+	FILE *f = fopen(path, "r");
 
 	check(f != NULL, "pair log");
 	while (fgets(line, sizeof(line), f)) {
@@ -37,6 +37,11 @@ static unsigned ticket_staged(int side, int scope)
 	}
 	check(!ferror(f) && !fclose(f), "pair log read");
 	return staged;
+}
+
+static unsigned ticket_staged(int side, int scope)
+{
+	return staged_in(pair_logs[side], side, scope);
 }
 
 static unsigned pair_staged(int nid)

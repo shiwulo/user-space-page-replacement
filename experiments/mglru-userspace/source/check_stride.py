@@ -65,7 +65,7 @@ def read_stride(take, gen, side, picks, bitmap=False, high=None, mapped=False, p
     avoid = read_bitmap(take, gen, side, bitmap == "both", high, mapped, protect, sample_file, delta_file) if bitmap else set(range(0, 3072, 16))
     if sample_file:
         avoid, expected_reads = avoid
-        if renewed:
+        if renewed and gen == 5:
             expected_reads = set(range(3136, 3328))
         if dense and gen == 4:
             expected_reads.update(range(3136, 3328))
@@ -177,7 +177,7 @@ def read_region(take, gen, masks, bank=None, recent=False, observe=False, sample
     for w in (*range(4), *range(12, 16)):
         active = int(w >= 12)
         picked = 0
-        avoid = (set(range(192)) if renewed else
+        avoid = (set(range(192)) if renewed and gen == 5 else
                  anon_history(bank, gen) if bank is not None and not observe else set())
         if tight and renewed:
             avoid.update(range(1024, 1280))

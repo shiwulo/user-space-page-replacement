@@ -106,7 +106,8 @@ struct concurrent_pair {
 	uint64_t release;
 	struct concurrent_write *result;
 	int direct, charge, follow;
-	pid_t primary;
+	pid_t primary, replacement;
+	int saved_region;
 	int controller;
 	unsigned lane;
 	unsigned long long stale, fresh;
@@ -173,6 +174,24 @@ static void retire_replacement(struct concurrent_pair *pair, int fd)
 	}
 	check(!close(fd), "replacement close");
 	pair->retired = stamp_ns();
+}
+
+#define RESTART_LOG "/quota-restart.log"
+
+static void restart_pool_daemon(struct concurrent_pair *pair, unsigned side)
+{
+	uint64_t deadline = stamp_ns() + UINT64_C(500000000);
+
+	region_launch = pair->saved_region;
+	pair->replacement = launch_at("tail-half", 1, side, RESTART_LOG,
+				      scope_group[side], "--volume-auto");
+	check(!close(pair->saved_region), "close saved region");
+	region_launch = -1;
+	while (!staged_in(RESTART_LOG, side, 1)) {
+		check(stamp_ns() < deadline, "replacement daemon stage");
+		usleep(2000);
+	}
+	pair->committed = stamp_ns();
 }
 
 static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
@@ -353,11 +372,19 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 		check(ticket_staged(peer, 1) == 5, "peer still live");
 		int fresh = rebind_pool ? replace_pool(pair, cg[1-peer], 1-peer) : -1;
 
+		if (restart_pool)
+			restart_pool_daemon(pair, 1-peer);
 		pair->resume_ns = stamp_ns();
 		signal_fd(next[1]);
 		check(!close(next[1]) && join(pair->pid[peer]), "peer writer exit");
 		if (rebind_pool)
 			retire_replacement(pair, fresh);
+		if (restart_pool) {
+			check(!kill(pair->replacement, SIGTERM) &&
+			      !waitid(P_PID, pair->replacement, &info, WEXITED | WNOWAIT) &&
+			      info.si_code == CLD_EXITED && !info.si_status, "replacement exit");
+			pair->retired = stamp_ns();
+		}
 	} else {
 		check(write(go[1], "RR", 2) == 2 && !close(go[1]), "release writers");
 		for (unsigned i = 0; i < 2; i++)
@@ -400,6 +427,10 @@ static void concurrent_report(const struct concurrent_pair *pair)
 		if (rebind_pool)
 			printf("MIX_REBIND stale=%llu fresh=%llu slot=%u commit_ns=%llu close_ns=%llu "
 			       "queued=6144 taken=0 rejected=1\n", pair->stale, pair->fresh, pair->lane,
+			       (unsigned long long)pair->committed, (unsigned long long)pair->retired);
+		if (restart_pool)
+			printf("MIX_RESTART side=%d old=%d new=%d staged_ns=%llu exit_ns=%llu\n",
+			       1-touch_side, pair->primary, pair->replacement,
 			       (unsigned long long)pair->committed, (unsigned long long)pair->retired);
 		scope_report(3, pair->mid);
 	}

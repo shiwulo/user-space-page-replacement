@@ -3505,3 +3505,11 @@ qd-direct-rebind0、qd-direct-rebind1 雙向通過。延續 370 的中間快照�
 - 371 映像 SHA-256 `8880f6d7fbebc869a20c03bbc8e4c99e31efd4b9d31d6ddf5e7c5efa3a136e63`
 - qd-direct-rebind0 符合序列 `170e43cb5959d50e80a3c2e94bc666f4406d9cf7ba470163c25949aa56bbdf65`
 - qd-direct-rebind1 符合序列 `023a79c371cd43d5b5539cfe013ba496e604369b66c14546a86ea23cebe49c59`
+
+### 372–373 · 同伴仍持票時重啟策略程序
+
+372 的輔助函式與既有測試同名，編譯中止，沒有客體結果。更名後 373 的 qd-direct-restart0、1 均通過。控制程序保留原區域描述符。舊程序正常退出後，新 PID 重新綁定同一群組與節點，從第一代重建候選，槽 0 首窗序號 273。兩次都觀察到匿名頁 8042、檔案頁 6790，兩類 young 均為零。另一側以原票完成第二次寫入後，新程序正常退出，四類各剩 1536 頁，無消費。兩份紀錄各拒絕 124 個變造。此處只涵蓋有序退出及重建，沒有繼承歷史或驗證新票的回收。
+
+- 373 映像 SHA-256 `8880f6d7fbebc869a20c03bbc8e4c99e31efd4b9d31d6ddf5e7c5efa3a136e63`
+- qd-direct-restart0 符合序列 `06f98af3f221daca072fc4690038a739a4b060370604d4ec8ec23e676a66c2e7`
+- qd-direct-restart1 符合序列 `05c67b4c36f938b1a942e792997ba61555a1ae4526983efc6ee6127ee86d80b2`

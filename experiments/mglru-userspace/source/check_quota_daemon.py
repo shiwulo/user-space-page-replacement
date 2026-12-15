@@ -181,7 +181,7 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False, single_try=False, reset_refs=False, renew=False, flush_epoch=False, rearm=False, keep_window=False, pooled=False, dense=False, watch_pool=False, choice=False, normal=False, feedback=False, extend=False, tight=False, late_ref=False, rise=False, actions=False, renewed=None):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False, single_try=False, reset_refs=False, renew=False, flush_epoch=False, rearm=False, keep_window=False, pooled=False, dense=False, watch_pool=False, choice=False, normal=False, feedback=False, extend=False, tight=False, late_ref=False, rise=False, actions=False, restart=False, renewed=None):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     older_file, older_anon = set(), set()
@@ -358,7 +358,11 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             from check_stride import read_stride
             if rearm:
                 epoch = fields(take("QD_REARM "), "gen anon file young_anon young_file")
-                if renewed and gen == 5:
+                if restart:
+                    state = renewed[0]
+                    check(epoch == dict(gen=1, anon=state["present"], file=state["resident"],
+                                        young_anon=0, young_file=0), epoch)
+                elif renewed and gen == 5:
                     state = renewed[0]
                     check(epoch == dict(gen=5, anon=state["present"], file=state["resident"],
                                         young_anon=448 if tight else 192, young_file=192), epoch)
@@ -373,7 +377,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                 check(take("QD_FLUSH ") == f"QD_FLUSH gen={gen} ranges=2", "translation flush")
             if extend:
                 last_file, last_anon = prior_file.copy(), prior_anon.copy()
-            fifo = read_stride(take, gen, stride, stride_masks, bitmap, phase_high if high is not None else None, mapped, protect and not sample, sample_file, delta_file, previous_file, prior_file, dense, renewed if gen == 5 else None,
+            fifo = read_stride(take, gen, stride, stride_masks, bitmap, phase_high if high is not None else None, mapped, protect and not sample, sample_file, delta_file, previous_file, prior_file, dense, renewed if restart or gen == 5 else None,
                                older_file if extend and prev else None)
             if mapped:
                 fifo, marked, active_fifo = fifo
@@ -381,7 +385,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                 fifo, marked = fifo
         if region:
             from check_stride import read_region
-            anon_queues = read_region(take, gen, region_masks, stride if protect else None, recent, observe, sample, reset_refs, prior_anon, pooled, dense, renewed if gen == 5 else None,
+            anon_queues = read_region(take, gen, region_masks, stride if protect else None, recent, observe, sample, reset_refs, prior_anon, pooled, dense, renewed if restart or gen == 5 else None,
                                       older_anon if extend and prev else None, tight)
             if extend:
                 older_file, older_anon = last_file, last_anon
