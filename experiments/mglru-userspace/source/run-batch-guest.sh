@@ -31,7 +31,12 @@ if [[ $suite == mglru-file-cold0 || $suite == mglru-file-cold1 ]]; then
     "${CC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror -static -Iinclude \
         "$src/upager-mglrud.c" "$src/upager_mglru.c" -o "root/bin/upager-mglrud"
 fi
-if [[ $suite == access-observe ]]; then
+scan_arg=
+if [[ $suite == access-scan-* ]]; then
+    scan_arg=" upager_scan=${suite#access-scan-}"
+    "${CC:-gcc}" -std=gnu11 -O2 -Wall -Wextra -Werror -static -Iinclude \
+        "$src/native-scan-load.c" -o root/bin/native-scan-load
+elif [[ $suite == access-observe ]]; then
     "${CC:-gcc}" -std=gnu11 -O2 -Wall -Wextra -Werror -static -Iinclude \
         "$src/access-pmu.c" -o root/bin/access-pmu
     "${CC:-gcc}" -std=gnu11 -O2 -Wall -Wextra -Werror -static -Iinclude \
@@ -81,6 +86,8 @@ truncate -s 256M swap.raw
 drives=(-drive file=swap.raw,if=virtio,format=raw,cache=none)
 if [[ $suite == kswapd* ]]; then
     echo "$suite" >root/kswapd
+elif [[ $suite == access-scan-* ]]; then
+    touch root/access-scan
 else
     touch "root/$suite"
 fi
@@ -131,13 +138,15 @@ timeout -k 5 120 "${QEMU:-qemu-system-x86_64}" \
     -machine q35,accel=kvm -cpu "$cpu" -smp "$cpus,maxcpus=$cpus" "${memory[@]}" \
     -nographic -monitor none -nic none -nodefaults -no-reboot \
     -kernel bzImage -initrd initrd.gz -serial stdio "${drives[@]}" \
-    -append 'console=ttyS0 rdinit=/init loglevel=3 upager_lab_driver=1 upager_pressure_guest=1 transparent_hugepage=never oops=panic panic=1' \
+    -append "console=ttyS0 rdinit=/init loglevel=3 upager_lab_driver=1 upager_pressure_guest=1 transparent_hugepage=never oops=panic panic=1$scan_arg" \
     </dev/null >serial.raw 2>qemu.err
 sha256sum serial.raw > manifest.after
 if [[ $suite == access-* ]]; then
     sha256sum qemu-cpu.txt >> manifest.after
 fi
-if [[ $suite == access-* ]]; then
+if [[ $suite == access-scan-* ]]; then
+    exec python3 -B "$src/check_native_scan.py" "$suite" serial.raw
+elif [[ $suite == access-* ]]; then
     exec python3 -B "$src/check_access.py" "$suite" serial.raw "${seed:-}" "${feed:-}"
 fi
 python3 -B "$src/check_batch_run.py" "$suite" serial.raw

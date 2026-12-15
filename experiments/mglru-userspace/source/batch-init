@@ -11,6 +11,24 @@ $b mount -t cgroup2 none /sys/fs/cgroup
 echo +memory >/sys/fs/cgroup/cgroup.subtree_control
 $b mkswap /dev/vda
 $b swapon /dev/vda
+if [ -f /access-scan ]; then
+    mode=
+    for arg in $($b cat /proc/cmdline); do
+        case "$arg" in
+            upager_scan=off|upager_scan=on|upager_scan=drop) mode=access-scan-${arg#*=} ;;
+        esac
+    done
+    test -n "$mode"
+    echo y >/sys/kernel/mm/lru_gen/enabled
+    echo BATCH_BOOT "$($b uname -r)"
+    $b mkdir /sys/fs/cgroup/pagerlab
+    echo START "$mode"
+    /bin/native-scan-load
+    $b cat /sys/kernel/debug/upager_scan
+    echo END "$mode" 0
+    echo BATCH_COMPLETE failed=0
+    exit 0
+fi
 echo 0 >/sys/kernel/mm/lru_gen/enabled
 test "$($b cat /sys/kernel/mm/lru_gen/enabled)" = 0x0000
 echo BATCH_BOOT "$($b uname -r)"

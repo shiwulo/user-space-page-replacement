@@ -5152,6 +5152,8 @@ static bool should_abort_scan(struct lruvec *lruvec, struct scan_control *sc)
 	return true;
 }
 
+#include "upager_scan.inc"
+
 static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 {
 	long nr_to_scan;
@@ -5159,25 +5161,38 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	int swappiness = get_swappiness(lruvec, sc);
 
 	while (true) {
-		int delta;
+		int delta = 0;
+		const char *stop = NULL;
+#ifdef CONFIG_UPAGER_MGLRU
+		unsigned long before = 0;
+
+		if (static_branch_unlikely(&up_scan_enabled))
+			before = sc->nr_reclaimed;
+#endif
 
 		nr_to_scan = get_nr_to_scan(lruvec, sc, swappiness);
 		ub_path(sc->max_charge, "route=native budget=%ld priority=%d swappiness=%d",
 			nr_to_scan, sc->priority, swappiness);
-		if (nr_to_scan <= 0)
-			break;
-
-		delta = evict_folios(nr_to_scan, lruvec, sc, swappiness);
-		ub_path(sc->max_charge, "route=native_scan delta=%d reclaimed=%lu",
-			delta, sc->nr_reclaimed);
-		if (!delta)
-			break;
-
-		scanned += delta;
-		if (scanned >= nr_to_scan)
-			break;
-
-		if (should_abort_scan(lruvec, sc))
+		if (nr_to_scan <= 0) {
+			stop = "nonpositive";
+		} else {
+			delta = evict_folios(nr_to_scan, lruvec, sc, swappiness);
+			ub_path(sc->max_charge, "route=native_scan delta=%d reclaimed=%lu",
+				delta, sc->nr_reclaimed);
+			scanned += delta;
+			if (!delta)
+				stop = "no_progress";
+			else if (scanned >= nr_to_scan)
+				stop = "budget";
+			else if (should_abort_scan(lruvec, sc))
+				stop = "abort";
+		}
+#ifdef CONFIG_UPAGER_MGLRU
+		if (static_branch_unlikely(&up_scan_enabled))
+			up_scan_publish(lruvec, sc, nr_to_scan, delta, scanned,
+					before, stop ?: "continue");
+#endif
+		if (stop)
 			break;
 
 		cond_resched();
@@ -6043,6 +6058,9 @@ static int __init init_lru_gen(void)
 	debugfs_create_file("upager_request", 0400, NULL, NULL, &up_request_fops);
 	debugfs_create_file("upager_reply", 0200, NULL, NULL, &up_reply_fops);
 	debugfs_create_file("upager_stats", 0400, NULL, NULL, &up_stats_fops);
+#ifdef CONFIG_UPAGER_MGLRU
+	debugfs_create_file("upager_scan", 0400, NULL, NULL, &up_scan_fops);
+#endif
 	debugfs_create_file_aux_num("lru_gen", 0644, NULL, NULL, false,
 				    &lru_gen_rw_fops);
 	debugfs_create_file_aux_num("lru_gen_full", 0444, NULL, NULL, true,
