@@ -217,6 +217,10 @@ struct up_node_bind {
 	__u32 nid;
 	__u32 reserved[2];
 };
+/* Two sibling memory cgroups may coexist on the same explicit node.
+ * Each fd uses the proactive reply and retirement format.
+ */
+#define UP_PRE_BIND_SCOPE _IOW(0xb7, 42, struct up_node_bind)
 #define UP_PRE_BIND_NODE _IOW(0xb7, 40, struct up_node_bind)
 /* Same 16 offers as BG_WIDE, exactly 448 picks per window. */
 #define UP_PRE_BIND_BG_DEEP _IOW(0xb7, 41, __s32)

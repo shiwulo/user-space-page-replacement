@@ -28,7 +28,8 @@ static unsigned wait_staged(unsigned minimum)
 	return wait_records("QD_STAGED ", minimum);
 }
 
-static pid_t launch_quota(const char *policy, int single, int nid, const char *path)
+static pid_t launch_at(const char *policy, int single, int nid, const char *path,
+		       const char *group, const char *selector)
 {
 	int log = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
 
@@ -39,16 +40,21 @@ static pid_t launch_quota(const char *policy, int single, int nid, const char *p
 	if (!daemon) {
 		check(dup2(log, STDOUT_FILENO) == STDOUT_FILENO, "daemon output");
 		if (nid >= 0) {
-			execl("/bin/upager-quota", "upager-quota", "--cgroup", CG,
-			      "--policy", policy, "--node", nid ? "1" : "0", "--single-wave", NULL);
+			execl("/bin/upager-quota", "upager-quota", "--cgroup", group,
+			      "--policy", policy, selector, nid ? "1" : "0", "--single-wave", NULL);
 			_exit(127);
 		}
-		execl("/bin/upager-quota", "upager-quota", "--cgroup", CG,
+		execl("/bin/upager-quota", "upager-quota", "--cgroup", group,
 		      "--policy", policy, single ? "--single-wave" : NULL, NULL);
 		_exit(127);
 	}
 	close(log);
 	return daemon;
+}
+
+static pid_t launch_quota(const char *policy, int single, int nid, const char *path)
+{
+	return launch_at(policy, single, nid, path, CG, "--node");
 }
 
 static pid_t start_quota(const char *policy, int single)

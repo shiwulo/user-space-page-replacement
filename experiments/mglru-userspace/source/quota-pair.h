@@ -4,12 +4,12 @@
  */
 static const char *const pair_logs[2] = { "/quota-0.log", "/quota-1.log" };
 
-static unsigned pair_staged(int nid)
+static unsigned ticket_staged(int side, int scope)
 {
 	char line[1024];
 	unsigned staged = 0, retired = 0, done = 0;
-	int node = -1;
-	FILE *f = fopen(pair_logs[nid], "r");
+	int node = -1, nid = scope ? 0 : side;
+	FILE *f = fopen(pair_logs[side], "r");
 
 	check(f != NULL, "pair log");
 	while (fgets(line, sizeof(line), f)) {
@@ -17,7 +17,7 @@ static unsigned pair_staged(int nid)
 
 		if (!strchr(line, '\n'))
 			break;
-		if (sscanf(line, "QD_NODE nid=%d", &node) == 1) {
+		if (sscanf(line, scope ? "QD_SCOPE nid=%d" : "QD_NODE nid=%d", &node) == 1) {
 			check(node == nid, "pair node");
 		} else if (sscanf(line, "QD_STAGED gen=%u", &gen) == 1) {
 			check(node == nid && gen == staged + 1 && gen <= 2 && staged == done,
@@ -36,6 +36,11 @@ static unsigned pair_staged(int nid)
 	}
 	check(!ferror(f) && !fclose(f), "pair log read");
 	return staged;
+}
+
+static unsigned pair_staged(int nid)
+{
+	return ticket_staged(nid, 0);
 }
 
 static void pair_wave(int ctl, int cg, int first, int asymmetric)

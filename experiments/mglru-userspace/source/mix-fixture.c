@@ -32,7 +32,7 @@ static __attribute__((noinline)) void prepare_stack(void)
 	pages[sizeof(pages) - 1] = 0;
 }
 
-static __attribute__((noinline)) void load_data(unsigned char *anon, unsigned char *file, int disk, int ready, int resume, unsigned offset)
+static __attribute__((noinline)) void load_data(unsigned char *anon, unsigned char *file, int disk, int ready, int resume, unsigned offset, const char *procs)
 {
 	cpu_set_t cpus;
 	unsigned char *scratch = mmap(NULL, PAGE, PROT_READ | PROT_WRITE,
@@ -45,7 +45,7 @@ static __attribute__((noinline)) void load_data(unsigned char *anon, unsigned ch
 	prepare_stack();
 	*(volatile unsigned char *)scratch = 1;
 	check(!resident(file, PAGES), "fresh data disk");
-	control(CG "cgroup.procs", "0");
+	control(procs, "0");
 	for (unsigned i = 0; i < anon_pages * PAGE; i++)
 		anon[i] = tag(offset + i);
 	for (unsigned i = 0; i < LEN; i++)
@@ -220,12 +220,15 @@ static void wait_idle(void)
 #include "quota-pair.h"
 #include "quota-peer-guard.h"
 #include "quota-dual.h"
+#include "quota-scope.h"
 #include "quota-deep-guard.h"
 
 int main(int argc, char **argv)
 {
 	int ready[2], resume[2];
 	int disk = open("/dev/vdb", O_RDONLY | O_CLOEXEC);
+	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-scope0") || !strcmp(argv[1], "qd-proactive-scope1")))
+		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0');
 	if (argc == 2 && !strcmp(argv[1], "qd-peer-guard"))
 		return dual_wave(disk, 0, 3);
 	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-dual0") || !strcmp(argv[1], "qd-proactive-dual1")))
@@ -328,7 +331,7 @@ int main(int argc, char **argv)
 	if (!child) {
 		close(ready[0]);
 		close(resume[1]);
-		load_data(anon, file, disk, ready[1], resume[0], 0);
+		load_data(anon, file, disk, ready[1], resume[0], 0, CG "cgroup.procs");
 	}
 	close(ready[1]);
 	close(resume[0]);

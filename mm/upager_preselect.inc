@@ -37,7 +37,7 @@ struct ub_ticket {
 	struct mem_cgroup *memcg;
 	unsigned int windows, head;
 	int nid;
-	bool explicit_node;
+	bool explicit_node, scope;
 	enum lru_list lru;
 	struct up_batch_offer *offer;
 	struct folio **pages;
@@ -68,21 +68,26 @@ static atomic64_t ub_file_busy = ATOMIC64_INIT(0);
  * Unlike a standby, the peer is immediately selectable. Detached tickets
  * still occupy capacity until their final put.
  */
-static bool ub_can_bind(struct ub_ticket *parent, struct mem_cgroup *target, int nid)
+static bool ub_can_bind(struct ub_ticket *parent, struct mem_cgroup *target, int nid, bool scope)
 {
 	lockdep_assert_held(&ub_ticket_lock);
 	if (ub_peer || ub_next)
 		return false;
 	if (parent || nid == NUMA_NO_NODE || !ub_count)
 		return ub_live == parent && ub_count == !!parent;
-	return ub_count == 1 && ub_live && ub_live->explicit_node &&
-	       ub_live->memcg == target && ub_live->nid != nid;
+	if (ub_count != 1 || !ub_live || !ub_live->explicit_node || ub_live->scope != scope)
+		return false;
+	if (scope)
+		return ub_live->nid == nid && ub_live->memcg != target &&
+		       ub_live->memcg->css.parent == target->css.parent;
+	return ub_live->memcg == target && ub_live->nid != nid;
 }
 
 static struct ub_ticket *ub_for_node(struct lruvec *lv)
 {
 	lockdep_assert_held(&ub_ticket_lock);
-	if (ub_peer && ub_peer->nid == lruvec_pgdat(lv)->node_id)
+	if (ub_peer && ub_peer->nid == lruvec_pgdat(lv)->node_id &&
+	    ub_peer->memcg == lruvec_memcg(lv))
 		return ub_peer;
 	return ub_live;
 }
@@ -204,7 +209,7 @@ static int ub_ticket_close(struct inode *inode, struct file *file)
 
 static int ub_pre_snapshot(struct file *file, unsigned int windows, bool background,
 		     struct mem_cgroup *target, struct ub_ticket *parent,
-		       unsigned long *exclude, enum lru_list lru, bool chain, bool quad, int nid)
+		       unsigned long *exclude, enum lru_list lru, bool chain, bool quad, int nid, bool scope)
 {
 	struct scan_control sc = { .reclaim_idx = MAX_NR_ZONES - 1 };
 	struct ub_ticket *t;
@@ -279,6 +284,7 @@ static int ub_pre_snapshot(struct file *file, unsigned int windows, bool backgro
 	t->background = background;
 	t->nid = nid;
 	t->explicit_node = explicit_node;
+	t->scope = scope;
 	lv = mem_cgroup_lruvec(t->memcg, NODE_DATA(nid));
 	lru_add_drain();
 	spin_lock_irq(&lv->lru_lock);
@@ -336,7 +342,7 @@ next_class:
 		rc = -ENODEV;
 		goto out;
 	}
-	if (!ub_can_bind(parent, target, explicit_node ? nid : NUMA_NO_NODE) ||
+	if (!ub_can_bind(parent, target, explicit_node ? nid : NUMA_NO_NODE, scope) ||
 	    (parent && (parent->chain || parent->background) &&
 	     (parent->retired || parent->expired || time_after_eq(jiffies, parent->deadline))) ||
 	    ub_serial > U64_MAX - windows) {
@@ -370,7 +376,7 @@ out:
 }
 
 static int ub_create(struct file *file, unsigned int windows, bool background,
-		     struct mem_cgroup *target, struct ub_ticket *parent, enum lru_list lru, bool chain, bool quad, int nid)
+		     struct mem_cgroup *target, struct ub_ticket *parent, enum lru_list lru, bool chain, bool quad, int nid, bool scope)
 {
 	unsigned long *exclude = NULL;
 	unsigned int i, first = 0, end = 0;
@@ -379,7 +385,7 @@ static int ub_create(struct file *file, unsigned int windows, bool background,
 	if (!mutex_trylock(&ub_build_lock))
 		return -EBUSY;
 	spin_lock(&ub_ticket_lock);
-	if (!ub_can_bind(parent, target, nid) ||
+	if (!ub_can_bind(parent, target, nid, scope) ||
 	    (parent && (!parent->committed || parent->retired || parent->background != background ||
 	     (background && (parent->expired || time_after_eq(jiffies, parent->deadline))) ||
 	     (parent->chain && (lru != LRU_INACTIVE_ANON || !ub_cache_ready(parent)))))) {
@@ -408,7 +414,7 @@ static int ub_create(struct file *file, unsigned int windows, bool background,
 		for (i = first; i < end; i++)
 			__set_bit(hash_ptr(parent->pages[i], 16), exclude);
 	}
-	rc = ub_pre_snapshot(file, windows, background, target, parent, exclude, lru, chain, quad, nid);
+	rc = ub_pre_snapshot(file, windows, background, target, parent, exclude, lru, chain, quad, nid, scope);
 out:
 	kvfree(exclude);
 	mutex_unlock(&ub_build_lock);
@@ -417,17 +423,17 @@ out:
 
 static int ub_ticket_open(struct inode *inode, struct file *file)
 {
-	return ub_create(file, 1, false, NULL, NULL, LRU_INACTIVE_FILE, false, false, NUMA_NO_NODE);
+	return ub_create(file, 1, false, NULL, NULL, LRU_INACTIVE_FILE, false, false, NUMA_NO_NODE, false);
 }
 
 static int ub_bulk_open(struct inode *inode, struct file *file)
 {
-	return ub_create(file, UP_PRE_WINDOWS, false, NULL, NULL, LRU_INACTIVE_FILE, false, false, NUMA_NO_NODE);
+	return ub_create(file, UP_PRE_WINDOWS, false, NULL, NULL, LRU_INACTIVE_FILE, false, false, NUMA_NO_NODE, false);
 }
 
 static int ub_background_open(struct inode *inode, struct file *file)
 {
-	return ub_create(file, UP_BG_WINDOWS, true, NULL, NULL, LRU_INACTIVE_FILE, false, false, NUMA_NO_NODE);
+	return ub_create(file, UP_BG_WINDOWS, true, NULL, NULL, LRU_INACTIVE_FILE, false, false, NUMA_NO_NODE, false);
 }
 
 static ssize_t ub_ticket_read(struct file *file, char __user *buf, size_t n, loff_t *off)
@@ -925,7 +931,8 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 {
 	bool deep = joint_cmd == UP_PRE_BIND_BG_DEEP;
 	bool extended = deep || joint_cmd == UP_PRE_BIND_BG_WIDE;
-	bool proactive = joint_cmd == UP_PRE_BIND_PROACTIVE;
+	bool scope = joint_cmd == UP_PRE_BIND_SCOPE;
+	bool proactive = scope || joint_cmd == UP_PRE_BIND_PROACTIVE;
 	bool tail = proactive || extended || joint_cmd == UP_PRE_BIND_TAIL || joint_cmd == UP_PRE_BIND_BG_TAIL;
 	bool quad = joint_cmd == UP_PRE_BIND_QUAD || tail;
 	bool early = quad || joint_cmd == UP_PRE_BIND_EARLY || joint_cmd == UP_PRE_BIND_BUDGET;
@@ -945,7 +952,7 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 		       joint_cmd == UP_PRE_BIND_WIDE ? UP_WIDE_WINDOWS :
 		       joint_cmd ? (joint_cmd == UP_PRE_BIND_MIX ? 1 : 2) :
 		       (background || is_active_lru(lru)) ? UP_BG_WINDOWS : UP_PRE_WINDOWS,
-		       background, memcg, parent, lru, chain, quad, nid);
+		       background, memcg, parent, lru, chain, quad, nid, scope);
 	if (rc) {
 		fput(ticket);
 		goto put_fd;
@@ -1015,13 +1022,13 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    cmd != UP_PRE_BIND_QUAD && cmd != UP_PRE_BIND_TAIL &&
 	    cmd != UP_PRE_BIND_BG_TAIL && cmd != UP_PRE_BIND_BG_WIDE &&
 	    cmd != UP_PRE_BIND_BG_DEEP && cmd != UP_PRE_BIND_PROACTIVE &&
-	    cmd != UP_PRE_BIND_NODE && cmd != UP_PRE_FILE_BUSY)
+	    cmd != UP_PRE_BIND_NODE && cmd != UP_PRE_BIND_SCOPE && cmd != UP_PRE_FILE_BUSY)
 		return -ENOTTY;
 	if (!(ctl->f_mode & FMODE_WRITE) || !capable(CAP_SYS_ADMIN))
 		return -EPERM;
 	if (cmd == UP_PRE_FILE_BUSY)
 		return put_user((u64)atomic64_read(&ub_file_busy), (u64 __user *)arg);
-	if (cmd == UP_PRE_BIND_NODE) {
+	if (cmd == UP_PRE_BIND_NODE || cmd == UP_PRE_BIND_SCOPE) {
 		struct up_node_bind req;
 
 		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
@@ -1045,10 +1052,11 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    (current->mm && mm_match_cgroup(current->mm, memcg)))
 		goto put_css;
 	switch (cmd) {
+	case UP_PRE_BIND_SCOPE:
 	case UP_PRE_BIND_NODE:
 		get_online_mems();
 		rc = ub_install_node(nid, memcg, NULL, LRU_INACTIVE_ANON, false, false,
-				     UP_PRE_BIND_PROACTIVE);
+				     cmd == UP_PRE_BIND_SCOPE ? cmd : UP_PRE_BIND_PROACTIVE);
 		put_online_mems();
 		break;
 	case UP_PRE_BIND_BG_DEEP:

@@ -1775,3 +1775,39 @@ CPU 0 發出一次 2 MiB memory.reclaim，各節點同屬一個 cgroup，依序�
 - qd-proactive-split0 符合序列 `391db5178ae3ab0b1fc1d07c9d84e7f98c4b092db1352e308d26d7f55195f3e0`
 - qd-proactive-split1 符合序列 `d001ce361cf4fdeb65cc85c96165d30d44d2d8d9aa8d158e26d5035b643aacb1`
 - qd-proactive-split1 符合序列 `3827f751ba9c148c242d5859ff0f38449c94a1e120a4cee7858a0b99c0ea9f22`
+
+### 同一記憶體節點的兩個 cgroup
+
+命令 42 允許同一節點的兩個不同 sibling memory cgroup 各有一票。與命令 40 互斥，同一票期重綁與非 sibling 均拒收。每側負載各有 32 MiB 匿名與 32 MiB 檔案，按固定順序各寫一次 2 MiB memory.reclaim，中間取兩側端點。daemon 與 writer 都在兩組之外。
+
+155 是雙節點回歸。156 兩次缺少 node/has_memory，止於環境檢查。157 改用啟用 NUMA 的核心、單節點開機。兩次全額 AA 票都在 35 輪後只剩 5 頁，取用 1531 頁，檔案實收 468 頁，仍有原生實收。guest 資料讀回成功但獨立檢查未過，這兩次留存舊 full 標記。
+
+158、159 另測向上取整 75% 與 50% 的 AA 額度。兩方向各三次，高比例側每次四類取用 169、512、371、1401 頁，另一側 180、532、398、894 頁。匿名送交換後都還在 swap cache，兩側檔案實收合計 1044 頁。兩次寫入分開對帳，未施壓組的總量不變，尚未逐頁核對。scope0、scope1 執行時需要 NUMA 核心與單一記憶體節點。
+
+- 155 映像 SHA-256 `0bf04ec73898c46991afa2391c8073694bf93d9f65ba89722a0d3e2955656ebe`
+- qd-peer-guard 符合序列 `8d06f7f1d9af1b37976beaaf0855d3f81719d4672a0fe9070949460dcc9a3810`
+- qd-proactive-dual0 符合序列 `c4fb284c8a23d701018f10d6acbd62adc460e48ff12f31edf7c6e7b3d4bba2be`
+- qd-proactive-split0 符合序列 `b4cba0542ef86adbfaf8c6a4203c1f0032ea7e15b90344433f7daa99c700beb0`
+- qd-proactive-split1 符合序列 `622c7fa5d05208365036518b360962360ff199adabf0aef0be82fecff020dc57`
+
+- 156 映像 SHA-256 `7fd641277d4122e9ce505f46e91a47a69669820cb2183ed32a22d87edd86c7fa`
+- qd-proactive-scope0 失敗序列 `ff073a86af9f70453a6c599cee948660609c14cc1771d9230e1844ad4e284f55`
+- qd-proactive-scope1 失敗序列 `fc3d60f231fcf57225449fe23b34e1ca1e3da9e343b5147f8a0e2a92328ee18d`
+
+- 157 映像 SHA-256 `0bf04ec73898c46991afa2391c8073694bf93d9f65ba89722a0d3e2955656ebe`
+- qd-proactive-scope0 失敗序列 `cf9dc161f89ea1f16548e5281dce17917606ae7b344eef0a691356c4debd5783`
+- qd-proactive-scope1 失敗序列 `ebdd4a55a15c91fcfa012f0e9ac6e06e3be6ef0c81a7ee957108ec99096e5e74`
+
+- 158 映像 SHA-256 `0bf04ec73898c46991afa2391c8073694bf93d9f65ba89722a0d3e2955656ebe`
+- qd-proactive-scope0 符合序列 `f0da3dcfd3782f13e1d0f9ecf8ac5d0a7e5c7d5ea8797853eb06ef59b49c3787`
+- qd-proactive-scope1 符合序列 `5e1311c96251b3ec42dd6f5276eba67b9ef1bd196fc195d92b9faec8a9043d10`
+
+- 159 映像 SHA-256 `0bf04ec73898c46991afa2391c8073694bf93d9f65ba89722a0d3e2955656ebe`
+- qd-peer-guard 符合序列 `f22ca3b8be06217467a655cc7acfba3249b4e0d7ce1d8b1b1c688af36c02a0d1`
+- qd-proactive-dual1 符合序列 `0c41442546905f7ea4e51d35c9233fd7eb7adc7849306f35c335b8132f6ab13e`
+- qd-proactive-half 符合序列 `3ef315926952fd8b9526136d4c4ccf6a04e7fb73c6c74480430b802011f3e356`
+- qd-proactive-scope0 符合序列 `7d20b58a7e1cfd1274c276c80f01824a0a417aa8ba7ce8ae9cb92f6b02849a9e`
+- qd-proactive-scope0 符合序列 `0c6430c3aee4f393c333a3be59915cb89b9fe686d35422cb661a3ead32e1869b`
+- qd-proactive-scope1 符合序列 `28bbcf1cbfcf83b5515be7bf3000541841dd3f0d487b62b83e3ff636eb4fc5e9`
+- qd-proactive-scope1 符合序列 `01ea364304c4c57bdc66468fa6faa743d46003a32dd4bca37f2bddb29770cba6`
+- qd-proactive-split1 符合序列 `ecddf0d160a5c9a550790c4fdee28558c00dcfd61e5fdd883fa803ad3216b47c`

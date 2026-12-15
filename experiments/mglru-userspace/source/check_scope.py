@@ -1,0 +1,84 @@
+"""Two sibling cgroups, two independent proactive writers on node zero."""
+from check_mix import PAGE, tagged
+from check_proactive import CG, NAMES, REQUEST, local_result, validate_active
+from check_quota_daemon import verify_daemon
+from check_repeat import check, fields
+
+VM = "scan_anon scan_file steal_anon steal_file bg direct"
+STATE = ("offset present swapped resident swap cached out in "
+         "inactive_anon inactive_file active_file active_anon")
+
+
+def snapshot(take, point):
+    vm = tagged(take, f"MIX_SCOPE_VM point={point}", VM)
+    sides = []
+    for side in range(2):
+        suffix = f" point={point} side={side}"
+        s = tagged(take, "MIX_SCOPE_STATE" + suffix, STATE)
+        c = tagged(take, "MIX_SCOPE_CG" + suffix, CG)
+        check(s["offset"] == side * PAGE * 8192 and s["present"] + s["swapped"] == 8192 and
+              s["swap"] == s["cached"] == s["swapped"] * PAGE and s["out"] == s["swapped"] and
+              not s["in"] and s["active_file"] + s["inactive_file"] == s["resident"] * PAGE and
+              s["active_anon"] + s["inactive_anon"] == 8192 * PAGE, s)
+        check(all(c[k] == 0 for k in ("oom", "oom_kill", "max", "pgscan_direct",
+              "pgsteal_direct", "pgscan_kswapd", "pgsteal_kswapd")), c)
+        if point == 0:
+            check(s["active_anon"] == s["active_file"] == 5120 * PAGE and
+                  s["inactive_anon"] == s["inactive_file"] == 3072 * PAGE and
+                  s["resident"] == s["present"] == 8192, s)
+            check(not any(c[k] for k in c if k not in ("pgrefill", "pgdeactivate")), c)
+        sides.append((s, c))
+    return vm, sides
+
+
+def verify_side(before, after, side, ticket, suite):
+    vm0, a = before
+    vm1, b = after
+    check(a[1-side] == b[1-side], ("inactive sibling changed", side))
+    z, c1 = b[side]
+    c0 = a[side][1]
+    c = {k: c1[k] - c0[k] for k in c0}
+    used = [ticket[k]["taken"] for k in NAMES]
+    validate_active(ticket, used, suite)
+    local_result(z, used)
+    ia, fi, af, aa = used
+    check(c["pgscan"] == c["pgscan_proactive"] == ia + fi and
+          c["pgsteal"] == c["pgsteal_proactive"] == fi >= REQUEST // PAGE and
+          c["pgrefill"] == c["pgdeactivate"] == af + aa, c)
+    delta = [vm1[k] - vm0[k] for k in VM.split()]
+    check(delta == [ia, fi, 0, fi, 0, 0], delta)
+    print(f"{suite} side={side} taken={used} rounds={ticket['count']}")
+    return aa
+
+
+def verify_scope(take, suite):
+    high = int(suite[-1])
+    check(take("MIX_SCOPE_GUARDS ") ==
+          f"MIX_SCOPE_GUARDS high={high} nid=0 same=1 unrelated=1 mixed=2 busy=2", suite)
+    points = [snapshot(take, 0)]
+    for side in range(2):
+        w = fields(take("MIX_SCOPE_WRITE "), "side bytes swappiness written errno elapsed_ns")
+        check(w["side"] == side and w["bytes"] == REQUEST and w["swappiness"] == 100 and
+              w["written"] == len(f"{REQUEST} swappiness=100") and not w["errno"] and
+              w["elapsed_ns"] > 0, w)
+        points.append(snapshot(take, side + 1))
+    seq, aged = [], []
+    for side in range(2):
+        check(take("MIX_SCOPE_LOG ") == f"MIX_SCOPE_LOG side={side}", suite)
+        check(take("QD_SCOPE ") == "QD_SCOPE nid=0", suite)
+        policy = "proactive-aa-75" if side == high else "proactive-half"
+        gens = verify_daemon(take, policy)
+        check(len(gens) == 2, suite)
+        idle, live = gens
+        check(idle["reason"] == "timer" and not idle["count"] and not idle["tail"]["calls"]
+              and all(idle[k]["queued"] == 1536 for k in NAMES), suite)
+        seq.extend(g["seq_anon"] for g in gens)
+        aged.append(verify_side(points[side], points[side+1], side, live, suite))
+        check(fields(take("MIX_EXIT "), "current")["current"] > 0, suite)
+    seq.sort()
+    check(all(a + 16 <= b for a, b in zip(seq, seq[1:])), seq)
+    check(aged[high] > aged[1-high], aged)
+    for side in range(2):
+        check(take("MIX_SCOPE_READ ") == f"MIX_SCOPE_READ side={side} data_ok=1", suite)
+    check(take("MIX_READ ") == "MIX_READ data_ok=1 oom=0 killed=0", suite)
+    check(take("END ") == f"END {suite} 0", suite)

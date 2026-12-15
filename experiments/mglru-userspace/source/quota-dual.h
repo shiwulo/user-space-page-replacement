@@ -66,7 +66,7 @@ static void dual_ready(unsigned workers)
 	check(0, "dual placement");
 }
 
-static void dual_start(struct dual_worker *w, unsigned nid, int disk)
+static void dual_start_at(struct dual_worker *w, unsigned nid, int disk, const char *procs)
 {
 	int ready[2], resume[2];
 	char path[80];
@@ -82,7 +82,7 @@ static void dual_start(struct dual_worker *w, unsigned nid, int disk)
 		close(ready[0]);
 		close(resume[1]);
 		target_node = nid;
-		load_data(w->anon, w->file, disk, ready[1], resume[0], nid * LEN);
+		load_data(w->anon, w->file, disk, ready[1], resume[0], nid * LEN, procs);
 	}
 	close(ready[1]);
 	close(resume[0]);
@@ -92,6 +92,11 @@ static void dual_start(struct dual_worker *w, unsigned nid, int disk)
 	snprintf(path, sizeof(path), "/proc/%d/pagemap", w->pid);
 	w->pm = open(path, O_RDONLY | O_CLOEXEC);
 	check(w->pm >= 0, "dual pagemap");
+}
+
+static void dual_start(struct dual_worker *w, unsigned nid, int disk)
+{
+	dual_start_at(w, nid, disk, CG "cgroup.procs");
 	dual_ready(nid + 1);
 }
 

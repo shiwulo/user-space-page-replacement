@@ -18,12 +18,12 @@
 enum policy {
 	ANON, FILE_FIRST, BALANCED, PLAN_ANON, PLAN_FILE, PLAN_BALANCED, PLAN_ONLY,
 	WIDE_ANON, WIDE_FILE, WIDE_BALANCED, TRI_FULL, TRI_HALF, TRI_EARLY, TRI_LIGHT, TRI_TRIM, TRI_SLIM,
-	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, BG_WIDE, PROACTIVE_HALF, BG_DEEP, PROACTIVE_AA_FULL, POLICY_COUNT
+	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, BG_WIDE, PROACTIVE_HALF, BG_DEEP, PROACTIVE_AA_FULL, PROACTIVE_AA_75, POLICY_COUNT
 };
 static const char *const policies[] = {
 	"anon", "file", "balanced", "plan-anon", "plan-file", "plan-balanced", "plan-only",
 	"wide-anon", "wide-file", "wide-balanced", "tri-full", "tri-half", "tri-early", "tri-light", "tri-trim", "tri-slim",
-	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep", "proactive-aa-full"
+	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75"
 };
 static const char *const names[] = {"anon", "file", "active", "active_anon"};
 
@@ -47,7 +47,7 @@ union wire_reply {
 
 static int proactive_mode(enum policy p)
 {
-	return p == PROACTIVE_HALF || p == PROACTIVE_AA_FULL;
+	return p == PROACTIVE_HALF || p == PROACTIVE_AA_FULL || p == PROACTIVE_AA_75;
 }
 
 struct reply {
@@ -128,7 +128,8 @@ static int prepare(const struct up_batch_offer *q, struct reply r,
 	}
 	if (r.age_anon) {
 		for (unsigned b = 1; b <= r.max_budget; b++)
-			r.age_anon[b] = (policy == QUAD_FULL || policy == TAIL_FULL || policy == PROACTIVE_AA_FULL) ? b : (b + 1) / 2;
+			r.age_anon[b] = policy == PROACTIVE_AA_75 ? b - b / 4 :
+				(policy == QUAD_FULL || policy == TAIL_FULL || policy == PROACTIVE_AA_FULL) ? b : (b + 1) / 2;
 		policy = TRI_LIGHT;
 	}
 	if (r.age) {
@@ -387,7 +388,7 @@ static int retire(int fd, struct up_quota_result *q, unsigned *waits)
 	return retire_cmd(fd, UP_PRE_QUOTA_RETIRE, q, waits);
 }
 
-static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, int nid)
+static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, int nid, int scope)
 {
 	static const char *const reasons[] = {"timer", "stop", "pri"};
 	uint64_t gen = 0, last = 0, retries = 0;
@@ -411,7 +412,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		if (start < 0)
 			return errno;
 		struct up_node_bind node = { .cgfd = cg, .nid = nid };
-		int fd = nid >= 0 ? ioctl(ctl, UP_PRE_BIND_NODE, &node) :
+		int fd = nid >= 0 ? ioctl(ctl, scope ? UP_PRE_BIND_SCOPE : UP_PRE_BIND_NODE, &node) :
 			 ioctl(ctl, proactive_mode(p) ? UP_PRE_BIND_PROACTIVE :
 			       p == BG_DEEP ? UP_PRE_BIND_BG_DEEP :
 			       p == BG_WIDE ? UP_PRE_BIND_BG_WIDE :
@@ -452,7 +453,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		}
 		last = q[r.offers - 1].seq;
 		if (!gen && nid >= 0)
-			printf("QD_NODE nid=%d\n", nid);
+			printf("QD_%s nid=%d\n", scope ? "SCOPE" : "NODE", nid);
 		staged(++gen, q, r, p);
 		rc = wait_event(ep, sig, start + 1400, &why);
 		int err = proactive_mode(p) ? retire_cmd(fd, UP_PRE_PROACTIVE_RETIRE, &result, &waits) :
@@ -515,7 +516,7 @@ int main(int argc, char **argv)
 {
 	const char *path = NULL, *name = NULL;
 	int single = (argc == 6 || argc == 8) && !strcmp(argv[argc - 1], "--single-wave");
-	int nid = -1, i;
+	int nid = -1, scope = 0, i;
 	enum policy p;
 
 	for (i = 1; i + 1 < argc - single; i += 2) {
@@ -523,7 +524,8 @@ int main(int argc, char **argv)
 			path = argv[i + 1];
 		else if (!strcmp(argv[i], "--policy") && !name)
 			name = argv[i + 1];
-		else if (!strcmp(argv[i], "--node") && nid < 0) {
+		else if ((!strcmp(argv[i], "--node") || !strcmp(argv[i], "--scope")) && nid < 0) {
+			scope = !strcmp(argv[i], "--scope");
 			nid = parse_node(argv[i + 1]);
 			if (nid < 0)
 				break;
@@ -536,7 +538,7 @@ int main(int argc, char **argv)
 	if (i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|proactive-aa-full [--node N (proactive policies only)] [--single-wave]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|proactive-aa-full|proactive-aa-75 [--node N | --scope N (proactive policies only)] [--single-wave]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -554,7 +556,7 @@ int main(int argc, char **argv)
 		goto fail;
 	int rc = watch(ep, sig, EPOLLIN);
 	if (!rc)
-		rc = serve(ctl, cg, ep, sig, p, single, nid);
+		rc = serve(ctl, cg, ep, sig, p, single, nid, scope);
 	close(ctl);
 	close(cg);
 	close(ep);

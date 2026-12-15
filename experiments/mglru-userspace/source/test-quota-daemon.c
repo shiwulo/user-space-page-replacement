@@ -103,7 +103,8 @@ static void sample(enum policy p, unsigned gen)
 			assert(!r.masks[12].mask[0]);
 			assert(r.masks[15].seq == q[15].seq);
 			for (unsigned b = 0; b <= r.max_budget; b++)
-				assert(r.age_anon[b] == ((p == QUAD_FULL || (p == TAIL_FULL || p == PROACTIVE_AA_FULL)) ? b : b - b / 2));
+				assert(r.age_anon[b] == (p == PROACTIVE_AA_75 ? (3 * b + 3) / 4 :
+					(p == QUAD_FULL || p == TAIL_FULL || p == PROACTIVE_AA_FULL) ? b : b - b / 2));
 			for (unsigned k = 12; gen != 1 && k < 16; k++) {
 				for (unsigned j = k == 12; j < 8; j++)
 					assert((~r.masks[k].mask[j] & UINT64_C(0x5555555555555555)) == 0);
@@ -210,9 +211,12 @@ static void sample(enum policy p, unsigned gen)
 			assert(!memcmp(r.age, old.age, sizeof(ref.quad.age)));
 			assert(!memcmp(r.age_anon, old.age_anon, sizeof(ref.quad.age_anon)));
 		} else {
+			if (p == PROACTIVE_AA_75)
+				for (unsigned b = 1; b <= 512; b++)
+					old.age_anon[b] = (3 * b + 3) / 4;
 			assert(r.size == sizeof(buf.quad) && !memcmp(&buf.quad, &ref.quad, r.size));
 		}
-		assert(r.age_anon[32] == ((p == TAIL_FULL || p == PROACTIVE_AA_FULL) ? 32 : 16));
+		assert(r.age_anon[32] == ((p == TAIL_FULL || p == PROACTIVE_AA_FULL) ? 32 : p == PROACTIVE_AA_75 ? 24 : 16));
 		if (gen == 2) {
 			struct up_age_row *tail = &ledger.tail;
 
@@ -224,7 +228,7 @@ static void sample(enum policy p, unsigned gen)
 			tail->aged = tail->isolated - 1;
 			result->active_anon.taken += tail->taken;
 			result->active_anon.isolated += tail->isolated;
-			assert(result->active_anon.taken == ((p == TAIL_FULL || p == PROACTIVE_AA_FULL) ? 129 : 97));
+			assert(result->active_anon.taken == ((p == TAIL_FULL || p == PROACTIVE_AA_FULL) ? 129 : p == PROACTIVE_AA_75 ? 113 : 97));
 		}
 	}
 	__u32 proactive[4] = {};
@@ -233,7 +237,7 @@ static void sample(enum policy p, unsigned gen)
 	for (unsigned k = 0; k < n / r.windows; k++) {
 		struct up_pre_stats *s = stats[k];
 
-		if (p == PROACTIVE_HALF || p == PROACTIVE_AA_FULL)
+		if (p == PROACTIVE_HALF || p == PROACTIVE_AA_FULL || p == PROACTIVE_AA_75)
 			proactive[k] = s->taken;
 		else if (p == BG_HALF || p == BG_WIDE || p == BG_DEEP)
 			s->kswapd = s->taken;

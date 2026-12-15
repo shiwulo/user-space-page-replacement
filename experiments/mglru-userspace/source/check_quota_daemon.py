@@ -12,7 +12,7 @@ PLANS = ("plan-file", "plan-anon", "plan-balanced", "plan-only")
 WIDE = ("wide-anon", "wide-file", "wide-balanced")
 BUDGET = ("tri-trim", "tri-slim")
 EARLY = ("tri-early", "tri-light") + BUDGET
-TAIL = ("tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep", "proactive-aa-full")
+TAIL = ("tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75")
 QUAD = ("quad-full", "quad-half") + TAIL
 TRI = ("tri-full", "tri-half") + EARLY + QUAD
 U64 = (1 << 64) - 1
@@ -94,6 +94,8 @@ def pick(line, gen, name, window=None, limit=384):
 
 
 def age_budget(policy, b):
+    if policy == "aa-75":
+        return (3 * b + 3) // 4
     return b if policy in ("tri-full", "tri-early") else (b + 1) // 2
 
 
@@ -113,7 +115,11 @@ def verify_daemon(take, policy):
     names = NAMES + ("active",) if tri else NAMES
     if policy in QUAD:
         names += ("active_anon",)
-    anon_age = policy if policy in ("bg-wide", "bg-deep") else "tri-full" if policy in ("quad-full", "tail-full", "proactive-aa-full") else "tri-half"
+    anon_age = {
+        "proactive-aa-75": "aa-75", "proactive-aa-full": "tri-full",
+        "quad-full": "tri-full", "tail-full": "tri-full",
+        "bg-wide": "bg-wide", "bg-deep": "bg-deep",
+    }.get(policy, "tri-half")
     width = 4 if policy in WIDE + TRI else 1
     maximum = max_budget(policy)
     limit = 448 if policy == "bg-deep" else 384
@@ -199,7 +205,7 @@ def verify_daemon(take, policy):
             entry["tail"] = x
         for name in names:
             prefix = f"QD_CLASS gen={gen} name={name} "
-            proactive = policy in ("proactive-half", "proactive-aa-full")
+            proactive = policy in ("proactive-half", "proactive-aa-full", "proactive-aa-75")
             actor = "proactive" if proactive else "kswapd" if policy.startswith("bg-") else "direct"
             t = fields("CLASS " + take(prefix)[len(prefix):], CLASS + (" proactive" if proactive else ""))
             check(t["selected"] == capacity == t["taken"] + t["queued"] + t["dropped"] and
