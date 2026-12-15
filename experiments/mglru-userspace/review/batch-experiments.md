@@ -4550,3 +4550,14 @@ AGY-62 在同一群組內準備 7,936 個未映射的檔案快取頁，再登記
 - 523 映像 SHA-256 `eb8782bdcc2ae8afe837cf12c96d322f0cb6e008417954f3a78b03af3816de36`，符合序列 `77ab66d84d1a92524e32add63fa6df706ab514700d8bc923e5de833456fd04bf`
 - 525 映像 SHA-256 `eb8782bdcc2ae8afe837cf12c96d322f0cb6e008417954f3a78b03af3816de36`，符合序列 `4c08df15b4308e7f280f9ad532c6fa69669376b9c6c1f4fdb477433b081aa0ba`
 - 525 映像 SHA-256 `eb8782bdcc2ae8afe837cf12c96d322f0cb6e008417954f3a78b03af3816de36`，符合序列 `886d60d59233573669a270bd640bdd1813346c0df150443b54eca360d29bf514`
+
+### 526 · 在讀回程序存活期間核對交換統計
+
+同一個測試程序先逐位元組驗證，保留讀回即時快照，再由群組外的父程序固定等待 2,400 ms，重新開啟 memory.stat 取樣後才允許退出。兩個冷熱方向的即時 pswpin 分別為 32、23，延後為 32、32，兩者都確認 32 頁冷匿名頁 DRAIN，直接回收當下的匿名實收為零。停用交換前後均為零。原生仍另收 40、40、48 個檔案頁。這不是交換 I/O 耗時。檔案 daemon 兩方向對照也通過。離線 126 項、交換驗證器六組正例與 45 組反例符合預期。此組使用提交前的單批 daemon 與含預設關閉診斷點的實驗核心，未開啟追蹤。
+
+- 526 映像 SHA-256 `01029c52e6369fa35d4c7dbce8f7116940585cbbf866d7a2d10e4e31fb05dd38`
+- mglru-ringd-cold0 符合序列 `2640ea417695a62fcba0ccd7c67d0429c1504f2428cf4ee5332230c2ad78867a`
+- mglru-ringd-cold1 符合序列 `ae314627d1b0e5e62abaa5a3f7fa9421e3ff3b8dee60ebdf3fa4f61c1eb92f40`
+- mglru-swap-cold0 符合序列 `799ca7935e1bc0a15800dca8da1609a0eb0466af283aa3585ec4e3a420cb4084`
+- mglru-swap-cold1 符合序列 `f36b259f5c7fc0a602b0c356483cefafe97c9913e9060385d4a8d8157c6a9001`
+- mglru-swap-noswap 符合序列 `8aa2f0469c12f03a28ef9a3e5c80a76e53ed21ec7904072b6a422766279be10a`

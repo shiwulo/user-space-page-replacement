@@ -48,6 +48,13 @@ if [[ $suite == mglru-ringd-cold0 || $suite == mglru-ringd-cold1 ]]; then
         "$src/upager-ringd.c" "$src/upager_ring.c" "$src/upager_mglru.c" \
         -o "root/bin/upager-ringd"
 fi
+if [[ $suite == mglru-swap-cold0 || $suite == mglru-swap-cold1 || $suite == mglru-swap-noswap ]]; then
+    "${CC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror -static -Iinclude \
+        "$src/mglru-swap-fixture.c" -o "root/bin/mglru-swap-fixture"
+    "${CC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror -static -Iinclude \
+        "$src/upager-ringd.c" "$src/upager_ring.c" "$src/upager_mglru.c" \
+        -o "root/bin/upager-ringd"
+fi
 truncate -s 256M swap.raw
 drives=(-drive file=swap.raw,if=virtio,format=raw,cache=none)
 if [[ $suite == kswapd* ]]; then
