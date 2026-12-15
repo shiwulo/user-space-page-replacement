@@ -119,3 +119,9 @@ python3 -B "$s/compare_promote.py" "$STAY0" "$RISE0" "$STAY1" "$RISE1"
 搭配 `--file-refs 1` 或 `--file-refs promote` 可加 `--file-actions 1` 讀取 cmd 100。eligible 只計傳統 LRU 查詢為正、完成所有原有升級檢查後原應保持非活躍的檔案頁。promoted 僅計實際依使用者空間指示改判的次數。正值且原本就會升級的頁不計入這兩欄。cmd 99 的長度與語意不變。這些計數僅在票退役且釋放後可讀。
 
 以 qd-direct-native0、qd-direct-override0、qd-direct-native1、qd-direct-override1 的目錄執行同一個 compare_promote.py。native 只表示維持原有引用升級判定，選頁和其他配額仍來自 daemon。兩組都檢查施壓程序未繼承觀察程序的兩段檔案映射起點。
+
+## 兩個群組分布在兩個 NUMA 節點
+
+qd-direct-nodes0 與 qd-direct-nodes1 以 1 GiB 記憶體開機，CPU 0、2 位於節點 0，CPU 1、3 位於節點 1。兩個同層 cgroup 分別配置在節點 0、1，兩個 daemon 各以 --direct-long 指定所屬節點。只有兩張票均為 DIRECT_POOL，才允許不同節點且不同群組的配對。全域仍限兩張票。綁定前後均檢查相容性，第一張票發布前就固定其類型。
+
+每次端點核對兩側 memory.numa_stat 的四類 LRU 位元組數，本節點須等於同群組 memory.stat，另一節點須為零。這些快照不能排除取樣間發生短暫遷移。案例尾碼指定晚讀採用 MADV_NORMAL 的一側。

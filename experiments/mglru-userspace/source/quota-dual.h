@@ -13,7 +13,7 @@ struct dual_lrus {
 	unsigned long ia, fi, af, aa;
 };
 
-static void dual_lrus(struct dual_lrus out[2])
+static void read_lrus(const char *path, struct dual_lrus out[2])
 {
 	static const char *const names[] = {
 		"inactive_anon", "inactive_file", "active_file", "active_anon"
@@ -21,7 +21,7 @@ static void dual_lrus(struct dual_lrus out[2])
 	unsigned long lru[4][2] = {};
 	unsigned seen = 0;
 	char line[256], key[64], extra;
-	FILE *f = fopen(CG "memory.numa_stat", "r");
+	FILE *f = fopen(path, "r");
 
 	check(f != NULL, "dual numa_stat");
 	while (fgets(line, sizeof(line), f)) {
@@ -41,6 +41,11 @@ static void dual_lrus(struct dual_lrus out[2])
 	check(feof(f) && !ferror(f) && !fclose(f) && seen == 15, "dual classes");
 	for (unsigned i = 0; i < 2; i++)
 		out[i] = (struct dual_lrus){lru[0][i], lru[1][i], lru[2][i], lru[3][i]};
+}
+
+static void dual_lrus(struct dual_lrus out[2])
+{
+	read_lrus(CG "memory.numa_stat", out);
 }
 
 /* Verify the first half before faulting the second, so reversed placement

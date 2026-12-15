@@ -139,8 +139,9 @@ def verify_concurrent(take, suite):
     no_extra = suite in ("qd-direct-noextra0", "qd-direct-noextra1")
     miss_probe = no_extra or suite in ("qd-direct-miss0", "qd-direct-miss1")
     flush_epoch = suite in ("qd-direct-flush0", "qd-direct-flush1")
-    actions = suite[:-1] in ("qd-direct-override", "qd-direct-native")
-    rise = suite[:-1] in ("qd-direct-rise", "qd-direct-override")
+    nodes = suite[:-1] == "qd-direct-nodes"
+    actions = nodes or suite[:-1] in ("qd-direct-override", "qd-direct-native")
+    rise = nodes or suite[:-1] in ("qd-direct-rise", "qd-direct-override")
     track = actions or rise or suite in ("qd-direct-stay0", "qd-direct-stay1")
     late_ref = track or suite in ("qd-direct-ref0", "qd-direct-ref1")
     tight = late_ref or suite in ("qd-direct-tight0", "qd-direct-tight1")
@@ -204,7 +205,8 @@ def verify_concurrent(take, suite):
     check(direct or timed or suite in ("qd-proactive-concurrent0", "qd-proactive-concurrent1"), suite)
     high = int(suite[-1])
     if direct:
-        check(take("MIX_DIRECT_PAR ") == f"MIX_DIRECT_PAR full={high} rejected=5 nid=0", suite)
+        placement = "nodes=2 guards=7" if nodes else "nid=0"
+        check(take("MIX_DIRECT_PAR ") == f"MIX_DIRECT_PAR full={high} rejected=5 {placement}", suite)
     else:
         check(take("MIX_SCOPE_GUARDS ") ==
               f"MIX_SCOPE_GUARDS high={high} nid=0 same=1 unrelated=1 mixed=2 busy=2", suite)
@@ -233,7 +235,7 @@ def verify_concurrent(take, suite):
                     check(anon_delta[side].isdisjoint(range(7936, 8128)), "dense anonymous demotions")
                     if side == high:
                         check(absent[side].isdisjoint(range(192)), "dense file losses")
-    v0, before = snapshot(take, 0, direct=direct)
+    v0, before = snapshot(take, 0, direct=direct, nodes=nodes)
     writers, clusters = [], []
     reads_live = []
     if tight:
@@ -257,7 +259,7 @@ def verify_concurrent(take, suite):
     if miss_probe or probe or (direct_probe and not plain):
         requested = [read_busy(take, w, retry or (direct_retry and not miss_probe), burst and not miss_probe) for w in writers]
         print(f"{suite} skipped_requests={requested}")
-    v1, after = snapshot(take, 1, direct=direct, charge=charge)
+    v1, after = snapshot(take, 1, direct=direct, charge=charge, nodes=nodes)
     for side in range(2):
         d = fields(take("MIX_PAR_DELTA "), "side pages swapped absent")
         a, z = before[side][0], after[side][0]
@@ -282,7 +284,7 @@ def verify_concurrent(take, suite):
         later = []
         overlap(take, later, True)
         check(max(w["end_ns"] for w in writers) < min(w["start_ns"] for w in later), later)
-        v2, end = snapshot(take, 2, direct=True, charge=True)
+        v2, end = snapshot(take, 2, direct=True, charge=True, nodes=nodes)
         for side in range(2):
             check(later[side]["cgroup"] == writers[side]["cgroup"], later)
             d = fields(take("MIX_PAR_DELTA "), "side pages swapped absent")
@@ -293,7 +295,7 @@ def verify_concurrent(take, suite):
     seq, used, slots = [], [], []
     for side in range(2):
         check(take("MIX_SCOPE_LOG ") == f"MIX_SCOPE_LOG side={side}", suite)
-        check(take("QD_SCOPE ") == "QD_SCOPE nid=0", suite)
+        check(take("QD_SCOPE ") == f"QD_SCOPE nid={side if nodes else 0}", suite)
         policy = "proactive-aa-75" if side == high else "proactive-half"
         if direct:
             policy = "tail-full" if not ratio and side == high else "tail-half"

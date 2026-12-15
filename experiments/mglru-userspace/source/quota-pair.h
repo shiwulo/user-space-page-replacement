@@ -8,7 +8,7 @@ static unsigned ticket_staged(int side, int scope)
 {
 	char line[1024];
 	unsigned staged = 0, retired = 0, done = 0;
-	int node = -1, nid = scope ? 0 : side;
+	int node = -1, nid = scope && !split_nodes ? 0 : side;
 	FILE *f = fopen(pair_logs[side], "r");
 
 	check(f != NULL, "pair log");

@@ -199,7 +199,8 @@ static atomic64_t ub_file_busy = ATOMIC64_INIT(0);
  * Unlike a standby, the peer is immediately selectable. Detached tickets
  * still occupy capacity until their final put.
  */
-static bool ub_can_bind(struct ub_ticket *parent, struct mem_cgroup *target, int nid, enum ub_scope scope)
+static bool ub_can_bind(struct ub_ticket *parent, struct mem_cgroup *target,
+			int nid, enum ub_scope scope, bool pooled)
 {
 	lockdep_assert_held(&ub_ticket_lock);
 	lockdep_assert_held(&ub_peer_lock);
@@ -209,9 +210,16 @@ static bool ub_can_bind(struct ub_ticket *parent, struct mem_cgroup *target, int
 		return ub_live == parent && ub_count == !!parent;
 	if (ub_count != 1 || !ub_live || !ub_live->explicit_node || ub_live->scope != scope)
 		return false;
-	if (scope)
-		return ub_live->nid == nid && ub_live->memcg != target &&
+	if (scope) {
+		/* Only two direct pools can span sibling groups AND nodes.
+		 * Their hints and reservation locks are keyed by lruvec.
+		 */
+		if (ub_live->nid != nid &&
+		    !(scope == UB_DIRECT_SCOPE && pooled && ub_live->pooled))
+			return false;
+		return ub_live->memcg != target &&
 		       ub_live->memcg->css.parent == target->css.parent;
+	}
 	return ub_live->memcg == target && ub_live->nid != nid;
 }
 
@@ -574,6 +582,7 @@ static int ub_pre_snapshot(struct file *file, unsigned int windows, bool backgro
 	t->nid = nid;
 	t->explicit_node = explicit_node;
 	t->scope = scope;
+	t->pooled = mapped_only; /* Immutable before registry publication. */
 	lv = mem_cgroup_lruvec(t->memcg, NODE_DATA(nid));
 	lru_add_drain();
 	spin_lock_irq(&lv->lru_lock);
@@ -639,7 +648,7 @@ next_class:
 		rc = -ENODEV;
 		goto out;
 	}
-	if (!ub_can_bind(parent, target, explicit_node ? nid : NUMA_NO_NODE, scope) ||
+	if (!ub_can_bind(parent, target, explicit_node ? nid : NUMA_NO_NODE, scope, mapped_only) ||
 	    (parent && (parent->chain || parent->background) &&
 	     (parent->retired || parent->expired || time_after_eq(jiffies, parent->deadline))) ||
 	    ub_serial > U64_MAX - windows) {
@@ -683,7 +692,7 @@ static int ub_create(struct file *file, unsigned int windows, bool background,
 	if (!mutex_trylock(&ub_build_lock))
 		return -EBUSY;
 	ub_registry_lock();
-	if (!ub_can_bind(parent, target, nid, scope) ||
+	if (!ub_can_bind(parent, target, nid, scope, mapped_only) ||
 	    (parent && (!parent->committed || parent->retired || parent->background != background ||
 	     (background && (parent->expired || time_after_eq(jiffies, parent->deadline))) ||
 	     (parent->chain && (lru != LRU_INACTIVE_ANON || !ub_cache_ready(parent)))))) {
@@ -1690,7 +1699,6 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 				goto put_fd;
 			}
 			t->direct_try = true;
-			t->pooled = pooled;
 			t->single_try = pooled || joint_cmd == UP_PRE_BIND_DIRECT_ONCE;
 		}
 		t->quota->flexible = volume || joint_cmd == UP_PRE_BIND_BUDGET;

@@ -9,12 +9,20 @@ STATE = ("offset present swapped resident swap cached out in "
          "inactive_anon inactive_file active_file active_anon")
 
 
-def snapshot(take, point, empty=None, third=None, direct=False, charge=False):
+def snapshot(take, point, empty=None, third=None, direct=False, charge=False, nodes=False):
     vm = tagged(take, f"MIX_SCOPE_VM point={point}", VM)
     sides = []
     for side in range(2):
         suffix = f" point={point} side={side}"
+        if nodes:
+            placement = [tagged(take, "MIX_NODE" + suffix + f" nid={nid}", "ia fi af aa")
+                         for nid in range(2)]
         s = tagged(take, "MIX_SCOPE_STATE" + suffix, STATE)
+        if nodes:
+            keys = ("inactive_anon", "inactive_file", "active_file", "active_anon")
+            check(not any(placement[1-side].values()) and
+                  [placement[side][k] for k in ("ia", "fi", "af", "aa")] ==
+                  [s[k] for k in keys], (point, side, placement))
         c = tagged(take, "MIX_SCOPE_CG" + suffix, CG)
         if side == empty:
             check(s["offset"] == side * PAGE * 8192 and s["present"] == s["resident"] == 8192 and

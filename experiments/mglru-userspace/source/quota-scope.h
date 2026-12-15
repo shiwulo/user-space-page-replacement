@@ -21,6 +21,7 @@ static const char *const scope_vm_keys[] = {
 static const char *const scope_group[] = {CG, SCOPE_B};
 
 struct scope_side {
+	struct dual_lrus lru[2];
 	unsigned long events[SCOPE_N(scope_event_keys)], stat[SCOPE_N(scope_stat_keys)], swap;
 	unsigned present, swapped, resident, offset;
 	uint64_t pte[PAGES];
@@ -77,6 +78,8 @@ static void scope_sample(struct scope_point *point, struct dual_worker w[2])
 			  scope_event_keys, SCOPE_N(scope_event_keys), s->events);
 		zone_keys(i ? SCOPE_B "memory.stat" : CG "memory.stat",
 			  scope_stat_keys, SCOPE_N(scope_stat_keys), s->stat);
+		if (split_nodes)
+			read_lrus(i ? SCOPE_B "memory.numa_stat" : CG "memory.numa_stat", s->lru);
 	}
 }
 
@@ -89,6 +92,13 @@ static void scope_report(unsigned point, const struct scope_point *p)
 	for (unsigned i = 0; i < 2; i++) {
 		const struct scope_side *s = &p->side[i];
 
+		if (split_nodes)
+			for (unsigned j = 0; j < 2; j++) {
+				const struct dual_lrus *l = &s->lru[j];
+
+				printf("MIX_NODE point=%u side=%u nid=%u ia=%lu fi=%lu af=%lu aa=%lu\n",
+				       point, i, j, l->ia, l->fi, l->af, l->aa);
+			}
 		printf("MIX_SCOPE_STATE point=%u side=%u offset=%u present=%u swapped=%u resident=%u "
 		       "swap=%lu cached=%lu out=%lu in=%lu", point, i, s->offset, s->present, s->swapped,
 		       s->resident, s->swap, s->stat[0], s->stat[1], s->stat[2]);
@@ -137,14 +147,20 @@ static void scope_unchanged(const struct scope_side *a, const struct scope_side 
 	check(a->present == b->present && a->swapped == b->swapped &&
 	      a->resident == b->resident && a->swap == b->swap &&
 	      !memcmp(a->events, b->events, sizeof(a->events)) &&
-	      !memcmp(a->stat, b->stat, sizeof(a->stat)), "non-target group changed");
+	      !memcmp(a->stat, b->stat, sizeof(a->stat)) &&
+	      (!split_nodes || !memcmp(a->lru, b->lru, sizeof(a->lru))), "non-target group changed");
+}
+
+static int scope_bind_at(int ctl, int cg, unsigned long cmd, int nid)
+{
+	struct up_node_bind request = { .cgfd = cg, .nid = nid };
+
+	return ioctl(ctl, cmd, &request);
 }
 
 static int scope_bind(int ctl, int cg, unsigned long cmd)
 {
-	struct up_node_bind request = { .cgfd = cg, .nid = 0 };
-
-	return ioctl(ctl, cmd, &request);
+	return scope_bind_at(ctl, cg, cmd, 0);
 }
 
 static void scope_guards(int ctl, const int cg[2])
@@ -167,6 +183,20 @@ static void scope_guards(int ctl, const int cg[2])
 	      errno == EBUSY, "scope non-sibling");
 	check(scope_bind(ctl, cg[1], UP_PRE_BIND_NODE) == -1 &&
 	      errno == EBUSY && !close(fd), "scope excludes node");
+	if (split_nodes) {
+		check(scope_bind_at(ctl, cg[0], UP_PRE_BIND_DIRECT_POOL, 1) == -1 &&
+		      errno == EAGAIN, "no pool on wrong node");
+		fd = scope_bind(ctl, cg[0], UP_PRE_BIND_DIRECT_POOL);
+		check(fd >= 0 &&
+		      scope_bind_at(ctl, cg[0], UP_PRE_BIND_DIRECT_POOL, 1) == -1 && errno == EBUSY &&
+		      scope_bind_at(ctl, other, UP_PRE_BIND_DIRECT_POOL, 1) == -1 && errno == EBUSY &&
+		      scope_bind_at(ctl, cg[1], UP_PRE_BIND_DIRECT_ONCE, 1) == -1 && errno == EBUSY &&
+		      scope_bind_at(ctl, cg[1], UP_PRE_BIND_SCOPE, 1) == -1 && errno == EBUSY &&
+		      !close(fd), "cross-node pool exclusions");
+		fd = scope_bind_at(ctl, cg[1], UP_PRE_BIND_DIRECT_ONCE, 1);
+		check(fd >= 0 && scope_bind(ctl, cg[0], UP_PRE_BIND_DIRECT_POOL) == -1 &&
+		      errno == EBUSY && !close(fd), "cross-node reverse exclusion");
+	}
 	check(!close(other) && !rmdir(SCOPE_OTHER) && !rmdir(SCOPE_PARENT), "scope cleanup");
 }
 
@@ -212,7 +242,7 @@ static int scope_wave(int disk, unsigned high, enum scope_mode concurrent)
 	FILE *online = fopen("/sys/devices/system/node/has_memory", "r");
 
 	check(online && fgets(nodes, sizeof(nodes), online) && !fclose(online) &&
-	      !strcmp(nodes, "0\n"), "scope single memory node");
+	      !strcmp(nodes, split_nodes ? "0-1\n" : "0\n"), "scope memory nodes");
 	check(disk >= 0 && !ioctl(disk, BLKGETSIZE64, &size) && size == (concurrent <= SCOPE_RECREATE ? 3ULL : 2ULL) * LEN &&
 	      !ioctl(disk, BLKROGET, &readonly) && readonly, "scope readonly disk");
 	check(!posix_fadvise(disk, 0, 2 * LEN, POSIX_FADV_RANDOM), "scope random");

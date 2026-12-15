@@ -134,7 +134,7 @@ static void direct_guards(int ctl, const int cg[2])
 	check(scope_bind(ctl, cg[1], UP_PRE_BIND_SCOPE) < 0 && errno == EBUSY &&
 	      scope_bind(ctl, cg[1], UP_PRE_BIND_NODE) < 0 && errno == EBUSY &&
 	      !close(fd), "direct excludes proactive");
-	fd = scope_bind(ctl, cg[1], UP_PRE_BIND_SCOPE);
+	fd = scope_bind_at(ctl, cg[1], UP_PRE_BIND_SCOPE, split_nodes);
 	check(fd >= 0 && scope_bind(ctl, cg[0], UP_PRE_BIND_DIRECT_SCOPE) < 0 &&
 	      errno == EBUSY && !close(fd), "proactive excludes direct");
 }
@@ -305,7 +305,7 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 			epoch_fd = open(path, O_WRONLY | O_CLOEXEC);
 			check(epoch_fd >= 0, "open worker epoch");
 		}
-		daemon[i] = launch_at(!ratio_test && split && i == full ? "tail-full" : "tail-half", 1, 0,
+		daemon[i] = launch_at(!ratio_test && split && i == full ? "tail-full" : "tail-half", 1, split_nodes ? i : 0,
 				      pair_logs[i], scope_group[i],
 				      auto_scan ? "--volume-auto" :
 				      volume_test ? (i == full ? "--volume-full" : "--volume-trim") :
@@ -350,6 +350,9 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 	}
 	check(scope_bind(ctl, cg[first], UP_PRE_BIND_DIRECT_SCOPE) < 0 &&
 	      errno == EBUSY, "direct both occupied");
+	if (split_nodes)
+		check(scope_bind_at(ctl, cg[1], UP_PRE_BIND_DIRECT_POOL, 1) == -1 &&
+		      errno == EBUSY, "third pool refused");
 	if (mode >= SCOPE_DIRECT_TOUCH && !application_bits) {
 		signal_fd(w[full].resume);
 		await_fd(w[full].touched);
@@ -415,7 +418,10 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 			memcpy(anon_changes, first_anon, sizeof(first_anon));
 			memcpy(demoted, first_file, sizeof(first_file));
 		}
-		printf("MIX_DIRECT_PAR full=%u rejected=5 nid=0\n", full);
+		if (split_nodes)
+			printf("MIX_DIRECT_PAR full=%u rejected=5 nodes=2 guards=7\n", full);
+		else
+			printf("MIX_DIRECT_PAR full=%u rejected=5 nid=0\n", full);
 		for (unsigned side = 0; side < 2; side++)
 			if (both_readers || side == full)
 				direct_presence(&p[1], side, mode);

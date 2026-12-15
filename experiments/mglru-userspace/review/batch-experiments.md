@@ -3470,3 +3470,18 @@ audit_file_prefix.py 另外列出配置差額，不會放寬完整檢查。六�
 - qd-direct-native1 符合序列 `5b2b7a313c389da148e7fad2b271698cbba781a77366963df29b0f837765e6d7`
 - qd-direct-override0 符合序列 `f827d664da0bedbdf9ff833967b48625e70173215b312882dcf5d6d3dd7a05c2`
 - qd-direct-override1 符合序列 `63a7620f48ee707bb1af6bb0f003eeceb175470520a86ad4d21dc32dba89a2e4`
+
+### 367–368 · 跨節點的兩個直接回收 daemon
+
+367 兩方向兩輪壓力都通過。三個端點各自核對兩群組與兩節點的四類頁數。指定側第五票各有一次實際升級，對側無改判。七項額外檢查包含錯節點空候選、同群組、非同層、兩種順序混用非池化直接票、混用主動回收及第三張票。兩份紀錄各拒絕 114 個變造。
+
+368 同核心回歸三窗通過，涵蓋單節點雙群組直接回收、同群組雙節點主動回收及拒絕不相容同伴票。未測跨節點第一張票退役後另一張票獨立消費。
+
+- 367 映像 SHA-256 `8880f6d7fbebc869a20c03bbc8e4c99e31efd4b9d31d6ddf5e7c5efa3a136e63`
+- qd-direct-nodes0 符合序列 `9c6a1517aa50d73aec168d814acfcdfc28a1a89bcb4d40369c2d803e2d1247df`
+- qd-direct-nodes1 符合序列 `1038c4f93749471a225307d3153de3581c4c32c31f86b55ba3ebb8e31f081ed1`
+
+- 368 映像 SHA-256 `8880f6d7fbebc869a20c03bbc8e4c99e31efd4b9d31d6ddf5e7c5efa3a136e63`
+- qd-direct-override1 符合序列 `0eec416e06377fefe3f9f097127dfbb29af291a727181ebe665284cf47a19b15`
+- qd-peer-guard 符合序列 `ffbdd81edc5a4330ced33642e9c24934fbde339e1aa23dbbda813c6b4f10aa17`
+- qd-proactive-pair0 符合序列 `e79c439e85220eb403ba4078bbb9518cf61f91af133a6bd39ce5ebf1f6c51680`
