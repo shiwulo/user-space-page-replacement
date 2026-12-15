@@ -120,6 +120,41 @@ out:
 	return rc;
 }
 
+/* Each successful exact unmap accounts for one CLEAR notification.
+ * Fail closed on any extra invalidations, including a failed unmap.
+ * Leave b->generation unchanged so the inventory still needs refresh.
+ */
+static void ub_drain_record(struct ub_ring *b, int status)
+{
+	struct ub_mglru_scope *s = b->scope;
+	struct ub_ring_job *j = b->job;
+	struct up_mglru_result *res = &j->result;
+	struct ub_drain *d = &b->drain;
+	u32 removed = 0;
+	unsigned int i;
+
+	lockdep_assert_held(&s->change_lock);
+	d->pending = 0;
+	if (status || !j->anon || READ_ONCE(s->stale) || s->invalidating)
+		return;
+	for (i = 0; i < res->count; i++) {
+		if (!j->target[i].removed)
+			continue;
+		removed++;
+		if (!j->cap.entry[i].val)
+			continue;
+		d->slot[i] = j->req.slot[i];
+		d->entry[i] = j->cap.entry[i];
+		d->pending |= BIT(i);
+	}
+	d->pending &= res->isolated & res->pageout & ~res->reclaimed;
+	if (s->generation - b->generation != removed)
+		d->pending = 0;
+	d->generation = s->generation;
+	d->seq = res->seq;
+	d->expires = jiffies + 10 * HZ;
+}
+
 /* The ARM ioctl reserved this completion slot. A second producer cannot
  * write the CQ until the release store to phase below.
  */
@@ -142,6 +177,7 @@ static void ub_ring_complete(struct ub_ring *b, int status)
 		e->done.recent = res->recent;
 	}
 	spin_lock_irqsave(&s->change_lock, flags);
+	ub_drain_record(b, status);
 	smp_store_release(&b->cq->tail, tail + 1);
 	smp_store_release(&b->phase, UB_JOB_IDLE);
 	spin_unlock_irqrestore(&s->change_lock, flags);
@@ -239,27 +275,38 @@ static struct file *ub_ring_take(struct lruvec *lv, bool background, unsigned lo
 /* Read one ordinary PTE. Never fault or wait behind its writer.
  * Drop the PTL before taking any LRU lock. mmap_read_trylock is held.
  */
+static pte_t *ub_ring_trylock_pte(struct mm_struct *mm, unsigned long addr, spinlock_t **ptl)
+{
+	pmd_t *pmd = mm_find_pmd(mm, addr), pmdval;
+	pte_t *ptep;
+
+	if (!pmd || pmd_leaf(pmdp_get_lockless(pmd)))
+		return NULL;
+	ptep = pte_offset_map_rw_nolock(mm, pmd, addr, &pmdval, ptl);
+	if (!ptep)
+		return NULL;
+	if (!spin_trylock(*ptl)) {
+		pte_unmap(ptep);
+		return NULL;
+	}
+	if (!pmd_same(pmdval, pmdp_get_lockless(pmd))) {
+		pte_unmap_unlock(ptep, *ptl);
+		return NULL;
+	}
+	return ptep;
+}
+
 static struct folio *ub_ring_lookup(struct vm_area_struct *vma, unsigned long addr,
 				    u64 phys, bool anon, bool *recent)
 {
-	struct mm_struct *mm = vma->vm_mm;
-	pmd_t *pmd = mm_find_pmd(mm, addr), pmdval;
 	struct folio *folio = NULL;
 	struct page *page;
 	spinlock_t *ptl;
 	pte_t *ptep, pte;
 
-	if (!pmd || pmd_leaf(pmdp_get_lockless(pmd)))
-		return NULL;
-	ptep = pte_offset_map_rw_nolock(mm, pmd, addr, &pmdval, &ptl);
+	ptep = ub_ring_trylock_pte(vma->vm_mm, addr, &ptl);
 	if (!ptep)
 		return NULL;
-	if (!spin_trylock(ptl)) {
-		pte_unmap(ptep);
-		return NULL;
-	}
-	if (!pmd_same(pmdval, pmdp_get_lockless(pmd)))
-		goto out;
 	pte = ptep_get(ptep);
 	if (!pte_present(pte) || (!anon && (pte_dirty(pte) || pte_write(pte))))
 		goto out;

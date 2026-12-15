@@ -1473,6 +1473,9 @@ retry:
 						folio_free_swap(folio);
 					goto keep_locked;
 				}
+				/* Record the key before pageout can unlock the folio. */
+				if (folio_test_anon(folio) && folio_test_swapcache(folio))
+					cap->entry[slot] = folio->swap;
 			} else
 #endif
 				try_to_unmap(folio, flags);

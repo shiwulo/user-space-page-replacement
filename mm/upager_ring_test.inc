@@ -346,6 +346,216 @@ static void ub_ring_test_pageout(struct kunit *test)
 	}
 }
 
+/* Complete a synthetic swap job through the real notifier and CQ paths.
+ * Only ordinals 0, 1 and 31 qualify. The other bits exercise a synchronous
+ * free (2), missing removal (3), no pageout (4), missing entry (5) and
+ * missing isolation (6). The next SQ command selects 31 and 0 in that order.
+ */
+static void ub_ring_test_swap_job(struct ub_ring_fixture *f)
+{
+	struct ub_ring_job *j = &f->job;
+	struct ub_mglru_scope *s = &f->scope;
+	struct mmu_notifier_range range = {
+		.mm = f->region.mm, .event = MMU_NOTIFY_CLEAR,
+	};
+
+	f->ring.phase = UB_JOB_RUNNING;
+	f->ring.generation = s->generation;
+	s->ready = 0;
+	s->seq = 42;
+	j->anon = true;
+	j->req.seq = s->seq;
+	j->req.count = UP_MGLRU_BATCH;
+	j->result = (struct up_mglru_result){
+		.seq = s->seq, .count = j->req.count,
+		.isolated = GENMASK(5, 0) | BIT(31),
+		.pageout = GENMASK(3, 0) | BIT(5) | BIT(6) | BIT(31),
+		.reclaimed = BIT(2),
+	};
+	for (unsigned int i = 0; i < j->req.count; i++) {
+		j->req.slot[i] = i == 31 ? UP_MGLRU_PAGES - 1 : 7 * i;
+		if (i > 6 && i != 31)
+			continue;
+		j->cap.entry[i].val = i == 5 ? 0 : 100 + i;
+		if (i == 3)
+			continue;
+		j->target[i].removed = true;
+		range.start = f->region.start + j->req.slot[i] * PAGE_SIZE;
+		range.end = range.start + PAGE_SIZE;
+		ub_mglru_invalidate(&s->notifier, &range);
+		ub_mglru_invalidated(&s->notifier, &range);
+	}
+	f->sq.cmd[0] = (struct up_mglru_apply){
+		.seq = s->seq, .count = 2, .slot = { UP_MGLRU_PAGES - 1, 0 },
+	};
+}
+
+static void ub_ring_test_drain_receipt(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct ub_ring *b = &f->ring;
+	unsigned long start;
+	u8 index[UP_MGLRU_BATCH] = { U8_MAX, U8_MAX };
+
+	f->scope.generation = 12;
+	ub_ring_test_swap_job(f);
+	start = jiffies;
+	ub_ring_complete(b, 0);
+	KUNIT_ASSERT_EQ(test, smp_load_acquire(&b->cq->tail), 1U);
+	KUNIT_ASSERT_EQ(test, b->drain.pending, BIT(31) | BIT(1) | BIT(0));
+	KUNIT_EXPECT_EQ(test, b->drain.seq, 42ULL);
+	KUNIT_EXPECT_EQ(test, b->drain.generation, 19ULL);
+	KUNIT_EXPECT_EQ(test, b->generation, 12ULL);
+	KUNIT_EXPECT_TRUE(test, time_after_eq(b->drain.expires, start + 10 * HZ));
+	KUNIT_EXPECT_TRUE(test, time_before_eq(b->drain.expires, jiffies + 10 * HZ));
+	KUNIT_EXPECT_EQ(test, b->drain.slot[1], 7);
+	KUNIT_EXPECT_EQ(test, b->drain.entry[1].val, 101UL);
+	KUNIT_EXPECT_EQ(test, b->drain.entry[31].val, 131UL);
+	/* A failed ARM can reuse the job's scratch space after DONE. */
+	memset(&f->job, 0, sizeof(f->job));
+	KUNIT_ASSERT_EQ(test, ub_drain_validate(b, &f->sq.cmd[0], index), 0);
+	KUNIT_EXPECT_EQ(test, index[0], 31);
+	KUNIT_EXPECT_EQ(test, index[1], 0);
+	KUNIT_EXPECT_EQ(test, b->drain.pending, BIT(31) | BIT(1) | BIT(0));
+}
+
+static void ub_ring_test_drain_suppressed(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct ub_ring *b = &f->ring;
+
+	ub_ring_test_swap_job(f);
+	ub_ring_complete(b, -EAGAIN);
+	KUNIT_EXPECT_EQ(test, b->drain.pending, 0U);
+	ub_ring_test_swap_job(f);
+	f->job.anon = false;
+	ub_ring_complete(b, 0);
+	KUNIT_EXPECT_EQ(test, b->drain.pending, 0U);
+	ub_ring_test_swap_job(f);
+	f->scope.generation++;
+	ub_ring_complete(b, 0);
+	KUNIT_EXPECT_EQ(test, b->drain.pending, 0U);
+	ub_ring_test_swap_job(f);
+	f->scope.invalidating = 1;
+	ub_ring_complete(b, 0);
+	KUNIT_EXPECT_EQ(test, b->drain.pending, 0U);
+	f->scope.invalidating = 0;
+	ub_ring_test_swap_job(f);
+	ub_mglru_revoke(&f->scope);
+	ub_ring_complete(b, 0);
+	KUNIT_EXPECT_EQ(test, b->drain.pending, 0U);
+}
+
+static void ub_ring_test_drain_invalid(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct ub_ring *b = &f->ring;
+	struct up_mglru_apply req;
+	u8 index[UP_MGLRU_BATCH];
+
+	ub_ring_test_swap_job(f);
+	ub_ring_complete(b, 0);
+	req = f->sq.cmd[0];
+	KUNIT_ASSERT_EQ(test, ub_drain_validate(b, &req, index), 0);
+	req.reserved = 1;
+	KUNIT_EXPECT_EQ(test, ub_drain_validate(b, &req, index), -EINVAL);
+	req.reserved = 0;
+	req.slot[UP_MGLRU_BATCH - 1] = 1;
+	KUNIT_EXPECT_EQ(test, ub_drain_validate(b, &req, index), -EINVAL);
+	req.slot[UP_MGLRU_BATCH - 1] = 0;
+	req.slot[1] = req.slot[0];
+	KUNIT_EXPECT_EQ(test, ub_drain_validate(b, &req, index), -EINVAL);
+	req.slot[1] = f->job.req.slot[2];
+	KUNIT_EXPECT_EQ(test, ub_drain_validate(b, &req, index), -EINVAL);
+	req.slot[1] = UP_MGLRU_PAGES;
+	KUNIT_EXPECT_EQ(test, ub_drain_validate(b, &req, index), -EINVAL);
+	req = (struct up_mglru_apply){ .seq = 42 };
+	KUNIT_EXPECT_EQ(test, ub_drain_validate(b, &req, index), -EINVAL);
+	req.count = UP_MGLRU_BATCH + 1;
+	KUNIT_EXPECT_EQ(test, ub_drain_validate(b, &req, index), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ub_drain_validate(b, &f->sq.cmd[0], index), 0);
+}
+
+static void ub_ring_test_drain_stale(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct ub_ring *b = &f->ring;
+	struct up_mglru_apply *req = &f->sq.cmd[0];
+	u8 index[UP_MGLRU_BATCH];
+
+	ub_ring_test_swap_job(f);
+	KUNIT_EXPECT_EQ(test, ub_drain_validate(b, req, index), -ESTALE);
+	ub_ring_complete(b, 0);
+	KUNIT_ASSERT_EQ(test, ub_drain_validate(b, req, index), 0);
+	req->seq++;
+	KUNIT_EXPECT_EQ(test, ub_drain_validate(b, req, index), -ESTALE);
+	req->seq--;
+	f->scope.seq++;
+	KUNIT_EXPECT_EQ(test, ub_drain_validate(b, req, index), -ESTALE);
+	f->scope.seq--;
+	f->scope.generation++;
+	KUNIT_EXPECT_EQ(test, ub_drain_validate(b, req, index), -ESTALE);
+	f->scope.generation--;
+	f->scope.invalidating = 1;
+	KUNIT_EXPECT_EQ(test, ub_drain_validate(b, req, index), -ESTALE);
+	f->scope.invalidating = 0;
+	KUNIT_ASSERT_EQ(test, ub_drain_validate(b, req, index), 0);
+	b->drain.expires = jiffies;
+	KUNIT_EXPECT_EQ(test, ub_drain_validate(b, req, index), -ESTALE);
+}
+
+static void ub_ring_test_drain_once(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct ub_ring *b = &f->ring;
+	u8 index[UP_MGLRU_BATCH];
+
+	if (!f->scope.memcg || !capable(CAP_SYS_ADMIN))
+		kunit_skip(test, "Ring ioctls need memcg and CAP_SYS_ADMIN");
+	if (lru_gen_enabled())
+		kunit_skip(test, "DRAIN requires the classic LRU");
+	ub_ring_test_swap_job(f);
+	ub_ring_complete(b, 0);
+	f->sq.cmd[1] = f->sq.cmd[0];
+	f->sq.cmd[2] = f->sq.cmd[0];
+	f->sq.cmd[0].slot[1] = f->job.req.slot[2];
+	f->sq.tail = 3;
+	KUNIT_ASSERT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_DRAIN, 0), 0);
+	ub_ring_test_done(test, 1, -EINVAL);
+	KUNIT_EXPECT_EQ(test, b->cq->sq_head, 1U);
+	KUNIT_ASSERT_EQ(test, b->drain.pending, BIT(31) | BIT(1) | BIT(0));
+	KUNIT_ASSERT_EQ(test, ub_drain_validate(b, &f->sq.cmd[1], index), 0);
+	/* The mock mm has no users. Even this failure spends the whole ticket. */
+	KUNIT_ASSERT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_DRAIN, 0), 0);
+	ub_ring_test_done(test, 2, -ESTALE);
+	KUNIT_EXPECT_EQ(test, b->cq->sq_head, 2U);
+	KUNIT_EXPECT_EQ(test, b->drain.pending, 0U);
+	KUNIT_EXPECT_EQ(test, ub_drain_validate(b, &f->sq.cmd[2], index), -ESTALE);
+	KUNIT_ASSERT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_DRAIN, 0), 0);
+	ub_ring_test_done(test, 3, -ESTALE);
+	KUNIT_EXPECT_EQ(test, b->cq->sq_head, 3U);
+	KUNIT_EXPECT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_DRAIN, 0), -EAGAIN);
+}
+
+static void ub_ring_test_drain_overflow(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct ub_ring *b = &f->ring;
+
+	if (!f->scope.memcg || !capable(CAP_SYS_ADMIN))
+		kunit_skip(test, "Ring ioctls need memcg and CAP_SYS_ADMIN");
+	ub_ring_test_swap_job(f);
+	ub_ring_complete(b, 0);
+	KUNIT_ASSERT_NE(test, b->drain.pending, 0U);
+	b->cq->tail = UP_RING_CQ_SIZE;
+	KUNIT_EXPECT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_DRAIN, 0), -ENOSPC);
+	KUNIT_EXPECT_EQ(test, b->drain.pending, 0U);
+	KUNIT_EXPECT_EQ(test, b->cq->flags, UP_RING_OVERFLOW);
+	KUNIT_EXPECT_EQ(test, b->cq->overflows, 1ULL);
+	KUNIT_EXPECT_EQ(test, b->cq->sq_head, 0U);
+	KUNIT_EXPECT_EQ(test, b->cq->tail, (u32)UP_RING_CQ_SIZE);
+}
+
 /* Test the actual lookup predicate without publishing a mock file to
  * a running kswapd. Use a boundary exactly equal to the batch length.
  */
@@ -384,6 +594,12 @@ static struct kunit_case ub_ring_test_cases[] = {
 	KUNIT_CASE(ub_ring_test_arm_bg),
 	KUNIT_CASE(ub_ring_test_arm_swap),
 	KUNIT_CASE(ub_ring_test_pageout),
+	KUNIT_CASE(ub_ring_test_drain_receipt),
+	KUNIT_CASE(ub_ring_test_drain_suppressed),
+	KUNIT_CASE(ub_ring_test_drain_invalid),
+	KUNIT_CASE(ub_ring_test_drain_stale),
+	KUNIT_CASE(ub_ring_test_drain_once),
+	KUNIT_CASE(ub_ring_test_drain_overflow),
 	{}
 };
 

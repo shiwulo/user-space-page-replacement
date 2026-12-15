@@ -14,6 +14,15 @@ enum ub_job_phase {
 	UB_JOB_RUNNING,
 };
 
+/* Values only. No swap device, cache or mm_users reference survives. */
+struct ub_drain {
+	u64 seq, generation;
+	unsigned long expires;
+	u32 pending;
+	u16 slot[UP_MGLRU_BATCH];
+	swp_entry_t entry[UP_MGLRU_BATCH];
+};
+
 struct ub_ring {
 	struct file *owner;
 	struct ub_mglru_scope *scope;
@@ -21,6 +30,7 @@ struct ub_ring {
 	struct up_ring_sq *sq;
 	struct ub_ring_image *last, *next;
 	struct ub_ring_job *job;
+	struct ub_drain drain;
 	struct delayed_work timeout;
 	enum ub_job_phase phase;
 	u64 generation;
@@ -98,6 +108,7 @@ static struct up_ring_event *ub_ring_event(struct ub_ring *b, u32 pos, u64 seq, 
 
 static int ub_ring_overflow(struct ub_ring *b)
 {
+	b->drain.pending = 0;
 	b->scope->ready = 0;
 	b->cq->overflows++;
 	smp_store_release(&b->cq->flags, UP_RING_OVERFLOW);
@@ -115,6 +126,7 @@ static int ub_ring_refresh(struct ub_ring *b, u32 free, bool resync, u32 sq_tail
 	bool full;
 	int rc;
 
+	b->drain.pending = 0;
 	spin_lock_irqsave(&s->change_lock, flags);
 	generation = s->generation;
 	rc = s->invalidating ? -EAGAIN : 0;
@@ -174,7 +186,10 @@ static int ub_ring_refresh(struct ub_ring *b, u32 free, bool resync, u32 sq_tail
 	return rc;
 }
 
-static int ub_ring_enter(struct ub_ring *b, u32 free, u32 posted)
+#include "upager_charge.inc"
+#include "upager_drain.inc"
+
+static int ub_ring_enter(struct ub_ring *b, u32 free, u32 posted, bool drain)
 {
 	struct ub_mglru_scope *s = b->scope;
 	struct up_mglru_result *result = &s->result;
@@ -193,11 +208,15 @@ static int ub_ring_enter(struct ub_ring *b, u32 free, u32 posted)
 	 */
 	memcpy(&req, &b->sq->cmd[head & (UP_RING_SQ_SIZE - 1)], sizeof(req));
 	barrier();
-	spin_lock_irqsave(&s->change_lock, flags);
-	rc = (s->invalidating || b->generation != s->generation) ? -ESTALE : 0;
-	spin_unlock_irqrestore(&s->change_lock, flags);
-	if (!rc)
-		rc = ub_mglru_apply(s, &req, b->last->phys, b->generation);
+	if (drain) {
+		rc = ub_ring_drain(b, &req);
+	} else {
+		spin_lock_irqsave(&s->change_lock, flags);
+		rc = (s->invalidating || b->generation != s->generation) ? -ESTALE : 0;
+		spin_unlock_irqrestore(&s->change_lock, flags);
+		if (!rc)
+			rc = ub_mglru_apply(s, &req, b->last->phys, b->generation);
+	}
 	e = ub_ring_event(b, tail, req.seq, UP_RING_DONE);
 	e->done.status = rc;
 	e->done.count = req.count <= UP_MGLRU_BATCH ? req.count : 0;
@@ -214,8 +233,6 @@ static int ub_ring_enter(struct ub_ring *b, u32 free, u32 posted)
 	return 0;
 }
 
-#include "upager_charge.inc"
-
 static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct ub_ring *b = file->private_data;
@@ -229,7 +246,7 @@ static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		return -EINVAL;
 	if (cmd != UP_RING_REFRESH && cmd != UP_RING_RESYNC && cmd != UP_RING_ENTER &&
 	    cmd != UP_RING_ARM && cmd != UP_RING_CANCEL &&
-	    cmd != UP_RING_ARM_SWAP && cmd != UP_RING_ARM_BG)
+	    cmd != UP_RING_ARM_SWAP && cmd != UP_RING_ARM_BG && cmd != UP_RING_DRAIN)
 		return -ENOTTY;
 	mutex_lock(&s->region->lock);
 	if (cmd == UP_RING_CANCEL) {
@@ -257,8 +274,8 @@ static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		rc = -ENOSPC;
 	} else if (cmd == UP_RING_ARM || cmd == UP_RING_ARM_SWAP || cmd == UP_RING_ARM_BG) {
 		rc = ub_ring_arm(file, UP_RING_CQ_SIZE - used, posted, cmd);
-	} else if (cmd == UP_RING_ENTER) {
-		rc = ub_ring_enter(b, UP_RING_CQ_SIZE - used, posted);
+	} else if (cmd == UP_RING_ENTER || cmd == UP_RING_DRAIN) {
+		rc = ub_ring_enter(b, UP_RING_CQ_SIZE - used, posted, cmd == UP_RING_DRAIN);
 	} else {
 		rc = ub_ring_refresh(b, UP_RING_CQ_SIZE - used, false, sq_tail);
 	}
