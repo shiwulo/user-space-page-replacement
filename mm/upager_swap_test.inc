@@ -107,8 +107,7 @@ static void ub_swap_test_remove(struct kunit *test)
 	s->notifier.ops = &ub_mglru_notifier_ops;
 	KUNIT_ASSERT_EQ(test, mmu_notifier_register(&s->notifier, current->mm), 0);
 	KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, ub_swap_test_unregister, s), 0);
-	b->next = vzalloc(sizeof(*b->next));
-	KUNIT_ASSERT_NOT_NULL(test, b->next);
+	KUNIT_ASSERT_EQ(test, ub_ring_test_resize(b), 0);
 	memset(b->sq, 0, sizeof(*b->sq));
 	KUNIT_ASSERT_EQ(test, get_user_pages_unlocked(addr, 1, &page, FOLL_WRITE), 1L);
 	f = page_folio(page);
@@ -125,9 +124,9 @@ static void ub_swap_test_remove(struct kunit *test)
 	b->drain.entry[0].val ^= 1;
 	ub_drain_one(b, 0, 2, &res);
 	b->drain.entry[0].val ^= 1;
-	b->last->phys[0] ^= PAGE_SIZE;
+	b->last->phys[0][0] ^= PAGE_SIZE;
 	ub_drain_one(b, 0, 3, &res);
-	b->last->phys[0] ^= PAGE_SIZE;
+	b->last->phys[0][0] ^= PAGE_SIZE;
 	/* An extra GUP reference must block the final freeze. */
 	ub_drain_one(b, 0, 0, &res);
 	mmap_read_unlock(current->mm);
@@ -172,8 +171,20 @@ static void ub_swap_test_remove(struct kunit *test)
 	if (cached)
 		folio_put(cached);
 	KUNIT_EXPECT_PTR_EQ(test, cached, NULL);
+	b->sq->cq_head = b->cq->tail;
+	KUNIT_ASSERT_EQ(test, ub_ring_ioctl(&fixture->file, UP_RING_REFRESH, 0), 0);
+	KUNIT_ASSERT_EQ(test, b->cq->tail, 9U);
+	KUNIT_EXPECT_EQ(test, b->cq->event[7].op, UP_RING_MOD);
+	KUNIT_EXPECT_EQ(test, b->cq->event[7].state, UP_MGLRU_SWAPPED);
+	KUNIT_EXPECT_EQ(test, ub_image_phys(b->last, 0), 0ULL);
 	KUNIT_ASSERT_EQ(test, copy_from_user(copy, (void __user *)addr, PAGE_SIZE), 0UL);
 	KUNIT_EXPECT_MEMEQ(test, copy, data, PAGE_SIZE);
+	b->sq->cq_head = b->cq->tail;
+	KUNIT_ASSERT_EQ(test, ub_ring_ioctl(&fixture->file, UP_RING_REFRESH, 0), 0);
+	KUNIT_ASSERT_EQ(test, b->cq->tail, 12U);
+	KUNIT_EXPECT_EQ(test, b->cq->event[10].op, UP_RING_MOD);
+	KUNIT_EXPECT_TRUE(test, b->cq->event[10].state & UP_MGLRU_PRESENT);
+	KUNIT_EXPECT_EQ(test, b->next->state[0][0], UP_MGLRU_SWAPPED);
 }
 
 static struct kunit_case ub_swap_cases[] = {

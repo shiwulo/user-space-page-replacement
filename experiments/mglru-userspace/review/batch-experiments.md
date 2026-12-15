@@ -4167,3 +4167,83 @@ UP_PRE_MGLRU_ENABLE_ANON 允許擁有者只登記私有匿名區間。原本的 
 - mglru-ring 符合序列 `23cd00eac37ca004ed27d488dae3b7ba5d680cb908fa83d55dd4a8075923a654`
 - mglru-ringd-cold0 符合序列 `5764376852a2289bc5b8b0773c3912c7f6f9ba8a5dec4eb0fcb1834906a85ddb`
 - mglru-ringd-cold1 符合序列 `5ae4b953217d8fdf58fcb076e2d53dcedd431395bb4e378d2765742d212367fb`
+
+### 451–452 · 依登記頁數配置兩份核心快照
+
+舊版每個環都分配兩份最大容量的快照。現在根據不可變的登記長度分配，兩列位址連續存放，後接兩列狀態。檔案頁的邏輯編號仍從 8,192 起算。CQ、SQ、獨立 EPOCH 的版面和使用者程式不變。小區間在上次重置量優化後，這次也縮小了配置容量。
+
+第 451 組在 4 KiB 基頁的 x86-64 客體開機兩次，每次通過 23 項核心測試。舊值按原有兩份結構的大小逐份向上取整，新值以測試中的 get_vm_area_size 核對。僅計核心內兩份私有快照，不含虛擬保護頁、分配器額外成本、共享環或常駐程序。
+
+| 登記頁數，匿名與檔案 | 原有配置 | 新配置 |
+|---|---|---|
+| 1、0 | 328 KiB | 8 KiB |
+| 3、14 | 328 KiB | 8 KiB |
+| 256、256 | 328 KiB | 16 KiB |
+| 8,192、8,192 | 328 KiB | 328 KiB |
+
+測試另核對奇數邊界的位址對齊、跨列索引、空檔案列、最大編號及超界查詢。該容量差額不能直接換算成執行時間或程序 RSS。
+
+- 451 映像 SHA-256 `25d8ef6fa05a1c606c0d467733556145b6bea64c37cfb5b294a2ede27609074f`，符合序列 `4c967acf36b0fdd7e00979b4fc8bf0a7cc1d850d402208889cc2c86ba70793ae`
+
+- 451 映像 SHA-256 `25d8ef6fa05a1c606c0d467733556145b6bea64c37cfb5b294a2ede27609074f`，符合序列 `fe9b7a7905854a76edc0e3da22b3ca524be59d6e30e7f31e7c0eb3d4f47e7964`
+
+第 452 組兩次開機合計完成 16 次真實換出、共享環再提名、重送拒絕及整頁讀回。
+
+- 452 映像 SHA-256 `25d8ef6fa05a1c606c0d467733556145b6bea64c37cfb5b294a2ede27609074f`，符合序列 `4287ecf7d3f3f3f1a2ecd60af0ed46978ad3e789b56e6023d2dfb1c2c2a98f4b`
+- 452 映像 SHA-256 `25d8ef6fa05a1c606c0d467733556145b6bea64c37cfb5b294a2ede27609074f`，符合序列 `4f37b4f544aaa0957065b102bdac5f4d7f52c9ea6cc88ab2866421c7a697d821`
+
+第 453 組一般映像回歸逐頁取樣、共享環、兩方向主動檔案回收、兩方向單次配額及兩方向常駐程序共八例，全部符合。
+
+- 453 映像 SHA-256 `1adbf4bd9fd43a00181408b0e58410ea925eb8ac7743bb92135c608e84821bea`
+- mglru-epoch 符合序列 `b11e22ffc85f6b868d6b5f4b3a0c3c127f0e712ef8f7dc6b602f6269d49dc955`
+- mglru-file-cold0 符合序列 `36340a531c7b66b3d91bcfdbeb5b0acf73d993848b0f8863af95c8ca98481a91`
+- mglru-file-cold1 符合序列 `434f2e5dd1be44104f625e3bfe439c1c111e1365adb9097d420c90a7c33b21b3`
+- mglru-max-cold0 符合序列 `cd31b09705b0aef0190285175627e38b34f569526a6bc2fb04794bbad6afe8ed`
+- mglru-max-cold1 符合序列 `2066ee1b4c4b67e3cb8bafaa0b0d9e3f988806293ee14e3cf1427ddfd3dd3c0c`
+- mglru-ring 符合序列 `33b98294b4ea044927dc804c308c3166c4ad29ce14f12dd21b21a5ac4a59aef0`
+- mglru-ringd-cold0 符合序列 `a03debd7aeb36203fe73169a8b1edfcb67f38d519f7ed852120e66d5efd6de8a`
+- mglru-ringd-cold1 符合序列 `5d162b354bc6b244fa0fc1709aeae0d59f23966c2af8dd403e532cebacac2cc4`
+
+### 454–456 · 單頁輪替、索引回繞、換出及讀回
+
+第 451–452 組的單頁測試從最大範圍縮成單頁時只重新配置下一份快照，僅取樣一次。正式路徑在開環時即依固定範圍建立相同大小的兩份。第 454 組讓測試兩份大小一致，連續完成三輪取樣。第一次發布從 U32_MAX − 1 開始，END 落在佇列首格。失效中重試得到 EAGAIN，尾端與已發布快照均未前進。之後兩輪 young 先清除再出現，交換後前一份快照均保留舊值。兩次開機各通過 23 項。
+
+- 454 映像 SHA-256 `818f1e52c27736857fd95d76a12c6a53a3c9c2da623fe0ec779947f0c79077c4`，符合序列 `f0bf97d72e0c389adf27498ebb20470558f3411049733af02ed6db5b372bf9f5`
+
+- 454 映像 SHA-256 `818f1e52c27736857fd95d76a12c6a53a3c9c2da623fe0ec779947f0c79077c4`，符合序列 `2868dbe14bb9bfe709d40ab76ce955422f1ece9128edc69138b6a146d011fd3c`
+
+第 455 組再執行 16 次交換測試。每次清除交換快取後重新取樣，確認只見交換狀態且位址欄為零。完整讀回再取樣，確認頁面重新存在且上一份仍保留交換狀態。
+
+- 455 映像 SHA-256 `818f1e52c27736857fd95d76a12c6a53a3c9c2da623fe0ec779947f0c79077c4`，符合序列 `3e3dfdb170ad44413acf5750af39272b22c8c89523664e8c62a611411b1ce85e`
+- 455 映像 SHA-256 `818f1e52c27736857fd95d76a12c6a53a3c9c2da623fe0ec779947f0c79077c4`，符合序列 `7fa6acb462b56095f865f7484197825661d9e154ee02e4e4ab362c6e7f601200`
+
+第 456 組改用關閉鎖偵錯與 ftrace 的映像。共享環與冷區在後半部的測試通過，冷區在前半部時第二輪只觀察到 0 個 young，尚未施壓就拒絕。第 457–462 組依次重用第 456、450、450、456、456、450 組的核心和各方向 initramfs，換用新的空白交換磁碟。第 458 組在舊版固定容量的核心也觀察到第二輪只有 74 個 young，其餘 11 次開機通過。延長計時器週期至 250 毫秒仍無法排除啟動時序的干擾。下階段檢查首次取樣的喚醒來源與實際間隔。
+
+- 456 映像 SHA-256 `64d97ceb0650365249194fdd988ccbc247d3920786dd05b4e82ba7bd491b692a`
+- mglru-ring 符合序列 `ffc149d511c07600e32e3e98f61752f9ee3fe787307a09a4ba7a336e3b0a5c3a`
+- mglru-ringd-cold0 失敗序列 `25d53cc7dd93e563c1951bb45e7ad147f3c7e6d11ed3fef0fe9514e74f0d6097`
+- mglru-ringd-cold1 符合序列 `a82774fee88d8a297f93f43c50be2d1d21bb5b677edf3d54c3193e25677252c2`
+
+- 457 映像 SHA-256 `64d97ceb0650365249194fdd988ccbc247d3920786dd05b4e82ba7bd491b692a`
+- mglru-ringd-cold0 符合序列 `a781a385a604b60e28595d7bae1f105802ee685620b5f4e7ea634eb1cbf049fa`
+- mglru-ringd-cold1 符合序列 `55d1d25832f101a5b6f09e904ac3567cacc5fdfd5802fe6d1296df7043a92369`
+
+- 458 映像 SHA-256 `b1e36028481554c5cc523b3ca4adb76c707cacbf16140e0412c06ac2bcbc62a1`
+- mglru-ringd-cold0 符合序列 `132b468f3d72d6648e7506791afb9964b96cad1d7ab25306e8aeae7651290309`
+- mglru-ringd-cold1 失敗序列 `50cd86b6bcc70b61d655cf32e930fd1cc12ed5bd3c18129d560ad3180c66f554`
+
+- 459 映像 SHA-256 `b1e36028481554c5cc523b3ca4adb76c707cacbf16140e0412c06ac2bcbc62a1`
+- mglru-ringd-cold0 符合序列 `08417c114fc9b88f236b0bd43b5508e791352d1bb34c783aa27fe8c9cb3ec23a`
+- mglru-ringd-cold1 符合序列 `5ab599e7c753a467710f73a1f5110297a37e841f7c35609fe77c0efeeff599f9`
+
+- 460 映像 SHA-256 `64d97ceb0650365249194fdd988ccbc247d3920786dd05b4e82ba7bd491b692a`
+- mglru-ringd-cold0 符合序列 `5fd4ac6c0d5484928cdfedd5b4078ff183a7c74232980f140532befc556dd9b2`
+- mglru-ringd-cold1 符合序列 `197ef79e14b4e7a09dc1acf65c597b0f095aa05bcb495de92d56175ff4cee536`
+
+- 461 映像 SHA-256 `64d97ceb0650365249194fdd988ccbc247d3920786dd05b4e82ba7bd491b692a`
+- mglru-ringd-cold0 符合序列 `165725bd83ed2588a7197af3d1add3857a1ca70c0265eb3c90ee55a80d86bec6`
+- mglru-ringd-cold1 符合序列 `752cbd50e4d143b5ba4db1e1bc7a3375a020e9146e043043d1aca3554aa105f8`
+
+- 462 映像 SHA-256 `b1e36028481554c5cc523b3ca4adb76c707cacbf16140e0412c06ac2bcbc62a1`
+- mglru-ringd-cold0 符合序列 `64d796dd903e57830acbf0e38e299b3bde5902328b99563586b63c8f5df885ea`
+- mglru-ringd-cold1 符合序列 `b7a45bb61cb3b9177e54a6da4cbb496c437c8d674232c17b7bcb2a632a2a3dfd`

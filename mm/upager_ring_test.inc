@@ -62,7 +62,7 @@ static int ub_ring_test_init(struct kunit *test)
 	if (rc)
 		return rc;
 	b->cq = vzalloc(sizeof(*b->cq));
-	b->last = vzalloc(sizeof(*b->last));
+	b->last = ub_ring_alloc_image(&f->region);
 	if (!b->cq || !b->last)
 		return -ENOMEM;
 	req = &f->sq.cmd[0];
@@ -692,20 +692,23 @@ static void ub_ring_test_holes(struct kunit *test)
 	struct ub_ring_fixture *f = test->priv;
 	struct ub_ring_image *img = f->ring.last;
 	const unsigned int n[] = { 3, 17 };
-	struct ub_mglru_walk walk = { .scope = &f->scope, .phys = img->phys };
+	struct ub_mglru_walk walk = { .scope = &f->scope };
 	unsigned int t;
 
 	walk.start = kunit_vm_mmap(test, NULL, 0, n[1] * PAGE_SIZE,
 				   PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, 0);
 	KUNIT_ASSERT_NE(test, walk.start, 0UL);
 	KUNIT_ASSERT_LT(test, walk.start, (unsigned long)TASK_SIZE);
-	memset(img, 0xff, sizeof(*img));
+	for (t = 0; t < ARRAY_SIZE(n); t++) {
+		memset(img->state[t], 0xff, (n[t] + 1) * sizeof(u16));
+		memset(img->phys[t], 0xff, (n[t] + 1) * sizeof(u64));
+	}
 	for (t = 0; t < ARRAY_SIZE(n); t++) {
 		struct vm_area_struct *vma;
-		unsigned int base = t * UP_MGLRU_PAGES;
 		int rc;
 
-		walk.out = img->epoch.state[t];
+		walk.out = img->state[t];
+		walk.phys = img->phys[t];
 		walk.file = t;
 		mmap_read_lock(current->mm);
 		vma = vma_lookup(current->mm, walk.start);
@@ -715,13 +718,22 @@ static void ub_ring_test_holes(struct kunit *test)
 		KUNIT_ASSERT_EQ(test, rc, 0);
 		for (unsigned int i = 0; i < n[t]; i++) {
 			KUNIT_EXPECT_EQ(test, walk.out[i], 0);
-			KUNIT_EXPECT_EQ(test, img->phys[base + i], 0ULL);
+			KUNIT_EXPECT_EQ(test, walk.phys[i], 0ULL);
 		}
 		KUNIT_EXPECT_EQ(test, walk.out[n[t]], U16_MAX);
-		KUNIT_EXPECT_EQ(test, img->phys[base + n[t]], U64_MAX);
+		KUNIT_EXPECT_EQ(test, walk.phys[n[t]], U64_MAX);
 		if (!t)
-			KUNIT_EXPECT_EQ(test, img->phys[UP_MGLRU_PAGES], U64_MAX);
+			KUNIT_EXPECT_EQ(test, img->phys[1][0], U64_MAX);
 	}
+}
+
+/* After replacing the mock ranges, make both buffers match the real mm. */
+static int ub_ring_test_resize(struct ub_ring *b)
+{
+	vfree(b->last);
+	b->last = ub_ring_alloc_image(b->scope->region);
+	b->next = ub_ring_alloc_image(b->scope->region);
+	return b->last && b->next ? 0 : -ENOMEM;
 }
 
 /* Use the KUnit thread's real mm and memcg, without publishing a job
@@ -733,6 +745,8 @@ static void ub_ring_test_anon(struct kunit *test)
 	struct ub_region *r = &f->region;
 	struct ub_ring *b = &f->ring;
 	struct up_ring_event *ev = b->cq->event;
+	struct ub_ring_image *first;
+	const u32 start = UP_RING_CQ_SIZE - 2;
 	unsigned long addr;
 
 	if (!f->scope.memcg || !capable(CAP_SYS_ADMIN))
@@ -752,24 +766,101 @@ static void ub_ring_test_anon(struct kunit *test)
 	r->mapping_file = &f->file;
 	KUNIT_EXPECT_EQ(test, ub_mglru_enable(r, f->scope.nid, true), -EXDEV);
 	r->mapping_file = NULL;
-	b->next = vzalloc(sizeof(*b->next));
-	KUNIT_ASSERT_NOT_NULL(test, b->next);
+	KUNIT_ASSERT_EQ(test, ub_ring_test_resize(b), 0);
+	/* Publish BEGIN and ADD at the end, then END in slot zero. */
+	b->cq->tail = U32_MAX - 1;
+	b->sq->cq_head = b->cq->tail;
 	KUNIT_ASSERT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_REFRESH, 0), 0);
-	KUNIT_ASSERT_EQ(test, b->cq->tail, 3U);
-	KUNIT_EXPECT_EQ(test, ev[0].op, UP_RING_BEGIN);
-	KUNIT_EXPECT_EQ(test, ev[0].begin.pages[0], 1U);
-	KUNIT_EXPECT_EQ(test, ev[0].begin.pages[1], 0U);
-	KUNIT_EXPECT_EQ(test, ev[1].op, UP_RING_ADD);
-	KUNIT_EXPECT_EQ(test, ev[1].slot, 0U);
-	KUNIT_EXPECT_TRUE(test, ev[1].state & UP_MGLRU_PRESENT);
-	KUNIT_EXPECT_EQ(test, ev[2].op, UP_RING_END);
+	KUNIT_ASSERT_EQ(test, b->cq->tail, 1U);
+	KUNIT_EXPECT_EQ(test, ev[start].op, UP_RING_BEGIN);
+	KUNIT_EXPECT_EQ(test, ev[start].begin.pages[0], 1U);
+	KUNIT_EXPECT_EQ(test, ev[start].begin.pages[1], 0U);
+	KUNIT_EXPECT_EQ(test, ev[start + 1].op, UP_RING_ADD);
+	KUNIT_EXPECT_EQ(test, ev[start + 1].slot, 0U);
+	KUNIT_EXPECT_TRUE(test, ev[start + 1].state & UP_MGLRU_PRESENT);
+	KUNIT_EXPECT_TRUE(test, ev[start + 1].state & UP_MGLRU_YOUNG);
+	KUNIT_EXPECT_EQ(test, ev[0].op, UP_RING_END);
 	/* The fixture originally marked two file slots as eligible. */
 	f->sq.cmd[0].seq = ev[0].seq;
 	KUNIT_EXPECT_EQ(test, ub_mglru_validate(&f->scope, &f->sq.cmd[0]), -EINVAL);
 	KUNIT_EXPECT_EQ(test, b->cq->sq_head, 0U);
+	first = b->last;
+	b->sq->cq_head = b->cq->tail;
+	f->scope.invalidating = 1;
+	KUNIT_EXPECT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_REFRESH, 0), -EAGAIN);
+	KUNIT_EXPECT_PTR_EQ(test, b->last, first);
+	KUNIT_EXPECT_EQ(test, b->cq->tail, 1U);
+	f->scope.invalidating = 0;
+	KUNIT_ASSERT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_REFRESH, 0), 0);
+	KUNIT_ASSERT_EQ(test, b->cq->tail, 4U);
+	KUNIT_EXPECT_EQ(test, ev[1].begin.full, 0U);
+	KUNIT_EXPECT_EQ(test, ev[2].op, UP_RING_MOD);
+	KUNIT_EXPECT_FALSE(test, ev[2].state & UP_MGLRU_YOUNG);
+	KUNIT_EXPECT_PTR_EQ(test, b->next, first);
+	KUNIT_EXPECT_TRUE(test, first->state[0][0] & UP_MGLRU_YOUNG);
+	b->sq->cq_head = b->cq->tail;
+	KUNIT_ASSERT_EQ(test, put_user(10U, (u32 __user *)addr), 0);
+	KUNIT_ASSERT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_REFRESH, 0), 0);
+	KUNIT_ASSERT_EQ(test, b->cq->tail, 7U);
+	KUNIT_EXPECT_EQ(test, ev[5].op, UP_RING_MOD);
+	KUNIT_EXPECT_TRUE(test, ev[5].state & UP_MGLRU_YOUNG);
+	KUNIT_EXPECT_PTR_EQ(test, b->last, first);
+	KUNIT_EXPECT_FALSE(test, b->next->state[0][0] & UP_MGLRU_YOUNG);
+}
+
+static void ub_ring_test_packed(struct kunit *test)
+{
+	static const u32 lengths[][2] = {
+		{ 1, 0 }, { 3, 14 }, { 256, 256 }, { UP_MGLRU_PAGES, UP_MGLRU_PAGES },
+	};
+	struct ub_ring_fixture *f = test->priv;
+	struct ub_region *r = &f->region;
+	struct ub_ring_image *img;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(lengths); i++) {
+		unsigned long anon = lengths[i][0], file = lengths[i][1];
+		unsigned long bytes = sizeof(*img) + (anon + file) * (sizeof(u64) + sizeof(u16));
+		struct vm_struct *area;
+
+		r->end = r->start + anon * PAGE_SIZE;
+		r->file_end = r->file_start + file * PAGE_SIZE;
+		img = ub_ring_alloc_image(r);
+		KUNIT_ASSERT_NOT_NULL(test, img);
+		f->ring.next = img;
+		area = find_vm_area(img);
+		KUNIT_ASSERT_NOT_NULL(test, area);
+		KUNIT_EXPECT_EQ(test, get_vm_area_size(area), PAGE_ALIGN(bytes));
+		KUNIT_EXPECT_EQ(test, img->pages[0], anon);
+		KUNIT_EXPECT_EQ(test, img->pages[1], file);
+		img->phys[0][anon - 1] = 17;
+		img->state[0][anon - 1] = 42;
+		if (file) {
+			KUNIT_EXPECT_TRUE(test, IS_ALIGNED((unsigned long)img->phys[1], sizeof(u64)));
+			img->phys[1][0] = 18;
+			img->phys[1][file - 1] = 19;
+			img->state[1][0] = 43;
+			img->state[1][file - 1] = 44;
+			KUNIT_EXPECT_EQ(test, ub_image_phys(img, UP_MGLRU_PAGES), 18ULL);
+			KUNIT_EXPECT_EQ(test, ub_image_phys(img, UP_MGLRU_PAGES + file - 1), 19ULL);
+			KUNIT_EXPECT_EQ(test, img->state[1][0], 43U);
+			KUNIT_EXPECT_EQ(test, img->state[1][file - 1], 44U);
+		} else {
+			KUNIT_EXPECT_PTR_EQ(test, img->phys[1], NULL);
+			KUNIT_EXPECT_PTR_EQ(test, img->state[1], NULL);
+		}
+		KUNIT_EXPECT_EQ(test, ub_image_phys(img, anon - 1), 17ULL);
+		KUNIT_EXPECT_EQ(test, img->state[0][anon - 1], 42U);
+		if (anon < UP_MGLRU_PAGES)
+			KUNIT_EXPECT_EQ(test, ub_image_phys(img, anon), 0ULL);
+		KUNIT_EXPECT_EQ(test, ub_image_phys(img, UP_MGLRU_PAGES + file), 0ULL);
+		KUNIT_EXPECT_EQ(test, ub_image_phys(img, U16_MAX), 0ULL);
+		vfree(img);
+		f->ring.next = NULL;
+	}
 }
 
 static struct kunit_case ub_ring_test_cases[] = {
+	KUNIT_CASE(ub_ring_test_packed),
 	KUNIT_CASE(ub_ring_test_anon),
 	KUNIT_CASE(ub_ring_test_holes),
 	KUNIT_CASE(ub_ring_test_match),

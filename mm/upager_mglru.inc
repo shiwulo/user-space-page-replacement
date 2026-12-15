@@ -158,6 +158,28 @@ fail:
 	return rc;
 }
 
+/* Logical slot numbers stay sparse. Only the kernel's two private
+ * snapshots are packed. A standalone EPOCH points state at the ABI
+ * arrays and has no physical address rows or trailing storage.
+ */
+struct ub_ring_image {
+	u64 seq;
+	u32 pages[2];
+	u64 *phys[2];
+	u16 *state[2];
+	u64 storage[];
+};
+
+static u64 ub_image_phys(const struct ub_ring_image *img, u16 slot)
+{
+	unsigned int type = slot / UP_MGLRU_PAGES;
+	unsigned int index = slot % UP_MGLRU_PAGES;
+
+	if (type >= ARRAY_SIZE(img->pages) || index >= img->pages[type])
+		return 0;
+	return img->phys[type][index];
+}
+
 struct ub_mglru_walk {
 	struct ub_mglru_scope *scope;
 	u16 *out;
@@ -230,7 +252,7 @@ static int ub_mglru_pte(pte_t *ptep, unsigned long addr, unsigned long end,
 
 		__set_bit(slot, s->eligible);
 		if (w->phys)
-			w->phys[slot] = (u64)folio_pfn(f) << PAGE_SHIFT;
+			w->phys[i] = (u64)folio_pfn(f) << PAGE_SHIFT;
 	}
 	folio_unlock(f);
 	w->out[i] = bits;
@@ -255,7 +277,7 @@ static int ub_mglru_sample_range(struct ub_mglru_walk *w, struct vm_area_struct 
 	 */
 	if (w->phys) {
 		memset(w->out, 0, pages * sizeof(*w->out));
-		memset(w->phys + w->file * UP_MGLRU_PAGES, 0, pages * sizeof(*w->phys));
+		memset(w->phys, 0, pages * sizeof(*w->phys));
 	}
 	rc = walk_page_range(vma->vm_mm, w->start, end, &ub_mglru_walk_ops, w);
 	/* Other reclaimers can clear young without a flush on x86.
@@ -276,13 +298,12 @@ static bool ub_mglru_current(struct ub_mglru_scope *s)
 	return match && !css_is_dying(&s->memcg->css) && !READ_ONCE(s->stale);
 }
 
-static int ub_mglru_sample(struct ub_mglru_scope *s, struct up_mglru_epoch *out,
-			    u64 *phys)
+static int ub_mglru_sample(struct ub_mglru_scope *s, struct ub_ring_image *out)
 {
 	struct ub_region *r = s->region;
 	struct mm_struct *mm = r->mm;
 	struct vm_area_struct *vmas[2];
-	struct ub_mglru_walk walk = { .scope = s, .phys = phys };
+	struct ub_mglru_walk walk = { .scope = s };
 	int rc;
 
 	if (!ub_mglru_current(s) || !mmget_not_zero(mm))
@@ -299,15 +320,17 @@ static int ub_mglru_sample(struct ub_mglru_scope *s, struct up_mglru_epoch *out,
 	s->ready = 0;
 	bitmap_zero(s->eligible, 2 * UP_MGLRU_PAGES);
 	out->seq = ++s->seq;
-	out->nid = s->nid;
-	out->pages[1] = 0;
 	for (unsigned int type = 0; type < ARRAY_SIZE(vmas) && vmas[type]; type++) {
 		unsigned long end = type ? r->file_end : r->end;
 
 		walk.file = type;
 		walk.out = out->state[type];
+		walk.phys = out->phys[type];
 		walk.start = type ? r->file_start : r->start;
-		out->pages[type] = (end - walk.start) >> PAGE_SHIFT;
+		if (out->pages[type] != (end - walk.start) >> PAGE_SHIFT) {
+			rc = -ESTALE;
+			break;
+		}
 		rc = ub_mglru_sample_range(&walk, vmas[type], end);
 		if (rc)
 			break;
@@ -420,7 +443,7 @@ static int ub_mglru_validate(const struct ub_mglru_scope *s,
  * held during reclaim. No callback into the userspace policy is needed.
  */
 static int ub_mglru_apply(struct ub_mglru_scope *s, const struct up_mglru_apply *req,
-			   const u64 *phys, u64 generation)
+			   const struct ub_ring_image *img, u64 generation)
 {
 	struct ub_region *r = s->region;
 	struct mm_struct *mm = r->mm;
@@ -481,8 +504,8 @@ static int ub_mglru_apply(struct ub_mglru_scope *s, const struct up_mglru_apply 
 		cap->original[i] = lookup.folio;
 		if (rc)
 			goto unlock;
-		if (phys && lookup.folio &&
-		    phys[slot] != (u64)folio_pfn(lookup.folio) << PAGE_SHIFT) {
+		if (img && lookup.folio &&
+		    ub_image_phys(img, slot) != (u64)folio_pfn(lookup.folio) << PAGE_SHIFT) {
 			rc = -ESTALE;
 			goto unlock;
 		}
@@ -492,7 +515,7 @@ static int ub_mglru_apply(struct ub_mglru_scope *s, const struct up_mglru_apply 
 	rc = -ESTALE;
 	if (!ub_mglru_current(s))
 		goto unlock;
-	if (phys && generation != READ_ONCE(s->generation))
+	if (img && generation != READ_ONCE(s->generation))
 		goto unlock;
 	s->ready = 0;
 	for (i = 0; i < req->count; i++) {
@@ -598,7 +621,16 @@ static long ub_mglru_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 			rc = 0;
 		}
 	} else {
-		rc = ub_mglru_sample(r->mglru, out, NULL);
+		struct ub_ring_image view = {
+			.pages = { (r->end - r->start) >> PAGE_SHIFT,
+				   (r->file_end - r->file_start) >> PAGE_SHIFT },
+			.state = { out->state[0], out->state[1] },
+		};
+
+		rc = ub_mglru_sample(r->mglru, &view);
+		out->seq = view.seq;
+		out->nid = r->mglru->nid;
+		memcpy(out->pages, view.pages, sizeof(out->pages));
 	}
 	mutex_unlock(&r->lock);
 	if (!rc && cmd == UP_PRE_MGLRU_RESULT &&

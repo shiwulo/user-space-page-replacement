@@ -3,10 +3,33 @@
  * User indices live on a separate writable page. No index supplied by
  * userspace is trusted for indexing or determining an allocation size.
  */
-struct ub_ring_image {
-	struct up_mglru_epoch epoch;
-	u64 phys[2 * UP_MGLRU_PAGES];
-};
+static struct ub_ring_image *ub_ring_alloc_image(const struct ub_region *r)
+{
+	unsigned long anon = (r->end - r->start) >> PAGE_SHIFT;
+	unsigned long file = (r->file_end - r->file_start) >> PAGE_SHIFT;
+	struct ub_ring_image *img;
+	size_t n, words;
+
+	if (!anon || anon > UP_MGLRU_PAGES || file > UP_MGLRU_PAGES)
+		return NULL;
+	n = anon + file;
+	/* Store both address rows first to keep every u64 aligned, even
+	 * when one of the two registrations has an odd number of pages.
+	 */
+	words = n + DIV_ROUND_UP(n * sizeof(u16), sizeof(u64));
+	img = vzalloc(struct_size(img, storage, words));
+	if (!img)
+		return NULL;
+	img->pages[0] = anon;
+	img->pages[1] = file;
+	img->phys[0] = img->storage;
+	img->state[0] = (u16 *)(img->storage + n);
+	if (file) {
+		img->phys[1] = img->phys[0] + anon;
+		img->state[1] = img->state[0] + anon;
+	}
+	return img;
+}
 
 enum ub_job_phase {
 	UB_JOB_IDLE,
@@ -126,7 +149,7 @@ static int ub_ring_overflow(struct ub_ring *b)
 static int ub_ring_refresh(struct ub_ring *b, u32 free, bool resync, u32 sq_tail)
 {
 	struct ub_mglru_scope *s = b->scope;
-	struct up_mglru_epoch *out = &b->next->epoch;
+	struct ub_ring_image *out = b->next;
 	struct up_ring_event *e;
 	u32 tail = b->cq->tail, start = tail;
 	unsigned long flags;
@@ -142,11 +165,11 @@ static int ub_ring_refresh(struct ub_ring *b, u32 free, bool resync, u32 sq_tail
 	if (rc)
 		return rc;
 
-	rc = ub_mglru_sample(s, out, b->next->phys);
+	rc = ub_mglru_sample(s, out);
 	if (rc)
 		return rc;
 
-	full = resync || !b->last->epoch.seq || out->seq != b->last->epoch.seq + 1;
+	full = resync || !b->last->seq || out->seq != b->last->seq + 1;
 
 	/* Leave room for END. A partially built batch is never published. */
 	if (free < 2)
@@ -157,11 +180,11 @@ static int ub_ring_refresh(struct ub_ring *b, u32 free, bool resync, u32 sq_tail
 	for (unsigned int t = 0; t < 2; t++) {
 		for (unsigned int i = 0; i < out->pages[t]; i++) {
 			u16 slot = t * UP_MGLRU_PAGES + i;
-			u16 old = full ? 0 : b->last->epoch.state[t][i];
+			u16 old = full ? 0 : b->last->state[t][i];
 			u16 state = out->state[t][i];
-			u64 phys = b->next->phys[slot];
+			u64 phys = out->phys[t][i];
 
-			if (old == state && (full || phys == b->last->phys[slot]))
+			if (old == state && (full || phys == b->last->phys[t][i]))
 				continue;
 			if (tail - start >= free - 1)
 				return ub_ring_overflow(b);
@@ -222,7 +245,7 @@ static int ub_ring_enter(struct ub_ring *b, u32 free, u32 posted, bool drain)
 		rc = (s->invalidating || b->generation != s->generation) ? -ESTALE : 0;
 		spin_unlock_irqrestore(&s->change_lock, flags);
 		if (!rc)
-			rc = ub_mglru_apply(s, &req, b->last->phys, b->generation);
+			rc = ub_mglru_apply(s, &req, b->last, b->generation);
 	}
 	e = ub_ring_event(b, tail, req.seq, UP_RING_DONE);
 	e->done.status = rc;
@@ -344,8 +367,8 @@ static int ub_ring_open(struct file *owner)
 		return -ENOMEM;
 	b->cq = vmalloc_user(PAGE_ALIGN(sizeof(*b->cq)));
 	b->sq = vmalloc_user(PAGE_ALIGN(sizeof(*b->sq)));
-	b->last = vzalloc(sizeof(*b->last));
-	b->next = vzalloc(sizeof(*b->next));
+	b->last = ub_ring_alloc_image(r);
+	b->next = ub_ring_alloc_image(r);
 	b->job = kzalloc(sizeof(*b->job), GFP_KERNEL);
 	if (!b->cq || !b->sq || !b->last || !b->next || !b->job) {
 		ub_ring_free(b);

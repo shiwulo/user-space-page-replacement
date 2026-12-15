@@ -88,7 +88,7 @@ static void ub_drain_one(struct ub_ring *b, unsigned int index, unsigned int pos
 	    !folio_test_uptodate(f) || folio_test_ksm(f) || folio_needs_release(f) ||
 	    folio_contain_hwpoisoned_page(f) || folio_maybe_dma_pinned(f) ||
 	    folio_memcg(f) != s->memcg || folio_nid(f) != s->nid ||
-	    ((u64)folio_pfn(f) << PAGE_SHIFT) != b->last->phys[slot] ||
+	    ((u64)folio_pfn(f) << PAGE_SHIFT) != ub_image_phys(b->last, slot) ||
 	    !folio_evictable(f) || !folio_isolate_lru(f)) {
 		folio_unlock(f);
 		goto put;

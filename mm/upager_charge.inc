@@ -347,7 +347,7 @@ static int ub_charge_isolate(struct ub_ring *b, struct scan_control *sc, struct 
 		bool recent = false;
 
 		j->cap.original[i] = ub_ring_lookup(vmas[!j->anon], j->target[i].addr,
-						    b->last->phys[slot], j->anon, &recent);
+						    ub_image_phys(b->last, slot), j->anon, &recent);
 		if (recent)
 			j->result.recent |= BIT(i);
 	}
