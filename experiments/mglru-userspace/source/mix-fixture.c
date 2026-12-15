@@ -217,6 +217,7 @@ static void wait_idle(void)
 #include "quota-zone.h"
 #include "quota-node.h"
 #include "quota-proactive.h"
+#include "quota-pair.h"
 #include "quota-dual.h"
 #include "quota-deep-guard.h"
 
@@ -225,7 +226,9 @@ int main(int argc, char **argv)
 	int ready[2], resume[2];
 	int disk = open("/dev/vdb", O_RDONLY | O_CLOEXEC);
 	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-dual0") || !strcmp(argv[1], "qd-proactive-dual1")))
-		return dual_wave(disk, argv[1][strlen(argv[1]) - 1] - '0');
+		return dual_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', 0);
+	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-pair0") || !strcmp(argv[1], "qd-proactive-pair1")))
+		return dual_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', 1);
 	unsigned char *file = map_data(disk);
 	int tail_guard = argc == 2 && !strcmp(argv[1], "qd-tail-guard");
 	int quad_guard = tail_guard || (argc == 2 && !strcmp(argv[1], "qd-quad-guard"));

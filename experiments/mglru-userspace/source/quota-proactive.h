@@ -16,7 +16,7 @@ static void proactive_counts(unsigned point)
 	putchar('\n');
 }
 
-static void proactive_write(int guard, pid_t daemon)
+static int proactive_send(void)
 {
 	static const char request[] = "2097152 swappiness=100";
 	int fd = open(CG "memory.reclaim", O_WRONLY | O_CLOEXEC);
@@ -31,11 +31,18 @@ static void proactive_write(int guard, pid_t daemon)
 	printf("MIX_PRO_WRITE bytes=2097152 swappiness=100 written=%zd errno=%d elapsed_ns=%llu\n",
 	       n, saved, (unsigned long long)elapsed);
 	check(!close(fd), "close memory.reclaim");
-	if (guard && n == (ssize_t)sizeof(request) - 1)
+	return n == (ssize_t)sizeof(request) - 1 ? 0 : saved ? saved : EIO;
+}
+
+static void proactive_write(int guard, pid_t daemon)
+{
+	int saved = proactive_send();
+
+	if (guard && !saved)
 		check(wait_records("QD_DONE ", 2) == 2, "proactive guard cancellation");
 	stop_quota(daemon, value(CG "memory.current"), 0);
 	errno = saved;
-	check(n == (ssize_t)sizeof(request) - 1, "write memory.reclaim");
+	check(!saved, "write memory.reclaim");
 	wait_idle();
 	proactive_counts(1);
 }

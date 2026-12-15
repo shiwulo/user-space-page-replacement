@@ -305,7 +305,7 @@ static noinline bool ub_quota_tail(struct lruvec *lv, struct scan_control *sc,
 	    !sc->may_unmap || !sc->may_writepage || !(sc->gfp_mask & __GFP_IO) ||
 	    mem_cgroup_get_nr_swap_pages(memcg) <= 0 || !spin_trylock(&ub_ticket_lock))
 		return false;
-	t = ub_live;
+	t = ub_for_node(lv);
 	if (!t || t->background != !!current_is_kswapd() ||
 	    !t->committed || !t->quota || !t->quota->tail ||
 	    t->quota->proactive != !!sc->proactive ||

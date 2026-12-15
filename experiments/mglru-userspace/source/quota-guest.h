@@ -28,9 +28,9 @@ static unsigned wait_staged(unsigned minimum)
 	return wait_records("QD_STAGED ", minimum);
 }
 
-static pid_t start_quota(const char *policy, int single)
+static pid_t launch_quota(const char *policy, int single, int nid, const char *path)
 {
-	int log = open("/quota.log", O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+	int log = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
 
 	check(log >= 0, "create daemon log");
 	pid_t daemon = fork();
@@ -38,9 +38,9 @@ static pid_t start_quota(const char *policy, int single)
 	check(daemon >= 0, "start daemon");
 	if (!daemon) {
 		check(dup2(log, STDOUT_FILENO) == STDOUT_FILENO, "daemon output");
-		if (target_node >= 0) {
+		if (nid >= 0) {
 			execl("/bin/upager-quota", "upager-quota", "--cgroup", CG,
-			      "--policy", policy, "--node", target_node ? "1" : "0", "--single-wave", NULL);
+			      "--policy", policy, "--node", nid ? "1" : "0", "--single-wave", NULL);
 			_exit(127);
 		}
 		execl("/bin/upager-quota", "upager-quota", "--cgroup", CG,
@@ -48,23 +48,35 @@ static pid_t start_quota(const char *policy, int single)
 		_exit(127);
 	}
 	close(log);
+	return daemon;
+}
+
+static pid_t start_quota(const char *policy, int single)
+{
+	pid_t daemon = launch_quota(policy, single, target_node, "/quota.log");
+
 	check(wait_staged(2) == 2, "daemon idle refresh");
 	return daemon;
 }
 
-static void stop_quota(pid_t pid, unsigned long current, int stopping)
+static void report_quota(pid_t pid, unsigned long current, const char *path)
 {
 	char line[1024];
 
-	check(stopping || !kill(pid, SIGTERM), "stop daemon");
 	int success = join(pid);
-	FILE *f = fopen("/quota.log", "r");
+	FILE *f = fopen(path, "r");
 
 	check(f != NULL, "daemon report");
 	while (fgets(line, sizeof(line), f))
 		fputs(line, stdout);
 	check(!ferror(f) && !fclose(f) && success, "daemon exit");
 	printf("MIX_EXIT current=%lu\n", current);
+}
+
+static void stop_quota(pid_t pid, unsigned long current, int stopping)
+{
+	check(stopping || !kill(pid, SIGTERM), "stop daemon");
+	report_quota(pid, current, "/quota.log");
 }
 
 /* The workload stays asleep across all three limits. The daemon gets no

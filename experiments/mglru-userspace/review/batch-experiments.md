@@ -1724,3 +1724,33 @@ CPU 0 發出一次 2 MiB memory.reclaim，各節點同屬一個 cgroup，依序�
 - qd-deep-guard 符合序列 `c3f3acf144c21c396b417239164904632fd186d3c90e1d81c8b918fb73d99894`
 - qd-proactive-half 符合序列 `4b176202bf652805e35168df89bdb47eb4852e14f7938ab619bffaa3a4f3608f`
 - qd-tail-guard 符合序列 `f961da69947d082f265c61be9590e75446473d8f3f21fae4c8d4893ee0eca476`
+
+### 雙節點雙票
+
+限同一非根 cgroup 的兩個不同顯式節點，使用既有主動回收命令。各票立即可用，與既有的待接替票互斥。首票退役時另一票仍可被找到，最後引用釋放前繼續佔用全域兩票容量。兩票合計至多持有 16384 個候選頁引用，提交後共 12288 個，4 KiB 基頁時分別對應 64 與 48 MiB。未涵蓋熱插拔。
+
+150、151 兩個 daemon 各經一次閒置刷新，四段序號不重疊。兩票有效時重綁兩節點皆拒收。CPU 0 寫入一次 2 MiB memory.reclaim，每種啟動順序各三次。兩節點各取用 IA 96、IF 285、AF 222、AA 731 頁。合計 192 頁送交換，仍在 swap cache，檔案實收 570 頁，降級 1906 頁。整窗掃描、實收、降級均無額外計數。對稱數量無法排除兩個節點的紀錄互換，需再驗不同策略。152 另驗單節點八次開機十六案。
+
+- 150 映像 SHA-256 `2bee573d58bb6a68b0c93b2524d5fc85eff26466cd77253f17abd293d7e09950`
+- qd-proactive-dual0 符合序列 `47fad5a2c926b7169387046ae032444464a7cdab0df8b9771fe546b2935987f5`
+- qd-proactive-dual1 符合序列 `0fde8efee4f1744f950d9862df248561eafda71823858c92846dd215b1b32a81`
+- qd-proactive-pair0 符合序列 `db493eb8f51b0ca5456db7bca3c988ff633f73a9eb036bd72e2e5f490edb1a0e`
+- qd-proactive-pair1 符合序列 `6924dc9410e1d21c8a070a4e3acf9f45617cceb958aef789f5f86f938382c5d3`
+
+- 151 映像 SHA-256 `2bee573d58bb6a68b0c93b2524d5fc85eff26466cd77253f17abd293d7e09950`
+- qd-proactive-n0 符合序列 `4c378cd7a650240074f5c0402918c49030513631fa147cf33312d633e025eddb`
+- qd-proactive-n1 符合序列 `ef6e59ce8e26105633f06d8a18a691b1b11b2f0962a32a08cad4696cf6536ed5`
+- qd-proactive-pair0 符合序列 `fed798e03fe443607ec87e5541cba17d3b5b75437f64b7ccd5d25b3c17e47fe6`
+- qd-proactive-pair0 符合序列 `4ca00c243060bd5c694991c0519641f832bc5b5935793820d039461055c75322`
+- qd-proactive-pair1 符合序列 `558e33da3a845af1728d3b9ec5fd8a73b3960e44b3e662500b077b92e3b3d71f`
+- qd-proactive-pair1 符合序列 `d191f74a97a0687da0f9158488f18c479b856267d8f878a1d31431cc86600a28`
+
+- 152 映像 SHA-256 `fc976dae584230ac0764e6b7d5739a5d25f8544667dda219cbc7682310b3dbc9`
+- handoff 符合序列 `c2a1b929945347ca0ee8e5a621d283513d4b12da0499d5698b8797e1f9dc08d9`
+- kswapd-bg-deep 符合序列 `df5843805df8fed6711ea335cf5a1e118c39e7c06be5cb8d6cfa5a93b56ebf41`
+- qd-deep-guard 符合序列 `e12a331f1d0d903629be03d4f70657b4733fbcbad3dc801abfb8d85a0b1ef64b`
+- qd-long-tail-half 符合序列 `c6a2361b0ac6038f94bf01fbb40ba500baa966b80ce33006e1acd9854f64bf0a`
+- qd-proactive-half 符合序列 `cc754e4781c335f9ee23093ec908de7a9a214042afa68020a8134aaea9bfd701`
+- small 符合序列 `f5914bce3c6a71b343627411a500b9a0e4e82c990fdd54ccfe06a78843a008f3`
+- stream 符合序列 `62ebc510a91ebef4394744acfd471cafee0b2f0087f6268de1b10307268a8b19`
+- swap-recycle 符合序列 `29b53612e1626de2d240baa793d4519c39a21247b249fcd57979512baae57f20`

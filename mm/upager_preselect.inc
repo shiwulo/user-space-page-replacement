@@ -37,6 +37,7 @@ struct ub_ticket {
 	struct mem_cgroup *memcg;
 	unsigned int windows, head;
 	int nid;
+	bool explicit_node;
 	enum lru_list lru;
 	struct up_batch_offer *offer;
 	struct folio **pages;
@@ -59,16 +60,42 @@ static bool ub_complete(const struct ub_ticket *t)
 
 static DEFINE_SPINLOCK(ub_ticket_lock);
 static DEFINE_MUTEX(ub_build_lock);
-static struct ub_ticket *ub_live, *ub_next;
+static struct ub_ticket *ub_live, *ub_next, *ub_peer;
 static unsigned int ub_count;
 static atomic64_t ub_file_busy = ATOMIC64_INIT(0);
+
+/* Explicit proactive tickets may share the global two-ticket limit.
+ * Unlike a standby, the peer is immediately selectable. Detached tickets
+ * still occupy capacity until their final put.
+ */
+static bool ub_can_bind(struct ub_ticket *parent, struct mem_cgroup *target, int nid)
+{
+	lockdep_assert_held(&ub_ticket_lock);
+	if (ub_peer || ub_next)
+		return false;
+	if (parent || nid == NUMA_NO_NODE || !ub_count)
+		return ub_live == parent && ub_count == !!parent;
+	return ub_count == 1 && ub_live && ub_live->explicit_node &&
+	       ub_live->memcg == target && ub_live->nid != nid;
+}
+
+static struct ub_ticket *ub_for_node(struct lruvec *lv)
+{
+	lockdep_assert_held(&ub_ticket_lock);
+	if (ub_peer && ub_peer->nid == lruvec_pgdat(lv)->node_id)
+		return ub_peer;
+	return ub_live;
+}
 
 static void ub_advance(struct ub_ticket *t)
 {
 	lockdep_assert_held(&ub_ticket_lock);
 	if (ub_live == t) {
-		WRITE_ONCE(ub_live, ub_next);
+		WRITE_ONCE(ub_live, ub_peer ? ub_peer : ub_next);
+		ub_peer = NULL;
 		ub_next = NULL;
+	} else if (ub_peer == t) {
+		ub_peer = NULL;
 	} else if (ub_next == t) {
 		ub_next = NULL;
 	}
@@ -184,7 +211,7 @@ static int ub_pre_snapshot(struct file *file, unsigned int windows, bool backgro
 	struct lruvec *lv;
 	struct folio *f;
 	struct list_head *head, *pos;
-	bool from_head;
+	bool from_head, explicit_node = nid != NUMA_NO_NODE;
 	unsigned int seen = 0, i, count = 0;
 	unsigned int limit = windows == 1 ? 64 : windows * UP_BATCH_MAX;
 	unsigned int scan_limit = limit * 2 + (parent ? parent->stats.selected : 0);
@@ -251,6 +278,7 @@ static int ub_pre_snapshot(struct file *file, unsigned int windows, bool backgro
 	t->windows = windows;
 	t->background = background;
 	t->nid = nid;
+	t->explicit_node = explicit_node;
 	lv = mem_cgroup_lruvec(t->memcg, NODE_DATA(nid));
 	lru_add_drain();
 	spin_lock_irq(&lv->lru_lock);
@@ -308,7 +336,7 @@ next_class:
 		rc = -ENODEV;
 		goto out;
 	}
-	if (ub_live != parent || ub_next || ub_count != !!parent ||
+	if (!ub_can_bind(parent, target, explicit_node ? nid : NUMA_NO_NODE) ||
 	    (parent && (parent->chain || parent->background) &&
 	     (parent->retired || parent->expired || time_after_eq(jiffies, parent->deadline))) ||
 	    ub_serial > U64_MAX - windows) {
@@ -327,6 +355,8 @@ next_class:
 	ub_count++;
 	if (parent)
 		ub_next = t;
+	else if (ub_live)
+		ub_peer = t;
 	else
 		WRITE_ONCE(ub_live, t);
 	spin_unlock(&ub_ticket_lock);
@@ -349,7 +379,7 @@ static int ub_create(struct file *file, unsigned int windows, bool background,
 	if (!mutex_trylock(&ub_build_lock))
 		return -EBUSY;
 	spin_lock(&ub_ticket_lock);
-	if (ub_live != parent || ub_next || ub_count != !!parent ||
+	if (!ub_can_bind(parent, target, nid) ||
 	    (parent && (!parent->committed || parent->retired || parent->background != background ||
 	     (background && (parent->expired || time_after_eq(jiffies, parent->deadline))) ||
 	     (parent->chain && (lru != LRU_INACTIVE_ANON || !ub_cache_ready(parent)))))) {
@@ -1232,7 +1262,7 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 		   mem_cgroup_get_nr_swap_pages(memcg) >= (long)max(a + f, 1UL);
 	if (!spin_trylock(&ub_ticket_lock))
 		return NULL;
-	t = ub_live;
+	t = ub_for_node(lv);
 	if (!t || (!t->mixed && !t->quota) || !t->committed || !t->stats.queued ||
 	    t->memcg != memcg || t->nid != lruvec_pgdat(lv)->node_id ||
 	    css_is_dying(&memcg->css) || t->retired ||

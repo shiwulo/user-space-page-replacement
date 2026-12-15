@@ -4,7 +4,8 @@ from check_quota_daemon import verify_daemon
 from check_repeat import check, fields
 
 MODES = ("qd-proactive-guard", "qd-proactive-half", "qd-proactive-n0", "qd-proactive-n1",
-         "qd-proactive-dual0", "qd-proactive-dual1")
+         "qd-proactive-dual0", "qd-proactive-dual1",
+         "qd-proactive-pair0", "qd-proactive-pair1")
 CG = ("max oom oom_kill pgscan pgsteal pgscan_proactive pgsteal_proactive "
       "pgscan_direct pgsteal_direct pgscan_kswapd pgsteal_kswapd pgrefill pgdeactivate")
 NAMES = ("anon", "file", "active", "active_anon")
@@ -44,12 +45,47 @@ def dual_snapshot(take, point, state):
     return rows
 
 
-def dual_result(rows, node, used, other, deact):
-    local, remote = rows[node], rows[1 - node]
+def local_result(local, used):
     check(local["swapped"] == used[0] and 8192 - local["resident"] == used[1] and
           local["active_file"] == (5120 - used[2]) * PAGE and
           local["active_anon"] == (5120 - used[3]) * PAGE and
           local["inactive_anon"] + local["active_anon"] == 8192 * PAGE, local)
+
+
+def read_ticket(take, suite, node, guard):
+    if node is not None:
+        check(take("QD_NODE ") == f"QD_NODE nid={node}", suite)
+    gens = verify_daemon(take, "tail-half" if guard else "proactive-half")
+    check(len(gens) == 2, suite)
+    idle, g = gens
+    check(idle["reason"] == "timer" and not idle["count"] and not idle["tail"]["calls"] and
+          all(idle[k]["queued"] == 1536 for k in NAMES), suite)
+    current = fields(take("MIX_EXIT "), "current")["current"]
+    check(current > 0, suite)
+    return idle, g, current
+
+
+def validate_active(g, used, suite):
+    check(g["reason"] in ("stop", "pri") and g["count"] and sum(used[:2]) > 0 and
+          all(not g[k]["dropped"] for k in NAMES), suite)
+    check(g["anon"]["reclaimed"] + g["file"]["reclaimed"] + g["pageout"] > 0, suite)
+    check(all(g[k]["taken"] == g[k]["isolated"] > 0 for k in NAMES), used)
+    check(g["tail"]["calls"] and g["tail"]["taken"] < used[3], g["tail"])
+    check(g["pageout"] == used[0] and not g["anon"]["reclaimed"] and
+          g["file"]["reclaimed"] == used[1], used)
+
+
+def combined(a, b):
+    result = {k: {f: a[k][f] + b[k][f] for f in ("taken", "reclaimed")} for k in NAMES}
+    for k in ("count", "aging", "aging_anon"):
+        result[k] = a[k] + b[k]
+    result["tail"] = {"aged": a["tail"]["aged"] + b["tail"]["aged"]}
+    return result
+
+
+def dual_result(rows, node, used, other, deact):
+    local, remote = rows[node], rows[1 - node]
+    local_result(local, used)
     check(other["file"][0] == other["file"][1] == 8192 - remote["resident"] > 0 and
           other["anon"][0] == remote["swapped"] + other["anon"][1] and
           (8192 - other["anon"][1]) * PAGE == remote["inactive_anon"] + remote["active_anon"] and
@@ -62,6 +98,7 @@ def verify_proactive(take, suite):
     check(suite in MODES, suite)
     guard = suite == MODES[0]
     dual = suite in MODES[4:]
+    pair = suite in MODES[6:]
     if dual:
         a = tagged(take, "MIX_STATE phase=before", STATE)
         v0 = tagged(take, "MIX_VM phase=before", VM)
@@ -75,18 +112,18 @@ def verify_proactive(take, suite):
     elif node is not None:
         placement(take, node, 0, a)
         check(take("MIX_NODE_GUARDS ") == f"MIX_NODE_GUARDS nid={node} rejected=5", suite)
+    if pair:
+        check(take("MIX_PAIR ") == f"MIX_PAIR first={node} busy=2", suite)
     c0 = tagged(take, "MIX_PRO_CG point=0", CG)
     write = fields(take("MIX_PRO_WRITE "), "bytes swappiness written errno elapsed_ns")
     check(write["bytes"] == REQUEST and write["swappiness"] == 100 and write["errno"] == 0 and
           write["written"] == len(f"{REQUEST} swappiness=100") and write["elapsed_ns"] > 0, write)
-    if node is not None:
-        check(take("QD_NODE ") == f"QD_NODE nid={node}", suite)
-    gens = verify_daemon(take, "tail-half" if guard else "proactive-half")
-    check(len(gens) == 2, suite)
-    idle, g = gens
-    check(idle["reason"] == "timer" and not idle["count"] and not idle["tail"]["calls"] and
-          all(idle[k]["queued"] == 1536 for k in NAMES), suite)
-    check(fields(take("MIX_EXIT "), "current")["current"] > 0, suite)
+    idle, g, current = read_ticket(take, suite, node, guard)
+    if pair:
+        idle2, second, current2 = read_ticket(take, suite, 1 - node, False)
+        starts = sorted(x["seq_anon"] for x in (idle, g, idle2, second))
+        check(current == current2 and starts[0] == idle["seq_anon"] and
+              all(a + 16 <= b for a, b in zip(starts, starts[1:])), starts)
     c1 = tagged(take, "MIX_PRO_CG point=1", CG)
     z = tagged(take, "MIX_STATE phase=after", STATE)
     v1 = tagged(take, "MIX_VM phase=after", VM)
@@ -116,6 +153,14 @@ def verify_proactive(take, suite):
           z["swap"] == z["swapped"] * PAGE == z["cached"] + v["steal_anon"] * PAGE and
           z["out"] - a["out"] == z["swapped"] >= g["pageout"], z)
 
+    if pair:
+        for nid, ticket in ((node, g), (1 - node, second)):
+            used = [ticket[k]["taken"] for k in NAMES]
+            validate_active(ticket, used, suite)
+            local_result(rows[nid], used)
+            print(f"{suite} nid={nid} taken={used} rounds={ticket['count']}")
+        g = combined(g, second)
+
     # Expose residuals, including native work outside a ticket's usable rows.
     other = {}
     for name in NAMES[:2]:
@@ -134,13 +179,11 @@ def verify_proactive(take, suite):
         check(g["reason"] == "pri" and not g["count"] and not g["tail"]["calls"] and
               all(g[k]["queued"] == 1536 for k in NAMES), suite)
     else:
-        check(g["reason"] in ("stop", "pri") and g["count"] and sum(used[:2]) > 0 and
-              all(not g[k]["dropped"] for k in NAMES), suite)
-        check(g["anon"]["reclaimed"] + g["file"]["reclaimed"] + g["pageout"] > 0, suite)
-        check(all(g[k]["taken"] == g[k]["isolated"] > 0 for k in NAMES), used)
-        check(g["tail"]["calls"] and g["tail"]["taken"] < used[3], g["tail"])
-        check(g["pageout"] == used[0] and not g["anon"]["reclaimed"] and
-              g["file"]["reclaimed"] == used[1], used)
+        if pair:
+            check(all(pair_counts == (0, 0) for pair_counts in other.values()) and
+                  refill == deact == 0, (other, refill, deact))
+            return
+        validate_active(g, used, suite)
         if dual:
             check(refill == deact, (refill, deact))
             dual_result(rows, node, used, other, deact)

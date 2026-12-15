@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Two sleeping workers, one cgroup, one ticket and one memory.reclaim write. */
+/* Two sleeping workers, one cgroup, one or two tickets and one memory.reclaim write. */
 #include <linux/fs.h>
 
 struct dual_worker {
@@ -128,7 +128,7 @@ static struct state dual_snapshot(unsigned point, struct dual_worker w[2])
 	return total;
 }
 
-static int dual_wave(int disk, int nid)
+static int dual_wave(int disk, int nid, int pair)
 {
 	struct dual_worker workers[2] = {};
 	unsigned long long size;
@@ -158,11 +158,17 @@ static int dual_wave(int disk, int nid)
 	check(ctl >= 0 && cg >= 0, "dual controller");
 	node_bind_guards(ctl, cg, nid);
 	printf("MIX_DUAL_GUARDS nid=%d rejected=4\n", nid);
-	close(ctl);
-	close(cg);
+	if (pair) {
+		pair_wave(ctl, cg, nid);
+		close(ctl);
+		close(cg);
+	} else {
+		close(ctl);
+		close(cg);
+		pid_t daemon = start_quota("proactive-half", 1);
 
-	pid_t daemon = start_quota("proactive-half", 1);
-	proactive_write(0, daemon);
+		proactive_write(0, daemon);
+	}
 	struct state z = dual_snapshot(1, workers);
 	check(z.scan == a.scan && z.steal == a.steal && z.bg == a.bg &&
 	      z.swap == z.swapped * PAGE && z.in == a.in, "dual proactive");
