@@ -6,7 +6,7 @@ from check_repeat import check, fields
 from check_scope import VM, snapshot
 
 
-def overlap(take, writers=None, direct=False, charge=0, fixed=False, swap_bytes=None):
+def overlap(take, writers=None, direct=False, charge=0, fixed=False, swap_bytes=None, handoff=None):
     gate = fields(take("MIX_PAR_GATE "), "ready release_ns")
     check(gate["ready"] == 2 and gate["release_ns"] > 0, gate)
     records = []
@@ -38,7 +38,11 @@ def overlap(take, writers=None, direct=False, charge=0, fixed=False, swap_bytes=
         check(records[0][key] != records[1][key], key)
     # Includes scheduling delays around write(2), not a kernel concurrency trace.
     duration = min(w["end_ns"] for w in records) - max(w["start_ns"] for w in records)
-    check(duration > 0, "nonoverlapping write intervals")
+    if handoff is None:
+        check(duration > 0, "nonoverlapping write intervals")
+    else:
+        check(records[handoff["first"]]["end_ns"] < handoff["exit_ns"] <
+              handoff["resume_ns"] <= records[handoff["peer"]]["start_ns"], handoff)
     if writers is not None:
         writers.extend(records)
     return duration
@@ -139,7 +143,8 @@ def verify_concurrent(take, suite):
     no_extra = suite in ("qd-direct-noextra0", "qd-direct-noextra1")
     miss_probe = no_extra or suite in ("qd-direct-miss0", "qd-direct-miss1")
     flush_epoch = suite in ("qd-direct-flush0", "qd-direct-flush1")
-    nodes = suite[:-1] == "qd-direct-nodes"
+    survive = suite[:-1] == "qd-direct-survive"
+    nodes = survive or suite[:-1] == "qd-direct-nodes"
     actions = nodes or suite[:-1] in ("qd-direct-override", "qd-direct-native")
     rise = nodes or suite[:-1] in ("qd-direct-rise", "qd-direct-override")
     track = actions or rise or suite in ("qd-direct-stay0", "qd-direct-stay1")
@@ -282,9 +287,17 @@ def verify_concurrent(take, suite):
             end_demoted[side] = read_demotions(take, side)
             end_absent[side] = read_absent(take, side, True, 192 if side == high else 48)
         later = []
-        overlap(take, later, True)
+        handoff = None
+        if survive:
+            handoff = fields(take("MIX_HANDOFF "), "first peer exit_ns resume_ns")
+            check(handoff["peer"] == high and handoff["first"] == 1-high, handoff)
+            vmid, mid = snapshot(take, 3, direct=True, charge=True, nodes=True)
+            check(mid[high] == after[high], "peer changed before release")
+        overlap(take, later, True, handoff=handoff)
         check(max(w["end_ns"] for w in writers) < min(w["start_ns"] for w in later), later)
         v2, end = snapshot(take, 2, direct=True, charge=True, nodes=nodes)
+        if survive:
+            check(mid[1-high] == end[1-high], "retired side changed")
         for side in range(2):
             check(later[side]["cgroup"] == writers[side]["cgroup"], later)
             d = fields(take("MIX_PAR_DELTA "), "side pages swapped absent")
@@ -293,6 +306,7 @@ def verify_concurrent(take, suite):
                   d["swapped"] == z["swapped"] - a["swapped"] > 0 and
                   d["absent"] == a["resident"] - z["resident"] > 0, d)
     seq, used, slots = [], [], []
+    staged = []
     for side in range(2):
         check(take("MIX_SCOPE_LOG ") == f"MIX_SCOPE_LOG side={side}", suite)
         check(take("QD_SCOPE ") == f"QD_SCOPE nid={side if nodes else 0}", suite)
@@ -312,6 +326,7 @@ def verify_concurrent(take, suite):
             if second:
                 t = next_ticket
                 slots2.append(t["slot"])
+                staged.append(t["seq_anon"])
                 complete_assignment(t)
                 counts = [t[k]["taken"] for k in NAMES]
                 # Keep the strict outcome gate even when a withheld page
@@ -433,6 +448,13 @@ def verify_concurrent(take, suite):
     check(delta == [anon, file, 0, file_steal, 0, 0], delta)
     if second:
         check(sorted(slots2) == [0, 1], slots2)
+        if survive:
+            check(staged[1-high] + 16 <= staged[high], ("peer bound first", staged))
+            for side, start, finish in ((1-high, v1, vmid), (high, vmid, v2)):
+                a, f = extra[side][:2]
+                check([finish[k]-start[k] for k in VM.split()] ==
+                      [a, f, 0, f-int(side == high), 0, 0], ("handoff counters", side))
+            print(suite, "post-exit peer", high, "slot", slots2[high], "seq", staged)
         for side in range(2):
             totals = [a+b for a, b in zip(used[side], extra[side])]
             totals[1] -= int(late_ref and side == high)

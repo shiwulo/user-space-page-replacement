@@ -293,7 +293,11 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 	if (application_bits && !sample_file)
 		publish_exclusions();
 	start = stamp_ns();
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned n = 0; n < 2; n++) {
+		unsigned i = survive ? (full ^ 1U ^ n) : n;
+
+		if (survive && n)
+			usleep(150000);
 		region_launch = region_fds[i];
 		if (rearm)
 			check(ioctl(region_launch, UP_PRE_REGION_ALLOW_EPOCH) == -1 && errno == EXDEV,
@@ -401,6 +405,8 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 	if (second_wave) {
 		memcpy(first_anon, anon_changes, sizeof(first_anon));
 		memcpy(first_file, demoted, sizeof(first_file));
+		if (survive)
+			follow.primary = daemon[1-full];
 		concurrent_run(&follow, cg, later, w, start, -1, 0);
 		if (track_file)
 			check(target == file_target(&w[touch_side], rise_file), "target file identity");
@@ -408,7 +414,8 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 			scope_unchanged(&p[1].side[i], &later[0].side[i]);
 	}
 	for (unsigned i = 0; i < 2; i++)
-		check(!kill(daemon[i], SIGTERM), "direct stop");
+		if (!survive || i == full)
+			check(!kill(daemon[i], SIGTERM), "direct stop");
 	if (mode >= SCOPE_DIRECT_PARALLEL) {
 		uint64_t last_anon[2][PAGES/64], last_file[2][(PAGES-COLD)/64];
 

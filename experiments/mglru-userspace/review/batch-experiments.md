@@ -3485,3 +3485,15 @@ audit_file_prefix.py 另外列出配置差額，不會放寬完整檢查。六�
 - qd-direct-override1 符合序列 `0eec416e06377fefe3f9f097127dfbb29af291a727181ebe665284cf47a19b15`
 - qd-peer-guard 符合序列 `ffbdd81edc5a4330ced33642e9c24934fbde339e1aa23dbbda813c6b4f10aa17`
 - qd-proactive-pair0 符合序列 `e79c439e85220eb403ba4078bbb9518cf61f91af133a6bd39ce5ebf1f6c51680`
+
+### 369–370 · 同伴票跨越第一個 daemon 退出
+
+369 兩個方向均因客體報表還要求第二輪寫入重疊而中止，未取得完整帳本。370 只在交接案例的第二輪改查先後順序，其餘維持重疊檢查。兩方向均通過。第五票第一側起始序號 241、槽 0，另一側 257、槽 1。確認第一個 daemon 正常退出、觀察中間狀態後，再放行留存側。該側實際消費原第五票，檔案升級改判 1 頁。兩段的非施壓群組均維持原帳。未測中途插入新票。
+
+- 369 映像 SHA-256 `8880f6d7fbebc869a20c03bbc8e4c99e31efd4b9d31d6ddf5e7c5efa3a136e63`
+- qd-direct-survive0 失敗序列 `3ea4de19c7613cfad2f0fb7e792df042c8af65c7758bbe07461725f2b9ce98cf`
+- qd-direct-survive1 失敗序列 `06ea6d9158cbfd26d9508a4bcd6456675d833e5a097de171df5675e2f966243b`
+
+- 370 映像 SHA-256 `8880f6d7fbebc869a20c03bbc8e4c99e31efd4b9d31d6ddf5e7c5efa3a136e63`
+- qd-direct-survive0 符合序列 `659c2ab51a15e551b6bc5294d228c73516cfee40fb28897d1996e8c8567634b4`
+- qd-direct-survive1 符合序列 `5d5744e8fd2b5618751bbbeb1590562660578caeb2fbbd68a04a3198607363d9`

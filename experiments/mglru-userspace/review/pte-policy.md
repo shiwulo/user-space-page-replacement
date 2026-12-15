@@ -125,3 +125,7 @@ python3 -B "$s/compare_promote.py" "$STAY0" "$RISE0" "$STAY1" "$RISE1"
 qd-direct-nodes0 與 qd-direct-nodes1 以 1 GiB 記憶體開機，CPU 0、2 位於節點 0，CPU 1、3 位於節點 1。兩個同層 cgroup 分別配置在節點 0、1，兩個 daemon 各以 --direct-long 指定所屬節點。只有兩張票均為 DIRECT_POOL，才允許不同節點且不同群組的配對。全域仍限兩張票。綁定前後均檢查相容性，第一張票發布前就固定其類型。
 
 每次端點核對兩側 memory.numa_stat 的四類 LRU 位元組數，本節點須等於同群組 memory.stat，另一節點須為零。這些快照不能排除取樣間發生短暫遷移。案例尾碼指定晚讀採用 MADV_NORMAL 的一側。
+
+## 第一個 daemon 退出後繼續消費同伴票
+
+qd-direct-survive0、qd-direct-survive1 沿用雙節點雙群組配置。尾碼為後續留在線上的一側。另一側先啟動，仍以兩側第五票的序號確認實際順序。第四票的兩次配置維持重疊。第五票兩側寫入分開放行，第一側完成後發送 SIGTERM，以 waitid 確認正常退出，取中間快照，確認另一側仍有第五票再放行。報表 point 3 是第一輪終點 1 和第二輪終點 2 之間的快照。兩段各核對 VM 差額、未施壓側不變與每節點四類總量。daemon 在提交後及退役後讀取相同的鎖槽編號。

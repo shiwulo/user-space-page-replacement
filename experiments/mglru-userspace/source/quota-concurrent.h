@@ -106,6 +106,9 @@ struct concurrent_pair {
 	uint64_t release;
 	struct concurrent_write *result;
 	int direct, charge, follow;
+	pid_t primary;
+	uint64_t exit_ns, resume_ns;
+	struct scope_point *mid;
 };
 
 static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
@@ -113,7 +116,11 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 {
 	const unsigned allocation = allocation_pages * PAGE;
 	static const char request[] = "2097152 swappiness=100";
-	int ready[2], go[2];
+	static struct scope_point intermediate;
+	int ready[2], go[2], next[2] = {-1, -1};
+
+	if (pair->primary)
+		check(!pipe2(next, O_CLOEXEC), "peer barrier");
 
 	pair->result = mmap(NULL, PAGE, PROT_READ | PROT_WRITE,
 			    MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -179,7 +186,10 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 			r->ready = stamp_ns();
 			signal_fd(ready[1]);
 			close(ready[1]);
-			await_fd(go[0]);
+			if (pair->primary && i == (unsigned)touch_side)
+				await_fd(next[0]);
+			else
+				await_fd(go[0]);
 			uint64_t begin = stamp_ns();
 			if (during && !pair->follow)
 				__atomic_store_n(&readers[i].state, 1, __ATOMIC_RELEASE);
@@ -260,11 +270,31 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 			signal_fd(w[i].resume);
 			await_fd(w[i].touched);
 		}
-	/* Both children read exactly one byte from a common gate. */
 	pair->release = stamp_ns();
-	check(write(go[1], "RR", 2) == 2 && !close(go[1]), "release writers");
-	for (unsigned i = 0; i < 2; i++)
-		check(join(pair->pid[i]), "join writer");
+	if (pair->primary) {
+		unsigned peer = touch_side;
+		siginfo_t info = {};
+
+		check(!close(next[0]), "close peer gate");
+		signal_fd(go[1]);
+		check(!close(go[1]) && join(pair->pid[1-peer]), "first writer exit");
+		check(!kill(pair->primary, SIGTERM) &&
+		      !waitid(P_PID, pair->primary, &info, WEXITED | WNOWAIT) &&
+		      info.si_code == CLD_EXITED && !info.si_status, "first daemon exit");
+		pair->exit_ns = stamp_ns();
+		wait_idle();
+		pair->mid = &intermediate;
+		scope_sample(pair->mid, w);
+		scope_unchanged(&points[0].side[peer], &pair->mid->side[peer]);
+		check(ticket_staged(peer, 1) == 5, "peer still live");
+		pair->resume_ns = stamp_ns();
+		signal_fd(next[1]);
+		check(!close(next[1]) && join(pair->pid[peer]), "peer writer exit");
+	} else {
+		check(write(go[1], "RR", 2) == 2 && !close(go[1]), "release writers");
+		for (unsigned i = 0; i < 2; i++)
+			check(join(pair->pid[i]), "join writer");
+	}
 	if (during && !pair->follow)
 		for (unsigned i = 0; i < 2; i++)
 			await_fd(w[i].touched);
@@ -274,6 +304,8 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 	}
 	wait_idle();
 	scope_sample(&points[1], w);
+	if (pair->mid)
+		scope_unchanged(&pair->mid->side[1-touch_side], &points[1].side[1-touch_side]);
 	if (page_flags)
 		sample_active_files(w, 1);
 	if (anon_map)
@@ -293,6 +325,12 @@ static void concurrent_report(const struct concurrent_pair *pair)
 			printf("MIX_DURING side=%u passes=%u anon=192 file=192 first_ns=%llu last_ns=%llu\n",
 			       i, readers[i].passes, (unsigned long long)readers[i].first,
 			       (unsigned long long)readers[i].last);
+	if (pair->primary) {
+		printf("MIX_HANDOFF first=%d peer=%d exit_ns=%llu resume_ns=%llu\n",
+		       1-touch_side, touch_side, (unsigned long long)pair->exit_ns,
+		       (unsigned long long)pair->resume_ns);
+		scope_report(3, pair->mid);
+	}
 	printf("MIX_PAR_GATE ready=2 release_ns=%llu\n", (unsigned long long)pair->release);
 	for (unsigned i = 0; i < 2; i++) {
 		if (pair->charge)
@@ -336,7 +374,10 @@ static void concurrent_report(const struct concurrent_pair *pair)
 			       i, b->pid, b->cpu, b->passes, b->tails, b->anon, b->file, b->active,
 			       b->active_anon, b->start_ns, b->end_ns);
 	}
-	/* Only the wall-clock intervals around write(2) must intersect. */
-	check(r[0].start < r[1].end && r[1].start < r[0].end, "no write overlap");
+	if (pair->primary)
+		check(r[1-touch_side].end < pair->exit_ns && pair->exit_ns < pair->resume_ns &&
+		      pair->resume_ns <= r[touch_side].start, "post-exit writer order");
+	else
+		check(r[0].start < r[1].end && r[1].start < r[0].end, "no write overlap");
 	check(!munmap(pair->result, PAGE), "writer results");
 }
