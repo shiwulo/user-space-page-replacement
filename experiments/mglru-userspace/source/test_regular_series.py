@@ -2,10 +2,15 @@
 """Synthetic controls for four-batch file runs. No guest artifacts are needed."""
 from contextlib import redirect_stdout
 from io import StringIO
+from pathlib import Path
+from subprocess import TimeoutExpired
+from tempfile import TemporaryDirectory
 from unittest import TestCase, main
+from unittest.mock import patch
+from uuid import UUID
 
 from check_access import SLOT, csv, draw
-from check_regular_series import matrix, replay, verify_dump, verify_series
+from check_regular_series import expected_pages, matrix, replay, series_volume, verify_dump, verify_series
 from test_charge_decision import ARM, CLAIM, DIRECT, FAULT, PATH, RETURN, RING, stack
 
 
@@ -131,6 +136,40 @@ def fixture(mode="series", cold=0, seed=12345):
 
 
 class SeriesTest(TestCase):
+    @patch("check_regular_series.subprocess.run")
+    def test_series_volume(self, reader):
+        uid = UUID("02d30621-86ea-4b96-b556-3393a284c2ef")
+        dump = [f"EXT4-fs (vdb): mounted filesystem {uid} ro without journal.",
+                f"EXT4-fs (vdb): unmounting filesystem {uid}."]
+        with TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / "volume").mkdir()
+            source = run / "volume/pages.bin"
+            good = expected_pages()
+            source.write_bytes(good)
+            with (run / "data.raw").open("wb") as f:
+                f.truncate(16 * 1024 * 1024)
+                f.seek(1024 + 104)
+                f.write(uid.bytes)
+            reader.return_value.returncode = 0
+            reader.return_value.stdout = good
+            series_volume(run, dump)
+            with self.assertRaisesRegex(ValueError, "UUID"):
+                series_volume(run, [line.replace(str(uid), str(UUID(int=1))) for line in dump])
+            for pos in (0, 4096, len(good)-1):
+                bad = bytearray(good)
+                bad[pos] ^= 255
+                source.write_bytes(bad)
+                with self.assertRaisesRegex(ValueError, "pattern"):
+                    series_volume(run, dump)
+                source.write_bytes(good)
+                reader.return_value.stdout = bad
+                with self.assertRaisesRegex(ValueError, "contents"):
+                    series_volume(run, dump)
+            reader.side_effect = TimeoutExpired("debugfs", 10)
+            with self.assertRaisesRegex(ValueError, "timed out"):
+                series_volume(run, dump)
+
     def test_fifo(self):
         for mode in ("plain", "series", "sprint", "follow"):
             for cold, seed in ((0, 12345), (1, 67890)):

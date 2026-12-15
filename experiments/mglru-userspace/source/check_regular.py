@@ -24,6 +24,7 @@ def volume(dump):
         r"ro without journal\..*", rows[0])
     require(mounted and rows[1] == f"EXT4-fs (vdb): unmounting filesystem {mounted[1]}.",
             "expected the same read-only volume throughout")
+    return mounted[1]
 
 
 def check(run):

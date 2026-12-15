@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0
 """Replay a four-command file run, its optional replacement and four charges."""
+from functools import lru_cache
 from pathlib import Path
 import re
+import subprocess
 import sys
+from uuid import UUID
 
 from check_access import MASK, SLOT, csv, draw, require, transcript
 from check_access_matrix import digest
@@ -15,6 +18,30 @@ from check_regular_live import pressure_ledger
 MODES = ("series", "sprint", "plain", "follow")
 HEATED = ("series", "follow")
 MS = 1_000_000
+
+
+@lru_cache(maxsize=1)
+def expected_pages():
+    # Include both guard pages outside the 512-page guest mapping.
+    return bytes(1 + (off // 4096 * 13 + off // 251) % 251 for off in range(514 * 4096))
+
+
+def series_volume(run, dump):
+    """Bind the observed mount to the archived ext4 image and the readback pattern."""
+    mounted = volume(dump)
+    disk = run / "data.raw"
+    require(disk.stat().st_size == 16 * 1024 * 1024, "wrong ext4 image size")
+    with disk.open("rb") as f:
+        f.seek(1024 + 104)  # s_uuid in the primary ext4 superblock
+        require(str(UUID(bytes=f.read(16))) == mounted, "wrong ext4 image UUID")
+    require((run / "volume/pages.bin").read_bytes() == expected_pages(), "wrong file pattern")
+    try:
+        image = subprocess.run(["debugfs", "-R", "cat /pages.bin", str(disk.resolve())],
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("ext4 file read timed out") from exc
+    # Some debugfs failures have a zero exit code. Compare the actual bytes.
+    require(image.returncode == 0 and image.stdout == expected_pages(), "wrong ext4 file contents")
 
 
 def batches(candidates, seed, count):
@@ -243,7 +270,7 @@ def check(run):
     require(not any(row.startswith(("REGULAR_", "READY ", "SAMPLE ", "ARMED ", "HANDOFF ",
                                     "DONE ", "EXIT ")) for row in serial[:start]),
             "unexpected series output before boot")
-    volume(dump)
+    series_volume(run, dump)
     lines = transcript(run / "serial.raw", name)
     accepted, extra, more, outcomes, reads, pressure = verify_series(lines, dump, mode, cold, seed)
     action = {"series": "adopted", "sprint": "stale", "plain": "none", "follow": "adopted_twice"}[mode]

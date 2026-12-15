@@ -9,9 +9,8 @@ from check_access import MASK, SLOT, csv, draw, require, transcript
 from check_access_matrix import digest
 from check_access_path import PREFIX, dump_boot
 from check_charge_decision import ARM, BRANCH, CHARGE, CLAIM, DIRECT, LIMIT, _stack
-from check_regular import volume
 from check_regular_live import pressure_ledger
-from check_regular_series import MS, joined, replay
+from check_regular_series import MS, joined, replay, series_volume
 
 
 def nominations(cold, trim):
@@ -255,7 +254,7 @@ def check(run):
     serial = (run / "serial.raw").read_text("ascii").splitlines()
     dump = (run / "kernel.dump").read_text("ascii").splitlines()
     boot = dump_boot(serial, dump)
-    volume(dump)
+    series_volume(run, dump)
     lines = transcript(run / "serial.raw", name)
     start = next(i for i, row in enumerate(serial) if row.startswith("BATCH_BOOT "))
     require(not any(row.startswith(("REGULAR_", "READY ", "SAMPLE ", "ARMED ", "HANDOFF ",
@@ -263,12 +262,13 @@ def check(run):
             "unexpected records before boot")
     masks, misses, retry, reads, times, scan = verify_short(lines, dump, cold, mode)
     rc, user, rejected, native = (0, 127, 0, 1) if mode == "trim" else (-61, 117, 11, 45)
-    regions = native_regions(cold, int(lines[4].split("mask=")[1], 16), masks[-1])
+    missing = int(lines[4].split("mask=")[1], 16)
+    regions = native_regions(cold, missing, masks[-1])
     require(sum(regions) == native, "inconsistent native region counts")
     print(f"{name} seed=15 pool=63 second_rc={rc} claims=4 user={user} rejected={rejected} "
           f"native_scan={scan} native={native} misses={misses} retry={csv(retry)} "
           f"native_initial={regions[0]} native_late={regions[1]} native_again={regions[2]} "
-          f"native_cold={regions[3]} "
+          f"native_cold={regions[3]} native_mask={missing & ~masks[-1]:0128x} "
           f"pressure_ns={csv(times)}{reads} sha256={sha}")
     return cold, build, boot, masks, mode
 
