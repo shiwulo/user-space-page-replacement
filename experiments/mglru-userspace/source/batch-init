@@ -61,6 +61,10 @@ if [ -f /policyd-dual-even ]; then cases=dual-even; fi
 if [ -f /policyd-dual-odd ]; then cases=dual-odd; fi
 if [ -f /policyd-live-even ]; then cases=live-even; fi
 if [ -f /policyd-live-odd ]; then cases=live-odd; fi
+if [ -f /policyd-cycle-even ]; then cases=cycle-even; fi
+if [ -f /policyd-cycle-odd ]; then cases=cycle-odd; fi
+if [ -f /policyd-ahead-even ]; then cases=ahead-even; fi
+if [ -f /policyd-ahead-odd ]; then cases=ahead-odd; fi
 if [ -f /policyd-lead-even ]; then cases=lead-even; fi
 if [ -f /policyd-lead-odd ]; then cases=lead-odd; fi
 if [ -f /policyd-wake-even ]; then cases=wake-even; fi
@@ -103,7 +107,7 @@ for mode in $cases; do
         /bin/handoff-fixture busy || rc=$?
     elif [ -f /handoff ]; then
         /bin/handoff-fixture || rc=$?
-    elif [ -f /stream ] || [ -f /stream-stall ] || [ -f /policyd ] || [ -f /policyd-random ] || [ -f /policyd-even ] || [ -f /policyd-odd ] || [ -f /policyd-dual-even ] || [ -f /policyd-dual-odd ] || [ -f /policyd-live-even ] || [ -f /policyd-live-odd ] || [ -f /policyd-lead-even ] || [ -f /policyd-lead-odd ] || [ -f /policyd-wake-even ] || [ -f /policyd-wake-odd ] || [ -f /policyd-rush-even ] || [ -f /policyd-rush-odd ] || [ -f /policyd-watch-even ] || [ -f /policyd-watch-odd ] || [ -f /policyd-timer-even ] || [ -f /policyd-timer-odd ]; then
+    elif [ -f /stream ] || [ -f /stream-stall ] || [ -f /policyd ] || [ -f /policyd-random ] || [ -f /policyd-even ] || [ -f /policyd-odd ] || [ -f /policyd-dual-even ] || [ -f /policyd-dual-odd ] || [ -f /policyd-live-even ] || [ -f /policyd-live-odd ] || [ -f /policyd-cycle-even ] || [ -f /policyd-cycle-odd ] || [ -f /policyd-ahead-even ] || [ -f /policyd-ahead-odd ] || [ -f /policyd-lead-even ] || [ -f /policyd-lead-odd ] || [ -f /policyd-wake-even ] || [ -f /policyd-wake-odd ] || [ -f /policyd-rush-even ] || [ -f /policyd-rush-odd ] || [ -f /policyd-watch-even ] || [ -f /policyd-watch-odd ] || [ -f /policyd-timer-even ] || [ -f /policyd-timer-odd ]; then
         /bin/policyd-fixture "$mode" || rc=$?
     elif [ -f /service ]; then
         /bin/service-fixture || rc=$?

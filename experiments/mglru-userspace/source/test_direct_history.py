@@ -6,10 +6,10 @@ import unittest
 from check_direct_history import verify_direct
 
 
-def sample(live=False):
+def sample(live=False, phases=3):
     # 320 from the first ticket and the first 192 of the next.
     choices = []
-    for phase in range(3):
+    for phase in range(phases):
         stripe = phase % 2 if live else 0
         ids = [i for i in range(8192) if i % 4 != stripe][:640]
         choices.append(ids)
@@ -18,14 +18,14 @@ def sample(live=False):
             bits = "".join(str(int(i in absent)) for i in range(start, start + 512))
             yield f"COLD phase={phase} start={start} absent={bits}"
         yield f"WAVE phase={phase} generation={2*phase+2} absent=512"
-    for gen in (1, 3, 5):
+    for gen in range(1, phases*2, 2):
         phase = gen // 2
         ids = choices[phase]
         for k in range(2):
             ticket = ids[k*320:k*320+320]
             seq = (gen+k)*4
             if live:
-                bits = ("22" if phase == 1 else "11") * 1024
+                bits = ("22" if phase % 2 == 1 else "11") * 1024
                 yield f"COLD seq={seq} bitmap={bits}"
             for start in range(0, 320, 32):
                 chunk = ",".join(map(str, ticket[start:start+32]))
@@ -34,8 +34,9 @@ def sample(live=False):
         for k, n in enumerate((320, 192)):
             yield (f"RETIRED generation={gen+k} taken={n} isolated={n} reclaimed={n} "
                    f"unused={320-n} expired=0 fallback=0")
-    yield "STOP generations=6 taken=1536 reclaimed=1536 error=0"
-    yield "POLICY scan=1536 steal=1536 bg=0 data_ok=1 oom=0"
+    total = phases * 512
+    yield f"STOP generations={phases*2} taken={total} reclaimed={total} error=0"
+    yield f"POLICY scan={total} steal={total} bg=0 data_ok=1 oom=0"
     yield "END live-even 0" if live else "END dual-even 0"
 
 
@@ -113,6 +114,26 @@ class TestDirectHistory(unittest.TestCase):
                              ("update=1 ", "update=2 ")):
                 with self.subTest(mode=mode, old=old), self.assertRaises(ValueError):
                     self.replay(text.replace(old, new, 1), mode)
+
+    def test_cycle(self):
+        import re
+
+        lines = []
+        for line in sample(True, 12):
+            phase = re.match(r"COLD phase=([1-9]\d*) start=0 ", line)
+            if phase:
+                lines.append(f"COLD pressure={phase[1]} elapsed_ns=2244611 lead_ns=99999999")
+            if line.startswith("WAVE ") and not line.startswith("WAVE phase=0 "):
+                line = re.sub(r"generation=\d+", "generation=0", line)
+            if line.startswith("STOP "):
+                lines.append("COLD pulses=11 wakes=11")
+            lines.append(line)
+        text = "\n".join(lines).replace("END live-even", "END cycle-even")
+        self.replay(text, "cycle-even")
+        for old, new in (("wakes=11", "wakes=12"), ("pulses=11", "pulses=10"),
+                         ("pressure=11", "pressure=10"), ("lead_ns=99999999", "lead_ns=0")):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                self.replay(text.replace(old, new, 1), "cycle-even")
 
     def test_corruption(self):
         text = "\n".join(sample())

@@ -8,7 +8,10 @@ def verify_direct(take, mode):
     waves = {}
     missing = {}
     timed = mode.startswith(("watch-", "timer-"))
-    lead = mode.startswith("lead-")
+    cycle = mode.startswith("cycle-")
+    phases = 12 if cycle else 3
+    ahead = cycle or mode.startswith("ahead-")
+    lead = ahead or mode.startswith("lead-")
     wake = lead or mode.startswith("wake-")
     rush = wake or mode.startswith("rush-")
     rotate = rush or timed or mode.startswith("live-")
@@ -17,7 +20,7 @@ def verify_direct(take, mode):
     observed = {}
     traced = dual or mode in ("even", "odd")
     stripe = int(mode.endswith("odd"))
-    for i in range(3):
+    for i in range(phases):
         if timed and i:
             line = take("COLD ")
             update = re.fullmatch(rf"COLD update={i} generation=(\d+) duration_ns=([1-9]\d*)(?: sync_ns=([1-9]\d*))?", line)
@@ -61,7 +64,8 @@ def verify_direct(take, mode):
     while True:
         line = take(records)
         if wake and line.startswith("COLD pulses="):
-            check(re.fullmatch(r"COLD pulses=2 wakes=[12]", line), line)
+            match = re.fullmatch(rf"COLD pulses={phases-1} wakes=([1-9]\d*)", line)
+            check(match and int(match[1]) < phases, line)
             print(line)
             line = take("STOP ")
             break
@@ -133,6 +137,8 @@ def verify_direct(take, mode):
             stale = sum(bitmap != active for _, bitmap in part)
             hot = sum(index % 4 == active for index in lost)
             check(hot <= stale and (phase or not stale), phase)
+            if ahead:
+                check(not stale and not hot, (phase, stale, hot))
             print("immediate", phase, "total", len(lost), "old selection", stale, "hot lost", hot)
         check(not fifo, "unmatched pages")
     elif dual:

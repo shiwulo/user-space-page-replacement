@@ -2508,3 +2508,19 @@ upager-policyd 的 skip-hot 搭配 --mapping PATH --bitmap PATH，可另加 --pr
 - policyd-lead-even 失敗序列 `66e1d1b1b9e48d4f71eb367ad13f3437ebfa3dffc72c08e73c18fbba4e1795f3`
 - policyd-lead-odd 符合序列 `fdc8a48fed762fabfc4f9f376c3e6965f7f9c0be1d3f248aa6f1d89be606d143`
 - policyd-lead-odd 符合序列 `876b5b244ac4aa9b3ad662f79776da515145bdc0214e35fcdab9842ae90cd764`
+
+### P9 完整讀回前先發布（237–238）
+
+第一輪照原流程。後續各輪先額外讀取與核對 2048 個熱門頁，發布實際讀取集合並通知，再讀回及核對整份 32 MiB 映射。重設與計量完成後直接降限，沒有等待 daemon 回報。除了原有 FIFO、缺頁及計數核對，這兩組要求每輪使用舊位圖的實收和目前熱門集合缺頁數均為零。
+
+237 兩個方向各兩次，三輪每輪均實收 976 頁。238 兩個方向各一次，各十二輪實收合計 11712 頁，每次皆讀到 11 次通知。六次開機的 36 輪均符合所有檢查。238 通知結束至降限開始間隔約 181.5–1008.3 ms。負載的真實額外讀取和後續完整讀回提供了時間，也可能改變原生頁面順序。這組結果不保證更短間隔、未回報的工作集或持續配置壓力也相同。
+
+- 237 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
+- policyd-ahead-even 符合序列 `a387fa6ceda3ac6465789403b5686efbc227f8b12dda1f893629539e15a6f605`
+- policyd-ahead-even 符合序列 `e4a7612647a9f6134d48fb42f97f449879edc6305a9195a0045abd40eacc1378`
+- policyd-ahead-odd 符合序列 `70fa2b90c6f1cd42284d8d4e0a714395396e1180108f4e12358ec21968963c28`
+- policyd-ahead-odd 符合序列 `d367c640a7a1b24efb50935d355843fd953c981426a5935416adb8b1181cfc38`
+
+- 238 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
+- policyd-cycle-even 符合序列 `72a829cb6d5f883742ec7e0eeb1aa5e9f271b8e95486671e5751e53ba2aa87d4`
+- policyd-cycle-odd 符合序列 `a4ae4495d01d97fe1e3c2325035963e00b5101e15feaabccf25274dd5af2344f`

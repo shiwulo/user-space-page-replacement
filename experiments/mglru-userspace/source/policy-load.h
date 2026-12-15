@@ -24,7 +24,20 @@ static unsigned char *map_data(int fd)
 	return p;
 }
 
-static inline int traced_workload(int ready, int resume, int stripe, int rotate)
+static inline int report_hot(unsigned char *p, int ready, unsigned first)
+{
+	unsigned char bits[PAGES / 8] = {};
+
+	for (unsigned i = first; i < PAGES; i += 4) {
+		if (((volatile unsigned char *)p)[i * PAGE] != tag(i * PAGE))
+			return 1;
+		bits[i / 8] |= 1u << (i % 8);
+	}
+	check(write(ready, bits, sizeof(bits)) == sizeof(bits), "access bitmap");
+	return 0;
+}
+
+static inline int traced_workload(int ready, int resume, int stripe, int rotate, int ahead, int phases)
 {
 	prctl(PR_SET_NAME, "page-load");
 	unsigned char *p = map_data(open("/dev/vdb", O_RDONLY));
@@ -37,22 +50,19 @@ static inline int traced_workload(int ready, int resume, int stripe, int rotate)
 	(void)resident(p, PAGES);
 	control(CG "cgroup.procs", "0");
 
-	for (int phase = 0; phase <= PHASES; phase++) {
+	for (int phase = 0; phase <= phases; phase++) {
+		int early = ahead && phase && phase < phases && stripe >= 0;
+		unsigned first = rotate ? (stripe + phase) % 2 : stripe;
+
+		if (early && report_hot(p, ready, first))
+			return 1;
 		for (unsigned i = 0; i < LEN; i++)
 			if (p[i] != tag(i))
 				return 1;
-		if (phase == PHASES)
+		if (phase == phases)
 			break;
-		if (stripe >= 0) {
-			unsigned char bits[PAGES / 8] = {};
-
-			for (unsigned i = rotate ? (stripe + phase) % 2 : stripe; i < PAGES; i += 4) {
-				if (((volatile unsigned char *)p)[i * PAGE] != tag(i * PAGE))
-					return 1;
-				bits[i / 8] |= 1u << (i % 8);
-			}
-			check(write(ready, bits, sizeof(bits)) == sizeof(bits), "access bitmap");
-		}
+		if (!early && stripe >= 0 && report_hot(p, ready, first))
+			return 1;
 		check(!madvise(p, LEN, MADV_COLD) && resident(p, PAGES) == PAGES, "reset");
 		signal_fd(ready);
 		await_fd(resume);
@@ -62,6 +72,6 @@ static inline int traced_workload(int ready, int resume, int stripe, int rotate)
 
 static inline int workload(int ready, int resume)
 {
-	return traced_workload(ready, resume, -1, 0);
+	return traced_workload(ready, resume, -1, 0, 0, PHASES);
 }
 #endif

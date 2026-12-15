@@ -97,14 +97,17 @@ int main(int argc, char **argv)
 	__u64 start = 0, end;
 
 	check(argc == 2 && !pipe2(ready, O_CLOEXEC) && !pipe2(resume, O_CLOEXEC), "pipes");
-	int lead = !strncmp(argv[1], "lead-", 5);
+	int cycle = !strncmp(argv[1], "cycle-", 6);
+	int phases = cycle ? 12 : PHASES;
+	int ahead = cycle || !strncmp(argv[1], "ahead-", 6);
+	int lead = ahead || !strncmp(argv[1], "lead-", 5);
 	int wake = lead || !strncmp(argv[1], "wake-", 5);
 	int rush = wake || !strncmp(argv[1], "rush-", 5);
 	int watch = !strncmp(argv[1], "watch-", 6);
 	int timed = watch || !strncmp(argv[1], "timer-", 6);
 	int rotate = rush || timed || !strncmp(argv[1], "live-", 5);
 	int dual = rotate || !strncmp(argv[1], "dual-", 5);
-	const char *kind = argv[1] + (timed ? 6 : dual ? 5 : 0);
+	const char *kind = argv[1] + (timed || ahead ? 6 : dual ? 5 : 0);
 	int stripe = !strcmp(kind, "even") ? 0 : !strcmp(kind, "odd") ? 1 : -1;
 	int stall = !strcmp(argv[1], "stream-stall");
 	int stream = stall || !strcmp(argv[1], "stream");
@@ -113,7 +116,7 @@ int main(int argc, char **argv)
 	if (!load) {
 		close(ready[0]);
 		close(resume[1]);
-		_exit(traced_workload(ready[1], resume[0], stripe, rotate));
+		_exit(traced_workload(ready[1], resume[0], stripe, rotate, ahead, phases));
 	}
 	close(ready[1]);
 	close(resume[0]);
@@ -152,7 +155,7 @@ int main(int argc, char **argv)
 		_exit(127);
 	}
 	close(log);
-	for (int i = 0; i < PHASES; i++) {
+	for (int i = 0; i < phases; i++) {
 		uint64_t begin = 0, sync = 0, published = 0;
 
 		if (i && stripe >= 0) {
@@ -225,7 +228,7 @@ int main(int argc, char **argv)
 			absent_ids(p, i);
 		printf("WAVE phase=%d generation=%u absent=%u\n", i, gen, absent);
 		fflush(stdout);
-		if (i + 1 == PHASES)
+		if (i + 1 == phases)
 			check(!kill(daemon, SIGTERM) && (!stall || !kill(daemon, SIGCONT)) &&
 			      join(daemon), "stop");
 		signal_fd(resume[1]);
