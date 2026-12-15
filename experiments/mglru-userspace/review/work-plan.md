@@ -56,7 +56,7 @@ D1–D4 是後續 /dev/upager 提案，不追加至 M1 門檻。各批次依證�
 
 ## 獨立 userspace 策略原型
 
-在 [userspace-policy 的 P1–P10 工作計畫](https://github.com/shiwulo/user-space-page-replacement/blob/27a85210a8b71cfa0c975e51ede94886c7b77cbe/experiments/mglru-userspace/review/work-plan.md) 分別追蹤批次排序、active 降級、相鄰兩輪身分對應、匿名與檔案比例及壓力前預選。每次 guest 測量的適用範圍、失敗窗與摘要指紋收錄於[批次實驗紀錄](https://github.com/shiwulo/user-space-page-replacement/blob/27a85210a8b71cfa0c975e51ede94886c7b77cbe/experiments/mglru-userspace/review/batch-experiments.md)。
+在 [userspace-policy 的 P1–P10 工作計畫](https://github.com/shiwulo/user-space-page-replacement/blob/b49e0136b247d0d8e44af438c578f3e31411b371/experiments/mglru-userspace/review/work-plan.md) 分別追蹤批次排序、active 降級、相鄰兩輪身分對應、匿名與檔案比例及壓力前預選。每次 guest 測量的適用範圍、失敗窗與摘要指紋收錄於[批次實驗紀錄](https://github.com/shiwulo/user-space-page-replacement/blob/b49e0136b247d0d8e44af438c578f3e31411b371/experiments/mglru-userspace/review/batch-experiments.md)。
 
 截至該版本，非 root cgroup 的指定 writer 可讓 daemon 選匿名與乾淨檔案基頁。單節點、MGLRU 關閉的獨立 guest 另外測了降低 memory.max、配置觸頂及 kswapd 的乾淨檔案頁預選，逐頁對照偏移與駐留。清單用完時仍由核心維持進展。一般系統壓力、長時間運作、多節點、髒頁與大頁的替換政策仍待驗證。
 
@@ -226,5 +226,7 @@ D1–D4 是後續 /dev/upager 提案，不追加至 M1 門檻。各批次依證�
 第 364 組使用者空間提交整票檔案頁升級決定。四窗同程式，逐方向候選與遮罩相同，目標頁於對照保持非活躍、啟用時轉為活躍。完整讀回兩者皆 529 次次要、2764 次主要缺頁。這是端點觀測。
 
 第 365 組三窗符合，另一窗多保留一頁。366 避免施壓程序繼承檔案映射後雙向配對通過。兩方向原生判斷完成後可改判 1 頁，對照與指定升級分別實際改判 0、1 頁。未證明映射繼承是前次失敗的原因。
+
+第 367 組允許兩個同層群組各在不同節點持有 DIRECT_POOL 票。兩方向三個端點的四類頁面分布逐群組符合，另核對七項綁定限制。368 三項相容性回歸通過。端點未覆蓋期間的暫時遷移。
 
 這些結果不修改 M0–M4 門檻。正式 B 仍未驗收，不把獨立映像結果拼入正式測量。
