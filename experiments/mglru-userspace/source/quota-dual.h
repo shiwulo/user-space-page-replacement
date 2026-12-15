@@ -3,6 +3,7 @@
 #include <linux/fs.h>
 
 struct dual_worker {
+	unsigned offset;
 	pid_t pid;
 	int pm, resume;
 	unsigned char *anon, *file;
@@ -66,13 +67,14 @@ static void dual_ready(unsigned workers)
 	check(0, "dual placement");
 }
 
-static void dual_start_at(struct dual_worker *w, unsigned nid, int disk, const char *procs)
+static void dual_start_at(struct dual_worker *w, unsigned cpu, unsigned region, int disk, const char *procs)
 {
 	int ready[2], resume[2];
 	char path[80];
 
 	w->anon = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	w->file = mmap(NULL, LEN, PROT_READ, MAP_SHARED, disk, nid * LEN);
+	w->offset = region * LEN;
+	w->file = mmap(NULL, LEN, PROT_READ, MAP_SHARED, disk, w->offset);
 	check(w->anon != MAP_FAILED && w->file != MAP_FAILED &&
 	      !madvise(w->file, LEN, MADV_RANDOM), "dual maps");
 	check(!pipe2(ready, O_CLOEXEC) && !pipe2(resume, O_CLOEXEC), "dual pipes");
@@ -81,8 +83,8 @@ static void dual_start_at(struct dual_worker *w, unsigned nid, int disk, const c
 	if (!w->pid) {
 		close(ready[0]);
 		close(resume[1]);
-		target_node = nid;
-		load_data(w->anon, w->file, disk, ready[1], resume[0], nid * LEN, procs);
+		target_node = cpu;
+		load_data(w->anon, w->file, disk, ready[1], resume[0], w->offset, procs);
 	}
 	close(ready[1]);
 	close(resume[0]);
@@ -96,7 +98,7 @@ static void dual_start_at(struct dual_worker *w, unsigned nid, int disk, const c
 
 static void dual_start(struct dual_worker *w, unsigned nid, int disk)
 {
-	dual_start_at(w, nid, disk, CG "cgroup.procs");
+	dual_start_at(w, nid, nid, disk, CG "cgroup.procs");
 	dual_ready(nid + 1);
 }
 

@@ -22,7 +22,7 @@ static const char *const scope_group[] = {CG, SCOPE_B};
 
 struct scope_side {
 	unsigned long events[SCOPE_N(scope_event_keys)], stat[SCOPE_N(scope_stat_keys)], swap;
-	unsigned present, swapped, resident;
+	unsigned present, swapped, resident, offset;
 	uint64_t pte[PAGES];
 	unsigned char file[PAGES];
 };
@@ -56,6 +56,7 @@ static void scope_sample(struct scope_point *point, struct dual_worker w[2])
 	zone_keys("/proc/vmstat", scope_vm_keys, SCOPE_N(scope_vm_keys), point->vm);
 	for (unsigned i = 0; i < 2; i++) {
 		struct scope_side *s = &point->side[i];
+		s->offset = w[i].offset;
 		off_t off = (off_t)((uintptr_t)w[i].anon / PAGE) * sizeof(uint64_t);
 
 		check(pread(w[i].pm, s->pte, sizeof(s->pte), off) == sizeof(s->pte) &&
@@ -89,7 +90,7 @@ static void scope_report(unsigned point, const struct scope_point *p)
 		const struct scope_side *s = &p->side[i];
 
 		printf("MIX_SCOPE_STATE point=%u side=%u offset=%u present=%u swapped=%u resident=%u "
-		       "swap=%lu cached=%lu out=%lu in=%lu", point, i, i * LEN, s->present, s->swapped,
+		       "swap=%lu cached=%lu out=%lu in=%lu", point, i, s->offset, s->present, s->swapped,
 		       s->resident, s->swap, s->stat[0], s->stat[1], s->stat[2]);
 		for (unsigned k = 3; k < 7; k++)
 			printf(" %s=%lu", scope_stat_keys[k], s->stat[k]);
@@ -186,9 +187,14 @@ static struct scope_write scope_send(unsigned side)
 
 #include "quota-concurrent.h"
 
+enum scope_mode {
+	SCOPE_REBIND = -5, SCOPE_REPLACE, SCOPE_RECREATE, SCOPE_SURVIVE, SCOPE_OFFLINE,
+	SCOPE_SERIAL, SCOPE_PARALLEL, SCOPE_TIMED, SCOPE_LOCK, SCOPE_RETRY
+};
+
 #include "quota-offline.h"
 
-static int scope_wave(int disk, unsigned high, int concurrent)
+static int scope_wave(int disk, unsigned high, enum scope_mode concurrent)
 {
 	struct dual_worker w[2] = {};
 	static struct scope_point p[3];
@@ -206,7 +212,7 @@ static int scope_wave(int disk, unsigned high, int concurrent)
 
 	check(online && fgets(nodes, sizeof(nodes), online) && !fclose(online) &&
 	      !strcmp(nodes, "0\n"), "scope single memory node");
-	check(disk >= 0 && !ioctl(disk, BLKGETSIZE64, &size) && size == 2ULL * LEN &&
+	check(disk >= 0 && !ioctl(disk, BLKGETSIZE64, &size) && size == (concurrent <= SCOPE_RECREATE ? 3ULL : 2ULL) * LEN &&
 	      !ioctl(disk, BLKROGET, &readonly) && readonly, "scope readonly disk");
 	check(!posix_fadvise(disk, 0, 2 * LEN, POSIX_FADV_RANDOM), "scope random");
 	check(!mkdir(SCOPE_B, 0755), "scope sibling");
@@ -220,17 +226,17 @@ static int scope_wave(int disk, unsigned high, int concurrent)
 	for (unsigned i = 0; i < 2; i++) {
 		cg[i] = open(scope_group[i], O_DIRECTORY | O_RDONLY | O_CLOEXEC);
 		check(cg[i] >= 0, "scope group");
-		dual_start_at(&w[i], i, disk, i ? SCOPE_B "cgroup.procs" : CG "cgroup.procs");
+		dual_start_at(&w[i], i, i, disk, i ? SCOPE_B "cgroup.procs" : CG "cgroup.procs");
 		scope_ready(i);
 	}
-	if (concurrent == -1)
+	if (concurrent == SCOPE_OFFLINE)
 		return scope_offline(ctl, cg, w, high);
 	scope_guards(ctl, cg);
 	uint64_t start = stamp_ns();
 
 	for (unsigned i = 0; i < 2; i++) {
 		daemon[i] = launch_at(i == high ? "proactive-aa-75" : "proactive-half",
-				      1, 0, pair_logs[i], scope_group[i], concurrent >= 2 ? "--timed-scope" : "--scope");
+				      1, 0, pair_logs[i], scope_group[i], concurrent >= SCOPE_TIMED ? "--timed-scope" : "--scope");
 		while (!ticket_staged(i, 1)) {
 			check(stamp_ns() - start < UINT64_C(500000000), "scope first bind");
 			usleep(2000);
@@ -244,11 +250,13 @@ static int scope_wave(int disk, unsigned high, int concurrent)
 		check(scope_bind(ctl, cg[i], UP_PRE_BIND_SCOPE) == -1 && errno == EBUSY,
 		      "scope pair busy");
 
-	if (concurrent == -2)
+	if (concurrent <= SCOPE_RECREATE)
+		return scope_recreate(ctl, disk, cg, w, high, daemon, p, concurrent);
+	if (concurrent == SCOPE_SURVIVE)
 		return scope_survive(ctl, cg, w, high, daemon, p);
 	/* Defer serial output until both writes, samples and stops. */
 	if (concurrent) {
-		concurrent_run(&pair, cg, p, w, start, concurrent >= 3 ? ctl : -1, concurrent == 4);
+		concurrent_run(&pair, cg, p, w, start, concurrent >= SCOPE_LOCK ? ctl : -1, concurrent == SCOPE_RETRY);
 	} else {
 		scope_sample(&p[0], w);
 		for (unsigned i = 0; i < 2; i++) {

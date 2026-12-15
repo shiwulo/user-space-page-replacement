@@ -2643,3 +2643,26 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - qd-proactive-scope1 符合序列 `dc04be3523acb440c94cb31da3ce0ab91e16f8d9fcae664b392d1804bfc1097e`
 - qd-proactive-survive0 符合序列 `e9dd914d2e9662b0c7888b4777b3958bccadd7333a0efa0179db883ad48c3e52`
 - qd-proactive-survive1 符合序列 `de85be16d15c9e9d41cb50421267923ccfd29f319c5693042c9208eff1ca2dbf`
+
+### 253–255　同名新群組主動回收與重新綁定
+
+兩個 daemon 各提交第二代後，移出一個 worker 並同名重建群組。第三個 worker 在新組另建匿名負載與唯讀磁碟第三段 32 MiB 映射。原 worker 保持存活，三者均完整讀回。每窗只在新組寫入一次 2 MiB 請求。新組計數與第三個 worker 對帳，另一組逐頁與計數須不變。舊票結算時路徑取得的 current 屬於新群組。
+
+253 swappiness=0 兩窗均由原生回收掃描並實收 527 頁檔案頁。254 swappiness=100 兩窗各原生掃描 895、換出 328、實收檔案頁 567。兩張舊票均無消費。另兩窗先退役兩個舊 daemon，重新開啟同名路徑、以新序號提交 75% 降級策略。每窗 41 輪，匿名送出 169、檔案實收 512、降級檔案 371 與匿名 1401 頁。255 將 CPU 與磁碟區段分開指定後重驗三種情境及存續票、雙節點單票對照。共十一窗均符合，雙節點單票仍含原生差額。九份同名新組序列各改八處作獨立負對照，72 份均拒收。未測只換一個 daemon 時兩組能否同時持有可消費票。
+
+- 253 映像 SHA-256 `79bd05b2fb7891b9b0d80c33c0780e9f13d97e704a7945425287278e8cea23de`
+- qd-proactive-recreate0 符合序列 `7efd16c0490ac4aaeeb45eac50a8583ef175e3c278870781aa191b919ea0bc6f`
+- qd-proactive-recreate1 符合序列 `80aba0949effa8f6c7e3f002945652066d7887cdccd732680e6dadbd950afcea`
+
+- 254 映像 SHA-256 `79bd05b2fb7891b9b0d80c33c0780e9f13d97e704a7945425287278e8cea23de`
+- qd-proactive-rebind0 符合序列 `ded1df3d397c9fd143c135af0fec7513e962be8b9fbb14ef8c686abdbb83b837`
+- qd-proactive-rebind1 符合序列 `69557bf62bd0289874fafd69417ea4f879fd48eb5a1e3d4f91984e3049b6fb01`
+- qd-proactive-replace0 符合序列 `8f3ad4af59c30070168ba911cfaf4e01df85aedcec2eae7b2cab961dae7eeae1`
+- qd-proactive-replace1 符合序列 `803fe742132a5dd1ecf60bac64d622d06002de7e5c1fc34a9f0d54d4015d2395`
+
+- 255 映像 SHA-256 `79bd05b2fb7891b9b0d80c33c0780e9f13d97e704a7945425287278e8cea23de`
+- qd-proactive-dual0 符合序列 `70fb6f38acff2a48f232dc3d2d761cea9d04ced88da100ceab99dfb4d6bb629e`
+- qd-proactive-rebind1 符合序列 `c4cbbbcb98a072d4911f750f47d81ff05bc68bdc9ba0e5b213bd6f6f4a287095`
+- qd-proactive-recreate0 符合序列 `7159231f5d9640eda87a4e198fa9880ab0df017dbfa92d81672518dbebf5d439`
+- qd-proactive-replace1 符合序列 `10a2c04c44ff0e4d52c424441ebb2dd9efd1541b47190ca48974aa913346aa7c`
+- qd-proactive-survive0 符合序列 `c897b8166a39b7a9e266966fac2d961b5bb28a7031b0758e5512c9c6d37f20fe`

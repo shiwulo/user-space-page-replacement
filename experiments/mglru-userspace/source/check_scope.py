@@ -9,7 +9,7 @@ STATE = ("offset present swapped resident swap cached out in "
          "inactive_anon inactive_file active_file active_anon")
 
 
-def snapshot(take, point, empty=None):
+def snapshot(take, point, empty=None, third=None):
     vm = tagged(take, f"MIX_SCOPE_VM point={point}", VM)
     sides = []
     for side in range(2):
@@ -22,7 +22,7 @@ def snapshot(take, point, empty=None):
                   not any(c.values()), (s, c))
             sides.append((s, c))
             continue
-        check(s["offset"] == side * PAGE * 8192 and s["present"] + s["swapped"] == 8192 and
+        check(s["offset"] == (2 if side == third else side) * PAGE * 8192 and s["present"] + s["swapped"] == 8192 and
               s["swap"] == s["cached"] == s["swapped"] * PAGE and s["out"] == s["swapped"] and
               not s["in"] and s["active_file"] + s["inactive_file"] == s["resident"] * PAGE and
               s["active_anon"] + s["inactive_anon"] == 8192 * PAGE, s)
@@ -139,6 +139,61 @@ def verify_survive(take, suite):
         check(current == 0 if side == gone else current > 0, suite)
     seq.sort()
     check(all(a+16 <= b for a, b in zip(seq, seq[1:])), seq)
+    for side in range(2):
+        check(take("MIX_SCOPE_READ ") == f"MIX_SCOPE_READ side={side} data_ok=1", suite)
+    check(take("END ") == f"END {suite} 0", suite)
+
+
+def old_tickets(take, suite, gone):
+    seq = []
+    for side in range(2):
+        check(take("MIX_SCOPE_LOG ") == f"MIX_SCOPE_LOG side={side}", suite)
+        check(take("QD_SCOPE ") == "QD_SCOPE nid=0", suite)
+        first, second = verify_daemon(take, "proactive-aa-75" if side == gone else "proactive-half")
+        for g, reason in ((first, "timer"), (second, "stop")):
+            seq.append(g["seq_anon"])
+            check(g["reason"] == reason and not g["count"] and not g["tail"]["calls"] and
+                  all(g[k]["queued"] == 1536 and not g[k]["taken"] for k in NAMES), suite)
+        check(fields(take("MIX_EXIT "), "current")["current"] > 0, suite)
+    return seq
+
+
+def verify_recreate(take, suite):
+    gone = int(suite[-1])
+    rebound = "rebind" in suite
+    swap = 0 if "recreate" in suite else 100
+    if rebound:
+        seq = old_tickets(take, suite, gone)
+    r = fields(take("MIX_RECREATE "), "removed old fresh bytes swappiness written")
+    check(r["removed"] == gone and r["old"] > 0 and r["fresh"] > 0 and r["old"] != r["fresh"]
+          and r["bytes"] == REQUEST and r["swappiness"] == swap
+          and r["written"] == len(f"{REQUEST} swappiness={swap}"), r)
+    before, after = (snapshot(take, i, third=gone) for i in range(2))
+    changes(take, gone, {gone: before, gone+1: after})
+    check(before[1][1-gone] == after[1][1-gone], suite)
+    state, cg = after[1][gone]
+    initial = before[1][gone][1]
+    delta = {k: cg[k]-initial[k] for k in cg}
+    scan, steal = delta["pgscan"], delta["pgsteal"]
+    check(scan == delta["pgscan_proactive"] >= steal >= REQUEST // PAGE and
+          steal == delta["pgsteal_proactive"] == 8192-state["resident"] and bool(state["swapped"]) == bool(swap), delta)
+    vm = [after[0][k]-before[0][k] for k in VM.split()]
+    check(vm == [state["swapped"], scan-state["swapped"], 0, steal, 0, 0], vm)
+    if rebound:
+        check(take("MIX_SCOPE_LOG ") == f"MIX_SCOPE_LOG side={gone}", suite)
+        check(take("QD_SCOPE ") == "QD_SCOPE nid=0", suite)
+        first, second = verify_daemon(take, "proactive-aa-75")
+        check(first["seq_anon"] >= max(seq)+16 and second["seq_anon"] >= first["seq_anon"]+16, suite)
+        check(first["reason"] == "timer" and not first["count"] and not first["tail"]["calls"]
+              and all(first[k]["queued"] == 1536 for k in NAMES), suite)
+        verify_side(before, after, gone, second, suite)
+        check(fields(take("MIX_EXIT "), "current")["current"] > 0, suite)
+    else:
+        seq = old_tickets(take, suite, gone)
+        print(suite, "native scan", scan, "steal", steal)
+    seq.sort()
+    check(all(a+16 <= b for a, b in zip(seq, seq[1:])), seq)
+    check(take("MIX_ORIGINAL ") == "MIX_ORIGINAL data_ok=1", suite)
     for side in range(2):
         check(take("MIX_SCOPE_READ ") == f"MIX_SCOPE_READ side={side} data_ok=1", suite)
     check(take("END ") == f"END {suite} 0", suite)

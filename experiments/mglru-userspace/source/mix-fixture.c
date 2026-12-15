@@ -386,24 +386,30 @@ int main(int argc, char **argv)
 {
 	int ready[2], resume[2];
 	int disk = open("/dev/vdb", O_RDONLY | O_CLOEXEC);
+	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-replace0") || !strcmp(argv[1], "qd-proactive-replace1")))
+		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', SCOPE_REPLACE);
+	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-rebind0") || !strcmp(argv[1], "qd-proactive-rebind1")))
+		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', SCOPE_REBIND);
+	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-recreate0") || !strcmp(argv[1], "qd-proactive-recreate1")))
+		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', SCOPE_RECREATE);
 	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-survive0") || !strcmp(argv[1], "qd-proactive-survive1")))
-		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', -2);
+		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', SCOPE_SURVIVE);
 	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-offline0") || !strcmp(argv[1], "qd-proactive-offline1")))
-		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', -1);
+		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', SCOPE_OFFLINE);
 	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-scope0") || !strcmp(argv[1], "qd-proactive-scope1")))
-		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', 0);
+		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', SCOPE_SERIAL);
 	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-retry0") ||
 			  !strcmp(argv[1], "qd-proactive-retry1")))
-		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', 4);
+		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', SCOPE_RETRY);
 	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-lock0") ||
 			  !strcmp(argv[1], "qd-proactive-lock1")))
-		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', 3);
+		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', SCOPE_LOCK);
 	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-timed0") ||
 			  !strcmp(argv[1], "qd-proactive-timed1")))
-		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', 2);
+		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', SCOPE_TIMED);
 	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-concurrent0") ||
 			  !strcmp(argv[1], "qd-proactive-concurrent1")))
-		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', 1);
+		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', SCOPE_PARALLEL);
 	if (argc == 2 && !strcmp(argv[1], "qd-peer-guard"))
 		return dual_wave(disk, 0, 3);
 	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-dual0") || !strcmp(argv[1], "qd-proactive-dual1")))
