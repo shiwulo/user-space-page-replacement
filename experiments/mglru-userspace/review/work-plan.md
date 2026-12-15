@@ -26,7 +26,7 @@
 | I2 | I1 | 整合端 | 凍結 commit、patch、config、vmlinux、映像及工具 SHA，固定 CPU 與開機身分。建置改變要重做受影響項目 |
 | A0 | I2 | 整合端 | [候選映像診斷](a0/README.md)完成 81 欄與 18 次 perf 開啟核對。最終映像待 I2 固定後重取。
 | A1P | C3,A0 | 整合端、agy | [root 診斷](diagnostic-findings.md)兩個 vCPU 各見 58 次 ID 1，仍缺完整對照。清冊與同建置物件、語意邊及寬探逐一對帳，交代未解析項和正式 fixture，不跨窗補證 |
-| R0 | I2 | 整合端 | 對照 ok、bad、off 回歸與逐位元組讀回。[整筆等待模型](wait-budget.md)已驗合成反例。待補全靜默與先答後停證據，保留失敗試次 |
+| R0 | I2 | 整合端 | 對照 ok、bad、off 回歸與逐位元組讀回。[整筆等待模型](wait-budget.md)已驗合成反例。[候選映像三次開機](r0-candidate.md)已核對 18 筆等待及兩種靜默對照，保留兩次前測失敗。仍待 I2 與獨立時間戳 |
 | M0 | A1P,R0 | 整合端、獨立審查 | 依 [M0 合約](../docs/M0-v1.1-contract.md) 四項逐項結案。不能從 3/4 猜定所缺項 |
 | O1 | C1,C3,A0 | 整合端 | [獨立 A1 附掛紀錄](diagnostic-findings.md)已核對 32 列。仍須同版 ABI、32 條 link、逐 CPU 陽性與缺掛及早關負對照。保存全窗健康和卸載結果 |
 | E1 | I2,O1 | 整合端、Codex | [單次中止紀錄](diagnostic-findings.md)已核對 LATE，未取得有效 S1。診斷正常 B 的 ESTALE。逐筆比對回覆內容、接收原因與有效期限，排除重送或延長等待混淆。必要修正回 I1 重建 |
@@ -56,7 +56,7 @@ D1–D4 是後續 /dev/upager 提案，不追加至 M1 門檻。各批次依證�
 
 ## 獨立 userspace 策略原型
 
-在 [userspace-policy 的 P1–P10 工作計畫](https://github.com/shiwulo/user-space-page-replacement/blob/0dd52a64db417fa79168626660e234e9a0b5eb56/experiments/mglru-userspace/review/work-plan.md) 分別追蹤批次排序、active 降級、相鄰兩輪身分對應、匿名與檔案比例及壓力前預選。每次 guest 測量的適用範圍、失敗窗與摘要指紋收錄於[批次實驗紀錄](https://github.com/shiwulo/user-space-page-replacement/blob/0dd52a64db417fa79168626660e234e9a0b5eb56/experiments/mglru-userspace/review/batch-experiments.md)。
+在 [userspace-policy 的 P1–P10 工作計畫](https://github.com/shiwulo/user-space-page-replacement/blob/12e5a0e1b883294b80ad64236c2690f1b5e0df52/experiments/mglru-userspace/review/work-plan.md) 分別追蹤批次排序、active 降級、相鄰兩輪身分對應、匿名與檔案比例及壓力前預選。每次 guest 測量的適用範圍、失敗窗與摘要指紋收錄於[批次實驗紀錄](https://github.com/shiwulo/user-space-page-replacement/blob/12e5a0e1b883294b80ad64236c2690f1b5e0df52/experiments/mglru-userspace/review/batch-experiments.md)。
 
 截至該版本，非 root cgroup 的指定 writer 可讓 daemon 選匿名與乾淨檔案基頁。單節點、MGLRU 關閉的獨立 guest 另外測了降低 memory.max、配置觸頂及 kswapd 的乾淨檔案頁預選，逐頁對照偏移與駐留。清單用完時仍由核心維持進展。一般系統壓力、長時間運作、多節點、髒頁與大頁的替換政策仍待驗證。
 
@@ -68,6 +68,6 @@ D1–D4 是後續 /dev/upager 提案，不追加至 M1 門檻。各批次依證�
 
 檔案頁高頻查詢的三組對照中，讀完整統計各有 24、25、38 次取鎖失敗，改讀剩餘數量後三次均為零。另跑八個一般持續施壓窗，預選實收皆與直接實收一致。相同映像的背景提名仍有六窗中兩窗只實收 976 頁，低於 1024 頁門檻。外部背景 daemon 正常窗 9/10 達標，匿名頁提前交接版本的背景回歸另有一窗只回收 976 頁。
 
-匿名頁提前交接十窗均在父清單尚餘 243 或 251 頁時提交後繼清單，靠父票退役推進。九窗無原生實收，一窗原生實收 32 頁。接續檢查同一 daemon 兩次背景壓力與兩類 inactive 頁的掃描額度分配。
+匿名頁提前交接十窗均在父清單尚餘 243 或 251 頁時提交後繼清單，靠父票退役推進。九窗無原生實收，一窗原生實收 32 頁。背景雙窗兩組各有 3/4 通過，低進展與單票耗盡均有失敗。混合頁單次改配已核對 3/3 轉為 1/5 及 4/2，其餘掃描仍由核心決定。
 
 這些結果不修改 M0–M4 門檻。正式 B 仍未驗收，不把獨立映像結果拼入正式測量。
