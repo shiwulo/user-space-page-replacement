@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Only a boot-time suite may publish a mock file in the charge registry.
- * No task owns the test mm, so a real charge cannot claim this job.
+ * No task owns the test mm, and no kswapd can match its node.
  */
 #include <kunit/test.h>
 
@@ -41,6 +41,11 @@ static int ub_ring_test_init(struct kunit *test)
 	b->scope = &f->scope;
 	b->sq = &f->sq;
 	f->scope.region = &f->region;
+	f->scope.nid = NUMA_NO_NODE;
+	f->region.start = 11 * PAGE_SIZE;
+	f->region.end = f->region.start + UP_MGLRU_PAGES * PAGE_SIZE;
+	f->region.file_start = f->region.end + 17 * PAGE_SIZE;
+	f->region.file_end = f->region.file_start + UP_MGLRU_PAGES * PAGE_SIZE;
 	f->region.mm = kunit_kzalloc(test, sizeof(*f->region.mm), GFP_KERNEL);
 	if (!f->region.mm)
 		return -ENOMEM;
@@ -161,51 +166,35 @@ static void ub_ring_test_wrap(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_ENTER, 0), -EAGAIN);
 }
 
-static void ub_ring_test_publish(struct kunit *test)
+static void ub_ring_test_require_arm(struct kunit *test)
 {
 	struct ub_ring_fixture *f = test->priv;
-	struct ub_ring *b = &f->ring;
-	bool occupied;
-	int rc;
 
 	if (!f->scope.memcg || !capable(CAP_SYS_ADMIN))
 		kunit_skip(test, "Ring ioctls need memcg and CAP_SYS_ADMIN");
 	if (READ_ONCE(ub_nr_armed))
 		kunit_skip(test, "Charge registry in use");
-	if (!lru_gen_enabled()) {
-		f->scope.invalidating = 1;
-		KUNIT_ASSERT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_ARM, 0), -ESTALE);
-		KUNIT_EXPECT_EQ(test, b->cq->sq_head, 0U);
-		KUNIT_EXPECT_EQ(test, f->scope.ready, 42ULL);
-		KUNIT_EXPECT_FALSE(test, delayed_work_pending(&b->timeout));
-		f->scope.invalidating = 0;
-	}
-	rc = ub_ring_ioctl(&f->file, UP_RING_ARM, 0);
-	if (lru_gen_enabled()) {
-		/* Native MGLRU forbids ARM. Set up just the registry state
-		 * needed to exercise the same timeout and cancellation code.
-		 */
-		KUNIT_ASSERT_EQ(test, rc, -EOPNOTSUPP);
-		f->job.result.seq = f->sq.cmd[0].seq;
-		f->job.result.count = f->sq.cmd[0].count;
-		spin_lock(&ub_job_lock);
-		occupied = ub_nr_armed || ub_armed[0];
-		if (!occupied) {
-			b->phase = UB_JOB_ARMED;
-			ub_armed[0] = &f->file;
-			WRITE_ONCE(ub_nr_armed, 1);
-		}
-		spin_unlock(&ub_job_lock);
-		if (occupied)
-			kunit_skip(test, "Charge registry in use");
-		KUNIT_ASSERT_TRUE(test, schedule_delayed_work(&b->timeout, 10 * HZ));
-	} else {
-		KUNIT_ASSERT_EQ(test, rc, 0);
-		KUNIT_EXPECT_EQ(test, b->cq->sq_head, 1U);
-		KUNIT_EXPECT_EQ(test, f->scope.ready, 0ULL);
-		f->sq.cmd[0].seq++;
-		KUNIT_EXPECT_EQ(test, f->job.req.seq, 42ULL);
-	}
+	if (lru_gen_enabled())
+		kunit_skip(test, "ARM requires the classic LRU");
+}
+
+static void ub_ring_test_publish(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct ub_ring *b = &f->ring;
+
+	ub_ring_test_require_arm(test);
+	f->scope.invalidating = 1;
+	KUNIT_ASSERT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_ARM, 0), -ESTALE);
+	KUNIT_EXPECT_EQ(test, b->cq->sq_head, 0U);
+	KUNIT_EXPECT_EQ(test, f->scope.ready, 42ULL);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&b->timeout));
+	f->scope.invalidating = 0;
+	KUNIT_ASSERT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_ARM, 0), 0);
+	KUNIT_EXPECT_EQ(test, b->cq->sq_head, 1U);
+	KUNIT_EXPECT_EQ(test, f->scope.ready, 0ULL);
+	f->sq.cmd[0].seq++;
+	KUNIT_EXPECT_EQ(test, f->job.req.seq, 42ULL);
 	KUNIT_ASSERT_EQ(test, ub_ring_phase(b), UB_JOB_ARMED);
 	KUNIT_ASSERT_TRUE(test, delayed_work_pending(&b->timeout));
 }
@@ -217,7 +206,7 @@ static void ub_ring_test_expiry(struct kunit *test)
 	ub_ring_test_publish(test);
 	/* Force execution of the actual queued callback without a timed sleep. */
 	flush_delayed_work(&f->ring.timeout);
-	KUNIT_EXPECT_EQ(test, ub_ring_cancel(&f->ring), -ENOENT);
+	KUNIT_EXPECT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_CANCEL, 0), -ENOENT);
 	ub_ring_test_done(test, 0, -ETIMEDOUT);
 }
 
@@ -239,25 +228,162 @@ static void ub_ring_test_running(struct kunit *test)
 	struct ub_ring_fixture *f = test->priv;
 	struct ub_ring *b = &f->ring;
 
+	if (!f->scope.memcg || !capable(CAP_SYS_ADMIN))
+		kunit_skip(test, "Ring ioctls need memcg and CAP_SYS_ADMIN");
 	b->phase = UB_JOB_RUNNING;
 	f->job.result = (struct up_mglru_result){
 		.seq = 42, .count = 2, .isolated = 3, .pageout = 2,
 		.reclaimed = 1, .recent = 2,
 	};
 	memset(b->cq->event, 0xff, sizeof(b->cq->event[0]));
-	KUNIT_EXPECT_EQ(test, ub_ring_cancel(b), -EBUSY);
+	KUNIT_EXPECT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_CANCEL, 0), -EBUSY);
 	KUNIT_EXPECT_EQ(test, b->cq->tail, 0U);
 	ub_ring_complete(b, -ESTALE);
 	ub_ring_test_done(test, 0, -ESTALE);
 }
 
+static void ub_ring_test_wrong_class(struct kunit *test, unsigned int cmd,
+				     u16 first, u16 last)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct up_mglru_apply *req = &f->sq.cmd[0];
+
+	req->slot[0] = first;
+	req->slot[1] = last;
+	KUNIT_ASSERT_EQ(test, ub_mglru_validate(&f->scope, req), 0);
+	KUNIT_ASSERT_EQ(test, ub_ring_ioctl(&f->file, cmd, 0), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, f->ring.cq->sq_head, 0U);
+	KUNIT_EXPECT_EQ(test, f->ring.cq->tail, 0U);
+	KUNIT_EXPECT_EQ(test, f->scope.ready, 42ULL);
+	KUNIT_EXPECT_EQ(test, ub_ring_phase(&f->ring), UB_JOB_IDLE);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&f->ring.timeout));
+}
+
+static void ub_ring_test_classes(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	const u16 pages = UP_MGLRU_PAGES;
+
+	ub_ring_test_require_arm(test);
+	__set_bit(0, f->scope.eligible);
+	__set_bit(pages - 1, f->scope.eligible);
+	__set_bit(pages, f->scope.eligible);
+	/* In each mixed command the first slot belongs to the requested class. */
+	ub_ring_test_wrong_class(test, UP_RING_ARM, 0, pages - 1);
+	ub_ring_test_wrong_class(test, UP_RING_ARM, pages, 0);
+	ub_ring_test_wrong_class(test, UP_RING_ARM_BG, 0, pages - 1);
+	ub_ring_test_wrong_class(test, UP_RING_ARM_BG, pages, pages - 1);
+	ub_ring_test_wrong_class(test, UP_RING_ARM_SWAP, pages, 2 * pages - 1);
+	ub_ring_test_wrong_class(test, UP_RING_ARM_SWAP, pages - 1, pages);
+}
+
+static void ub_ring_test_endpoints(struct kunit *test, unsigned int cmd)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct up_mglru_apply *req = &f->sq.cmd[0];
+	bool anon = cmd == UP_RING_ARM_SWAP;
+	unsigned long start = anon ? f->region.start : f->region.file_start;
+	unsigned long end = anon ? f->region.end : f->region.file_end;
+
+	ub_ring_test_require_arm(test);
+	req->slot[0] = anon ? 0 : UP_MGLRU_PAGES;
+	req->slot[1] = req->slot[0] + UP_MGLRU_PAGES - 1;
+	__set_bit(req->slot[0], f->scope.eligible);
+	__set_bit(req->slot[1], f->scope.eligible);
+	KUNIT_ASSERT_EQ(test, ub_ring_ioctl(&f->file, cmd, 0), 0);
+	KUNIT_ASSERT_EQ(test, ub_ring_phase(&f->ring), UB_JOB_ARMED);
+	KUNIT_EXPECT_EQ(test, f->job.anon, anon);
+	KUNIT_EXPECT_EQ(test, f->job.background, cmd == UP_RING_ARM_BG);
+	KUNIT_EXPECT_EQ(test, f->ring.cq->sq_head, 1U);
+	KUNIT_EXPECT_EQ(test, f->scope.ready, 0ULL);
+	KUNIT_EXPECT_EQ(test, f->job.target[0].addr, start);
+	KUNIT_EXPECT_EQ(test, f->job.target[1].addr, end - PAGE_SIZE);
+	for (unsigned int i = 0; i < req->count; i++) {
+		KUNIT_EXPECT_PTR_EQ(test, f->job.target[i].mm, f->region.mm);
+		KUNIT_EXPECT_PTR_EQ(test, f->job.target[i].stale, &f->scope.stale);
+	}
+	KUNIT_ASSERT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_CANCEL, 0), 0);
+	flush_delayed_work(&f->ring.timeout);
+	ub_ring_test_done(test, 0, -ECANCELED);
+}
+
+static void ub_ring_test_arm_bg(struct kunit *test)
+{
+	ub_ring_test_endpoints(test, UP_RING_ARM_BG);
+}
+
+static void ub_ring_test_arm_swap(struct kunit *test)
+{
+	ub_ring_test_endpoints(test, UP_RING_ARM_SWAP);
+}
+
+static void ub_ring_test_pageout(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct up_ring_cq *cq = f->ring.cq;
+
+	/* Model PAGE_SUCCESS with a synchronous free, then deferred I/O.
+	 * Both publish the submission bit. Only the first publishes a free.
+	 */
+	for (u32 i = 0; i < 2; i++) {
+		struct up_ring_event *e = &cq->event[i];
+
+		f->ring.phase = UB_JOB_RUNNING;
+		f->job.result = (struct up_mglru_result){
+			.seq = 42 + i, .count = 2, .isolated = 3,
+			.pageout = 2, .reclaimed = i ? 0 : 2,
+		};
+		ub_ring_complete(&f->ring, 0);
+		KUNIT_ASSERT_EQ(test, smp_load_acquire(&cq->tail), i + 1);
+		KUNIT_EXPECT_EQ(test, e->op, UP_RING_DONE);
+		KUNIT_EXPECT_EQ(test, e->seq, 42ULL + i);
+		KUNIT_EXPECT_EQ(test, e->done.status, 0);
+		KUNIT_EXPECT_EQ(test, e->done.count, 2U);
+		KUNIT_EXPECT_EQ(test, e->done.isolated, 3U);
+		KUNIT_EXPECT_EQ(test, e->done.pageout, 2U);
+		KUNIT_EXPECT_EQ(test, e->done.reclaimed, i ? 0U : 2U);
+		KUNIT_EXPECT_EQ(test, ub_ring_phase(&f->ring), UB_JOB_IDLE);
+	}
+}
+
+/* Test the actual lookup predicate without publishing a mock file to
+ * a running kswapd. Use a boundary exactly equal to the batch length.
+ */
+static void ub_ring_test_match(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct ub_ring *b = &f->ring;
+	struct mem_cgroup *target = f->scope.memcg;
+	struct mm_struct *owner = f->region.mm;
+
+	KUNIT_ASSERT_NOT_NULL(test, target);
+	f->scope.nid = 0;
+	f->job.req.count = 32;
+	KUNIT_EXPECT_TRUE(test, ub_job_matches(b, target, 0, false, owner, 32));
+	KUNIT_EXPECT_FALSE(test, ub_job_matches(b, target, 0, false, NULL, 32));
+	KUNIT_EXPECT_FALSE(test, ub_job_matches(b, target, 0, true, NULL, 32));
+	f->job.background = true;
+	KUNIT_EXPECT_FALSE(test, ub_job_matches(b, target, 0, false, owner, 32));
+	KUNIT_EXPECT_FALSE(test, ub_job_matches(b, NULL, 0, true, NULL, 32));
+	KUNIT_EXPECT_FALSE(test, ub_job_matches(b, target, 1, true, NULL, 32));
+	KUNIT_EXPECT_FALSE(test, ub_job_matches(b, target, 0, true, NULL, 31));
+	KUNIT_EXPECT_TRUE(test, ub_job_matches(b, target, 0, true, NULL, 32));
+	KUNIT_EXPECT_TRUE(test, ub_job_matches(b, target, 0, true, NULL, 33));
+	KUNIT_EXPECT_FALSE(test, mmget_not_zero(owner));
+}
+
 static struct kunit_case ub_ring_test_cases[] = {
+	KUNIT_CASE(ub_ring_test_match),
 	KUNIT_CASE(ub_ring_test_validate),
 	KUNIT_CASE(ub_ring_test_indices),
 	KUNIT_CASE(ub_ring_test_wrap),
 	KUNIT_CASE(ub_ring_test_expiry),
 	KUNIT_CASE(ub_ring_test_cancel),
 	KUNIT_CASE(ub_ring_test_running),
+	KUNIT_CASE(ub_ring_test_classes),
+	KUNIT_CASE(ub_ring_test_arm_bg),
+	KUNIT_CASE(ub_ring_test_arm_swap),
+	KUNIT_CASE(ub_ring_test_pageout),
 	{}
 };
 

@@ -663,6 +663,12 @@ struct up_mglru_result {
  */
 #define UP_RING_ARM       _IO(0xb7, 118)
 #define UP_RING_CANCEL    _IO(0xb7, 119)
+/* Separate opt-ins. ARM_SWAP is a homogeneous anonymous batch for
+ * memory.max charge reclaim. ARM_BG is file only and is never taken
+ * by a direct reclaimer. An I/O submission does not imply a free.
+ */
+#define UP_RING_ARM_SWAP  _IO(0xb7, 120)
+#define UP_RING_ARM_BG    _IO(0xb7, 121)
 #define UP_RING_VERSION 1
 #define UP_RING_CQ_SIZE 32768
 #define UP_RING_SQ_SIZE 32

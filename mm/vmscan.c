@@ -6083,7 +6083,7 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	 */
 	if (sc->max_charge && !READ_ONCE(ub_live) && !lru_gen_enabled() &&
 	    sc->nr_reclaimed < nr_to_reclaim) {
-		unsigned long progress = ub_ring_charge(lruvec, sc);
+		unsigned long progress = ub_ring_reclaim(lruvec, sc, NULL);
 
 		if (progress) {
 			sc->nr_reclaimed += progress;
@@ -6114,6 +6114,14 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 
 	/* Record the original scan target for proportional adjustments later */
 	memcpy(targets, nr, sizeof(nr));
+#ifdef CONFIG_UPAGER_MGLRU
+	/* Use only the scan budget left by memcg protection and balancing.
+	 * The original targets above retain the user's scans in the ratio.
+	 */
+	if (current_is_kswapd() && !mixed && !READ_ONCE(ub_live) &&
+	    !lru_gen_enabled() && nr[LRU_INACTIVE_FILE])
+		nr_reclaimed += ub_ring_reclaim(lruvec, sc, &nr[LRU_INACTIVE_FILE]);
+#endif
 
 	/*
 	 * Global reclaiming within direct reclaim at DEF_PRIORITY is a normal

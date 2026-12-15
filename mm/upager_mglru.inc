@@ -334,7 +334,7 @@ static const struct mm_walk_ops ub_mglru_lookup_ops = {
 
 static bool ub_mglru_isolate(struct ub_mglru_scope *s, struct folio *f, u16 slot,
 			     struct scan_control *sc, struct list_head *list,
-			     bool *active)
+			     bool *active, bool inactive_only)
 {
 	struct lruvec *lv = mem_cgroup_lruvec(s->memcg, NODE_DATA(s->nid));
 	bool file = slot >= UP_MGLRU_PAGES;
@@ -351,8 +351,11 @@ static bool ub_mglru_isolate(struct ub_mglru_scope *s, struct folio *f, u16 slot
 	} else if (!folio_test_anon(f) || !folio_test_swapbacked(f)) {
 		goto unlock;
 	}
-	if (folio_test_active(f))
+	if (folio_test_active(f)) {
+		if (inactive_only)
+			goto unlock;
 		lru++;
+	}
 	isolated = up_classic_isolate(f, lv, sc, list, lru);
 	/* up_classic_isolate pushes at head, reclaim consumes from tail. */
 	if (isolated)
@@ -470,7 +473,7 @@ static int ub_mglru_apply(struct ub_mglru_scope *s, const struct up_mglru_apply 
 
 		if (!f)
 			continue;
-		if (ub_mglru_isolate(s, f, req->slot[i], &sc, &list, &active[i]))
+		if (ub_mglru_isolate(s, f, req->slot[i], &sc, &list, &active[i], false))
 			result.isolated |= BIT(i);
 		else
 			cap->original[i] = NULL;
