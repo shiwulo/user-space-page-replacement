@@ -43,3 +43,23 @@ class Stop(unittest.TestCase):
         for params in ((157, 65), (164, 63), (164, 65, 157), (164, 167)):
             with self.subTest(params=params):
                 self.assertEqual(split(*params), (55, 167))
+
+    def test_paired_refusal(self):
+        self.g.update(count=64)
+        self.r.update(accepted=64, reason=12, age_mask=0, before_anon=2, before_file=0,
+                      cap_file=0, want_anon=2, want_file=0, want_active=0, want_active_anon=0)
+        for name in NAMES[1:]:
+            self.g[name]["queued"] = self.r["left_" + name] = 0
+
+        def replay(**updates):
+            line = "QD_BG_STOP " + " ".join(f"{k}={v}" for k, v in (self.r | updates).items())
+            return read_stop(lambda _: line, self.g, "bg-pair")["reason"]
+
+        self.assertEqual(replay(), 12)
+        self.assertEqual(replay(age_mask=1, reason=2), 2)
+        self.assertEqual(replay(before_file=1, want_anon=0, reason=2), 2)
+        self.assertEqual(replay(before_anon=405, want_anon=405, cap_anon=405, reason=10), 10)
+        for change in (dict(age_mask=2), dict(cap_file=1), dict(want_file=2),
+                       dict(reason=2), dict(want_active=1), dict(before_file=1, reason=2)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                replay(**change)

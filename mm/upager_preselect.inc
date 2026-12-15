@@ -22,7 +22,7 @@ struct ub_quota {
 	bool proactive;
 	struct up_quota_round row;
 	struct up_bg_stop stop;
-	bool file_only, trim, alternate, deep, extended, tail, quad, flexible, early, plan, running, closing, releasing, released, late;
+	bool paired, file_only, trim, alternate, deep, extended, tail, quad, flexible, early, plan, running, closing, releasing, released, late;
 };
 
 /* Bounded selection for the guest pressure experiment. */
@@ -217,6 +217,7 @@ static int ub_pre_snapshot(struct file *file, unsigned int windows, bool backgro
 	struct lruvec *lv;
 	struct folio *f;
 	struct list_head *head, *pos;
+	bool paired = target && windows == UP_PAIR_WINDOWS;
 	bool span = target && windows == UP_SPAN_WINDOWS;
 	bool from_head, explicit_node = nid != NUMA_NO_NODE;
 	unsigned int seen = 0, i, count = 0;
@@ -246,7 +247,7 @@ static int ub_pre_snapshot(struct file *file, unsigned int windows, bool backgro
 			goto out;
 		}
 	}
-	if (target && (quad || span || windows == UP_FILE_WINDOWS || windows == 2 || windows == UP_WIDE_WINDOWS || windows == UP_TRI_WINDOWS)) {
+	if (target && (quad || paired || span || windows == UP_FILE_WINDOWS || windows == 2 || windows == UP_WIDE_WINDOWS || windows == UP_TRI_WINDOWS)) {
 		t->quota = kzalloc(sizeof(*t->quota), GFP_KERNEL);
 		if (!t->quota) {
 			rc = -ENOMEM;
@@ -257,6 +258,8 @@ static int ub_pre_snapshot(struct file *file, unsigned int windows, bool backgro
 		t->quota->quad = true;
 	if (t->quota && (span || windows == UP_FILE_WINDOWS))
 		t->quota->file_only = true;
+	if (paired)
+		t->quota->paired = true;
 	t->capacity = limit;
 	t->offer = kvcalloc(windows, sizeof(*t->offer), GFP_KERNEL);
 	t->pages = kvcalloc(limit, sizeof(*t->pages), GFP_KERNEL);
@@ -281,7 +284,7 @@ static int ub_pre_snapshot(struct file *file, unsigned int windows, bool backgro
 		rc = -ENOSPC;
 		goto out;
 	}
-	/* Joint bindings use one shared window or equal windows per class. */
+	/* Joint bindings can use asymmetric inactive lists. */
 	t->mixed = target && windows == 1;
 	t->lru = lru;
 	t->windows = windows;
@@ -292,7 +295,9 @@ static int ub_pre_snapshot(struct file *file, unsigned int windows, bool backgro
 	lv = mem_cgroup_lruvec(t->memcg, NODE_DATA(nid));
 	lru_add_drain();
 	spin_lock_irq(&lv->lru_lock);
-	if (t->mixed || (t->quota && !t->quota->file_only))
+	if (paired)
+		limit = UP_PAIR_ANON_WINDOWS * UP_BATCH_MAX;
+	else if (t->mixed || (t->quota && !t->quota->file_only))
 		limit /= quad ? 4 : windows == UP_TRI_WINDOWS ? 3 : 2;
 next_class:
 	/* Native anon rebalancing starts at the tail and runs after
@@ -319,7 +324,7 @@ next_class:
 	}
 	if ((t->mixed || t->quota) && lru == LRU_INACTIVE_ANON && count == limit) {
 		lru = LRU_INACTIVE_FILE;
-		limit *= 2;
+		limit = paired ? t->capacity : limit * 2;
 		seen = 0;
 		goto next_class;
 	}
@@ -336,7 +341,7 @@ next_class:
 		goto next_class;
 	}
 	spin_unlock_irq(&lv->lru_lock);
-	if (!count || (span ? count <= t->capacity - UP_BATCH_MAX :
+	if (!count || ((paired || span) ? count <= t->capacity - UP_BATCH_MAX :
 		       (t->mixed || t->quota) && count != t->capacity)) {
 		rc = -EAGAIN;
 		goto out;
@@ -460,6 +465,7 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 	DECLARE_BITMAP(allowed, UP_BG_WINDOWS * 256);
 	unsigned int authorized = 0, first = 0;
 	bool empty_table = false, release = false;
+	bool paired = t->quota && t->quota->paired;
 	bool file_only = t->quota && t->quota->file_only;
 	bool span = file_only && t->windows == UP_SPAN_WINDOWS;
 	bool wide = t->quota && t->windows == UP_WIDE_WINDOWS;
@@ -468,12 +474,13 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 	bool deep = quad && t->quota->deep;
 	bool extended = quad && t->quota->extended;
 	unsigned int picks_per_window = deep || file_only ? 448 : 384;
-	unsigned int max_budget = deep || file_only ? 2048 : extended ? 1024 : 512;
+	unsigned int max_budget = paired || deep || file_only ? 2048 : extended ? 1024 : 512;
 	bool tri = t->quota && t->windows == UP_TRI_WINDOWS;
-	unsigned int per_class = t->windows / (quad ? 4 : tri ? 3 : 2);
+	unsigned int per_class = paired ? UP_PAIR_ANON_WINDOWS : t->windows / (quad ? 4 : tri ? 3 : 2);
 	const u16 *anon = NULL, *file_budget = NULL, *age = NULL, *age_anon = NULL;
 
-	if (n != (span ? sizeof(struct up_bg_span_reply) :
+	if (n != (paired ? sizeof(struct up_bg_pair_reply) :
+		  span ? sizeof(struct up_bg_span_reply) :
 		  file_only ? sizeof(struct up_bg_file_reply) :
 		  compact ? sizeof(struct up_bg_compact_reply) :
 		  deep && t->quota->alternate ? sizeof(struct up_bg_alt_reply) :
@@ -512,7 +519,14 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 		}
 	}
 	if (t->quota) {
-		if (span) {
+		if (paired) {
+			struct up_bg_pair_reply *bg = (void *)r;
+
+			if (memchr_inv(bg->reserved, 0, sizeof(bg->reserved)))
+				goto invalid;
+			anon = bg->anon;
+			file_budget = bg->file;
+		} else if (span) {
 			struct up_bg_span_reply *bg = (void *)r;
 
 			if (memchr_inv(bg->reserved, 0, sizeof(bg->reserved)))
@@ -626,7 +640,7 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 	spin_lock(&ub_ticket_lock);
 	t->writing = false;
 	/* Each mask has already been bounded by its individual limit. */
-	if (t->quota && (span ? !keep :
+	if (t->quota && (paired ? (!first || first == keep) : span ? !keep :
 	    (!file_only && first != per_class * picks_per_window) ||
 	    keep != t->windows * picks_per_window)) {
 		rc = -EINVAL;
@@ -655,7 +669,7 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 		t->quota->anon = anon;
 		t->quota->file = file_budget;
 		result->anon.selected = result->anon.queued = first;
-		result->file.selected = result->file.queued = file_only ? keep : first;
+		result->file.selected = result->file.queued = paired ? keep - first : file_only ? keep : first;
 		if (quad) {
 			struct up_pre_stats *aa = &t->quota->result.quad.active_anon;
 
@@ -982,6 +996,7 @@ static const struct file_operations ub_bound_ops = {
 static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *parent,
 		      enum lru_list lru, bool chain, bool background, unsigned int joint_cmd)
 {
+	bool paired = joint_cmd == UP_PRE_BIND_BG_PAIR;
 	bool span = joint_cmd == UP_PRE_BIND_BG_SPAN;
 	bool file_only = span || joint_cmd == UP_PRE_BIND_BG_FILE;
 	bool trim = joint_cmd == UP_PRE_BIND_BG_TRIM;
@@ -1006,7 +1021,7 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 		rc = PTR_ERR(ticket);
 		goto put_fd;
 	}
-	rc = ub_create(ticket, span ? UP_SPAN_WINDOWS : file_only ? UP_FILE_WINDOWS : compact ? UP_COMPACT_WINDOWS :
+	rc = ub_create(ticket, paired ? UP_PAIR_WINDOWS : span ? UP_SPAN_WINDOWS : file_only ? UP_FILE_WINDOWS : compact ? UP_COMPACT_WINDOWS :
 		       quad ? UP_QUAD_WINDOWS : tri ? UP_TRI_WINDOWS :
 		       joint_cmd == UP_PRE_BIND_WIDE ? UP_WIDE_WINDOWS :
 		       joint_cmd ? (joint_cmd == UP_PRE_BIND_MIX ? 1 : 2) :
@@ -1017,17 +1032,17 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 		goto put_fd;
 	}
 	/* Only the ioctl caller can commit, after fd_install. */
-	if (file_only || joint_cmd == UP_PRE_BIND_PLAN || joint_cmd == UP_PRE_BIND_WIDE || tri) {
+	if (paired || file_only || joint_cmd == UP_PRE_BIND_PLAN || joint_cmd == UP_PRE_BIND_WIDE || tri) {
 		struct ub_ticket *t = ticket->private_data;
 
 		t->quota->plan = true;
-		t->quota->trim = trim || file_only;
+		t->quota->trim = paired || trim || file_only;
 		t->quota->early = early;
-		t->quota->tail = tail || file_only;
+		t->quota->tail = paired || tail || file_only;
 		t->quota->extended = extended;
 		t->quota->deep = deep;
 		t->quota->alternate = alternate;
-		if (span) {
+		if (paired || span) {
 			for (unsigned int i = 0; i < t->windows; i++)
 				t->offer[i].limit = t->offer[i].count;
 		} else if (deep || file_only) {
@@ -1085,7 +1100,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    cmd != UP_PRE_BIND_EARLY && cmd != UP_PRE_BIND_BUDGET &&
 	    cmd != UP_PRE_BIND_QUAD && cmd != UP_PRE_BIND_TAIL &&
 	    cmd != UP_PRE_BIND_BG_TAIL && cmd != UP_PRE_BIND_BG_WIDE &&
-	    cmd != UP_PRE_BIND_BG_SPAN && cmd != UP_PRE_BIND_BG_FILE && cmd != UP_PRE_BIND_BG_COMPACT && cmd != UP_PRE_BIND_BG_TRIM &&
+	    cmd != UP_PRE_BIND_BG_PAIR && cmd != UP_PRE_BIND_BG_SPAN && cmd != UP_PRE_BIND_BG_FILE && cmd != UP_PRE_BIND_BG_COMPACT && cmd != UP_PRE_BIND_BG_TRIM &&
 	    cmd != UP_PRE_BIND_BG_ALT && cmd != UP_PRE_BIND_BG_DEEP && cmd != UP_PRE_BIND_PROACTIVE &&
 	    cmd != UP_PRE_BIND_NODE && cmd != UP_PRE_BIND_SCOPE && cmd != UP_PRE_FILE_BUSY)
 		return -ENOTTY;
@@ -1128,6 +1143,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	case UP_PRE_BIND_BG_FILE:
 		rc = ub_install(memcg, NULL, LRU_INACTIVE_FILE, false, true, cmd);
 		break;
+	case UP_PRE_BIND_BG_PAIR:
 	case UP_PRE_BIND_BG_TRIM:
 	case UP_PRE_BIND_BG_COMPACT:
 	case UP_PRE_BIND_BG_ALT:
@@ -1331,6 +1347,9 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 	bool route = ub_mix_route(lv, sc, memcg);
 	bool trim = !fractional && current_is_kswapd() && sc->cache_trim_mode &&
 		    !(sc->may_deactivate & DEACTIVATE_FILE) && !a && f && !nr[LRU_ACTIVE_ANON];
+	bool anon_pass = current_is_kswapd() && a && !f && !caps[1] && a <= caps[0] &&
+			 !(nr[LRU_ACTIVE_ANON] && (sc->may_deactivate & DEACTIVATE_ANON)) &&
+			 !(nr[LRU_ACTIVE_FILE] && (sc->may_deactivate & DEACTIVATE_FILE));
 	enum up_bg_stop_reason reason = UP_BG_STOP_NONE;
 
 	if (age_only && (!nr[LRU_ACTIVE_FILE] || !(sc->may_deactivate & DEACTIVATE_FILE)))
@@ -1339,9 +1358,9 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 		return NULL;
 	if (!route)
 		reason = UP_BG_STOP_ROUTE;
-	else if (!fractional && !trim)
+	else if (!fractional && !trim && !anon_pass)
 		reason = UP_BG_STOP_WEIGHT;
-	else if (!age_only && ((!trim && !caps[0]) || !caps[1]))
+	else if (!anon_pass && !age_only && ((!trim && !caps[0]) || !caps[1]))
 		reason = UP_BG_STOP_CAP_ZERO;
 	else if (a > 2048 || f > 2048 || a + f > 2048)
 		reason = UP_BG_STOP_BUDGET;
@@ -1377,8 +1396,16 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 	/* A file-only pass may never authorize an anonymous allocation.
 	 * A trim ticket cannot consume a weighted or active pass either.
 	 */
-	if (route && trim != !!(t->quota && t->quota->trim) && reason != UP_BG_STOP_ROUTE)
-		reason = UP_BG_STOP_WEIGHT;
+	if (reason != UP_BG_STOP_ROUTE) {
+		if (t->quota && t->quota->paired) {
+			if (!trim && !anon_pass)
+				reason = UP_BG_STOP_WEIGHT;
+		} else if (trim != !!(t->quota && t->quota->trim) || (anon_pass && !fractional)) {
+			reason = UP_BG_STOP_WEIGHT;
+		} else if (anon_pass) {
+			reason = UP_BG_STOP_CAP_ZERO;
+		}
+	}
 	if (age_only && (!t->quota || !t->quota->early))
 		goto skip;
 	if (t->quota) {
@@ -1394,7 +1421,7 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 			 */
 			if (!ub_quota_detach(t))
 				goto skip;
-			if (!t->quota->late && (t->quota->deep || t->quota->file_only ||
+			if (!t->quota->late && (t->quota->paired || t->quota->deep || t->quota->file_only ||
 			    (t->background && t->quota->quad && t->windows == UP_COMPACT_WINDOWS)))
 				ub_bg_record_stop(t->quota, reason, sc, nr, caps);
 			kref_get(&t->refs);

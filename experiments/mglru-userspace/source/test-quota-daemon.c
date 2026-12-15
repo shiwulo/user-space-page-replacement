@@ -5,6 +5,97 @@
 #undef main
 #include <assert.h>
 
+static void pair_sample(unsigned gen)
+{
+	struct up_batch_offer q[UP_PAIR_WINDOWS] = {};
+	unsigned count = gen == 1 ? 1 : gen == 2 ? 333 : gen == 3 ? 511 : 512;
+	union wire_reply buf;
+	struct reply r = reply_for(&buf, BG_PAIR);
+	struct up_tail_result ledger = {};
+	struct up_quota_result *z = &ledger.quad.tri.base;
+	struct up_bg_stop stop = {};
+	__u32 proactive[4] = {};
+
+	_Static_assert(_IOC_NR(UP_PRE_BIND_BG_PAIR) == 49, "pair bind");
+	assert(r.offers == 11 && r.windows == 5 && r.max_budget == 2048 && r.size == 8992);
+	assert(r.anon && r.file && !r.age && !r.age_anon);
+	for (unsigned i = 0; i < r.offers; i++) {
+		q[i].seq = 11 * (gen - 1) + 1 + i;
+		q[i].limit = q[i].count = i == 10 ? count : 512;
+		for (unsigned j = 0; j < q[i].count; j++)
+			q[i].flags[j] = (i < 5 ? UP_BATCH_DIRTY | UP_BATCH_UNMAPPED_SWAP : UP_BATCH_FILE) |
+					(j % 4 ? 0 : UP_BATCH_REFERENCED);
+	}
+	for (unsigned i = 0; i < r.offers; i++) {
+		q[i].flags[0] ^= UP_BATCH_FILE;
+		assert(prepare(q, r, BG_PAIR, 0) == EPROTO);
+		q[i].flags[0] ^= UP_BATCH_FILE;
+		q[i].limit--;
+		assert(prepare(q, r, BG_PAIR, 0) == EPROTO);
+		q[i].limit++;
+		if (i < 10) {
+			q[i].count = q[i].limit = 511;
+			assert(prepare(q, r, BG_PAIR, 0) == EPROTO);
+			q[i].count = q[i].limit = 512;
+		}
+	}
+	q[10].limit = q[10].count = 0;
+	assert(prepare(q, r, BG_PAIR, 0) == EPROTO);
+	q[10].limit = q[10].count = 513;
+	assert(prepare(q, r, BG_PAIR, 0) == EPROTO);
+	q[10].limit = q[10].count = count;
+	assert(prepare(q, r, BG_PAIR, q[0].seq) == EPROTO);
+	assert(!prepare(q, r, BG_PAIR, q[0].seq - 1));
+	for (unsigned i = 0; i < 11; i++) {
+		assert(r.masks[i].seq == q[i].seq);
+		for (unsigned j = 0; j < 512; j++)
+			assert(((r.masks[i].mask[j / 64] >> (j % 64)) & 1) ==
+			       (j < q[i].count && !(i == 5 && j == 0)));
+	}
+	for (unsigned b = 0; b <= 2048; b++)
+		assert(r.anon[b] == b && r.file[b] == b);
+	assert(!buf.pair.reserved[0] && !buf.pair.reserved[1]);
+	staged(gen, q, r, BG_PAIR);
+	z->anon.selected = 2560;
+	z->file.selected = 2559 + count;
+	if (gen == 2 || gen == 3) {
+		z->count = gen == 2 ? 64 : 3;
+		for (unsigned i = 0; i < z->count; i++) {
+			struct up_quota_round *row = &z->rows[i];
+
+			row->priority = 1;
+			if (i & 1) {
+				unsigned a = gen == 2 ? 32 : 2048;
+
+				row->before_anon = row->assigned_anon = row->cap_anon = a;
+				row->taken_anon = row->isolated_anon = row->pageout = a;
+				z->anon.taken += a;
+			} else {
+				unsigned f = gen == 2 ? 33 : i ? 1 : 2048;
+
+				row->before_file = row->assigned_file = row->cap_file = f;
+				row->taken_file = row->isolated_file = row->reclaimed_file = f;
+				z->file.taken += f;
+			}
+		}
+		z->anon.isolated = z->anon.kswapd = z->anon.taken;
+		z->file.isolated = z->file.kswapd = z->file.reclaimed = z->file.taken;
+	}
+	z->anon.queued = z->anon.selected - z->anon.taken;
+	z->file.queued = z->file.selected - z->file.taken;
+	if (z->count) {
+		stop.accepted = z->count;
+		stop.priority = 1;
+		stop.reason = gen == 2 ? UP_BG_STOP_ROWS : UP_BG_STOP_LEFT_ANON;
+		stop.before[0] = stop.want[0] = stop.cap[0] = gen == 2 ? 1 : 513;
+		stop.left[0] = z->anon.queued;
+		stop.left[1] = z->file.queued;
+	}
+	assert(!report(gen, gen == 1 ? "timer" : gen == 4 ? "stop" : "pri", gen - 1,
+		       &ledger, 4, BG_PAIR, proactive));
+	print_bg_stop(gen, &stop);
+}
+
 static void file_sample(enum policy policy, unsigned gen)
 {
 	struct up_batch_offer q[UP_SPAN_WINDOWS] = {};
@@ -341,7 +432,9 @@ int main(int argc, char **argv)
 		if (strcmp(argv[1], policies[p]))
 			continue;
 		for (unsigned i = 1; i <= 4; i++)
-			if (p >= BG_FILE)
+			if (p == BG_PAIR)
+				pair_sample(i);
+			else if (p >= BG_FILE)
 				file_sample(p, i);
 			else
 				sample(p, i);

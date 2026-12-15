@@ -2081,3 +2081,27 @@ bg-refresh 沿用命令 44。當上一次回收退役時 IF 剩餘少於 IA，da
 - qd-proactive-concurrent1 符合序列 `245c56149316bbb1eab5ffa17cbc14f951988555d3a39bd8655113bff462165a`
 - qd-proactive-scope0 符合序列 `fbfa9b3361b72c306f5a0009306af0b3b282ea43c2cc144858fae99be10e9e3e`
 - qd-proactive-scope1 符合序列 `3d7ea7f22331319c02bb49899a01ea6594de4d6746ac3f00d1c8a95aaba167f1`
+
+### P9 同一張票從純檔案掃描轉入匿名掃描（194–196）
+
+指令 49 提供五窗 inactive anon 和六窗 inactive file，最後一窗可短。daemon 選全部匿名頁、檔案頁保留第一頁。兩張額度表各列可拒絕或照原額接手，只有當次被要求的類別可用。匿名掃描須檔案上限為零且沒有可執行的 active 降級。沿用所有權、交換、期限與 I/O 檢查。最多記錄 64 輪。原生路徑仍決定掃描需求、輪次及壓力目標。
+
+194 對照兩次符合。第一次介面檢查在第一波後仍可取得大票，未進入拒收測試。195、196 統一關閉 guest 水位提升後復原，兩次都驗過缺任一類、超出末窗、部分額度、零列非零、保留欄、重複提交七種拒收與退役重讀。195 首次跨類別僅取 1 匿名頁，既有檢查要求全數新寫出而拒收。依原始候選旗標及每輪 FIFO 核對，該頁已是未映射乾淨 swapcache，實收 1、新寫出 0。該版遇 active 非零即退出，依該版退出規則回放。後續依 shrink_list 的 may_deactivate 判斷實際能否降級。
+
+196 三次新開機均為 42 輪檔案、19 輪匿名。各實收檔案 2892 頁與乾淨 swapcache 376 頁，另 1692 頁新寫出。下一輪需求 686 大於餘額 492，拒絕並釋放。票外實收分別為 686、998、1269 頁。另一次舊檔案票回歸符合。讀回逐位元組核對。沒有將寫出計入即時實收。
+
+- 194 映像 SHA-256 `56cb1052ed01ebcddaec3c10e6b3aa6dc7e8abcdac6ee2a8b7e0e96c718aecb1`
+- kswapd-bg-pairguard 失敗序列 `ed4d5605eec9177d094a4d8c6fde365922eb61547d6259d5c6c17077a018dce1`
+- kswapd-bg-span 符合序列 `4f30d75f73dc97c15bcc17eeb4b89f81ac28f9fa404a345ec1816a92128b55d5`
+- kswapd-bg-trim-guard 符合序列 `1ecc883c863a9d5db1c585ef5145b4090f4ea272f1ad3321c9878cc8abbe4b91`
+
+- 195 映像 SHA-256 `56cb1052ed01ebcddaec3c10e6b3aa6dc7e8abcdac6ee2a8b7e0e96c718aecb1`
+- kswapd-bg-pair 初判未涵蓋既有 swapcache，補核後回放符合，序列 `90ddcb6671e344603e0859a150f2882f04d8d8cc525408c72f10d1202f14a39c`
+- kswapd-bg-pairguard 符合序列 `116a2ca7e645b2cec198d7d41110edb70b3f414d50aec8672d483a6aa87d2565`
+
+- 196 映像 SHA-256 `d74b8d044573ee8e82bae726049aa6934d834450d1681a0e9b44dbe4a5c29eb0`
+- kswapd-bg-pair 符合序列 `f405b70b2bcbe9b9e0ef21b7e5045547d61f92beb08b605651d7cae01d8bbe13`
+- kswapd-bg-pair 符合序列 `3136209b12ec7b03d035192351d8e2601e0a2e46958d46b893c9b18c3e56d1c4`
+- kswapd-bg-pair 符合序列 `6743455967cb5bb021909de198a5e7b38ec159d4f5bbda06f1b7d93357663bb0`
+- kswapd-bg-pairguard 符合序列 `10f8624898e8108d8bdd136c62c0c0cb52db86e866b4c2b991f6ea14cea413f9`
+- kswapd-bg-span 符合序列 `b84824ffe79323a598baa032e9cdcd8515d8e8875b4cd1f9dfa1fd0870e6e00c`

@@ -297,14 +297,15 @@ int main(int argc, char **argv)
 	int file_only = argc == 2 && !strcmp(argv[1], "kswapd-bg-file");
 	int positions = argc == 2 && (!strcmp(argv[1], "kswapd-bg-span-first") ||
 					  !strcmp(argv[1], "kswapd-bg-span-last"));
-	const char *span = argc == 2 && (positions || !strcmp(argv[1], "kswapd-bg-span") ||
+	const char *span = argc == 2 && (positions || !strcmp(argv[1], "kswapd-bg-pair") || !strcmp(argv[1], "kswapd-bg-span") ||
 		!strcmp(argv[1], "kswapd-bg-span-half") || !strcmp(argv[1], "kswapd-bg-span-cap")) ?
 		argv[1] + 7 : NULL;
-	int fixed = span || file_only || trim || (argc == 2 && !strcmp(argv[1], "kswapd-bg-trim-guard"));
-	int carry = fixed || (argc == 2 && !strcmp(argv[1], "kswapd-bg-continue"));
+	int pairguard = argc == 2 && !strcmp(argv[1], "kswapd-bg-pairguard");
+	int fixed = pairguard || span || file_only || trim || (argc == 2 && !strcmp(argv[1], "kswapd-bg-trim-guard"));
+	int carry = (fixed && !pairguard) || (argc == 2 && !strcmp(argv[1], "kswapd-bg-continue"));
 	int offsetguard = argc == 2 && !strcmp(argv[1], "kswapd-bg-offsetguard");
 	int endguard = offsetguard || (argc == 2 && !strcmp(argv[1], "kswapd-bg-endguard"));
-	int compact = endguard || carry || (argc == 2 && !strcmp(argv[1], "kswapd-bg-compact"));
+	int compact = pairguard || endguard || carry || (argc == 2 && !strcmp(argv[1], "kswapd-bg-compact"));
 	refresh_bg = argc == 2 && !strcmp(argv[1], "kswapd-bg-refresh");
 	int alt = refresh_bg || compact || (argc == 2 && !strcmp(argv[1], "kswapd-bg-alt"));
 	int reserve = alt || (argc == 2 && !strcmp(argv[1], "kswapd-bg-reserve"));
@@ -517,6 +518,8 @@ int main(int argc, char **argv)
 			      "large ticket unexpectedly available");
 			if (positions)
 				file_presence(file, 0);
+			if (pairguard)
+				pair_guards(ctl, cg, z.fi / PAGE);
 			if (endguard)
 				span_guards(ctl, cg, z.fi / PAGE, offsetguard ? disk : -1);
 			check(!unlink("/quota.log"), "clear retired log");

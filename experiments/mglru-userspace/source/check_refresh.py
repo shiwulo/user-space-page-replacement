@@ -64,7 +64,7 @@ def read_wave(take, wave, *, previous=None, refresh=True):
     return ticket["staged"], a, v0, w, c, vm, cg
 
 
-def account(suite, a, v0, z, v, w, c, g):
+def account(suite, a, v0, z, v, w, c, g, *, paired=False):
     check(v["refill"] - v0["refill"] == c["pgrefill"] and
           v["deact"] - v0["deact"] == c["pgdeactivate"], v)
     check(v["scan"] == v0["scan"] and v["steal"] == v0["steal"] and
@@ -75,8 +75,14 @@ def account(suite, a, v0, z, v, w, c, g):
     check(z["present"] + z["swapped"] == a["present"] + a["swapped"] and z["in"] == a["in"] and
           z["swap"] == z["swapped"] * PAGE == z["cached"] + anon * PAGE + a["swap"] - a["cached"], z)
     check(z["out"] - a["out"] == z["swapped"] - a["swapped"] >= g["pageout"], z)
-    check(g["pageout"] == g["anon"]["taken"] and not g["anon"]["reclaimed"] and
-          g["file"]["taken"] == g["file"]["reclaimed"], suite)
+    if paired:
+        from check_quota_guest import totals
+        used_pair, sent = totals([g], allow_cache=True)
+        check(used_pair["anon"]["reclaimed"] <= a["cached"] // PAGE, a)
+        print("paired cached reclaimed", used_pair["anon"]["reclaimed"], "new pageout", sent)
+    else:
+        check(g["pageout"] == g["anon"]["taken"] and not g["anon"]["reclaimed"] and
+              g["file"]["taken"] == g["file"]["reclaimed"], suite)
     names = ("anon", "file", "active", "active_anon")
     used = [g[k]["taken"] for k in names]
     scan = c["pgscan"] - sum(used[:2])

@@ -22,7 +22,7 @@ UINT = r"([0-9]{1,20})"
 
 
 def max_budget(policy):
-    if policy in SPAN:
+    if policy in SPAN or policy == "bg-pair":
         return 2048
     return {"bg-file": 2048, "bg-alt": 2048, "bg-reserve": 2048, "bg-deep": 2048, "bg-wide": 1024}.get(policy, 512)
 
@@ -34,6 +34,9 @@ def budget(policy, b):
 
 
 def amounts(policy, b):
+    if policy == "bg-pair":
+        # The hash covers both identity tables, not a mixed reservation.
+        return b, b
     if policy in SPAN + ("bg-file", "bg-trim"):
         return 0, 0 if policy == "bg-span-cap" and b > 512 else b
     if policy in ("bg-alt", "bg-reserve") and b > 1024:
@@ -135,10 +138,11 @@ def age_hash(policy, alt=False, conserve=False):
 
 def verify_daemon(take, policy, stop=False, refresh=False):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
-    check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",), policy)
+    check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file", "bg-pair"), policy)
     result = []
     span = policy in SPAN
-    files = span or policy == "bg-file"
+    pair = policy == "bg-pair"
+    files = span or policy == "bg-file" or pair
     tri = policy in TRI or files
     names = NAMES + ("active",) if tri else NAMES
     if policy in QUAD or files:
@@ -183,38 +187,43 @@ def verify_daemon(take, policy, stop=False, refresh=False):
                 line = take("QD_")
         selected = []
         sizes = []
-        if span:
+        if span or pair:
             capacity = 0
-        offered = ("file",) if files else names
-        for slot in range(width * len(offered)):
+        offered = NAMES if pair else ("file",) if files else names
+        layout = [(kind, w) for kind in offered
+                  for w in range(width + int(pair and kind == "file"))]
+        for slot, (name, window) in enumerate(layout):
             if slot:
                 line = take("QD_PICK ")
-            name = offered[slot // width]
             size = 512
-            if span:
-                if slot == width - 1:
+            if span or pair:
+                if slot == len(layout) - 1:
                     size = len(line.partition(" flags=")[2].partition(" ")[0])
                     check(1 <= size <= 512, "partial last window")
                 limit = (size+1)//2 if policy == "bg-span-half" else size
-                capacity += limit
+                if name == "file":
+                    capacity += limit
             sizes.append(size)
             omit = None
-            if policy == KEEP[0] and slot == 0:
+            if (policy == KEEP[0] and slot == 0) or (pair and name == "file" and window == 0):
                 omit = 0
             if policy == KEEP[1] and slot == width - 1:
                 omit = size - 1
             if omit is not None:
                 capacity -= 1
-            seq, flags = pick(line, gen, name, slot % width if width > 1 else None, limit, size, omit)
+            seq, flags = pick(line, gen, name, window if width > 1 else None, limit, size, omit)
             if slot == 0:
                 a = seq
-                check(not result or (result[-1]["first_seq"] + len(offered) * width <= a and
+                check(not result or (result[-1]["first_seq"] + len(layout) <= a and
                                      result[-1]["reason"] != "stop"), line)
             check(seq == a + slot, line)
-            if not files and slot < width:
+            if name == "anon":
                 selected.extend(flags)
         first = a
-        a, f = (0, a) if files else (a, a + width)
+        a, f = (0, a) if files and not pair else (a, a + width)
+        anon_capacity = len(selected) if pair else 0 if files else capacity
+        capacities = {"anon": anon_capacity, "file": capacity,
+                      "active": 0 if files else capacity, "active_anon": 0 if files else capacity}
         line = take("QD_STAGED ")
         extra = f" seq_active={f+width} active={capacity} age_hash={age_hash(policy)}" if tri and not files else ""
         if policy in QUAD:
@@ -222,7 +231,7 @@ def verify_daemon(take, policy, stop=False, refresh=False):
         if policy == "bg-alt":
             extra += f" alt_hash={age_hash(policy, True, conserve)}"
         check(line == f"QD_STAGED gen={gen} policy={policy} seq_anon={a} seq_file={f} "
-              f"hash={digest} anon={0 if files else capacity} file={capacity}{extra}", line)
+              f"hash={digest} anon={anon_capacity} file={capacity}{extra}", line)
         line = take("QD_RETIRE ")
         m = re.fullmatch(rf"QD_RETIRE gen={gen} reason=(pri|timer|stop) waits={UINT} "
                          rf"count={UINT} overflow=0", line)
@@ -243,7 +252,8 @@ def verify_daemon(take, policy, stop=False, refresh=False):
             entry["retry"] = retry
         totals = {k: dict(taken=0, isolated=0, reclaimed=0) for k in names}
         for idx in range(entry["count"]):
-            check(all(totals[k]["taken"] < capacity for k in names), totals)
+            if not pair:
+                check(all(totals[k]["taken"] < capacity for k in names), totals)
             row = fields(take("QD_ROW "), "gen " + ROW)
             check(row.pop("gen") == gen and row["idx"] == idx and max(row.values()) < 2**32, row)
             b = row["before_anon"] + row["before_file"]
@@ -251,16 +261,21 @@ def verify_daemon(take, policy, stop=False, refresh=False):
                 check(not row["before_anon"] and b, row)
             minimum = 0 if policy in EARLY + QUAD else 2 if policy in POLICIES else 1
             check(minimum <= b <= maximum and 1 <= row["priority"] <= 12, row)
-            check(sum(amounts(policy, b)) == budget(policy, b), row)
-            caps = [row["cap_" + k] for k in NAMES]
-            left = [capacity - totals[k]["taken"] for k in NAMES]
-            assignment = preferred(policy, b, caps, left, conserve)
+            if pair:
+                check(bool(row["before_anon"]) != bool(row["before_file"]), row)
+                check(not row["before_anon"] or not row["cap_file"], row)
+                assignment = (row["before_anon"], row["before_file"])
+            else:
+                check(sum(amounts(policy, b)) == budget(policy, b), row)
+                caps = [row["cap_" + k] for k in NAMES]
+                left = [capacity - totals[k]["taken"] for k in NAMES]
+                assignment = preferred(policy, b, caps, left, conserve)
             for name, n in zip(NAMES, assignment):
                 t = totals[name]
                 cap = row["cap_" + name]
-                check((not b or cap > 0) and (0 if files or policy in PLANS + WIDE + TRI else 1) <= row["before_" + name] <= cap
+                check((pair or not b or cap > 0) and (0 if files or policy in PLANS + WIDE + TRI else 1) <= row["before_" + name] <= cap
                       and row["assigned_" + name] == n
-                      <= min(cap, capacity - t["taken"]), row)
+                      <= min(cap, capacities[name] - t["taken"]), row)
                 check(row["taken_" + name] >= min(n, 32), row)
                 check(row["reclaimed_" + name] <= row["isolated_" + name]
                       <= row["taken_" + name] <= n, row)
@@ -275,7 +290,7 @@ def verify_daemon(take, policy, stop=False, refresh=False):
                 active = totals[kind]
                 check(x["gen"] == gen and x["idx"] == idx and x["before"] <= maximum and
                       x["aged"] <= x["isolated"] <= x["taken"] <= x["assigned"] ==
-                      age_budget(anon_age if aa else policy, x["before"]) <= capacity - active["taken"], x)
+                      age_budget(anon_age if aa else policy, x["before"]) <= capacities[kind] - active["taken"], x)
                 if not b and not aa:
                     check(0 < x["taken"] == x["assigned"], x)
                 check(x["taken"] >= min(x["assigned"], 32), x)
@@ -287,7 +302,7 @@ def verify_daemon(take, policy, stop=False, refresh=False):
             aa = totals["active_anon"]
             check(x["gen"] == gen and x["reserved"] == 0 and x["calls"] * 32 == x["before"] and
                   x["calls"] * age_budget(anon_age, 32) == x["assigned"] == x["taken"] and
-                  x["aged"] <= x["isolated"] <= x["taken"] <= capacity - aa["taken"], x)
+                  x["aged"] <= x["isolated"] <= x["taken"] <= capacities["active_anon"] - aa["taken"], x)
             aa["taken"] += x["taken"]
             aa["isolated"] += x["isolated"]
             entry["tail"] = x
@@ -296,7 +311,7 @@ def verify_daemon(take, policy, stop=False, refresh=False):
             proactive = policy in ("proactive-half", "proactive-aa-full", "proactive-aa-75")
             actor = "proactive" if proactive else "kswapd" if policy.startswith("bg-") else "direct"
             t = fields("CLASS " + take(prefix)[len(prefix):], CLASS + (" proactive" if proactive else ""))
-            expected = 0 if files and name != "file" else capacity
+            expected = capacities[name]
             check(t["selected"] == expected == t["taken"] + t["queued"] + t["dropped"] and
                   t[actor] == t["taken"] == t["kswapd"] + t["direct"] + t.get("proactive", 0) and
                   not t["fallback"] and all(t[k] == v for k, v in totals[name].items()), t)
@@ -304,7 +319,7 @@ def verify_daemon(take, policy, stop=False, refresh=False):
         check(not (any(entry[k]["dropped"] for k in names) and
                    any(entry[k]["queued"] for k in names)), entry)
         check(take("QD_DONE ") == f"QD_DONE gen={gen} pageout={entry['pageout']}", gen)
-        if stop:
+        if stop or pair:
             from check_bg_stop import read_stop
             entry["stop"] = read_stop(take, entry, policy, conserve)
             if refresh and entry["reason"] == "pri":
@@ -326,7 +341,7 @@ def verify_text(text, policy):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",):
+    if len(sys.argv) != 3 or sys.argv[1] not in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file", "bg-pair"):
         sys.exit("usage: check_quota_daemon.py POLICY daemon.log")
     logs = verify_text(Path(sys.argv[2]).read_text(), sys.argv[1])
     print(f"generations={len(logs)} rounds={sum(e['count'] for e in logs)}")

@@ -352,3 +352,61 @@ static void span_guards(int ctl, int cg, unsigned expected, int disk)
 	check(!close(fd), "span close");
 	printf("MIX_SPAN final=%u index=%u queued=1\n", n, n-1);
 }
+
+_Static_assert(_IOC_NR(UP_PRE_BIND_BG_PAIR) == 49, "pair command");
+
+static void pair_guards(int ctl, int cg, unsigned expected)
+{
+	struct up_batch_offer offers[UP_PAIR_WINDOWS];
+	struct up_bg_pair_reply q = {};
+	struct up_tail_result a, b;
+	struct up_bg_stop stop, empty = {};
+	struct up_pre_stats anon = { .selected = 2, .queued = 2 };
+	struct up_pre_stats file = { .selected = 1, .queued = 1 };
+	int fd = ioctl(ctl, UP_PRE_BIND_BG_PAIR, &cg);
+
+	check(fd >= 0 && read(fd, offers, sizeof(offers)) == sizeof(offers), "paired offers");
+	check(expected > 2560 && expected < 3072, "paired short window");
+	for (unsigned i = 0; i < UP_PAIR_WINDOWS; i++) {
+		unsigned n = i + 1 == UP_PAIR_WINDOWS ? expected - 2560 : 512;
+
+		check(offers[i].count == n && offers[i].limit == n &&
+		      offers[0].seq && offers[i].seq == offers[0].seq + i, "paired shape");
+		for (unsigned j = 0; j < n; j++)
+			check(!!(offers[i].flags[j] & UP_BATCH_FILE) == (i >= UP_PAIR_ANON_WINDOWS)
+			      && !(offers[i].flags[j] & UP_BATCH_ACTIVE), "paired classes");
+		q.masks[i].seq = offers[i].seq;
+	}
+	unsigned n = expected - 2560;
+	struct up_batch_reply *last = &q.masks[UP_PAIR_WINDOWS - 1];
+
+	q.anon[2048] = q.file[2048] = 2048;
+	q.masks[4].mask[7] = 3;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "missing file");
+	last->mask[n / 64] = UINT64_C(1) << (n % 64);
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "past paired file");
+	last->mask[n / 64] = 0;
+	last->mask[(n-1) / 64] = UINT64_C(1) << ((n-1) % 64);
+	q.masks[4].mask[7] = 0;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "missing anon");
+	q.masks[4].mask[7] = 3;
+	q.anon[2048]--;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "partial anon");
+	q.anon[2048]++;
+	q.file[0] = 1;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "zero file budget");
+	q.file[0] = 0;
+	q.reserved[1] = 1;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "paired padding");
+	q.reserved[1] = 0;
+	check(write(fd, &q, sizeof(q)) == sizeof(q), "paired commit");
+	deep_rejected(fd, &q, sizeof(q), ESTALE, "paired repeat");
+	check(!ioctl(fd, UP_PRE_TAIL_RETIRE, &a) && !ioctl(fd, UP_PRE_TAIL_RETIRE, &b) &&
+	      !memcmp(&a, &b, sizeof(a)) && !ioctl(fd, UP_PRE_BG_STOP, &stop) &&
+	      !memcmp(&stop, &empty, sizeof(stop)), "paired retire");
+	check(!a.calls && !a.quad.tri.base.count && !a.quad.tri.base.overflow &&
+	      !memcmp(&a.quad.tri.base.file, &file, sizeof(file)) &&
+	      !memcmp(&a.quad.tri.base.anon, &anon, sizeof(anon)), "paired counts");
+	check(!close(fd), "paired close");
+	printf("MIX_PAIR final=%u rejected=7 anon=2 file=1\n", n);
+}

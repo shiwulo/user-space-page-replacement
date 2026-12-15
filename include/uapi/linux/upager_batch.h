@@ -287,6 +287,17 @@ struct up_bg_span_reply {
 	struct up_batch_reply masks[UP_SPAN_WINDOWS];
 	__u16 file[2049], reserved[3];
 };
+/* Independent full-or-zero tables for single-class background passes.
+ * Inactive anon windows precede file windows. Only the last may be short.
+ */
+#define UP_PRE_BIND_BG_PAIR _IOW(0xb7, 49, __s32)
+#define UP_PAIR_ANON_WINDOWS 5
+#define UP_PAIR_WINDOWS (UP_PAIR_ANON_WINDOWS + UP_SPAN_WINDOWS)
+struct up_bg_pair_reply {
+	struct up_batch_reply masks[UP_PAIR_WINDOWS];
+	__u16 anon[2049], file[2049], reserved[2];
+};
+
 struct up_bg_compact_reply {
 	struct up_batch_reply masks[UP_COMPACT_WINDOWS];
 	__u16 anon[513], file[513], age[513], age_anon[513];

@@ -17,16 +17,17 @@ def resident(take, point):
 def verify_bg(take, suite):
     from check_refresh import NAMES, account, read_wave
     keep = suite[7:] in KEEP
-    span = suite.startswith("kswapd-bg-span")
+    paired = suite == "kswapd-bg-pair"
+    span = paired or suite.startswith("kswapd-bg-span")
     files = span or suite == "kswapd-bg-file"
     trim = files or suite == "kswapd-bg-trim"
     guard = suite == "kswapd-bg-trim-guard"
-    if trim or guard:
+    if trim or guard or suite == "kswapd-bg-pairguard":
         check(take("MIX_BOOST ") == "MIX_BOOST disabled=1", suite)
     _, a, v0, w, c, vm, cg = read_wave(take, 1, refresh=False)
     check(not any(cg[0].values()), cg)
     carry = guard or trim or suite == "kswapd-bg-continue"
-    compact = carry or suite in ("kswapd-bg-compact", "kswapd-bg-endguard", "kswapd-bg-offsetguard")
+    compact = carry or suite in ("kswapd-bg-pairguard", "kswapd-bg-compact", "kswapd-bg-endguard", "kswapd-bg-offsetguard")
     alt = compact or suite == "kswapd-bg-alt"
     reserve = alt or suite == "kswapd-bg-reserve"
     stop = reserve or suite == "kswapd-bg-stop"
@@ -41,6 +42,9 @@ def verify_bg(take, suite):
     z = tagged(take, "MIX_STATE phase=after", STATE)
     v = tagged(take, "MIX_VM phase=after", VM)
     if compact:
+        if suite == "kswapd-bg-pairguard":
+            n = z["inactive_file"] // PAGE - 2560
+            check(0 < n < 512 and take("MIX_PAIR ") == f"MIX_PAIR final={n} rejected=7 anon=2 file=1", suite)
         if suite == "kswapd-bg-offsetguard":
             check(take("MIX_INDEX ") == "MIX_INDEX last=1 bad_fd=1 wrong_mapping=1 stale=2 past=1", suite)
         if suite in ("kswapd-bg-endguard", "kswapd-bg-offsetguard"):
@@ -61,7 +65,9 @@ def verify_bg(take, suite):
             available = z["inactive_file"] // PAGE
             check(2560 < available < 3072, z)
             expected[1] = (available+1)//2 if suite.endswith("-half") else available
-            if keep:
+            if paired:
+                expected[0] = 2560
+            if paired or keep:
                 expected[1] -= 1
             check(fresh[1]["file"]["selected"] == expected[1], suite)
         for t in fresh[:1] if carry else fresh:
@@ -81,10 +87,23 @@ def verify_bg(take, suite):
             print("kept offset", saved, "first", ids[0], "last", ids[-1], "removed", len(before-after))
         if carry:
             t = fresh[1]
-            taken = account("compact second", z, v, final, vm2, w2, c2, t)
+            taken = account("compact second", z, v, final, vm2, w2, c2, t, paired=paired)
             if trim or guard:
                 check(not t["tail"]["calls"] and all(not t[k]["dropped"] for k in NAMES), suite)
-                check(not any((taken[0], taken[2], taken[3])), taken)
+                if paired:
+                    rows = t["rows"]
+                    check(taken[0] > 0 and taken[2:] == [0, 0] and
+                          t["anon"]["selected"] == expected[0], taken)
+                    check(taken[1] == expected[1] == z["resident"] - final["resident"], taken)
+                    check(final["inactive_file"] == PAGE and t["file"]["queued"] == 0, final)
+                    split = next((i for i, r in enumerate(rows) if r["taken_anon"]), 0)
+                    check(split and all(r["taken_file"] for r in rows[:split]) and
+                          all(r["taken_anon"] for r in rows[split:]), split)
+                    check(all(r["before_anon"] == r["taken_anon"] and not r["cap_file"]
+                              for r in rows[split:]), split)
+                    print("pair file rounds", split, "anon rounds", len(rows) - split)
+                else:
+                    check(not any((taken[0], taken[2], taken[3])), taken)
                 if guard:
                     check(not t["count"] and not taken[1] and t["stop"]["reason"] == 2, suite)
                 else:
@@ -107,7 +126,7 @@ def verify_bg(take, suite):
                       not t[k]["dropped"] for k in NAMES), taken)
         else:
             check(vm2 == v and all(final[k] == z[k] for k in z if k != "bytes"), final)
-    if trim or guard:
+    if trim or guard or suite == "kswapd-bg-pairguard":
         check(take("MIX_BOOST ") == "MIX_BOOST restored=1", suite)
     check(take("MIX_READ ") == "MIX_READ data_ok=1 oom=0 killed=0", suite)
     check(take("END ") == f"END {suite} 0", suite)
