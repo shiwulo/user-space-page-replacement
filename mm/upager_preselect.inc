@@ -1718,7 +1718,8 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 	bool file_only = span || joint_cmd == UP_PRE_BIND_BG_FILE;
 	bool trim = joint_cmd == UP_PRE_BIND_BG_TRIM;
 	bool compact = trim || joint_cmd == UP_PRE_BIND_BG_COMPACT;
-	bool flex = joint_cmd == UP_PRE_BIND_BG_FLEX;
+	bool bg_volume = joint_cmd == UP_PRE_BIND_BG_VOLUME;
+	bool flex = bg_volume || joint_cmd == UP_PRE_BIND_BG_FLEX;
 	bool follow = flex || joint_cmd == UP_PRE_BIND_BG_FOLLOW;
 	bool six = follow || joint_cmd == UP_PRE_BIND_BG_SIX;
 	bool alternate = six || joint_cmd == UP_PRE_BIND_BG_ALT;
@@ -1868,7 +1869,7 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 			t->direct_try = true;
 			t->single_try = pooled || joint_cmd == UP_PRE_BIND_DIRECT_ONCE;
 		}
-		t->quota->flexible = volume || joint_cmd == UP_PRE_BIND_BUDGET;
+		t->quota->flexible = volume || bg_volume || joint_cmd == UP_PRE_BIND_BUDGET;
 	}
 	fd_install(fd, ticket);
 	return fd;
@@ -1926,7 +1927,8 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    cmd != UP_PRE_BIND_BG_CLOCK && cmd != UP_PRE_BIND_BG_ORDER && cmd != UP_PRE_BIND_BG_AUDIT && cmd != UP_PRE_BIND_BG_REUSE &&
 	    cmd != UP_PRE_BIND_BG_LOG && cmd != UP_PRE_BIND_BG_LONG && cmd != UP_PRE_BIND_BG_PAIR && cmd != UP_PRE_BIND_BG_SPAN &&
 	    cmd != UP_PRE_BIND_BG_FILE && cmd != UP_PRE_BIND_BG_COMPACT && cmd != UP_PRE_BIND_BG_TRIM &&
-	    cmd != UP_PRE_BIND_BG_FLEX && cmd != UP_PRE_BIND_BG_FOLLOW && cmd != UP_PRE_BIND_BG_SIX &&
+	    cmd != UP_PRE_BIND_BG_VOLUME && cmd != UP_PRE_BIND_BG_FLEX &&
+	    cmd != UP_PRE_BIND_BG_FOLLOW && cmd != UP_PRE_BIND_BG_SIX &&
 	    cmd != UP_PRE_BIND_BG_ALT && cmd != UP_PRE_BIND_BG_DEEP && cmd != UP_PRE_BIND_PROACTIVE &&
 	    cmd != UP_PRE_BIND_DIRECT_POOL && cmd != UP_PRE_BIND_DIRECT_ONCE &&
 	    cmd != UP_PRE_BIND_DIRECT_TRY && cmd != UP_PRE_BIND_DIRECT_VOLUME && cmd != UP_PRE_BIND_DIRECT_LONG &&
@@ -2002,6 +2004,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	case UP_PRE_BIND_BG_PAIR:
 	case UP_PRE_BIND_BG_TRIM:
 	case UP_PRE_BIND_BG_COMPACT:
+	case UP_PRE_BIND_BG_VOLUME:
 	case UP_PRE_BIND_BG_FLEX:
 	case UP_PRE_BIND_BG_FOLLOW:
 	case UP_PRE_BIND_BG_SIX:

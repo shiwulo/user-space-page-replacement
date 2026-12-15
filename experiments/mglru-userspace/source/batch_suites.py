@@ -37,7 +37,8 @@ kswapd-bg-lru-flip kswapd-bg-lru-live kswapd-bg-lru-two kswapd-bg-lru-two-auto
 kswapd-bg-lru-two-mirror kswapd-bg-lru-two-pair kswapd-bg-lru-two-time kswapd-bg-lru-two-warm
 kswapd-bg-mapguard kswapd-bg-offsetguard kswapd-bg-order-cache kswapd-bg-order-write
 kswapd-bg-orderguard kswapd-bg-pair kswapd-bg-pairguard kswapd-bg-probe-high kswapd-bg-probe-low
-kswapd-bg-cycle kswapd-bg-cycle-probe kswapd-bg-refresh kswapd-bg-reserve kswapd-bg-reuse kswapd-bg-reuse-audit
+kswapd-bg-cycle kswapd-bg-cycle-probe kswapd-bg-service50 kswapd-bg-service75 kswapd-bg-service100
+kswapd-bg-refresh kswapd-bg-reserve kswapd-bg-reuse kswapd-bg-reuse-audit
 kswapd-bg-reuse-audit-map kswapd-bg-reuse-expire kswapd-bg-reuse-new kswapd-bg-reuse-remap
 kswapd-bg-reuse-zero kswapd-bg-reuseguard kswapd-bg-span kswapd-bg-span-cap kswapd-bg-span-first
 kswapd-bg-span-half kswapd-bg-span-last kswapd-bg-stop kswapd-bg-trim kswapd-bg-trim-guard
@@ -53,7 +54,7 @@ qd-balanced qd-bg-guard qd-blocked qd-budget-guard qd-burst-plan-anon qd-burst-p
 qd-burst-plan-file qd-burst-plan-only qd-burst-quad-full qd-burst-quad-half qd-burst-tail-full
 qd-burst-tail-half qd-burst-tri-early qd-burst-tri-full qd-burst-tri-half qd-burst-tri-light
 qd-burst-tri-slim qd-burst-tri-trim qd-burst-wide-anon qd-burst-wide-balanced qd-burst-wide-file
-qd-flex-guard qd-follow-guard qd-six-guard qd-deep-guard qd-early-guard qd-expire qd-file qd-file-guard qd-long-tail-half qd-long-tri-light
+qd-volume-guard qd-flex-guard qd-follow-guard qd-six-guard qd-deep-guard qd-early-guard qd-expire qd-file qd-file-guard qd-long-tail-half qd-long-tri-light
 qd-proactive-guard qd-proactive-half qd-quad-guard qd-restart qd-series-anon qd-series-balanced
 qd-series-file qd-series-plan-anon qd-series-plan-balanced qd-series-plan-file
 qd-series-plan-only qd-stall qd-tail-guard qd-tri-guard qd-wide-guard quota-anon quota-file

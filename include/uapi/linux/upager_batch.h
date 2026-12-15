@@ -305,6 +305,11 @@ struct up_follow_info {
  * allow indexes only the compacted active file selection as in BG_FOLLOW.
  */
 #define UP_PRE_BIND_BG_FLEX _IOW(0xb7, 107, __s32)
+/* Same reply and candidate layout as BG_FLEX. For every native
+ * inactive budget b, require ceil(b / 2) <= anon[b] + file[b] <= b,
+ * including a zero sum at b=0. Per-class and live limits still apply.
+ */
+#define UP_PRE_BIND_BG_VOLUME _IOW(0xb7, 108, __s32)
 #define UP_FLEX_ANON_WINDOWS 12
 #define UP_FLEX_CLASS_WINDOWS 6
 #define UP_FLEX_WINDOWS (UP_FLEX_ANON_WINDOWS + 3 * UP_FLEX_CLASS_WINDOWS)

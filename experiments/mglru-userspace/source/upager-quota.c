@@ -445,6 +445,39 @@ static int prepare_flex(const struct up_batch_offer *q, struct up_bg_flex_reply 
 	return 0;
 }
 
+/* Re-evaluate the balance from the current selection on every renewal.
+ * Keep the original budget as table index, even for a reduced scan.
+ */
+static void service_volume(struct up_bg_flex_reply *d, unsigned percent)
+{
+	int cached = 0;
+
+	for (unsigned k = 0; k < UP_FLEX_ANON_WINDOWS && !cached; k++)
+		for (unsigned j = 0; j < UP_BATCH_WORDS; j++)
+			if (d->first[k][j] & d->masks[k].mask[j]) {
+				cached = 1;
+				break;
+			}
+	for (unsigned b = 1; b <= 2048; b++) {
+		unsigned v = (b * percent + 99) / 100;
+		unsigned file;
+
+		if (cached)
+			file = v / 3;
+		else if (b > 1024)
+			file = (v + 1) / 2;
+		else if (b > 512)
+			file = v - v / 3;
+		else {
+			file = (3 * v + 2) / 4;
+			if (v > 1 && file == v)
+				file--;
+		}
+		d->file[b] = file;
+		d->anon[b] = v - file;
+	}
+}
+
 /* Positional control. Keep every selected page and budget unchanged,
  * moving up to 16 window-five pages behind the first three windows.
  */
@@ -1585,6 +1618,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 {
 	static const char *const reasons[] = {"timer", "stop", "pri"};
 	const int cycle = refresh && p == BG_FOLLOW;
+	const int service = refresh && p == BG_FLEX;
 	int conserve_file = 0;
 	uint64_t errors[3] = {};
 	uint64_t gen = 0, last = 0, retries = 0;
@@ -1652,6 +1686,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			       p == BG_FILE ? UP_PRE_BIND_BG_FILE :
 			       p == BG_TRIM ? UP_PRE_BIND_BG_TRIM :
 			       p == BG_COMPACT ? UP_PRE_BIND_BG_COMPACT :
+			       service ? UP_PRE_BIND_BG_VOLUME :
 			       p == BG_FLEX ? UP_PRE_BIND_BG_FLEX :
 			       follow_mode(p) ? UP_PRE_BIND_BG_FOLLOW :
 			       six_mode(p) ? UP_PRE_BIND_BG_SIX :
@@ -1747,6 +1782,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			rc = n < 0 ? errno : EPROTO;
 		if (!rc)
 			rc = p == BG_FLEX ? prepare_flex(q, &buf.flex, last) : prepare(q, r, p, last);
+		if (!rc && service)
+			service_volume(&buf.flex, scan_percent);
 		if (!rc && probe && p == BG_FLEX)
 			probe_first(&buf.flex);
 		if (!rc && order_mode(p))
@@ -2135,7 +2172,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		/* Only a completed main scan changes the next cycle's layout. */
 		if (cycle && result.base.quad.tri.base.count)
 			p = BG_FLEX;
-		if (refresh && !cycle && why == PRI)
+		if (refresh && p == BG_ALT && why == PRI)
 			conserve_file = stop.left[1] < stop.left[0];
 		if (why == STOP)
 			break;
@@ -2346,8 +2383,20 @@ int main(int argc, char **argv)
 	}
 	int probe = name && !strcmp(name, "bg-cycle-probe");
 	int cycle = probe || (name && !strcmp(name, "bg-cycle"));
-	int refresh = cycle || (name && !strcmp(name, "bg-refresh"));
-	if (refresh)
+	int service = name && !strcmp(name, "bg-service");
+	int refresh = cycle || service || (name && !strcmp(name, "bg-refresh"));
+	if (service) {
+		/* This mode accepts no fixture, history or placement options. */
+		if (single || retry_clock || auto_volume || i != argc)
+			return 2;
+		for (int k = 1; k < argc; k += 2)
+			if (strcmp(argv[k], "--cgroup") && strcmp(argv[k], "--policy") &&
+			    strcmp(argv[k], "--scan-percent"))
+				return 2;
+		if (!scan_percent)
+			scan_percent = 100;
+		name = "bg-flex";
+	} else if (refresh)
 		name = cycle ? "bg-follow" : "bg-alt";
 	int show_stop = name && !strcmp(name, "bg-stop");
 	if (show_stop)
@@ -2358,18 +2407,18 @@ int main(int argc, char **argv)
 	}
 	for (p = ANON; p < POLICY_COUNT && name && strcmp(name, policies[p]); p++)
 		;
-	if (p == BG_FLEX || (cycle && node_pages >= 0 && node_pages != 32) ||
+	if ((p == BG_FLEX && !service) || (cycle && node_pages >= 0 && node_pages != 32) ||
 	    (node_pages >= 0 && !follow_mode(p)) ||
 	    (retry_clock && !watch_mode(p)) || (warm_best && !two_mode(p)) || (history_fd >= 0) != live_mode(p) || !!events != history_mode(p) || (events && parse_history(events)) ||
 	    (pooled && lock_tries != 0) || (range_epoch && (epoch_fd >= 0 || !sample_file || delta_file)) || (flush_epoch && epoch_fd < 0) || (epoch_fd >= 0 && (!sample_file || delta_file || epoch_fd == region_fd)) ||
-	    (sample_young && (region_fd < 0 || anon_bank >= 0)) || (try_report && lock_tries < 0) || (lock_tries >= 0 && !auto_volume) || (anon_bank >= 0 && region_fd < 0) || (region_fd >= 0 && !mapped_age) || (adaptive_age && (!auto_volume || p != TAIL_HALF)) || (auto_volume && !auto_percent) || (scan_percent && !anon_percent && !auto_percent) ||
+	    (sample_young && (region_fd < 0 || anon_bank >= 0)) || (try_report && lock_tries < 0) || (lock_tries >= 0 && !auto_volume) || (anon_bank >= 0 && region_fd < 0) || (region_fd >= 0 && !mapped_age) || (adaptive_age && (!auto_volume || p != TAIL_HALF)) || (auto_volume && !auto_percent) || (scan_percent && !service && !anon_percent && !auto_percent) ||
 	    ((anon_percent || auto_percent) && scope != 5) || ((avoid_every || avoid_bitmap) && scope < 4) || (scope == 5 && !avoid_bitmap && !sample_file) ||
 	    (sample_file && (!sample_young || avoid_every || avoid_bitmap || mapping)) ||
 	    !!mapping != (avoid_bitmap || avoid_every || joint_mode(p) || p == BG_SPAN_FIRST || p == BG_SPAN_LAST) ||
 	    (refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (scope >= 3 ? (p != TAIL_HALF && p != TAIL_FULL) : nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-six|bg-six-split|bg-follow|bg-follow-zero|bg-follow-even|bg-cycle|bg-cycle-probe|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node-pages 0..32 (follow policies only, 0 uses native node aging)] [--node N | --scope N | --timed-scope N | --lane-scope N (proactive policies only) | --direct-scope N | --direct-audit N | --direct-long N (requires bitmap) (tail policies only)] [--mapping PATH (file retention)] [--region-fd FD (requires mapped)] [--sample-file 1 --sample-young 1 --lock-tries 0 --range-epoch 2 --pool-policy adaptive|file-first|feedback|feedback-history|feedback-start] [--start-percent 50..100] [--save-heat FD | --save-file-map FD | --load-heat FD] [--file-refs 1|promote (promote requires feedback, feedback-history or feedback-start)] [--file-actions 1 (requires file-refs)] [--anon-bank or --recent-bank 0|1 (requires region fd and 4096-byte bitmap)] [--age auto|mapped (requires tail-half and automatic scan)] [--scan-percent 50..100|auto (auto requires --anon-percent auto)] [--anon-percent auto|1..99 (direct-long only)] [--avoid-every N | --avoid-bitmap PATH (direct audit)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)] [--retry-clock | --retry-pair | --retry-mirror]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-six|bg-six-split|bg-follow|bg-follow-zero|bg-follow-even|bg-cycle|bg-cycle-probe|bg-service|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node-pages 0..32 (follow policies only, 0 uses native node aging)] [--node N | --scope N | --timed-scope N | --lane-scope N (proactive policies only) | --direct-scope N | --direct-audit N | --direct-long N (requires bitmap) (tail policies only)] [--mapping PATH (file retention)] [--region-fd FD (requires mapped)] [--sample-file 1 --sample-young 1 --lock-tries 0 --range-epoch 2 --pool-policy adaptive|file-first|feedback|feedback-history|feedback-start] [--start-percent 50..100] [--save-heat FD | --save-file-map FD | --load-heat FD] [--file-refs 1|promote (promote requires feedback, feedback-history or feedback-start)] [--file-actions 1 (requires file-refs)] [--anon-bank or --recent-bank 0|1 (requires region fd and 4096-byte bitmap)] [--age auto|mapped (requires tail-half and automatic scan)] [--scan-percent 50..100|auto (auto requires --anon-percent auto, bg-service accepts 50..100 only, default 100)] [--anon-percent auto|1..99 (direct-long only)] [--avoid-every N | --avoid-bitmap PATH (direct audit)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)] [--retry-clock | --retry-pair | --retry-mirror]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

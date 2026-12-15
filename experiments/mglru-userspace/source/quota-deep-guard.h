@@ -613,12 +613,13 @@ static void follow_guards(int ctl, int cg)
 }
 
 _Static_assert(_IOC_NR(UP_PRE_BIND_BG_FLEX) == 107, "flex command");
+_Static_assert(_IOC_NR(UP_PRE_BIND_BG_VOLUME) == 108, "volume command");
 _Static_assert(sizeof(struct up_bg_flex_reply) == 23768, "flex reply size");
 
-static int flex_open(int ctl, int cg, struct up_bg_flex_reply *q)
+static int flex_open(int ctl, int cg, unsigned long cmd, struct up_bg_flex_reply *q)
 {
 	struct up_batch_offer offers[UP_FLEX_WINDOWS];
-	int fd = ioctl(ctl, UP_PRE_BIND_BG_FLEX, &cg);
+	int fd = ioctl(ctl, cmd, &cg);
 
 	check(fd >= 0 && read(fd, offers, sizeof(offers)) == sizeof(offers), "flex offers");
 	/* The baseline has 3072 inactive pages of each type. Only inactive
@@ -666,15 +667,29 @@ static void flex_retire(int fd)
 	check(!close(fd), "close flex");
 }
 
-static void flex_guards(int ctl, int cg)
+static void volume_rows(struct up_bg_flex_reply *q, int full)
+{
+	for (unsigned b = 1; b <= 2048; b++) {
+		unsigned n = full ? b : (b + 1) / 2;
+
+		q->anon[b] = (n + 1) / 2;
+		q->file[b] = n / 2;
+	}
+}
+
+static void flex_guards(int ctl, int cg, int volume)
 {
 	struct up_bg_flex_reply q = {}, bad;
 	const unsigned slot[] = {0, 12, 18, 29};
-	int fd = flex_open(ctl, cg, &q);
+	unsigned long cmd = volume ? UP_PRE_BIND_BG_VOLUME : UP_PRE_BIND_BG_FLEX;
+	int fd = flex_open(ctl, cg, cmd, &q);
 
 	for (unsigned b = 1; b <= 2048; b++)
 		q.age[b] = q.age_anon[b] = (b + 1) / 2;
-	q.anon[2] = q.file[2] = 1;
+	if (volume)
+		volume_rows(&q, 0);
+	else
+		q.anon[2] = q.file[2] = 1;
 	q.node_pages = 32;
 	q.masks[0].mask[0] = 3;
 	q.first[0][0] = 2;
@@ -696,8 +711,25 @@ static void flex_guards(int ctl, int cg)
 	bad.masks[18].mask[7] = 1;
 	deep_rejected(fd, &bad, sizeof(bad), EINVAL, "flex 449 active file");
 	bad = q;
-	bad.anon[2]++;
+	bad.anon[2] = 2;
+	bad.file[2] = 1;
 	deep_rejected(fd, &bad, sizeof(bad), EINVAL, "flex invalid budget");
+	if (volume) {
+		bad = q;
+		bad.file[0] = 1;
+		deep_rejected(fd, &bad, sizeof(bad), EINVAL, "volume nonempty zero budget");
+		bad = q;
+		bad.anon[1] = 0;
+		deep_rejected(fd, &bad, sizeof(bad), EINVAL, "volume missing first row");
+		bad = q;
+		bad.anon[2048] = bad.file[2048] = 0;
+		deep_rejected(fd, &bad, sizeof(bad), EINVAL, "volume missing last row");
+		for (unsigned b = 2047; b <= 2048; b++) {
+			bad = q;
+			bad.file[b]--;
+			deep_rejected(fd, &bad, sizeof(bad), EINVAL, "volume below rounded half");
+		}
+	}
 	bad = q;
 	bad.reserved[2] = 1;
 	deep_rejected(fd, &bad, sizeof(bad), EINVAL, "flex reserved");
@@ -729,11 +761,25 @@ static void flex_guards(int ctl, int cg)
 	deep_rejected(fd, &q, sizeof(q), ESTALE, "flex double commit");
 	flex_retire(fd);
 
+	if (volume) {
+		/* Rebind the same half table with fresh sequence numbers.
+		 * The old FLEX contract still requires full nonempty rows.
+		 */
+		bad = q;
+		fd = flex_open(ctl, cg, UP_PRE_BIND_BG_FLEX, &bad);
+		deep_rejected(fd, &bad, sizeof(bad), EINVAL, "legacy flex rejects half");
+		check(!close(fd), "close legacy flex");
+	}
 	bad = q;
-	fd = flex_open(ctl, cg, &q);
+	fd = flex_open(ctl, cg, cmd, &q);
 	check(q.masks[0].seq > bad.masks[29].seq, "fresh flex sequences");
 	deep_rejected(fd, &bad, sizeof(bad), ESTALE, "flex old binding");
+	if (volume)
+		volume_rows(&q, 1);
 	check(write(fd, &q, sizeof(q)) == sizeof(q), "recommit flex");
 	flex_retire(fd);
-	puts("MIX_FLEX windows=30 empty=6 selected=2,1,3,4 rejects=17 rebind=1");
+	if (volume)
+		puts("MIX_VOLUME windows=30 empty=6 selected=2,1,3,4 rejects=23 half=1 full=1 rebind=1");
+	else
+		puts("MIX_FLEX windows=30 empty=6 selected=2,1,3,4 rejects=17 rebind=1");
 }

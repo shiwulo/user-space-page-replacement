@@ -1,6 +1,6 @@
 """Strict log replay for upager-quota. Workload coverage is checked separately."""
+import argparse
 import re
-import sys
 from pathlib import Path
 
 from check_mix import CLASS
@@ -53,7 +53,21 @@ def scan_target(b, volume):
     return b - b * (100 - volume) // 100 if volume else b
 
 
-def amounts(policy, b, percent=0, volume=0):
+def amounts(policy, b, percent=0, volume=0, clean=None):
+    if policy == "bg-flex" and volume:
+        check(not percent and 50 <= volume <= 100 and clean is not None, volume)
+        # The native budget selects the tier, even when the daemon scales
+        # the reservation across a tier boundary.
+        v = scan_target(b, volume)
+        if clean:
+            f = v // 3
+        elif b > 1024:
+            f = (v + 1) // 2
+        elif b > 512:
+            f = v - v // 3
+        else:
+            f = v if v <= 1 else min(v - 1, (3 * v + 2) // 4)
+        return v - f, f
     if volume:
         check(percent and 50 <= volume <= 100, volume)
         b = scan_target(b, volume)
@@ -90,10 +104,10 @@ def amounts(policy, b, percent=0, volume=0):
     return split("quota-" + policy, b)
 
 
-def table_hash(policy, percent=0, volume=0):
+def table_hash(policy, percent=0, volume=0, clean=None):
     h = 0xcbf29ce484222325
     for b in range(max_budget(policy) + 1):
-        for n in amounts(policy, b, percent, volume):
+        for n in amounts(policy, b, percent, volume, clean):
             for byte in n.to_bytes(2, "little"):
                 h = ((h ^ byte) * 0x100000001b3) & U64
     return f"{h:016x}"
@@ -234,12 +248,16 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False, single_try=False, reset_refs=False, renew=False, flush_epoch=False, rearm=False, keep_window=False, pooled=False, dense=False, watch_pool=False, choice=False, normal=False, feedback=False, extend=False, tight=False, late_ref=False, rise=False, actions=False, restart=False, renewed=None, trim_initial=False, inherited=None, start_percent=75, full_map=False, node_pages=32, cycle=False, probe=False):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False, single_try=False, reset_refs=False, renew=False, flush_epoch=False, rearm=False, keep_window=False, pooled=False, dense=False, watch_pool=False, choice=False, normal=False, feedback=False, extend=False, tight=False, late_ref=False, rise=False, actions=False, restart=False, renewed=None, trim_initial=False, inherited=None, start_percent=75, full_map=False, node_pages=32, cycle=False, probe=False, service=0):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     check(not probe or cycle, "probe requires cycle")
-    check(not cycle or (policy == "bg-follow" and stop and refresh and node_pages == 32), policy)
-    flex = False
+    check(not (cycle or service) or (policy == "bg-follow" and stop and refresh and node_pages == 32), policy)
+    check(type(service) is int and (not service or
+          (50 <= service <= 100 and not (cycle or volume or percent or auto_volume or choice))), service)
+    flex = bool(service)
+    if service:
+        volume = service
     previous_windows = 0
     older_file, older_anon = set(), set()
     prior_marked = 0
@@ -405,7 +423,8 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             check(auto_volume and policy == "tail-half", policy)
             anon_age = "boost" if percent == 25 else "tri-half"
             file_age = "tri-half" if percent == 25 else "boost"
-        digest = table_hash(table, percent, volume)
+        clean = any((flag & 12) == 8 for flag in selected) if service else None
+        digest = table_hash(table, percent, volume, clean)
         line = take("QD_STAGED ")
         extra = f" seq_active={f+width} active={capacities['active']} age_hash={age_hash(file_age)}" if tri and not files else ""
         if policy in QUAD:
@@ -561,7 +580,9 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
         check(m and int(m[2]) <= 2000 and int(m[3]) <= (128 if long_direct else 96 if policy in LOG else 64), line)
         entry = dict(gen=gen, reason=m[1], waits=int(m[2]), count=int(m[3]), overflow=0,
                      slot=lane['slot'] if lanes else None, first_seq=first, seq_anon=a, seq_file=f, anon_fifo=selected, rows=[], aging=[], aging_anon=[], pageout=0)
-        if cycle:
+        if service:
+            entry["service"] = service
+        if cycle or service:
             entry["policy"] = table
             entry["anon_raw"] = anon_raw
             entry["offers"] = [sizes_by_name[k] for k in names]
@@ -601,10 +622,11 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                 check(not row["before_anon"] or not row["cap_file"], row)
                 assignment = (row["before_anon"], row["before_file"])
             else:
-                check(sum(amounts(table, b, percent, volume)) == scan_target(budget(table, b), volume), row)
+                base = amounts(table, b, percent, volume, clean)
+                check(sum(base) == scan_target(budget(table, b), volume), row)
                 caps = [row["cap_" + k] for k in NAMES]
                 left = [capacities[k] - totals[k]["taken"] for k in NAMES]
-                assignment = amounts(table, b, percent, volume) if percent else preferred(table, b, caps, left, conserve)
+                assignment = base if percent or service else preferred(table, b, caps, left, conserve)
                 if choice and b <= min(caps[1], left[1]):
                     assignment = (0, b)
             for name, n in zip(NAMES, assignment):
@@ -691,7 +713,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             entry["stop"] = read_stop(take, entry, table, conserve)
             if cycle and entry["count"]:
                 flex = True
-            if refresh and not cycle and entry["reason"] == "pri":
+            if refresh and not (cycle or service) and entry["reason"] == "pri":
                 conserve = entry["stop"]["left_file"] < entry["stop"]["left_anon"]
         if policy in WATCH:
             from check_reuse import read_misses
@@ -720,7 +742,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
         result.append(entry)
 
 
-def verify_text(text, policy):
+def verify_text(text, policy, scan_percent=None):
     lines = iter(text.splitlines())
 
     def take(prefix):
@@ -728,13 +750,25 @@ def verify_text(text, policy):
         check(line.startswith(prefix), (prefix, line))
         return line
 
-    result = verify_daemon(take, policy)
+    if policy == "bg-service":
+        service = 100 if scan_percent is None else scan_percent
+        check(service, "service scan percent")
+        result = verify_daemon(take, "bg-follow", stop=True, refresh=True, service=service)
+    else:
+        check(scan_percent is None, "--scan-percent requires bg-service")
+        result = verify_daemon(take, policy)
     check(next(lines, None) is None, "extra log records")
     return result
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED:
-        sys.exit("usage: check_quota_daemon.py POLICY daemon.log")
-    logs = verify_text(Path(sys.argv[2]).read_text(), sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("policy", choices=POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file", "bg-service") + PAIRED,
+                        metavar="POLICY")
+    parser.add_argument("log", type=Path)
+    parser.add_argument("--scan-percent", type=int, help="bg-service only, 50..100 (default 100)")
+    args = parser.parse_args()
+    if args.scan_percent is not None and (args.policy != "bg-service" or not 50 <= args.scan_percent <= 100):
+        parser.error("--scan-percent requires bg-service and a value of 50..100")
+    logs = verify_text(args.log.read_text(), args.policy, args.scan_percent)
     print(f"generations={len(logs)} rounds={sum(e['count'] for e in logs)}")

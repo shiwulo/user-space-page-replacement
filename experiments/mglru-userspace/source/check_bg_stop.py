@@ -37,7 +37,9 @@ def read_stop(take, g, policy="bg-deep", conserve=False):
                  (12, g["count"] == (96 if policy in LOG else 64)))
         check(next((code for code, match in tests if match), None) == r["reason"], r)
         return r
-    a, f = amounts(policy, b) if b <= limit else (0, 0)
+    service = g.get("service", 0)
+    clean = any((flag & 12) == 8 for flag in g["anon_raw"]) if service else None
+    a, f = amounts(policy, b, volume=service, clean=clean) if b <= limit else (0, 0)
     af, aa = r["before_active"], r["before_active_anon"]
     mask = r["age_mask"]
     file_age = (af+1)//2 if mask & 1 and af <= limit else 0
@@ -52,7 +54,7 @@ def read_stop(take, g, policy="bg-deep", conserve=False):
         check(not r["accepted"] and not (mask & 1) and not r["before_active_anon"] and not r["before_anon"] and
               r["before_file"] == r["cap_file"] > 0, r)
         return r
-    if b <= limit:
+    if b <= limit and not service:
         a, f = preferred(policy, b, [r["cap_anon"], r["cap_file"]], left, conserve)
     # This fixture requires a refusal independently visible in the quota
     # inputs. Route, permissions and available swap need separate evidence.

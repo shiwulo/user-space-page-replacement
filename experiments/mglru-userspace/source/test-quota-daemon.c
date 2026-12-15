@@ -338,8 +338,37 @@ static void file_sample(enum policy policy, unsigned gen)
 		       4, policy, proactive, NULL, NULL, NULL, NULL));
 }
 
+static void check_service_volume(struct up_bg_flex_reply *d, int cold)
+{
+	const struct up_bg_flex_reply original = *d;
+
+	for (unsigned pct = 50; pct <= 100; pct++) {
+		service_volume(d, pct);
+		for (unsigned b = 0; b <= 2048; b++) {
+			unsigned v = d->anon[b] + d->file[b];
+			unsigned a;
+
+			assert(v * 100 >= b * pct && v * 100 < b * pct + 100);
+			if (!cold)
+				a = (2 * v + 2) / 3;
+			else if (b > 1024)
+				a = v / 2;
+			else if (b > 512)
+				a = v / 3;
+			else
+				a = v <= 1 ? 0 : v == 2 ? 1 : (v + 1) / 4;
+			assert(d->anon[b] == a && d->file[b] == v - a);
+		}
+	}
+	assert(!memcmp(d->masks, original.masks, sizeof(d->masks)));
+	size_t offset = offsetof(struct up_bg_flex_reply, age);
+
+	assert(!memcmp((const char *)d + offset, (const char *)&original + offset,
+		       sizeof(*d) - offset));
+}
+
 /* A short last window and empty trailing windows in every class. */
-static void flex_sample(int probe)
+static void flex_sample(int probe, unsigned percent, int cold, unsigned gen)
 {
 	static const unsigned start[] = { 0, 12, 18, 24, 30 };
 	static const unsigned sizes[] = { 5100, 2180, 2333, 1801 };
@@ -407,6 +436,23 @@ static void flex_sample(int probe)
 	for (unsigned b = 0; b <= 2048; b++) {
 		assert(d->anon[b] == (2*b+2)/3 && d->anon[b] + d->file[b] == b && !d->alt_file[b]);
 		assert(d->age[b] == (b+1)/2 && d->age_anon[b] == (b+1)/2);
+	}
+	if (percent) {
+		unsigned last = (gen - 1) * UP_FLEX_WINDOWS;
+
+		for (unsigned k = 0; k < UP_FLEX_WINDOWS; k++) {
+			q[k].seq = last + k + 1;
+			if (cold && k < UP_FLEX_ANON_WINDOWS)
+				for (unsigned i = 0; i < q[k].count; i++)
+					q[k].flags[i] |= UP_BATCH_DIRTY;
+		}
+		assert(!prepare_flex(q, d, last));
+		check_service_volume(d, cold);
+		service_volume(d, percent);
+		staged(gen, q, r, BG_FLEX);
+		report_first(gen, d);
+		printf("QD_VOLUME gen=%u percent=%u\n", gen, percent);
+		return;
 	}
 	if (probe) {
 		struct up_bg_flex_reply original = *d;
@@ -804,7 +850,16 @@ int main(int argc, char **argv)
 {
 	assert(argc == 2);
 	if (!strcmp(argv[1], "bg-flex") || !strcmp(argv[1], "bg-flex-probe")) {
-		flex_sample(!strcmp(argv[1], "bg-flex-probe"));
+		flex_sample(!strcmp(argv[1], "bg-flex-probe"), 0, 0, 2);
+		return 0;
+	}
+	if (!strcmp(argv[1], "bg-service") || !strcmp(argv[1], "bg-service-half") ||
+	    !strcmp(argv[1], "bg-service-cold") || !strcmp(argv[1], "bg-service-next")) {
+		unsigned percent = !strcmp(argv[1], "bg-service") ? 100 :
+				   !strcmp(argv[1], "bg-service-half") ? 50 : 75;
+
+		flex_sample(0, percent, !strcmp(argv[1], "bg-service-cold"),
+			    !strcmp(argv[1], "bg-service-next") ? 2 : 1);
 		return 0;
 	}
 	if (!strcmp(argv[1], "direct-long")) {

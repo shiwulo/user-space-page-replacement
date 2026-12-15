@@ -935,7 +935,10 @@ int main(int argc, char **argv)
 	refresh_bg = argc == 2 && !strcmp(argv[1], "kswapd-bg-refresh");
 	int split = argc == 2 && !strcmp(argv[1], "kswapd-bg-six-split");
 	int cycle_bg = argc == 2 && (!strcmp(argv[1], "kswapd-bg-cycle") ||
-				    !strcmp(argv[1], "kswapd-bg-cycle-probe"));
+				    !strcmp(argv[1], "kswapd-bg-cycle-probe") ||
+				    !strcmp(argv[1], "kswapd-bg-service50") ||
+				    !strcmp(argv[1], "kswapd-bg-service75") ||
+				    !strcmp(argv[1], "kswapd-bg-service100"));
 	int follow_bg = argc == 2 && (cycle_bg || !strcmp(argv[1], "kswapd-bg-follow") ||
 				      !strcmp(argv[1], "kswapd-bg-follow-native") ||
 				      !strcmp(argv[1], "kswapd-bg-follow-half") ||
@@ -956,7 +959,8 @@ int main(int argc, char **argv)
 	int file_guard = argc == 2 && !strcmp(argv[1], "qd-file-guard");
 	int six_guard = argc == 2 && !strcmp(argv[1], "qd-six-guard");
 	int follow_guard = argc == 2 && !strcmp(argv[1], "qd-follow-guard");
-	int flex_guard = argc == 2 && !strcmp(argv[1], "qd-flex-guard");
+	int volume_guard = argc == 2 && !strcmp(argv[1], "qd-volume-guard");
+	int flex_guard = volume_guard || (argc == 2 && !strcmp(argv[1], "qd-flex-guard"));
 	int deep_guard = flex_guard || follow_guard || six_guard || file_guard ||
 			 (argc == 2 && !strcmp(argv[1], "qd-deep-guard"));
 	int quad = deep_guard || proactive || bg_guard || background || stall || restart || long_tail || (argc == 2 && (!strcmp(argv[1], "qd-burst-tail-full") ||
@@ -1077,7 +1081,7 @@ int main(int argc, char **argv)
 		alt_guards(ctl, cg);
 		trim_guards(ctl, cg);
 		if (flex_guard)
-			flex_guards(ctl, cg);
+			flex_guards(ctl, cg, volume_guard);
 		if (follow_guard)
 			follow_guards(ctl, cg);
 		if (six_guard)

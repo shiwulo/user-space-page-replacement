@@ -83,6 +83,8 @@ class TestQuotaDaemon(unittest.TestCase):
             cls.logs = {p: subprocess.check_output([exe, p], text=True) for p in POLICIES + PLANS + WIDE + TRI + SPAN + JOINT + ("bg-file",)}
             cls.flex = subprocess.check_output([exe, "bg-flex"], text=True)
             cls.flex_probe = subprocess.check_output([exe, "bg-flex-probe"], text=True)
+            cls.service = {suffix: subprocess.check_output([exe, "bg-service" + suffix], text=True)
+                           for suffix in ("", "-half", "-cold", "-next")}
 
     def test_history(self):
         from check_quota_daemon import retained
@@ -359,8 +361,87 @@ class TestQuotaDaemon(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_follow("bg-follow-zero", g | dict(stop=dict(reason=0), reason="stop"), c)
 
-    def test_cycle(self):
+    @staticmethod
+    def flex_generation(gen, offers, sizes, a, f, cached=0):
         from check_bg_stop import keys
+        reason = "timer" if gen == 1 else "stop"
+        allow = "".join(f"{((1 << sizes[2]) - 1) >> i & (2**64-1):016x}" for i in range(0, 2688, 64))
+        saved = "00000000ffffffff" + "0" * 656
+        rows = [f"QD_REFRESH gen={gen} again=0 busy=0 intr=0", offers.rstrip(),
+                f"QD_FOLLOW gen={gen} allow={allow} saved={saved}",
+                f"QD_NODE_AGE gen={gen} pages=32 calls=1 before=32 assigned=32 taken=32 isolated=32 aged=32",
+                f"QD_RETIRE gen={gen} reason={reason} waits=0 count=1 overflow=0",
+                f"QD_ROW gen={gen} idx=0 before_anon=64 before_file=32 cap_anon=96 cap_file=96 "
+                f"priority=4 assigned_anon={a} assigned_file={f} taken_anon={a} taken_file={f} "
+                f"isolated_anon={a} isolated_file={f} reclaimed_anon={cached} reclaimed_file={f} pageout={a-cached}"]
+        for age in ("QD_AGE", "QD_AGE_ANON"):
+            rows.append(f"{age} gen={gen} idx=0 before=64 assigned=32 taken=32 isolated=32 aged=32")
+        rows.append(f"QD_TAIL gen={gen} calls=1 before=32 assigned=16 taken=16 isolated=16 aged=16 reserved=0")
+        for name, n, selected in zip(("anon", "file", "active", "active_anon"), (a, f, 32, 80), sizes):
+            selected += 32 if name == "file" else 0
+            reclaimed = {"anon": cached, "file": f}.get(name, 0)
+            rows.append(f"QD_CLASS gen={gen} name={name} selected={selected} taken={n} queued={selected-n} "
+                        f"dropped=0 isolated={n} reclaimed={reclaimed} "
+                        f"direct=0 kswapd={n} fallback=0")
+        fields = "reason accepted priority age_mask " + keys("before") + " cap_anon cap_file " + keys("want") + " " + keys("left")
+        rows += [f"QD_DONE gen={gen} pageout={a-cached}",
+                 f"QD_BG_STOP gen={gen} " + " ".join(k+"=0" for k in fields.split())]
+        return "\n".join(rows)
+
+    def test_service_budget(self):
+        from check_quota_daemon import amounts, verify_daemon
+        for b, wanted in ((0, (0, 0)), (1, (0, 1)), (2, (1, 1)), (512, (96, 288)),
+                          (513, (128, 257)), (1024, (256, 512)), (1025, (384, 385)),
+                          (2048, (768, 768))):
+            self.assertEqual(amounts("bg-flex", b, volume=75, clean=False), wanted)
+        self.assertEqual(amounts("bg-flex", 1, volume=50, clean=True), (1, 0))
+        for options in (dict(service=49), dict(service=101), dict(service=75.5),
+                        dict(service=75, cycle=True), dict(service=75, probe=True),
+                        dict(service=75, node_pages=0), dict(service=75, volume=75)):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                verify_daemon(None, "bg-follow", stop=True, refresh=True, **options)
+
+    def test_service(self):
+        sizes = [5100, 2180, 2077, 1737]
+        end = "QD_REFRESH gen=0 again=0 busy=0 intr=0\nQD_STOP staged=1 retired=1 retries=0"
+        for suffix, percent, a, f in (("", None, 64, 32), ("-half", 50, 32, 16)):
+            sample = self.flex_generation(1, self.service[suffix], sizes, a, f, cached=a)
+            log = sample + "\n" + end
+            entry, = verify_text(log, "bg-service", percent)
+            self.assertEqual(entry["service"], percent or 100)
+            self.assertEqual(entry["anon_fifo"][:a], [8, 9] * (a // 2))
+            with self.assertRaises(ValueError):
+                verify_text(log, "bg-service", 100 if percent else 50)
+        cold = self.flex_generation(1, self.service["-cold"], sizes, 18, 54)
+        warm = self.flex_generation(2, self.service["-next"], sizes, 48, 24, cached=48)
+        # With a native budget of 96 the cold table needs 54 file pages,
+        # one above this pass's cap. The next generation has clean swap.
+        cold = cold.partition("QD_BG_STOP ")[0].replace("reason=timer", "reason=pri") + (
+            "QD_BG_STOP gen=1 reason=9 accepted=1 priority=4 age_mask=3 "
+            "before_anon=64 before_file=32 before_active=64 before_active_anon=64 cap_anon=96 cap_file=53 "
+            "want_anon=18 want_file=54 want_active=32 want_active_anon=32 "
+            "left_anon=5082 left_file=2158 left_active=2045 left_active_anon=1657")
+        log = "\n".join((cold, warm, end.replace("=1", "=2")))
+        first, second = verify_text(log, "bg-service", 75)
+        self.assertEqual(first["stop"]["reason"], 9)
+        self.assertEqual(first["anon_fifo"], first["anon_raw"])
+        self.assertEqual(second["offers"], [5100, 2180, 2333, 1801])
+        self.assertEqual(second["anon_fifo"][:48], [8, 9] * 24)
+        for old, new in (("QD_VOLUME gen=1 percent=75", "QD_VOLUME gen=1 percent=100"),
+                         ("QD_VOLUME gen=2 percent=75\n", ""), ("policy=bg-flex", "policy=bg-service"),
+                         ("seq_file=13 hash=", "seq_file=13 hash=0"), ("alt_hash=", "alt_hash=0"),
+                         ("QD_FIRST gen=1 window=0 mask=0", "QD_FIRST gen=1 window=0 mask=1"),
+                         ("cap_file=53", "cap_file=54"), ("want_anon=18 want_file=54", "want_anon=24 want_file=72"),
+                         ("reason=9", "reason=8"), ("assigned_anon=48", "assigned_anon=47")):
+            self.assertIn(old, log)
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                verify_text(log.replace(old, new, 1), "bg-service", 75)
+        for a, f in ((0, 0), (24, 72), (48, 24)):
+            wrong = self.flex_generation(1, self.service["-cold"], sizes, a, f)
+            with self.subTest(a=a, f=f), self.assertRaises(ValueError):
+                verify_text(wrong + "\n" + end, "bg-service", 75)
+
+    def test_cycle(self):
         from check_quota_daemon import amounts, verify_daemon
 
         def replay(text, probe=False):
@@ -374,31 +455,7 @@ class TestQuotaDaemon(unittest.TestCase):
             self.assertIsNone(next(lines, None))
             return result
 
-        def generation(gen, offers, sizes, a, f, cached=0):
-            reason = "timer" if gen == 1 else "stop"
-            allow = "".join(f"{((1 << sizes[2]) - 1) >> i & (2**64-1):016x}" for i in range(0, 2688, 64))
-            saved = "00000000ffffffff" + "0" * 656
-            rows = [f"QD_REFRESH gen={gen} again=0 busy=0 intr=0", offers.rstrip(),
-                    f"QD_FOLLOW gen={gen} allow={allow} saved={saved}",
-                    f"QD_NODE_AGE gen={gen} pages=32 calls=1 before=32 assigned=32 taken=32 isolated=32 aged=32",
-                    f"QD_RETIRE gen={gen} reason={reason} waits=0 count=1 overflow=0",
-                    f"QD_ROW gen={gen} idx=0 before_anon=64 before_file=32 cap_anon=96 cap_file=96 "
-                    f"priority=4 assigned_anon={a} assigned_file={f} taken_anon={a} taken_file={f} "
-                    f"isolated_anon={a} isolated_file={f} reclaimed_anon={cached} reclaimed_file={f} pageout={a-cached}"]
-            for age in ("QD_AGE", "QD_AGE_ANON"):
-                rows.append(f"{age} gen={gen} idx=0 before=64 assigned=32 taken=32 isolated=32 aged=32")
-            rows.append(f"QD_TAIL gen={gen} calls=1 before=32 assigned=16 taken=16 isolated=16 aged=16 reserved=0")
-            for name, n, selected in zip(("anon", "file", "active", "active_anon"), (a, f, 32, 80), sizes):
-                selected += 32 if name == "file" else 0
-                reclaimed = {"anon": cached, "file": f}.get(name, 0)
-                rows.append(f"QD_CLASS gen={gen} name={name} selected={selected} taken={n} queued={selected-n} "
-                            f"dropped=0 isolated={n} reclaimed={reclaimed} "
-                            f"direct=0 kswapd={n} fallback=0")
-            fields = "reason accepted priority age_mask " + keys("before") + " cap_anon cap_file " + keys("want") + " " + keys("left")
-            rows += [f"QD_DONE gen={gen} pageout={a-cached}",
-                     f"QD_BG_STOP gen={gen} " + " ".join(k+"=0" for k in fields.split())]
-            return "\n".join(rows)
-
+        generation = self.flex_generation
         first = generation(1, self.logs["bg-follow"].partition("QD_RETIRE ")[0], [2688]*4, 24, 72)
         second = generation(2, self.flex, [5100, 2180, 2077, 1737], 64, 32, cached=64)
         end = "QD_REFRESH gen=0 again=0 busy=0 intr=0\nQD_STOP staged=2 retired=2 retries=0"
