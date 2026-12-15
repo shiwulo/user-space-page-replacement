@@ -9,6 +9,8 @@ with zero data addresses. The [daemon](review/daemon-access-feed.md) uses
 PTE young and randomizes ties. Separate [host Linux PEBS measurements](review/qemu-host-pebs.md)
 identified hot pages in TCG. The [three-minute test](review/qemu-pebs-minute.md)
 checks page identity and byte offsets as the guest switches hot pages every minute.
+Its standalone runner records private raw perf windows for offline replay,
+including event attributes, clock conversion and QEMU reverse lookups.
 The [timed file reclaim test](review/pebs-minute-reclaim.md) repeats that
 A → B → A pattern on a read-only disk. Each strategy runs for three minutes
 in one TCG guest, with a fresh cgroup and daemon for each interval.
@@ -20,6 +22,10 @@ An [optional deferred LRU insertion test](review/deferred-lru-add.md)
 tracks file pages still pending on the faulting CPU after readback.
 Both three-minute runs recognized all 96 refaults and reproduced the
 original victim order. The boot option defaults to off.
+The [late access experiment](review/charge-renewal.md) changes which pages are
+hot after nomination. The daemon can withdraw an expired offer and refresh
+the PTE inventory before selecting again. The guest traces the actual retry
+decision at the allocating task and separates native from user-selected frees.
 In a separate [paired memory.max test](review/host-pebs-selection.md),
 the daemon uses corroborated host PEBS hits to protect hot file pages
 accessed through a second mapping. Optional [same-boot kernel stacks](review/host-pebs-selection.md#同一次開機的核心回傳與呼叫堆疊)

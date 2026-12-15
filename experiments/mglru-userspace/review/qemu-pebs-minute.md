@@ -2,7 +2,32 @@
 
 2026-12-15。在同一次 QEMU TCG 開機中，客體把存取目標依序切為 A → B → A。**九個取樣窗都辨識出當時的熱區。** 每分鐘預期的八個頁面全都被取到，冷區命中與頁內位移錯誤均為零。此測試針對[主機 Linux PEBS 到客體實體位址的換算](qemu-host-pebs.md)，沒有施加回收壓力。
 
-## 最新核心的獨立重跑
+## 逐筆原始資料重播
+
+2026-12-15，使用 Linux 客體核心 `6e889b0a2` 和獨立位址測試 `a0b7221b5`，腳本執行權限已於 `c537c74f5` 恢復。九窗共保存 **3,078 筆**主機精確使用者態樣本，資料位址皆非零。257 筆落於受查 RAM 範圍，逐筆反查吻合。216 筆在指定熱頁，41 筆在測試頁之外，另有 2,821 筆在受查 RAM 範圍之外。客體執行 180.002586012 秒。冷頁命中、頁內位移錯誤、遺失與溢位均為 0。
+
+| 熱區 | 切換時間（客體秒） | 精確樣本 | RAM 反查 | A 命中 | B 命中 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A | 0.000435840 | 1,177 | 90 | 72 | 0 |
+| B | 60.000283295 | 963 | 83 | 0 | 71 |
+| A | 120.000333756 | 938 | 84 | 73 | 0 |
+
+原始格式限此獨立測試。[主機輔助程式](../source/host-vcpu-perf.c)開啟 TID、TIME 與 ADDR，每筆含標頭共 32 bytes，先核對目標執行緒，經本機管線交給[一般使用者控制程式](../source/qemu_minute.py)。`minute.perf` 保留完整取樣記錄，本次為 98,496 bytes。`minute-proof.jsonl` 保留事件屬性、讀值、啟停邊界、CPU 執行緒與映射資訊、客體登記頁號和逐筆反查回覆。檔案權限 0600，存放於 0700 目錄。原始記錄含敏感位址，未提交 Git。
+
+直接指定 CLOCK_MONOTONIC 的先導測試發生節流，未採用。另一次先導發現 perf 預設時鐘與主機單調時鐘有偏差。[重播程式](../source/check_minute_raw.py)使用每個視窗實測的四次 TSC 與 perf mmap 中的 time_zero、time_mult、time_shift，核對啟用前後、停用前後的時間。所有樣本位於外側界線內。第七窗有 1 筆在內外界線之間，該位址在受查 RAM 之外。九窗的事件啟用與執行時長皆相等。這些時間是 perf 樣本欄位，無法單靠該欄證明每筆指令的硬體執行時刻。
+
+重播另核對每筆 QEMU 主機 PID 與 vCPU 0 執行緒，客體歸屬依據是本次負載登記的頁框及指定讀取位移。此證據僅涵蓋獨立位址測試，沒有將原始事件套用至其他開機的 victim 判定。前面各輪的舊版紀錄只有彙總可查，重播時會顯示 `aggregate_only`。
+
+```text
+5fc3daac133ef5f2eb087cf9cba99ba598411c2ac40377e03ae5ed27d5bbccf9  minute.perf
+f1b776289ec98ed82938342f2e58194159517594ad836fe9c7c8445531d7b5a6  minute-proof.jsonl
+5ea22d55d8d8a3307b4c7b854e4f8031d47a32689630bc2656075a01c8622fba  serial.raw
+d39b1a7dddba9adb1e9a27411638b05b064bc5fcd7bd99b2391ade221f66ef61  minute.log
+```
+
+從乾淨匯出重驗這次長測，再跑一次短測，兩者均通過。把長測副本的一筆 RAM 樣本分別改成不同執行緒、零時間戳或錯誤的頁內位移，重算該窗及整份檔案的雜湊後，三組反例仍被拒絕。嚴格模式也拒絕舊的彙總資料。
+
+## 核心 bdc0acefa 的彙總重跑
 
 使用與[常駐回收實驗](deferred-lru-add.md)相同的 `bdc0acefa` 核心，另外開機只測位址。客體執行 **180.002659356 秒**。九窗共取得 3,047 筆精確樣本。落在受查 RAM 範圍的 255 筆均經 QEMU 反查吻合，其中 217 筆落在預期的熱頁，38 筆位於測試頁以外。冷頁命中、頁內位移錯誤、遺失與溢位均為 0。
 
@@ -60,10 +85,10 @@ export KERNEL BUSYBOX QEMU
 python3 -B "$src/test_minute.py"
 cd "$(mktemp -d)"
 "$src/run-access-minute.sh" minute | tee summary.log
-python3 -B "$src/check_minute.py" minute "$(head -1 summary.log)"
+python3 -B "$src/check_minute.py" --require-raw minute "$(head -1 summary.log)"
 ```
 
-[啟動腳本](../source/run-access-minute.sh)預設跑滿三分鐘。`quick` 僅供 3 × 3 秒的連線檢查。首行為本次獨立輸出目錄，`minute.log` 有每個窗的 16 個分頁計數，`serial.raw` 有客體切換與結束紀錄。原始主機位址及客體頁號只在本機通訊時使用。雜湊可查檔案完整性，離線重播不重建當時的位址映射。
+[啟動腳本](../source/run-access-minute.sh)預設跑滿三分鐘。`quick` 僅供 3 × 3 秒的連線檢查。以一般帳號執行，首行為私有輸出目錄。`minute.log` 有每個窗的 16 個分頁計數，`serial.raw` 有客體切換與結束紀錄。新版同時保存逐筆原始檔，使用 `--require-raw` 會拒絕僅有彙總的舊資料。
 
 第一次三分鐘測試的 SHA-256
 

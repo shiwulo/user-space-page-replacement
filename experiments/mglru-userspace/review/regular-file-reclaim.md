@@ -33,6 +33,8 @@ off 保留空閒 ring，不啟動 daemon，不使用 seed 選頁。兩個 off �
 
 ## 立即回傳與可延後的部分
 
+另見[提名之後才變熱的檔案頁](charge-renewal.md)。後續實驗在負載時鐘的 900 ms 新增讀取，逐頁檢查當下的 recent 遮罩，並在核心配置端核對配額餘量和實際重試分支。
+
 第一波核心堆疊含 `handle_mm_fault → try_charge_memcg → try_to_free_mem_cgroup_pages → do_try_to_free_pages → shrink_node → shrink_lruvec → ub_ring_reclaim`，略去中間輔助函式。診斷開機會將限次 printk 及 dump_stack 寫入核心日誌，客體結束前將日誌傾印至另一個序列埠。這份證據不包含 vmcore。
 
 | 位置 | 立即依賴 | 本次證據與界線 |
