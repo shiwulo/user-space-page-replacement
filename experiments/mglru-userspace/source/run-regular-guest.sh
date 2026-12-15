@@ -7,6 +7,8 @@ src=$(cd "$(dirname "$0")" && pwd)
 mode=${1:-}
 seed=${UPAGER_TIE_SEED:-12345}
 [[ $# == 1 && ( $mode == regular-scope || $mode == regular-cold[01] ||
+    $mode == regular-rejoin || $mode == regular-rejoin-off ||
+    $mode == regular-rejoin-close || $mode == regular-rejoin-quiet ||
     $mode == regular-live[01] || $mode == regular-off[01] ) ]] || exit 2
 [[ $seed =~ ^(0|[1-9][0-9]{0,9})$ && $seed -le 4294967295 ]] || exit 2
 run=$(mktemp -d "$PWD/regular-run.XXXXXXXX")
@@ -20,7 +22,15 @@ cp "$src/regular-init" root/init
 chmod 700 root/init
 printf '%s %s\n' "$mode" "$seed" >root/run-case
 cc=("${CC:-gcc}" -std=gnu11 -O2 -Wall -Wextra -Werror -static -Iinclude)
-if [[ $mode == regular-scope ]]; then
+extra=
+if [[ $mode == regular-rejoin* ]]; then
+    "${cc[@]}" "$src/regular-rejoin.c" "$src/upager_ring.c" -o root/bin/regular-rejoin
+    rejoin=1
+    trace=1
+    if [[ $mode == regular-rejoin-off ]]; then rejoin=0; fi
+    if [[ $mode == regular-rejoin-quiet ]]; then trace=0; fi
+    extra=" upager_inventory_trace=$trace upager_lru_rejoin=$rejoin"
+elif [[ $mode == regular-scope ]]; then
     "${cc[@]}" "$src/regular-scope.c" "$src/upager_ring.c" -o root/bin/regular-scope
 else
     if [[ $mode == regular-cold[01] ]]; then
@@ -47,10 +57,11 @@ timeout -k 5 90 "${QEMU:-qemu-system-x86_64}" \
     -kernel bzImage -initrd initrd.gz -serial stdio -serial file:kernel.dump \
     -drive file=swap.raw,if=virtio,format=raw,cache=none \
     -drive file=data.raw,if=virtio,format=raw,readonly=on \
-    -append 'console=ttyS0 rdinit=/init loglevel=3 upager_lab_driver=1 upager_pressure_guest=1 transparent_hugepage=never oops=panic panic=1 upager_reclaim_trace=1' \
+    -append "console=ttyS0 rdinit=/init loglevel=3 upager_lab_driver=1 upager_pressure_guest=1 transparent_hugepage=never oops=panic panic=1 upager_reclaim_trace=1$extra" \
     </dev/null >serial.raw 2>qemu.err
 sha256sum serial.raw kernel.dump >manifest.after
 case "$mode" in
+    regular-rejoin*) exec python3 -B "$src/check_regular_rejoin.py" . ;;
     regular-live*|regular-off*) exec python3 -B "$src/check_regular_live.py" . ;;
     *) exec python3 -B "$src/check_regular.py" . ;;
 esac
