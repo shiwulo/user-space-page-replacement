@@ -10,9 +10,11 @@ import struct
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import MagicMock, Mock, patch
+from xml.etree import ElementTree
 
 from check_minute import NS, verify
 from check_minute_raw import MASK, PERF_FILE, PROOF_FILE, RING, clock_bounds, private_directory
+from plot_minute import plot
 from qemu_minute import capture, minute
 from test_minute import BASE, FRAMES, Monitor, records
 from test_qemu_host_perf import replies
@@ -52,7 +54,7 @@ def manifest(phase, names):
         f"{sha256(Path(n).read_bytes()).hexdigest()}  {n}\n" for n in names))
 
 
-def fixture():
+def fixture(seconds=3):
     peer = MagicMock()
     peer.getsockopt.return_value = struct.pack("3i", TGID, 1000, 1000)
     channel = peer.makefile.return_value.__enter__.return_value
@@ -64,10 +66,11 @@ def fixture():
                                  {"cpu-index": 1, "thread-id": TID + 1}]
     layout = replies(BASE)
     machine.hmp.side_effect = lambda cmd: layout[cmd] if cmd in layout else Monitor(0).hmp(cmd)
-    times = [ORIGIN + (2 * i + 1) * NS // 2 for i in range(9)]
+    times = [ORIGIN + (2 * i + 1) * seconds * NS // 6 for i in range(9)]
     wire = b"READY errno=0\n" + b"".join(packet(i, t) for i, t in enumerate(times, 1))
     with patch("qemu_minute.subprocess.Popen") as popen, \
-            patch("qemu_minute.time.monotonic_ns", side_effect=[ORIGIN, *times, ORIGIN + 9 * NS]):
+            patch("qemu_minute.time.monotonic_ns",
+                  side_effect=[ORIGIN, *times, ORIGIN + 3 * seconds * NS]):
         proc = popen.return_value.__enter__.return_value
         proc.stdin, proc.stdout = BytesIO(), BytesIO(wire)
         proc.wait.return_value = proc.poll.return_value = 0
@@ -77,9 +80,10 @@ def fixture():
     Path("root/bin").mkdir(parents=True)
     for name in before:
         Path(name).touch()
-    Path("root/init").write_text("# UPAGER_MINUTE_RAW=1\n/bin/access-minute quick\n")
+    suffix = " quick" if seconds == 3 else ""
+    Path("root/init").write_text(f"# UPAGER_MINUTE_RAW=1\n/bin/access-minute{suffix}\n")
     manifest("before", before)
-    Path("serial.raw").write_text(records(3)[0])
+    Path("serial.raw").write_text(records(seconds)[0])
     return b"".join(call.args[0] for call in channel.write.call_args_list)
 
 
@@ -116,6 +120,32 @@ class ReplayTest(unittest.TestCase):
         for secret in (b"PERF2", b"MAP ", b" pages=", b"%05x" % FRAMES[0],
                        b"%x" % BASE, b"%d" % TID, b"%d" % TGID):
             self.assertNotIn(secret, public)
+
+    def test_minute_plot(self):
+        self.replay()
+        with self.assertRaisesRegex(ValueError, "launch mode"):
+            plot(Path.cwd())
+        with TemporaryDirectory() as tmp:
+            here = Path.cwd()
+            os.chdir(tmp)
+            try:
+                fixture(60)
+                manifest("after", ["serial.raw", "minute.log", PERF_FILE, PROOF_FILE])
+                svg = plot(Path.cwd())
+                root = ElementTree.fromstring(svg)
+                for i in range(9):
+                    row = root.find(f".//*[@id='window-{i+1}']")
+                    hits = [int(t.text) for t in row.findall("{*}text")]
+                    expected = [1]*8 + [0]*8
+                    self.assertEqual(hits, expected[::-1] if 3 <= i < 6 else expected)
+                self.assertIn("九窗合計 72 筆", svg)
+                self.assertNotIn(f"{BASE:x}", svg)
+                Path(PERF_FILE).write_bytes(self.raw[:-32])
+                manifest("after", ["serial.raw", "minute.log", PERF_FILE, PROOF_FILE])
+                with self.assertRaises(ValueError):
+                    plot(Path.cwd())
+            finally:
+                os.chdir(here)
 
     def test_mutated_records_with_updated_hashes(self):
         for offset, value in [(0, 2), (4, 1), (5, 0), (6, 24), (8, 77), (12, 88),

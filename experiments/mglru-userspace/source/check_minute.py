@@ -23,6 +23,11 @@ def attest(run, filename, names):
 
 
 def parse(mode, guest, host):
+    results, duration, _ = parse_windows(mode, guest, host)
+    return results, duration
+
+
+def parse_windows(mode, guest, host):
     require(mode in ("quick", "minute"), "specify quick or minute")
     seconds = 3 if mode == "quick" else 60
     require(guest.count("MINUTE_BOOT ") == 1 and not re.search(
@@ -32,6 +37,7 @@ def parse(mode, guest, host):
     lines = host.splitlines()
     require(len(lines) == 20 and lines[0] == "READY errno=0", "incomplete host")
     results = []
+    windows = []
     previous = 0
     for epoch, group in enumerate("ABA"):
         idx = 1 + 4 * epoch
@@ -68,6 +74,7 @@ def parse(mode, guest, host):
             hot, cold = (hits[:8], hits[8:]) if group == "A" else (hits[8:], hits[:8])
             require(sum(hits) <= ram and not any(cold), "hit in the cold set or excess samples")
             require(sum(hot) >= 8 and sum(bool(x) for x in hot) >= 4, "insufficient hot samples")
+            windows.append((int(guest_row[1]), group, tuple(hits)))
             bins = [a + b for a, b in zip(bins, hits)]
             samples += n
             roundtrips += checked
@@ -78,10 +85,10 @@ def parse(mode, guest, host):
     finished = re.fullmatch(r"FINISHED host_ns=(\d+)", lines[-1])
     require(finished and previous < int(finished[1]) and
             abs(int(finished[1]) - int(end[1])) <= NS // 2, "host completion time")
-    return results, int(end[1])
+    return results, int(end[1]), windows
 
 
-def verify(mode, run, require_raw=False):
+def read_verified(mode, run, require_raw=False):
     attest(run, "manifest.before", ["bzImage", "initrd.gz", "host-vcpu-perf", "root/init",
                                     "root/bin/access-minute", "root/bin/busybox"])
     init = (run / "root/init").read_text("ascii").splitlines()
@@ -97,14 +104,20 @@ def verify(mode, run, require_raw=False):
     command = "/bin/access-minute" + (" quick" if mode == "quick" else "")
     require(init[-1:] == [command], "guest launch mode")
     host = (run / "minute.log").read_text("ascii")
-    results, duration = parse(mode, (run / "serial.raw").read_text("ascii", errors="replace"),
-                              host)
+    guest = (run / "serial.raw").read_text("ascii", errors="replace")
+    results, duration, windows = parse_windows(mode, guest, host)
     if raw:
         count, edges, multiplexed = verify_raw(run, host)
-        print(f"evidence=raw source=host_tcg perf_clock=default_tsc samples={count} "
-              f"edge_samples={edges} multiplexed_windows={multiplexed}")
+        evidence = (f"evidence=raw source=host_tcg perf_clock=default_tsc samples={count} "
+                    f"edge_samples={edges} multiplexed_windows={multiplexed}")
     else:
-        print("evidence=aggregate_only")
+        evidence = "evidence=aggregate_only"
+    return results, duration, windows, evidence
+
+
+def verify(mode, run, require_raw=False):
+    results, duration, _, evidence = read_verified(mode, run, require_raw)
+    print(evidence)
     for group, when, n, checked, bins in results:
         print(f"group={group} switch_ns={when} samples={n} roundtrips={checked} "
               f"A={sum(bins[:8])} B={sum(bins[8:])} matched={sum(bins)}")
