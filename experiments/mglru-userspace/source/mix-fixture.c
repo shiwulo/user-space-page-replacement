@@ -297,6 +297,45 @@ static void collect_history(int ready, unsigned begin, unsigned end)
 	}
 }
 
+/* An idle first ticket, then reject the update before publishing another.
+ * Keep the empty writer open through waitpid so EOF cannot mask a wait.
+ */
+static void history_guards(const char *policy)
+{
+	for (unsigned i = 0; i < 3; i++) {
+		int status;
+		char line[1024];
+
+		check(!pipe2(feed, O_NONBLOCK | O_CLOEXEC), "guard feed");
+		pid_t pid = launch_quota(policy, 1, target_node, "/quota.log");
+
+		close(feed[0]);
+		check(wait_staged(1) == 1, "guard first ticket");
+		if (i == 1)
+			close(feed[1]);
+		if (i == 2)
+			check(write(feed[1], "4096,", 5) == 5, "truncated update");
+		pid_t done = 0;
+
+		for (unsigned poll = 0; poll < 500 && !done; poll++) {
+			done = waitpid(pid, &status, WNOHANG);
+			if (!done)
+				usleep(10000);
+		}
+		check(done == pid && WIFEXITED(status) && WEXITSTATUS(status) == 1, "history refusal");
+		if (i != 1)
+			close(feed[1]);
+		feed[0] = feed[1] = -1;
+		FILE *log = fopen("/quota.log", "r");
+
+		check(log != NULL, "history guard log");
+		while (fgets(line, sizeof(line), log))
+			fputs(line, stdout);
+		check(!ferror(log) && !fclose(log) && !unlink("/quota.log"), "history guard cleanup");
+		printf("MIX_REJECT case=%u exit=%d\n", i, WEXITSTATUS(status));
+	}
+}
+
 static pid_t start_live(const char *policy, int ready, int resume)
 {
 	pid_t daemon;
@@ -379,8 +418,9 @@ int main(int argc, char **argv)
 	int stop = argc == 2 && !strcmp(argv[1], "kswapd-bg-stop");
 	int trim = argc == 2 && !strcmp(argv[1], "kswapd-bg-trim");
 	int file_only = argc == 2 && !strcmp(argv[1], "kswapd-bg-file");
+	int history_guard = argc == 2 && !strcmp(argv[1], "kswapd-bg-historyguard");
 	if (argc == 2)
-		prefix = !strcmp(argv[1], "kswapd-bg-lfu-live") ? 2 :
+		prefix = history_guard || !strcmp(argv[1], "kswapd-bg-lfu-live") ? 2 :
 			 !strcmp(argv[1], "kswapd-bg-lru-live") ? 1 : 0;
 	int flip = argc == 2 && (!strcmp(argv[1], "kswapd-bg-lfu-flip") ||
 				 !strcmp(argv[1], "kswapd-bg-lru-flip"));
@@ -392,7 +432,7 @@ int main(int argc, char **argv)
 			trace_pages[j] = trace_pages[j] == 4096 ? 5120 : 4096;
 	int probe_low = argc == 2 && !strcmp(argv[1], "kswapd-bg-probe-low");
 	int probe_high = argc == 2 && !strcmp(argv[1], "kswapd-bg-probe-high");
-	const char *one = prefix ? argv[1] + 7 : history_run ? (lfu ? "bg-lfu" : "bg-lru") : probe_low || (argc == 2 && !strcmp(argv[1], "kswapd-bg-keep-low-one")) ?
+	const char *one = history_guard ? "bg-lfu-live" : prefix ? argv[1] + 7 : history_run ? (lfu ? "bg-lfu" : "bg-lru") : probe_low || (argc == 2 && !strcmp(argv[1], "kswapd-bg-keep-low-one")) ?
 			  "bg-keep-low" : probe_high || (argc == 2 && !strcmp(argv[1], "kswapd-bg-keep-high-one")) ?
 			  "bg-keep-high" : NULL;
 	int positions = argc == 2 && (one || !strcmp(argv[1], "kswapd-bg-keep-low") ||
@@ -648,6 +688,8 @@ int main(int argc, char **argv)
 			if (endguard)
 				span_guards(ctl, cg, z.fi / PAGE, offsetguard ? disk : -1);
 			check(!unlink("/quota.log"), "clear retired log");
+			if (history_guard)
+				history_guards(span);
 			pid_t follow = prefix ? start_live(span, ready[0], resume[1]) :
 				start_quota(span ? span : file_only ? "bg-file" : trim ? "bg-trim" : carry ? "bg-compact-stop" : "bg-compact", 1);
 

@@ -60,10 +60,13 @@ def verify_bg(take, suite):
     expiry = audit or remap or suite == "kswapd-bg-reuse-expire"
     probe = suite in ("kswapd-bg-probe-low", "kswapd-bg-probe-high")
     flip = suite in ("kswapd-bg-lfu-flip", "kswapd-bg-lru-flip")
-    recorded = flip or suite[7:] in HISTORY
+    history_guard = suite == "kswapd-bg-historyguard"
+    recorded = history_guard or flip or suite[7:] in HISTORY
     one = recorded or probe or suite in ("kswapd-bg-keep-low-one", "kswapd-bg-keep-high-one")
     policy = "bg-reuse-audit" if audit else "bg-reuse-new" if expiry else suite[7:]
-    if flip:
+    if history_guard:
+        policy = "bg-lfu-live"
+    elif flip:
         policy = policy[:-5]
     elif probe:
         policy = policy.replace("probe", "keep")
@@ -118,6 +121,16 @@ def verify_bg(take, suite):
             check(knob["before"] > 0 and knob["active"] == 0, knob)
         if keep:
             before = resident(take, 0)
+        guard_seq = g["seq_anon"] + 16
+        if history_guard:
+            for i, error in enumerate((11, 22, 22)):
+                ticket, = verify_daemon(take, policy, stop=True, reject=error)
+                check(ticket["reason"] == "timer" and not ticket["count"] and
+                      not ticket["tail"]["calls"] and ticket["history"] == events[:2] and
+                      set(ticket["offsets"]) <= before and ticket["saved"] == events[1] and
+                      ticket["first_seq"] >= guard_seq, suite)
+                guard_seq = ticket["first_seq"] + 13
+                check(take("MIX_REJECT ") == f"MIX_REJECT case={i} exit=1", suite)
         if policy in LIVE:
             check(take("MIX_HISTORY ") == trace, suite)
         check(take("MIX_COMPACT ") == "MIX_COMPACT large_errno=11", suite)
@@ -140,7 +153,7 @@ def verify_bg(take, suite):
         retired_live = not expiry and policy in LONG and fresh[1]["reason"] == "stop"
         reason = "pri" if carry and not retired_live else "stop"
         check([t["reason"] for t in fresh] == ["timer", reason] and
-              fresh[0]["first_seq"] >= g["seq_anon"] + 16, suite)
+              fresh[0]["first_seq"] >= guard_seq, suite)
         expected = [0, 2240, 0, 0] if files else [768] * 4
         if span:
             available = z["inactive_file"] // PAGE

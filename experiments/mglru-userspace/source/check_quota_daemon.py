@@ -154,7 +154,7 @@ def retained(ids, policy, history):
     return max(ids, key=lambda v: (history.count(v) if policy.startswith("bg-lfu") else 0, last.get(v, -1)))
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     result = []
@@ -190,7 +190,12 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False):
             retries += retry["again"] + retry["busy"] + retry["intr"]
             line = take("QD_")
             check(retry["gen"] == (0 if line.startswith("QD_STOP ") else len(result) + 1), retry)
+        if reject is not None and result:
+            check(policy in LIVE and len(result) == 1 and
+                  line == f"QD_REJECT gen=2 history_errno={reject}", line)
+            return result
         if line.startswith("QD_STOP "):
+            check(reject is None, line)
             end = fields(line, "staged retired retries")
             check(end["staged"] == end["retired"] == len(result), end)
             check(not refresh or retries == end["retries"], end)

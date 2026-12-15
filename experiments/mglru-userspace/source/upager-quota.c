@@ -957,8 +957,15 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			order_anon(&buf.ordered, q, p);
 		if (!rc && (p == BG_REUSE_NEW || p == BG_REUSE_AUDIT))
 			allow_new(&buf.reuse, q);
-		if (!rc && gen == 1 && live_mode(p))
+		if (!rc && gen == 1 && live_mode(p)) {
 			rc = update_history(history_fd);
+			if (rc) {
+				if (close(fd))
+					return errno;
+				printf("QD_REJECT gen=2 history_errno=%d\n", rc);
+				return rc;
+			}
+		}
 		if (!rc && disk >= 0)
 			rc = file_offsets(fd, disk, q, &r, gen + 1, p);
 		if (!rc && conserve_file)

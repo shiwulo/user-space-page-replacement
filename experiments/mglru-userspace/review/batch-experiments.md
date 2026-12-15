@@ -2407,3 +2407,11 @@ bg-lfu-live、bg-lru-live 沿用原有映射與初始歷史。新增 --history-f
 - kswapd-bg-lfu-live 符合序列 `a391a5194f4a6e001da65231aa1b015eb3693b1930ad10a41125a0b0e1746b3c`
 - kswapd-bg-lru-live 符合序列 `d09ee970caa5747e34ec487a0750ff20bd68f36922fa1f087387ee3cc64ca3f6`
 - kswapd-bg-lru-live 符合序列 `4853ca51cc4275b1c4ef8202648c109e10d6a1bcf9de7b910967595243648f6c`
+
+### P9 歷史更新失敗後重新取票（226）
+
+兩次獨立開機各在同一負載依次啟動三個 bg-lfu-live 程序。第一代皆閒置至計時退役。第二代分別遇到寫端仍開啟但沒有資料、寫端提前關閉、缺換行的片段。程序關閉候選 fd 後記錄錯誤 11、22、22，皆以狀態 1 離開，沒有第二代提交紀錄。第一、三例在等待程序退出期間保持寫端開啟。重播要求錯誤碼、退出狀態、第一代選擇與候選序號符合，拒絕以正常停止或第二張票替代錯誤。兩次第四個程序均成功取票並改選 4096，重讀 5120 增加 4 KiB，匿名二取均實收 639 頁。只驗證重新取得候選與後續消費，未量測失敗期間的壓力覆蓋。
+
+- 226 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
+- kswapd-bg-historyguard 符合序列 `2098175de7ea9a41413f1eef7d0c6693370d04110fc09848a8c1dbf23b3dd429`
+- kswapd-bg-historyguard 符合序列 `1e7c3ca0c32ef9c735bd75a3f29fe4fd3f8b3bfa8959e05f30077939731dd063`

@@ -95,6 +95,35 @@ class TestQuotaDaemon(unittest.TestCase):
                     verify_text(log.replace(next(x for x in log.splitlines() if x.startswith("QD_HISTORY gen=1 ")),
                                             f"QD_HISTORY gen=1 ids={bad}"), policy)
 
+    def test_failed_update(self):
+        from check_quota_daemon import verify_daemon
+
+        policy = LIVE[0]
+        first, second = self.logs[policy].split("QD_HISTORY gen=2 ", 1)
+        refusal = "QD_REJECT gen=2 history_errno=11"
+
+        def replay(text):
+            lines = iter(text.splitlines())
+
+            def take(prefix):
+                line = next(lines, "")
+                if not line.startswith(prefix):
+                    raise ValueError(line)
+                return line
+
+            result = verify_daemon(take, policy, reject=11)
+            self.assertIsNone(next(lines, None))
+            return result
+
+        self.assertEqual(len(replay(first + refusal)), 1)
+        for bad in (refusal, first, first + refusal.replace("11", "22"),
+                    first + "QD_STOP staged=1 retired=1 retries=0",
+                    first + "QD_HISTORY gen=2 " + second):
+            with self.assertRaises(ValueError):
+                replay(bad)
+        with self.assertRaises(ValueError):
+            verify_text(first + refusal, policy)
+
     def test_joint(self):
         for p in JOINT:
             log = self.logs[p]
