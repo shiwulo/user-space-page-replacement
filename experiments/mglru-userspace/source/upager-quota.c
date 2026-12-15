@@ -18,12 +18,12 @@
 enum policy {
 	ANON, FILE_FIRST, BALANCED, PLAN_ANON, PLAN_FILE, PLAN_BALANCED, PLAN_ONLY,
 	WIDE_ANON, WIDE_FILE, WIDE_BALANCED, TRI_FULL, TRI_HALF, TRI_EARLY, TRI_LIGHT, TRI_TRIM, TRI_SLIM,
-	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, BG_WIDE, PROACTIVE_HALF, BG_DEEP, PROACTIVE_AA_FULL, PROACTIVE_AA_75, BG_RESERVE, BG_ALT, BG_COMPACT, BG_TRIM, BG_FILE, BG_SPAN, BG_SPAN_HALF, BG_SPAN_CAP, BG_SPAN_FIRST, BG_SPAN_LAST, BG_PAIR, POLICY_COUNT
+	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, BG_WIDE, PROACTIVE_HALF, BG_DEEP, PROACTIVE_AA_FULL, PROACTIVE_AA_75, BG_RESERVE, BG_ALT, BG_COMPACT, BG_TRIM, BG_FILE, BG_SPAN, BG_SPAN_HALF, BG_SPAN_CAP, BG_SPAN_FIRST, BG_SPAN_LAST, BG_PAIR, BG_LONG, POLICY_COUNT
 };
 static const char *const policies[] = {
 	"anon", "file", "balanced", "plan-anon", "plan-file", "plan-balanced", "plan-only",
 	"wide-anon", "wide-file", "wide-balanced", "tri-full", "tri-half", "tri-early", "tri-light", "tri-trim", "tri-slim",
-	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75", "bg-reserve", "bg-alt", "bg-compact", "bg-trim", "bg-file", "bg-span", "bg-span-half", "bg-span-cap", "bg-span-first", "bg-span-last", "bg-pair"
+	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75", "bg-reserve", "bg-alt", "bg-compact", "bg-trim", "bg-file", "bg-span", "bg-span-half", "bg-span-cap", "bg-span-first", "bg-span-last", "bg-pair", "bg-long"
 };
 static const char *const names[] = {"anon", "file", "active", "active_anon"};
 
@@ -48,6 +48,7 @@ union wire_reply {
 	struct up_bg_file_reply files;
 	struct up_bg_span_reply span;
 	struct up_bg_pair_reply pair;
+	struct up_bg_long_reply longer;
 };
 
 static int deep_mode(enum policy p)
@@ -73,6 +74,10 @@ struct reply {
 static struct reply reply_for(union wire_reply *buf, enum policy p)
 {
 	memset(buf, 0, sizeof(*buf));
+	if (p == BG_LONG)
+		return (struct reply){ buf->longer.masks, buf->longer.anon, buf->longer.file,
+				       sizeof(buf->longer), UP_LONG_ANON_WINDOWS, UP_LONG_WINDOWS,
+				       2048, NULL, NULL };
 	if (p == BG_PAIR)
 		return (struct reply){ buf->pair.masks, buf->pair.anon, buf->pair.file,
 				       sizeof(buf->pair), UP_PAIR_ANON_WINDOWS, UP_PAIR_WINDOWS,
@@ -133,7 +138,7 @@ static int prepare(const struct up_batch_offer *q, struct reply r,
 	if (q[0].seq <= last || q[0].seq > UINT64_MAX - (r.offers - 1))
 		return EPROTO;
 	for (unsigned k = 0; k < r.offers; k++) {
-		unsigned kind = policy == BG_PAIR ? k >= r.windows :
+		unsigned kind = policy >= BG_PAIR ? k >= r.windows :
 				policy >= BG_FILE ? 1 : k / r.windows;
 		unsigned file = kind == 1 || kind == 2;
 		unsigned required = (file ? UP_BATCH_FILE : 0) | (kind >= 2 ? UP_BATCH_ACTIVE : 0);
@@ -164,7 +169,7 @@ static int prepare(const struct up_batch_offer *q, struct reply r,
 			memmove(mask + 1, mask, 7 * sizeof(*mask));
 			mask[0] = 0;
 		}
-		if ((policy == BG_SPAN_FIRST && !k) || (policy == BG_PAIR && k == r.windows))
+		if ((policy == BG_SPAN_FIRST && !k) || (policy >= BG_PAIR && k == r.windows))
 			mask[0] &= ~UINT64_C(1);
 		if (policy == BG_SPAN_LAST && k + 1 == r.offers)
 			mask[(count - 1) / 64] &= ~(UINT64_C(1) << ((count - 1) % 64));
@@ -194,7 +199,7 @@ static int prepare(const struct up_batch_offer *q, struct reply r,
 		}
 		policy = WIDE_FILE;
 	}
-	if (policy == BG_PAIR) {
+	if (policy >= BG_PAIR) {
 		/* Independent identity tables. Only one inactive class per pass. */
 		for (unsigned b = 1; b <= r.max_budget; b++)
 			r.anon[b] = r.file[b] = b;
@@ -262,13 +267,13 @@ static void staged(uint64_t gen, const struct up_batch_offer *q, struct reply r,
 			hash = (hash ^ ((pair >> j) & 255)) * UINT64_C(1099511628211);
 	}
 	unsigned capacity = 0, pair_file = 0;
-	int file_only = p >= BG_FILE && p != BG_PAIR;
+	int file_only = p >= BG_FILE && p < BG_PAIR;
 	for (unsigned k = 0; k < r.offers; k++) {
 		unsigned kind = file_only ? 1 : k / r.windows, window = k % r.windows;
 
 		if (k < r.windows)
 			capacity += p >= BG_SPAN ? file_picks(p, q[k].count) : picks_per_window(p);
-		else if (p == BG_PAIR) {
+		else if (p >= BG_PAIR) {
 			kind = 1;
 			window = k - r.windows;
 			pair_file += q[k].count - (window == 0);
@@ -288,7 +293,7 @@ static void staged(uint64_t gen, const struct up_batch_offer *q, struct reply r,
 		capacity--;
 	printf("QD_STAGED gen=%" PRIu64 " policy=%s seq_anon=%llu seq_file=%llu hash=%016" PRIx64
 	       " anon=%u file=%u", gen, policies[p], file_only ? 0ULL : q[0].seq, q[file_only ? 0 : r.windows].seq,
-	       hash, file_only ? 0 : capacity, p == BG_PAIR ? pair_file : capacity);
+	       hash, file_only ? 0 : capacity, p >= BG_PAIR ? pair_file : capacity);
 	if (r.age)
 		printf(" seq_active=%llu active=%u age_hash=%016" PRIx64,
 		       q[2 * r.windows].seq, picks_per_window(p) * r.windows, age_hash(r.age, r.max_budget));
@@ -559,6 +564,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		struct up_node_bind node = { .cgfd = cg, .nid = nid };
 		int fd = nid >= 0 ? ioctl(ctl, scope ? UP_PRE_BIND_SCOPE : UP_PRE_BIND_NODE, &node) :
 			 ioctl(ctl, proactive_mode(p) ? UP_PRE_BIND_PROACTIVE :
+			       p == BG_LONG ? UP_PRE_BIND_BG_LONG :
 			       p == BG_PAIR ? UP_PRE_BIND_BG_PAIR :
 			       p >= BG_SPAN ? UP_PRE_BIND_BG_SPAN :
 			       p == BG_FILE ? UP_PRE_BIND_BG_FILE :
@@ -730,7 +736,7 @@ int main(int argc, char **argv)
 	    (refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N (proactive policies only)] [--mapping PATH (first/last only)] [--single-wave]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N (proactive policies only)] [--mapping PATH (first/last only)] [--single-wave]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

@@ -22,7 +22,7 @@ def read_stop(take, g, policy="bg-deep", conserve=False):
     check(left == [r["left_" + k] for k in NAMES], r)
     limit = 512 if policy in ("bg-compact", "bg-trim") else 2048
     b = r["before_anon"] + r["before_file"]
-    if policy == "bg-pair":
+    if policy in ("bg-pair", "bg-long"):
         a, f = r["before_anon"], r["before_file"]
         want = (a, f) if b <= limit and not (a and f) else (0, 0)
         check([*want, 0, 0] == [r["want_" + k] for k in NAMES], r)

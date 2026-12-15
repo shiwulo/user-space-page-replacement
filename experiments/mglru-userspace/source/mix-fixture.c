@@ -297,7 +297,7 @@ int main(int argc, char **argv)
 	int file_only = argc == 2 && !strcmp(argv[1], "kswapd-bg-file");
 	int positions = argc == 2 && (!strcmp(argv[1], "kswapd-bg-span-first") ||
 					  !strcmp(argv[1], "kswapd-bg-span-last"));
-	const char *span = argc == 2 && (positions || !strcmp(argv[1], "kswapd-bg-pair") || !strcmp(argv[1], "kswapd-bg-span") ||
+	const char *span = argc == 2 && (positions || !strcmp(argv[1], "kswapd-bg-long") || !strcmp(argv[1], "kswapd-bg-pair") || !strcmp(argv[1], "kswapd-bg-span") ||
 		!strcmp(argv[1], "kswapd-bg-span-half") || !strcmp(argv[1], "kswapd-bg-span-cap")) ?
 		argv[1] + 7 : NULL;
 	int pairguard = argc == 2 && !strcmp(argv[1], "kswapd-bg-pairguard");

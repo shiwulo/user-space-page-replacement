@@ -298,6 +298,15 @@ struct up_bg_pair_reply {
 	__u16 anon[2049], file[2049], reserved[2];
 };
 
+/* Same rules as BG_PAIR, with two more inactive anon windows. */
+#define UP_PRE_BIND_BG_LONG _IOW(0xb7, 50, __s32)
+#define UP_LONG_ANON_WINDOWS 7
+#define UP_LONG_WINDOWS (UP_LONG_ANON_WINDOWS + UP_SPAN_WINDOWS)
+struct up_bg_long_reply {
+	struct up_batch_reply masks[UP_LONG_WINDOWS];
+	__u16 anon[2049], file[2049], reserved[2];
+};
+
 struct up_bg_compact_reply {
 	struct up_batch_reply masks[UP_COMPACT_WINDOWS];
 	__u16 anon[513], file[513], age[513], age_anon[513];

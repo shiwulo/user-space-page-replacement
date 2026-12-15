@@ -217,7 +217,7 @@ static int ub_pre_snapshot(struct file *file, unsigned int windows, bool backgro
 	struct lruvec *lv;
 	struct folio *f;
 	struct list_head *head, *pos;
-	bool paired = target && windows == UP_PAIR_WINDOWS;
+	bool paired = target && (windows == UP_PAIR_WINDOWS || windows == UP_LONG_WINDOWS);
 	bool span = target && windows == UP_SPAN_WINDOWS;
 	bool from_head, explicit_node = nid != NUMA_NO_NODE;
 	unsigned int seen = 0, i, count = 0;
@@ -296,7 +296,7 @@ static int ub_pre_snapshot(struct file *file, unsigned int windows, bool backgro
 	lru_add_drain();
 	spin_lock_irq(&lv->lru_lock);
 	if (paired)
-		limit = UP_PAIR_ANON_WINDOWS * UP_BATCH_MAX;
+		limit = (windows - UP_SPAN_WINDOWS) * UP_BATCH_MAX;
 	else if (t->mixed || (t->quota && !t->quota->file_only))
 		limit /= quad ? 4 : windows == UP_TRI_WINDOWS ? 3 : 2;
 next_class:
@@ -476,10 +476,11 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 	unsigned int picks_per_window = deep || file_only ? 448 : 384;
 	unsigned int max_budget = paired || deep || file_only ? 2048 : extended ? 1024 : 512;
 	bool tri = t->quota && t->windows == UP_TRI_WINDOWS;
-	unsigned int per_class = paired ? UP_PAIR_ANON_WINDOWS : t->windows / (quad ? 4 : tri ? 3 : 2);
+	unsigned int per_class = paired ? t->windows - UP_SPAN_WINDOWS : t->windows / (quad ? 4 : tri ? 3 : 2);
 	const u16 *anon = NULL, *file_budget = NULL, *age = NULL, *age_anon = NULL;
 
-	if (n != (paired ? sizeof(struct up_bg_pair_reply) :
+	if (n != (paired && t->windows == UP_LONG_WINDOWS ? sizeof(struct up_bg_long_reply) :
+		  paired ? sizeof(struct up_bg_pair_reply) :
 		  span ? sizeof(struct up_bg_span_reply) :
 		  file_only ? sizeof(struct up_bg_file_reply) :
 		  compact ? sizeof(struct up_bg_compact_reply) :
@@ -519,7 +520,14 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 		}
 	}
 	if (t->quota) {
-		if (paired) {
+		if (paired && t->windows == UP_LONG_WINDOWS) {
+			struct up_bg_long_reply *bg = (void *)r;
+
+			if (memchr_inv(bg->reserved, 0, sizeof(bg->reserved)))
+				goto invalid;
+			anon = bg->anon;
+			file_budget = bg->file;
+		} else if (paired) {
 			struct up_bg_pair_reply *bg = (void *)r;
 
 			if (memchr_inv(bg->reserved, 0, sizeof(bg->reserved)))
@@ -996,7 +1004,8 @@ static const struct file_operations ub_bound_ops = {
 static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *parent,
 		      enum lru_list lru, bool chain, bool background, unsigned int joint_cmd)
 {
-	bool paired = joint_cmd == UP_PRE_BIND_BG_PAIR;
+	bool longer = joint_cmd == UP_PRE_BIND_BG_LONG;
+	bool paired = longer || joint_cmd == UP_PRE_BIND_BG_PAIR;
 	bool span = joint_cmd == UP_PRE_BIND_BG_SPAN;
 	bool file_only = span || joint_cmd == UP_PRE_BIND_BG_FILE;
 	bool trim = joint_cmd == UP_PRE_BIND_BG_TRIM;
@@ -1021,7 +1030,7 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 		rc = PTR_ERR(ticket);
 		goto put_fd;
 	}
-	rc = ub_create(ticket, paired ? UP_PAIR_WINDOWS : span ? UP_SPAN_WINDOWS : file_only ? UP_FILE_WINDOWS : compact ? UP_COMPACT_WINDOWS :
+	rc = ub_create(ticket, longer ? UP_LONG_WINDOWS : paired ? UP_PAIR_WINDOWS : span ? UP_SPAN_WINDOWS : file_only ? UP_FILE_WINDOWS : compact ? UP_COMPACT_WINDOWS :
 		       quad ? UP_QUAD_WINDOWS : tri ? UP_TRI_WINDOWS :
 		       joint_cmd == UP_PRE_BIND_WIDE ? UP_WIDE_WINDOWS :
 		       joint_cmd ? (joint_cmd == UP_PRE_BIND_MIX ? 1 : 2) :
@@ -1100,7 +1109,8 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    cmd != UP_PRE_BIND_EARLY && cmd != UP_PRE_BIND_BUDGET &&
 	    cmd != UP_PRE_BIND_QUAD && cmd != UP_PRE_BIND_TAIL &&
 	    cmd != UP_PRE_BIND_BG_TAIL && cmd != UP_PRE_BIND_BG_WIDE &&
-	    cmd != UP_PRE_BIND_BG_PAIR && cmd != UP_PRE_BIND_BG_SPAN && cmd != UP_PRE_BIND_BG_FILE && cmd != UP_PRE_BIND_BG_COMPACT && cmd != UP_PRE_BIND_BG_TRIM &&
+	    cmd != UP_PRE_BIND_BG_LONG && cmd != UP_PRE_BIND_BG_PAIR && cmd != UP_PRE_BIND_BG_SPAN &&
+	    cmd != UP_PRE_BIND_BG_FILE && cmd != UP_PRE_BIND_BG_COMPACT && cmd != UP_PRE_BIND_BG_TRIM &&
 	    cmd != UP_PRE_BIND_BG_ALT && cmd != UP_PRE_BIND_BG_DEEP && cmd != UP_PRE_BIND_PROACTIVE &&
 	    cmd != UP_PRE_BIND_NODE && cmd != UP_PRE_BIND_SCOPE && cmd != UP_PRE_FILE_BUSY)
 		return -ENOTTY;
@@ -1143,6 +1153,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	case UP_PRE_BIND_BG_FILE:
 		rc = ub_install(memcg, NULL, LRU_INACTIVE_FILE, false, true, cmd);
 		break;
+	case UP_PRE_BIND_BG_LONG:
 	case UP_PRE_BIND_BG_PAIR:
 	case UP_PRE_BIND_BG_TRIM:
 	case UP_PRE_BIND_BG_COMPACT:

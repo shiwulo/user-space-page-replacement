@@ -2105,3 +2105,20 @@ bg-refresh 沿用命令 44。當上一次回收退役時 IF 剩餘少於 IA，da
 - kswapd-bg-pair 符合序列 `6743455967cb5bb021909de198a5e7b38ec159d4f5bbda06f1b7d93357663bb0`
 - kswapd-bg-pairguard 符合序列 `10f8624898e8108d8bdd136c62c0c0cb52db86e866b4c2b991f6ea14cea413f9`
 - kswapd-bg-span 符合序列 `b84824ffe79323a598baa032e9cdcd8515d8e8875b4cd1f9dfa1fd0870e6e00c`
+
+### P9 增加匿名頁候選（197–198）
+
+指令 50 增至七窗 3584 頁匿名候選，檔案六窗及原額規則不變。六次新開機一次第二波準備時已發生回收，拒收。四次達到 64 輪紀錄上限，未寫入第 65 列。分別為 42 輪檔案、22 輪匿名，實收 2892 頁檔案與 376 頁 swapcache，新寫出 2381 頁，票外仍實收 1133 至 1380 頁。舊指令 49 回歸一次符合。
+
+另一次 61 輪後停止，原先只接受票先退役，初判拒收。新增停止時仍有票的獨立檢查，要求無拒因、無退役等待、仍有餘額、目標群組無任何額外掃描、實收、降級或寫出。此窗的目標掃描 4960 頁與實收 3268 頁均與票內相符，另寫出 1692 頁。其餘五次未重現此結果。僅此窗對帳符合，並未證實原生路徑可以移除。
+
+- 197 映像 SHA-256 `e0bcae91e305178f74864bf26a84ed05d51b46a90270bd66f67c3a45768e8870`
+- kswapd-bg-long 失敗序列 `e84f965f881ceec672aae73a0f14fe03ef2cd1f5760a23ec5f8a59f18beab12c`
+- kswapd-bg-long 初判未涵蓋停止時仍有票，補核後回放符合，序列 `40f522c40529cc0b8a0bdae6d6ca794c63a766960f61300c6170aff105836dc4`
+- kswapd-bg-long 符合序列 `21a5cd62d6b8071939e576593779266b062c34fc1eab38e9589cd5b49983b506`
+- kswapd-bg-pair 符合序列 `8e3f1de6c90954e5cd6467c5fce12f5bf3255d68ee720332ca8c63a603be74df`
+
+- 198 映像 SHA-256 `e0bcae91e305178f74864bf26a84ed05d51b46a90270bd66f67c3a45768e8870`
+- kswapd-bg-long 符合序列 `0fb3cf199845e4250c1c78ac20f0ab22d3ace38f1446818230937f884fabc589`
+- kswapd-bg-long 符合序列 `2138a09aa946f296b7b5cc53c8b3f658225483726ed344e7a89c09f4ec430009`
+- kswapd-bg-long 符合序列 `25f4c23d9f6d92cb611914527ec1d196afee1dd2f5a9e79d2f621a7db3175701`

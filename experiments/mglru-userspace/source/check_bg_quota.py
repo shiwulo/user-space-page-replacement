@@ -14,10 +14,20 @@ def resident(take, point):
     return pages
 
 
+def stopped_long(g, c, before, after):
+    # A live ticket retired by the workload must cover every target scan.
+    a, f = g["anon"], g["file"]
+    check(not g["stop"]["reason"] and g["waits"] == 0 and a["queued"] > 0 and
+          0 < g["count"] <= 64 and c["pgscan"] == a["taken"] + f["taken"] and
+          c["pgsteal"] == a["reclaimed"] + f["reclaimed"] and
+          c["pgrefill"] == c["pgdeactivate"] == 0 and
+          after["out"] - before["out"] == g["pageout"], c)
+
+
 def verify_bg(take, suite):
     from check_refresh import NAMES, account, read_wave
     keep = suite[7:] in KEEP
-    paired = suite == "kswapd-bg-pair"
+    paired = suite in ("kswapd-bg-pair", "kswapd-bg-long")
     span = paired or suite.startswith("kswapd-bg-span")
     files = span or suite == "kswapd-bg-file"
     trim = files or suite == "kswapd-bg-trim"
@@ -58,7 +68,10 @@ def verify_bg(take, suite):
             _, _, _, w2, c2, sys2, cg2 = read_wave(take, 2, previous=(z, v), refresh=False)
             check(sys2[0] == vm[1] and cg2[0] == cg[1], "inter-wave activity")
         fresh = verify_daemon(take, suite[7:] if span else "bg-file" if files else "bg-trim" if trim else "bg-compact", stop=carry)
-        check(len(fresh) == 2 and [t["reason"] for t in fresh] == ["timer", "pri" if carry else "stop"] and
+        check(len(fresh) == 2, suite)
+        retired_live = suite == "kswapd-bg-long" and fresh[1]["reason"] == "stop"
+        reason = "pri" if carry and not retired_live else "stop"
+        check([t["reason"] for t in fresh] == ["timer", reason] and
               fresh[0]["first_seq"] >= g["seq_anon"] + 16, suite)
         expected = [0, 2240, 0, 0] if files else [768] * 4
         if span:
@@ -66,7 +79,7 @@ def verify_bg(take, suite):
             check(2560 < available < 3072, z)
             expected[1] = (available+1)//2 if suite.endswith("-half") else available
             if paired:
-                expected[0] = 2560
+                expected[0] = 3584 if suite == "kswapd-bg-long" else 2560
             if paired or keep:
                 expected[1] -= 1
             check(fresh[1]["file"]["selected"] == expected[1], suite)
@@ -88,6 +101,8 @@ def verify_bg(take, suite):
         if carry:
             t = fresh[1]
             taken = account("compact second", z, v, final, vm2, w2, c2, t, paired=paired)
+            if retired_live:
+                stopped_long(t, c2, z, final)
             if trim or guard:
                 check(not t["tail"]["calls"] and all(not t[k]["dropped"] for k in NAMES), suite)
                 if paired:
