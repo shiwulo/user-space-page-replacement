@@ -27,6 +27,9 @@ struct ub_mglru_scope {
 	u64 generation;
 	unsigned int invalidating;
 	bool stale, ring_open;
+	/* Serialised by the region mutex. Only used by inventory tracing. */
+	u16 trace_eligible, trace_off_lru;
+	u8 trace_count;
 };
 
 static void ub_mglru_revoke(struct ub_mglru_scope *s)
@@ -288,7 +291,30 @@ struct ub_mglru_walk {
 	u64 *phys;
 	unsigned long start;
 	bool file;
+	u16 off_lru;
 };
+
+static DEFINE_STATIC_KEY_FALSE(ub_trace_inventory);
+
+static int __init ub_trace_inventory_setup(char *arg)
+{
+	if (!strcmp(arg, "1"))
+		static_branch_enable(&ub_trace_inventory);
+	return 1;
+}
+__setup("upager_inventory_trace=", ub_trace_inventory_setup);
+
+/* Count the actual failed predicate. A second read could see an LRU
+ * insertion that raced the PTE walk. Do not log from inside that walk.
+ */
+static inline bool ub_mglru_on_lru(struct ub_mglru_walk *w, struct folio *f)
+{
+	bool on_lru = folio_test_lru(f);
+
+	if (static_branch_unlikely(&ub_trace_inventory) && w->file && !on_lru)
+		w->off_lru++;
+	return on_lru;
+}
 
 static int ub_mglru_pte(pte_t *ptep, unsigned long addr, unsigned long end,
 			 struct mm_walk *walk)
@@ -344,7 +370,8 @@ static int ub_mglru_pte(pte_t *ptep, unsigned long addr, unsigned long end,
 	bits |= folio_lru_refs(f) << UP_MGLRU_REFS_SHIFT;
 
 	/* Eligibility is a hint. Isolation must recheck live state. */
-	if (!lru_gen_enabled() && folio_evictable(f) && folio_test_lru(f) && !folio_test_unevictable(f) &&
+	if (!lru_gen_enabled() && folio_evictable(f) && ub_mglru_on_lru(w, f) &&
+	    !folio_test_unevictable(f) &&
 	    !folio_maybe_dma_pinned(f) && !(bits & UP_MGLRU_WRITEBACK) &&
 	    folio_mapcount(f) == 1 &&
 	    (w->file ? !(bits & UP_MGLRU_DIRTY) : folio_test_swapbacked(f)))
@@ -400,6 +427,29 @@ static bool ub_mglru_current(struct ub_mglru_scope *s)
 	return match && !css_is_dying(&s->memcg->css) && !READ_ONCE(s->stale);
 }
 
+/* Report the sampled inventory, before the ring checks its generation and
+ * publishes the delta. Correlate seq with userspace to verify delivery.
+ */
+static noinline void ub_inventory_log(struct ub_mglru_scope *s,
+				      struct ub_ring_image *out, u16 off_lru)
+{
+	unsigned int count;
+
+	if (!out->pages[1] || s->trace_count == 16)
+		return;
+	count = bitmap_weight(s->eligible + BIT_WORD(UP_MGLRU_PAGES), out->pages[1]);
+	if (s->trace_count && s->trace_eligible == count && s->trace_off_lru == off_lru)
+		return;
+	s->trace_eligible = count;
+	s->trace_off_lru = off_lru;
+	s->trace_count++;
+	pr_info("UP_INVENTORY event=%u cgid=%llu seq=%llu pages=%u eligible=%u off_lru=%u\n",
+		s->trace_count, cgroup_id(s->memcg->css.cgroup), out->seq,
+		out->pages[1], count, off_lru);
+	if (s->trace_count == 1)
+		dump_stack();
+}
+
 static int ub_mglru_sample(struct ub_mglru_scope *s, struct ub_ring_image *out)
 {
 	struct ub_region *r = s->region;
@@ -450,6 +500,8 @@ unlock:
 	mmap_read_unlock(mm);
 put:
 	mmput(mm);
+	if (static_branch_unlikely(&ub_trace_inventory) && !rc)
+		ub_inventory_log(s, out, walk.off_lru);
 	return rc;
 }
 
