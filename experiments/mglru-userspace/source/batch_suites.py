@@ -87,7 +87,7 @@ qd-direct-pool@ qd-direct-protect@ qd-direct-ratio@ qd-direct-readback@ qd-direc
 qd-direct-region@ qd-direct-renew@ qd-direct-reserve@ qd-direct-retain@ qd-direct-retry@
 qd-direct-return@ qd-direct-revisit@ qd-direct-sample@ qd-direct-shift@ qd-direct-single@
 qd-direct-stride@ qd-direct-touch@ qd-direct-tries@ qd-direct-volume@ qd-direct-watch@
-qd-direct-window@ qd-proactive-concurrent@ qd-proactive-lock@ qd-proactive-retry@
+qd-direct-window@ qd-proactive-concurrent@ qd-proactive-lane@ qd-proactive-lock@ qd-proactive-retry@
 qd-proactive-timed@
 """)
 

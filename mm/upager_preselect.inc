@@ -178,19 +178,28 @@ out:
 static void ub_try_hint(struct ub_ticket *t, bool enable)
 {
 	unsigned int slot;
+	unsigned long key = 0;
 
-	if (!t->direct_try)
+	/* Scoped proactive tickets route on the same two lruvec hints.
+	 * They never request daemon retries or own a direct miss meter.
+	 * An uncommitted close must not clear a live sibling's key.
+	 */
+	if (!t->committed || (!t->direct_try && t->scope != UB_PROACTIVE_SCOPE))
 		return;
 	if (enable) {
 		lockdep_assert_held(&ub_ticket_lock);
 		lockdep_assert_held(&ub_peer_lock);
 		t->secondary = !!ub_try_keys[0];
-		t->meter->key = (unsigned long)mem_cgroup_lruvec(t->memcg, NODE_DATA(t->nid));
+		key = (unsigned long)mem_cgroup_lruvec(t->memcg, NODE_DATA(t->nid));
+		if (t->direct_try)
+			t->meter->key = key;
+		if (!t->direct_try || t->single_try)
+			key |= UB_TRY_ONCE;
 	}
 	lockdep_assert_held(ub_lane(t));
 	slot = t->secondary;
 	rcu_assign_pointer(ub_meters[slot], enable ? t->meter : NULL);
-	WRITE_ONCE(ub_try_keys[slot], enable ? t->meter->key | (t->single_try ? UB_TRY_ONCE : 0) : 0);
+	WRITE_ONCE(ub_try_keys[slot], key);
 }
 
 static atomic64_t ub_file_busy = ATOMIC64_INIT(0);
@@ -1262,10 +1271,10 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 	struct up_pre_stats stats;
 	bool notify = false, complete;
 
-	if (cmd == UP_PRE_DIRECT_LANE) {
+	if (cmd == UP_PRE_DIRECT_LANE || cmd == UP_PRE_PROACTIVE_LANE) {
 		unsigned int lane;
 
-		if (!t->direct_try)
+		if (cmd == UP_PRE_DIRECT_LANE ? !t->direct_try : t->scope != UB_PROACTIVE_SCOPE)
 			return -EOPNOTSUPP;
 		ub_registry_lock();
 		lane = t->committed ? t->secondary : 2;

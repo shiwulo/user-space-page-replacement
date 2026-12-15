@@ -216,7 +216,9 @@ def verify_concurrent(take, suite):
     stride = bitmap or suite in ("qd-direct-stride0", "qd-direct-stride1")
     audit = touch or stride or suite in ("qd-direct-audit0", "qd-direct-audit1")
     direct_probe = audit or suite in ("qd-direct-lock0", "qd-direct-lock1")
-    probe = retry or suite in ("qd-proactive-lock0", "qd-proactive-lock1")
+    proactive_lane = suite[:-1] == "qd-proactive-lane"
+    lanes = lanes or proactive_lane
+    probe = proactive_lane or retry or suite in ("qd-proactive-lock0", "qd-proactive-lock1")
     timed = probe or suite in ("qd-proactive-timed0", "qd-proactive-timed1")
     direct = direct_probe or suite in ("qd-direct-concurrent0", "qd-direct-concurrent1")
     check(direct or timed or suite in ("qd-proactive-concurrent0", "qd-proactive-concurrent1"), suite)

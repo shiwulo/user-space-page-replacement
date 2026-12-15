@@ -18,6 +18,18 @@ class Stream:
 
 
 def damaged(raw):
+    if "START qd-proactive-lane" in raw:
+        slots = re.findall(r"^QD_LANE gen=2 slot=([01])$", raw, re.M)
+        if sorted(slots) != ["0", "1"]:
+            raise ValueError("expected two live proactive slots")
+        for slot in slots:
+            line = f"QD_LANE gen=2 slot={slot}"
+            for replacement in ("", line+"\n"+line, "QD_LANE gen=2 slot=2",
+                                f"QD_LANE gen=2 slot={1-int(slot)}", f"QD_LANE gen=1 slot={slot}"):
+                yield raw.replace(line, replacement, 1)
+        for key in ("passes", "tails", "file", "anon", "active", "active_anon"):
+            yield re.sub(rf"(?m)^(MIX_BUSY .*?\b{key}=)0\b", r"\g<1>1", raw, count=1)
+        return
     slots = re.findall(r"^QD_LANE gen=4 slot=([01])$", raw, re.M)
     if sorted(slots) != ["0", "1"]:
         raise ValueError("expected two live slots")
@@ -171,7 +183,7 @@ def damaged(raw):
 
 def replay(path):
     raw = path.read_text()
-    suite = re.search(r"(?m)^START (qd-direct-(?:lanes|single|epoch|renew|flush|rearm|readback|window|revisit|return|pool|dense|during|watch|choice|normal|four|spread|renewal|second|extend|tight|ref|stay|rise|override|native|nodes|survive|rebind|restart|resume|initial|inherit|fitlow|fithigh|fixedlow|fixedhigh|fitmid|mapctl|filemap|tune)[01])$", raw)[1]
+    suite = re.search(r"(?m)^START (qd-proactive-lane[01]|qd-direct-(?:lanes|single|epoch|renew|flush|rearm|readback|window|revisit|return|pool|dense|during|watch|choice|normal|four|spread|renewal|second|extend|tight|ref|stay|rise|override|native|nodes|survive|rebind|restart|resume|initial|inherit|fitlow|fithigh|fixedlow|fixedhigh|fitmid|mapctl|filemap|tune)[01])$", raw)[1]
     with contextlib.redirect_stdout(io.StringIO()):
         verify(Stream(raw), suite)
         count = 0

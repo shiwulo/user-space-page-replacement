@@ -558,7 +558,8 @@ struct up_direct_tries {
 struct up_direct_misses {
 	__u64 passes, tails, anon, file, active, active_anon;
 };
-/* Immutable lock slot, readable after commit on DIRECT_TRY tickets. */
+/* Immutable slot after commit on scoped proactive or direct try tickets. */
+#define UP_PRE_PROACTIVE_LANE _IOR(0xb7, 103, __u32)
 #define UP_PRE_DIRECT_LANE _IOR(0xb7, 93, __u32)
 #define UP_PRE_DIRECT_MISSES _IOR(0xb7, 92, struct up_direct_misses)
 #define UP_PRE_DIRECT_TRIES _IOR(0xb7, 88, struct up_direct_tries)

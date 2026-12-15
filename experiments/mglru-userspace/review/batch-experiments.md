@@ -3612,3 +3612,35 @@ qd-direct-inherit0、1 與 377 相同的 256 頁壓力和 75% 首票備選量。
 
 - 384 映像 SHA-256 `2b317611e620b75f72d16aa45911a0cbbac9478c4fa7a78849918f62914b9a23`
 - qd-direct-mapctl0 失敗序列 `d7f934f5c30090a87071e62c6780b258d82abb7308d5a0cff41c71b669b00112`
+
+### 385–388 · 主動回收獨立取鎖
+
+385 的背景 LFU、LRU 鏡像回歸符合各自門檻，仍有原生掃描。主動併發方向 0 通過，方向 1 的一側實際換出 180、移除檔案 531，票內僅 176、523。386 加入寫入者取鎖探針，方向 0 記錄跳過 16、31、52、57 頁的四類要求，另見票外換出 12、移除檔案 15 與降級 109。方向 1 無跳過。容許重試的兩方向都通過，方向 1 有一次重試成功。兩組失敗來自不同開機，無法從 386 確認 385 的原因。
+
+387 將 scoped proactive 納入雙槽路由，提交和撤銷沿用原本鎖序，掃描及尾端依 lruvec 選鎖，取鎖後再核對當前票。主動回收的路由提示不開啟額外 daemon 重試。--lane-scope 搭配命令 103 核對提交前 EAGAIN、提交後與退役後槽位相同。兩個方向的寫入及核心叢集均有重疊、兩槽不同，未請求重試且無跳過，各拒絕 16 個變造。無探針雙向亦過。388 的 rolling、rebind、direct-lanes 各兩個方向通過。仍需驗證換代後兩側同時回收。
+
+- 385 映像 SHA-256 `2b317611e620b75f72d16aa45911a0cbbac9478c4fa7a78849918f62914b9a23`
+- kswapd-bg-lfu-two-mirror 符合序列 `9d25cfb8272ef1b723b2dce37ca1c4619a1c12e27a41259802ea8311bae0da77`
+- kswapd-bg-lru-two-mirror 符合序列 `848612a668e02e43dab73888f1f21ef22562c3b14ca7229a13b704393c04737c`
+- qd-proactive-concurrent0 符合序列 `37bc1a03a6d53c6d209d40dc3e309e6ebee2db6457ec04d99b4ed5da5dcd6026`
+- qd-proactive-concurrent1 失敗序列 `2f935a980ffc5ef2034c82c00acc22a3c7908e60e01c4e122d0a98b16568aeb8`
+
+- 386 映像 SHA-256 `2b317611e620b75f72d16aa45911a0cbbac9478c4fa7a78849918f62914b9a23`
+- qd-proactive-lock0 失敗序列 `56297aa9b0d5847646523b6f03550ba7a32f57fd55407fad3587de8e56cdc788`
+- qd-proactive-lock1 符合序列 `50224c7304af566d3884db51bd54e880539521d47809aa7679582e6a3d1ffdd6`
+- qd-proactive-retry0 符合序列 `4beb852b37bba9b3930ae06af9f0f1baabd6ee671818ec64b7d3af46a17ddd5d`
+- qd-proactive-retry1 符合序列 `0ce660935ba101f9b2cbfcd46920e81f0abf4053fa8311f2915013413fb3c0e7`
+
+- 387 映像 SHA-256 `2ef0f0c1693cda53776d080010b91ae364c86ac28e54ddb887e35e264fe9110b`
+- qd-proactive-concurrent0 符合序列 `56570cc0d06166d07e177d823252a2fcf81e2bb23630578499ffef4e95978944`
+- qd-proactive-concurrent1 符合序列 `6ddc343168ecbe91c0e42243d7865adce6da3741e33b9d921be78cb72245834b`
+- qd-proactive-lane0 符合序列 `a53f2688f8f0fcd2e6ee8d7e7114bc8583f140da8798cada65f39aaaa53e5230`
+- qd-proactive-lane1 符合序列 `21d818c95df0a0717d94a2ccd5d476bb08e787b87fcdd65266cb01ebaaf0d5ac`
+
+- 388 映像 SHA-256 `2ef0f0c1693cda53776d080010b91ae364c86ac28e54ddb887e35e264fe9110b`
+- qd-direct-lanes0 符合序列 `9b373fffbd9f9474f0d5481a74c25cca2045f496b7d28532ee22eb2be4790846`
+- qd-direct-lanes1 符合序列 `b8d3d25d8255b3e59af78071eaa69fcc58ca506eb2cb6de42a0d529c8de9b385`
+- qd-proactive-rebind0 符合序列 `14529c4511104a84414431f54e8ef9199929b94caf0e78ecb6015f0893db2e4b`
+- qd-proactive-rebind1 符合序列 `fddb3b935c1a57b3ef3c6f93a0c4cb7611acab026877a23f6bba921a98ceafa0`
+- qd-proactive-rolling0 符合序列 `9ff2cbbfae1b32b209dfcad0b2bb6d0b2d05ddb25b392c63493aff5e95bf8d0f`
+- qd-proactive-rolling1 符合序列 `5d9d2a7ab29c9c463b2757496ebe9bf718ac28ff6161bc78e2645bfca3f007e0`

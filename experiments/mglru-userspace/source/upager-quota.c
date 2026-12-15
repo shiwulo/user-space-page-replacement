@@ -1106,6 +1106,7 @@ static void log_region(uint64_t gen)
 		}
 }
 
+static int proactive_lane;
 static unsigned anon_percent, scan_percent, start_percent;
 static int auto_percent, auto_volume, adaptive_age, mapped_age;
 
@@ -1517,8 +1518,11 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			continue;
 		}
 		unsigned lane = 2;
-		if (!pool_policy && try_report == 3 &&
-		    (ioctl(fd, UP_PRE_DIRECT_LANE, &lane) != -1 || errno != EAGAIN)) {
+		unsigned lane_cmd = proactive_lane ? UP_PRE_PROACTIVE_LANE : UP_PRE_DIRECT_LANE;
+		int show_lane = proactive_lane || try_report == 3;
+
+		if (!pool_policy && show_lane &&
+		    (ioctl(fd, lane_cmd, &lane) != -1 || errno != EAGAIN)) {
 			close(fd);
 			return EPROTO;
 		}
@@ -1698,7 +1702,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 				return rc;
 			break;
 		}
-		if (try_report == 3 && (ioctl(fd, UP_PRE_DIRECT_LANE, &lane) || lane > 1)) {
+		if (show_lane && (ioctl(fd, lane_cmd, &lane) || lane > 1)) {
 			close(fd);
 			return EPROTO;
 		}
@@ -1854,10 +1858,10 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			else if (memcmp(&stop, &repeat, sizeof(stop)))
 				err = EPROTO;
 		}
-		if (!err && try_report == 3) {
+		if (!err && show_lane) {
 			unsigned after;
 
-			if (ioctl(fd, UP_PRE_DIRECT_LANE, &after) || after != lane)
+			if (ioctl(fd, lane_cmd, &after) || after != lane)
 				err = EPROTO;
 			else
 				printf("QD_LANE gen=%" PRIu64 " slot=%u\n", gen, lane);
@@ -2137,12 +2141,13 @@ int main(int argc, char **argv)
 			avoid_every = step;
 		} else if (!strcmp(argv[i], "--policy") && !name)
 			name = argv[i + 1];
-		else if ((!strcmp(argv[i], "--node") || !strcmp(argv[i], "--scope") || !strcmp(argv[i], "--timed-scope") ||
+		else if ((!strcmp(argv[i], "--node") || !strcmp(argv[i], "--scope") || !strcmp(argv[i], "--timed-scope") || !strcmp(argv[i], "--lane-scope") ||
 			  !strcmp(argv[i], "--direct-scope") || !strcmp(argv[i], "--direct-audit") ||
 			  !strcmp(argv[i], "--direct-long")) && nid < 0) {
+			proactive_lane = !strcmp(argv[i], "--lane-scope");
 			scope = !strcmp(argv[i], "--direct-long") ? 5 :
 				!strcmp(argv[i], "--direct-audit") ? 4 : !strcmp(argv[i], "--direct-scope") ? 3 :
-				!strcmp(argv[i], "--timed-scope") ? 2 : !strcmp(argv[i], "--scope");
+				(proactive_lane || !strcmp(argv[i], "--timed-scope")) ? 2 : !strcmp(argv[i], "--scope");
 			nid = parse_node(argv[i + 1]);
 			if (nid < 0)
 				break;
@@ -2186,7 +2191,7 @@ int main(int argc, char **argv)
 	    (refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (scope >= 3 ? (p != TAIL_HALF && p != TAIL_FULL) : nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only) | --direct-scope N | --direct-audit N | --direct-long N (requires bitmap) (tail policies only)] [--mapping PATH (file retention)] [--region-fd FD (requires mapped)] [--sample-file 1 --sample-young 1 --lock-tries 0 --range-epoch 2 --pool-policy adaptive|file-first|feedback|feedback-history|feedback-start] [--start-percent 50..100] [--save-heat FD | --save-file-map FD | --load-heat FD] [--file-refs 1|promote (promote requires feedback, feedback-history or feedback-start)] [--file-actions 1 (requires file-refs)] [--anon-bank or --recent-bank 0|1 (requires region fd and 4096-byte bitmap)] [--age auto|mapped (requires tail-half and automatic scan)] [--scan-percent 50..100|auto (auto requires --anon-percent auto)] [--anon-percent auto|1..99 (direct-long only)] [--avoid-every N | --avoid-bitmap PATH (direct audit)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)] [--retry-clock | --retry-pair | --retry-mirror]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N | --lane-scope N (proactive policies only) | --direct-scope N | --direct-audit N | --direct-long N (requires bitmap) (tail policies only)] [--mapping PATH (file retention)] [--region-fd FD (requires mapped)] [--sample-file 1 --sample-young 1 --lock-tries 0 --range-epoch 2 --pool-policy adaptive|file-first|feedback|feedback-history|feedback-start] [--start-percent 50..100] [--save-heat FD | --save-file-map FD | --load-heat FD] [--file-refs 1|promote (promote requires feedback, feedback-history or feedback-start)] [--file-actions 1 (requires file-refs)] [--anon-bank or --recent-bank 0|1 (requires region fd and 4096-byte bitmap)] [--age auto|mapped (requires tail-half and automatic scan)] [--scan-percent 50..100|auto (auto requires --anon-percent auto)] [--anon-percent auto|1..99 (direct-long only)] [--avoid-every N | --avoid-bitmap PATH (direct audit)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)] [--retry-clock | --retry-pair | --retry-mirror]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);
