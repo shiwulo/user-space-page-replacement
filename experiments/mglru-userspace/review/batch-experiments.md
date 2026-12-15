@@ -2767,3 +2767,29 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - qd-direct-both0 符合序列 `60bbe5e2bab4178b903a21527e8ed1e9accae06ce1a50c4895929bab144f87b6`
 - qd-direct-both1 符合序列 `f3ecb5d095896a1212da8260932f3b840f002e764a92905aa7c1761b44d8a0a9`
 - qd-direct-stride0 失敗序列 `0dff941d2fb9e31b333bcea044eb0eaa29bbd826853224fa5215226b82b3a17f`
+
+### 268–271 雙側配置觸頂
+
+兩個固定 CPU 的子程序各在目標群組保留 256 頁餘額，再同步逐頁寫入標記並核讀。written 表示涵蓋的配置長度。時間交集包含排程。兩側各重讀 192 頁供 daemon 避開，逐頁核對檔案缺頁與票內選擇。要求 max 事件、無 OOM、實際回收至少配置頁數減 256，最後一項為實驗門檻。
+
+268 的 charge 初版為 896 頁，只算 anon 漏計 swapcached，兩窗失敗，失敗結束後亦見客體交換裝置寫錯。269 改列兩項並核對總和，352 頁兩窗皆過。270 的 mid 512 頁僅方向 1 過，方向 0 一側 253 頁低於 256。load 896 頁兩窗都見 64 列溢位，兩側重讀頁分別失去 44/39、31/33。方向 0 另一票只剩一頁可降級。無法認定完整接管。271 重跑 352 頁兩窗與兩個舊對照全過。離線 102 項及 C sanitizer 回歸通過。
+
+- 268 映像 SHA-256 `6c2f4e9b509998c9baac82b0395b0e50f58a20ce86b6bf6d2e54172e6c74bfe4`
+- qd-direct-charge0 失敗序列 `4a55692cefdba1ecce75676d93479e06797233b5ff59fc9f3a05a9d6da5fdb96`
+- qd-direct-charge1 失敗序列 `38980cc4f83b132517f1c8e54663b3d9c1b128f9d0571c60baa84942744db137`
+
+- 269 映像 SHA-256 `6c2f4e9b509998c9baac82b0395b0e50f58a20ce86b6bf6d2e54172e6c74bfe4`
+- qd-direct-charge0 符合序列 `0bf52bab72ab3e3c1c542d3723ce841d38a0916e3ab08df977439c3451d4d7d3`
+- qd-direct-charge1 符合序列 `5e90cb60401ff865a9acd5b64c142f74a8e6019083d87ea16e98cb4c5b00594c`
+
+- 270 映像 SHA-256 `6c2f4e9b509998c9baac82b0395b0e50f58a20ce86b6bf6d2e54172e6c74bfe4`
+- qd-direct-load0 失敗序列 `86fa48c6b28f6268f76e90f7236f34075752c2becd155f3d15765cdcb92b5b25`
+- qd-direct-load1 失敗序列 `26454c0f03931326c0626cb9b16f569cdc49e9f715bbba5b48f48eac003584df`
+- qd-direct-mid0 失敗序列 `4d08145b45d75e8cc8c579ddfd21c592f29e27733107a542948fc377ea07b315`
+- qd-direct-mid1 符合序列 `cb3b7a53b86d496ee7e51991403d2f261e6a448add45d11bdec7f779634a161c`
+
+- 271 映像 SHA-256 `6c2f4e9b509998c9baac82b0395b0e50f58a20ce86b6bf6d2e54172e6c74bfe4`
+- qd-direct-both0 符合序列 `e79095fad5b70ff5d1489366078c9d7b984f36e4bee0b4155a381d82fd15ac3e`
+- qd-direct-charge0 符合序列 `817529ccbc5bf5750200f67e76432107af7d8adbd2e5ba860c7ff2a69c2fb064`
+- qd-direct-charge1 符合序列 `4a90a3dbf7920d893d16963a295b6cc84ad970bda174c8fbd966554bea9e3022`
+- qd-proactive-concurrent0 符合序列 `f80d1636a2ab271e65c396950a25008e3e3414055043b056d6da897e1c5ba513`

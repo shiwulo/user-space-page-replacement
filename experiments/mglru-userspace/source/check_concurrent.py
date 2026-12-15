@@ -6,17 +6,24 @@ from check_repeat import check, fields
 from check_scope import VM, snapshot
 
 
-def overlap(take, writers=None, direct=False):
+def overlap(take, writers=None, direct=False, charge=0):
     gate = fields(take("MIX_PAR_GATE "), "ready release_ns")
     check(gate["ready"] == 2 and gate["release_ns"] > 0, gate)
     records = []
     for side in range(2):
+        if charge:
+            alloc = fields(take("MIX_ALLOC "), "side anon cached bytes verified")
+            check(alloc["side"] == side and alloc["bytes"] == charge*PAGE and alloc["verified"] == 1 and
+                  alloc["anon"] + alloc["cached"] == (8192+charge)*PAGE, alloc)
         tail = "before limit after" if direct else "bytes swappiness"
-        w = fields(take("MIX_PAR_MAX " if direct else "MIX_PAR_WRITE "),
+        w = fields(take("MIX_PAR_CHARGE " if charge else "MIX_PAR_MAX " if direct else "MIX_PAR_WRITE "),
                    f"side pid cpu cgroup ready_ns start_ns end_ns {tail} written errno")
         check(w["side"] == w["cpu"] == side and w["pid"] > 1 and w["cgroup"] > 0, w)
         check(0 < w["ready_ns"] <= gate["release_ns"] <= w["start_ns"] < w["end_ns"], w)
-        if direct:
+        if charge:
+            check(direct and w["limit"] - w["before"] == 256*PAGE and 0 < w["after"] <= w["limit"] and
+                  w["written"] == charge*PAGE and not w["errno"], w)
+        elif direct:
             check(w["before"] - w["limit"] == REQUEST and 0 < w["after"] <= w["limit"] and
                   w["written"] == len(str(w["limit"])) and not w["errno"], w)
         else:
@@ -33,7 +40,7 @@ def overlap(take, writers=None, direct=False):
     return duration
 
 
-def side_result(before, after, ticket, suite, skipped=(0, 0, 0, 0), direct=False):
+def side_result(before, after, ticket, suite, skipped=(0, 0, 0, 0), direct=False, charge=False):
     a, c0 = before
     z, c1 = after
     c = {k: c1[k] - c0[k] for k in c0}
@@ -54,7 +61,7 @@ def side_result(before, after, ticket, suite, skipped=(0, 0, 0, 0), direct=False
           z["inactive_file"] - a["inactive_file"] == (af - actual[1]) * PAGE, z)
     route = "direct" if direct else "proactive"
     check(c["pgscan"] == c["pgscan_"+route] == ia + fi and
-          c["pgsteal"] == c["pgsteal_"+route] == actual[1] >= REQUEST // PAGE and
+          c["pgsteal"] == c["pgsteal_"+route] == actual[1] >= (charge-256 if charge else REQUEST // PAGE) and
           c["pgrefill"] == c["pgdeactivate"] == af + aa, c)
     if any(skipped):
         print(f"outside ticket requested={list(skipped)} swapped={actual[0]-used[0]} "
@@ -112,7 +119,8 @@ def read_busy(take, writer, retry=False):
 def verify_concurrent(take, suite):
     retry = suite in ("qd-proactive-retry0", "qd-proactive-retry1")
     touch = suite in ("qd-direct-touch0", "qd-direct-touch1")
-    both = suite in ("qd-direct-both0", "qd-direct-both1")
+    charge = {"qd-direct-charge": 352, "qd-direct-mid": 512, "qd-direct-load": 896}.get(suite[:-1], 0)
+    both = charge or suite in ("qd-direct-both0", "qd-direct-both1")
     bitmap = both or suite in ("qd-direct-bitmap0", "qd-direct-bitmap1")
     stride = bitmap or suite in ("qd-direct-stride0", "qd-direct-stride1")
     audit = touch or stride or suite in ("qd-direct-audit0", "qd-direct-audit1")
@@ -137,12 +145,12 @@ def verify_concurrent(take, suite):
                 absent[side] = read_absent(take, side, bitmap)
     v0, before = snapshot(take, 0, direct=direct)
     writers, clusters = [], []
-    ns = overlap(take, writers, direct)
+    ns = overlap(take, writers, direct, charge)
     requested = [[0] * 4 for _ in range(2)]
     if probe or direct_probe:
         requested = [read_busy(take, w, retry) for w in writers]
         print(f"{suite} skipped_requests={requested}")
-    v1, after = snapshot(take, 1, direct=direct)
+    v1, after = snapshot(take, 1, direct=direct, charge=charge)
     for side in range(2):
         d = fields(take("MIX_PAR_DELTA "), "side pages swapped absent")
         a, z = before[side][0], after[side][0]
@@ -173,7 +181,7 @@ def verify_concurrent(take, suite):
             check(not any(requested[side]), requested)
             used.append(touch_result(before[side], after[side], live, suite))
         else:
-            used.append(side_result(before[side], after[side], live, suite, requested[side], direct))
+            used.append(side_result(before[side], after[side], live, suite, requested[side], direct, charge))
         check(fields(take("MIX_EXIT "), "current")["current"] > 0, suite)
     if timed:
         count, joint = intersections(*clusters)

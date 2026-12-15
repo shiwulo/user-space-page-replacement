@@ -125,3 +125,26 @@ class DirectOverlap(unittest.TestCase):
                        dict(after=0), dict(written=7), dict(errno=11), dict(start_ns=12)):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.replay(**change)
+
+
+class ChargeOverlap(unittest.TestCase):
+    def replay(self, **edits):
+        lines = ["MIX_PAR_GATE ready=2 release_ns=10"]
+        for side in range(2):
+            alloc = dict(side=side, anon=8499*PAGE, cached=45*PAGE, bytes=352*PAGE, verified=1)
+            writer = dict(side=side, pid=20+side, cpu=side, cgroup=31+side,
+                          ready_ns=9, start_ns=10+side, end_ns=12+side,
+                          before=16384*PAGE, limit=16640*PAGE, after=16640*PAGE,
+                          written=352*PAGE, errno=0)
+            for tag, record in (("ALLOC", alloc), ("PAR_CHARGE", writer)):
+                if side:
+                    record.update({k: v for k, v in edits.items() if k in record})
+                lines.append("MIX_" + tag + " " + " ".join(f"{k}={v}" for k, v in record.items()))
+        return overlap(lambda _: lines.pop(0), direct=True, charge=352)
+
+    def test_charge(self):
+        self.assertEqual(self.replay(), 1)
+        for k, v in dict(cached=0, anon=8544*PAGE, verified=0, bytes=351*PAGE, written=351*PAGE,
+                         limit=16641*PAGE, after=16640*PAGE+1, errno=1, start_ns=12).items():
+            with self.subTest(key=k), self.assertRaises(ValueError):
+                self.replay(**{k: v})

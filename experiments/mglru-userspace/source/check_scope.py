@@ -9,7 +9,7 @@ STATE = ("offset present swapped resident swap cached out in "
          "inactive_anon inactive_file active_file active_anon")
 
 
-def snapshot(take, point, empty=None, third=None, direct=False):
+def snapshot(take, point, empty=None, third=None, direct=False, charge=False):
     vm = tagged(take, f"MIX_SCOPE_VM point={point}", VM)
     sides = []
     for side in range(2):
@@ -27,7 +27,8 @@ def snapshot(take, point, empty=None, third=None, direct=False):
               not s["in"] and s["active_file"] + s["inactive_file"] == s["resident"] * PAGE and
               s["active_anon"] + s["inactive_anon"] == 8192 * PAGE, s)
         excluded = ("pgscan_proactive", "pgsteal_proactive") if direct else ("pgscan_direct", "pgsteal_direct")
-        check(all(c[k] == 0 for k in ("oom", "oom_kill", "max", "pgscan_kswapd", "pgsteal_kswapd") + excluded), c)
+        check(all(c[k] == 0 for k in ("oom", "oom_kill", "pgscan_kswapd", "pgsteal_kswapd") + excluded), c)
+        check(bool(c["max"]) == (charge and point > 0), c)
         if point == 0:
             check(s["active_anon"] == s["active_file"] == 5120 * PAGE and
                   s["inactive_anon"] == s["inactive_file"] == 3072 * PAGE and

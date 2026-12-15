@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Included by quota-scope.h after the common sampling helpers. */
+static unsigned allocation_pages = 352;
+
 struct concurrent_write {
 	struct up_writer_retry record;
 	int retry;
-	unsigned long before, limit, after;
+	unsigned long before, limit, after, anon, cached;
 	uint64_t ready, start, end;
 	ssize_t n;
 	int error;
@@ -14,12 +16,13 @@ struct concurrent_pair {
 	unsigned long long inode[2];
 	uint64_t release;
 	struct concurrent_write *result;
-	int direct;
+	int direct, charge;
 };
 
 static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 			   struct scope_point points[3], struct dual_worker w[2], uint64_t start, int ctl, int retry)
 {
+	const unsigned allocation = allocation_pages * PAGE;
 	static const char request[] = "2097152 swappiness=100";
 	int ready[2], go[2];
 
@@ -45,11 +48,12 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 			check(!sched_setaffinity(0, sizeof(cpus), &cpus), "writer pin");
 			const char *usage = i ? SCOPE_B "memory.current" : CG "memory.current";
 			char text[32];
+			volatile unsigned char *extra = NULL;
 			const char *payload = request;
 			if (pair->direct) {
 				r->before = value(usage);
 				check(r->before > 512 * PAGE, "concurrent baseline");
-				r->limit = r->before - 512 * PAGE;
+				r->limit = pair->charge ? r->before + 256 * PAGE : r->before - 512 * PAGE;
 				snprintf(text, sizeof(text), "%lu", r->limit);
 				payload = text;
 			}
@@ -57,6 +61,14 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 					O_WRONLY | O_CLOEXEC);
 
 			check(fd >= 0 && sched_getcpu() == (int)i, "writer ready");
+			if (pair->charge) {
+				extra = mmap(NULL, allocation, PROT_READ | PROT_WRITE,
+					     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+				check(extra != MAP_FAILED && write(fd, payload, strlen(payload)) ==
+				      (ssize_t)strlen(payload), "arm charge");
+				prepare_stack();
+				control(i ? SCOPE_B "cgroup.procs" : CG "cgroup.procs", "0");
+			}
 			if (ctl >= 0)
 				check(!ioctl(ctl, pair->direct ? UP_PRE_DIRECT_BUSY_BEGIN :
 					     retry ? UP_PRE_RETRY_BEGIN : UP_PRE_BUSY_BEGIN), "begin writer probe");
@@ -65,7 +77,14 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 			close(ready[1]);
 			await_fd(go[0]);
 			uint64_t begin = stamp_ns();
-			ssize_t n = write(fd, payload, strlen(payload));
+			ssize_t n;
+			if (pair->charge) {
+				for (unsigned j = 0; j < allocation; j += PAGE)
+					extra[j] = tag(j + i);
+				n = allocation;
+			} else {
+				n = write(fd, payload, strlen(payload));
+			}
 			int error = n < 0 ? errno : 0;
 			uint64_t end = stamp_ns();
 
@@ -81,6 +100,15 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 				      r->record.busy.pid == (unsigned)getpid() && r->record.busy.cpu == i &&
 				      ioctl(ctl, cmd, &empty) == -1 && errno == ESTALE,
 				      "end writer probe");
+			}
+			if (pair->charge) {
+				control("/sys/fs/cgroup/cgroup.procs", "0");
+				for (unsigned j = 0; j < allocation; j += PAGE)
+					check(extra[j] == tag(j + i), "charge content");
+				const char *stat = i ? SCOPE_B "memory.stat" : CG "memory.stat";
+
+				r->anon = counter(stat, "anon");
+				r->cached = counter(stat, "swapcached");
 			}
 			if (pair->direct)
 				r->after = value(usage);
@@ -121,10 +149,14 @@ static void concurrent_report(const struct concurrent_pair *pair)
 
 	printf("MIX_PAR_GATE ready=2 release_ns=%llu\n", (unsigned long long)pair->release);
 	for (unsigned i = 0; i < 2; i++) {
+		if (pair->charge)
+			printf("MIX_ALLOC side=%u anon=%lu cached=%lu bytes=%zd verified=1\n",
+			       i, r[i].anon, r[i].cached, r[i].n);
 		if (pair->direct) {
-			printf("MIX_PAR_MAX side=%u pid=%d cpu=%u cgroup=%llu ready_ns=%llu "
+			printf("MIX_PAR_%s side=%u pid=%d cpu=%u cgroup=%llu ready_ns=%llu "
 			       "start_ns=%llu end_ns=%llu before=%lu limit=%lu after=%lu written=%zd errno=%d\n",
-			       i, pair->pid[i], i, pair->inode[i], (unsigned long long)r[i].ready,
+			       pair->charge ? "CHARGE" : "MAX", i, pair->pid[i], i, pair->inode[i],
+			       (unsigned long long)r[i].ready,
 			       (unsigned long long)r[i].start, (unsigned long long)r[i].end,
 			       r[i].before, r[i].limit, r[i].after, r[i].n, r[i].error);
 			continue;
