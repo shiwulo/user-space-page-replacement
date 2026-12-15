@@ -5,6 +5,9 @@
  * to the mm descriptor does not keep the exiting task's mappings alive.
  */
 struct ub_region {
+#ifdef CONFIG_UPAGER_MGLRU
+	struct ub_mglru_scope *mglru;
+#endif
 	struct mutex lock;
 	struct mm_struct *mm;
 	unsigned long start, end, file_start, file_end;
@@ -61,6 +64,10 @@ static int ub_epoch_pte(pte_t *pte, unsigned long addr, unsigned long end,
 	}
 	return 0;
 }
+
+#ifdef CONFIG_UPAGER_MGLRU
+#include "upager_mglru.inc"
+#endif
 
 static const struct mm_walk_ops ub_epoch_ops = {
 	.pmd_entry = ub_epoch_pmd,
@@ -128,6 +135,10 @@ static long ub_region_set(struct file *file, unsigned int cmd, unsigned long arg
 	unsigned long end;
 	bool valid;
 
+#ifdef CONFIG_UPAGER_MGLRU
+	if (cmd == UP_PRE_MGLRU_ENABLE || cmd == UP_PRE_MGLRU_EPOCH || cmd == UP_PRE_MGLRU_REVOKE)
+		return ub_mglru_ioctl(r, cmd, arg);
+#endif
 	if (cmd == UP_PRE_REGION_ALLOW_EPOCH || cmd == UP_PRE_REGION_ALLOW_FILE_MAP) {
 		if (!capable(CAP_SYS_ADMIN))
 			return -EPERM;
@@ -138,7 +149,15 @@ static long ub_region_set(struct file *file, unsigned int cmd, unsigned long arg
 				return -EACCES;
 			smp_store_release(&r->allow_file_map, true);
 		} else {
+			mutex_lock(&r->lock);
+#ifdef CONFIG_UPAGER_MGLRU
+			if (r->mglru) {
+				mutex_unlock(&r->lock);
+				return -EBUSY;
+			}
+#endif
 			smp_store_release(&r->allow_epoch, true);
+			mutex_unlock(&r->lock);
 		}
 		return 0;
 	}
@@ -215,6 +234,9 @@ static int ub_region_close(struct inode *inode, struct file *file)
 {
 	struct ub_region *r = file->private_data;
 
+#ifdef CONFIG_UPAGER_MGLRU
+	ub_mglru_close(r);
+#endif
 	if (r->mapping_file)
 		fput(r->mapping_file);
 	if (r->mm)

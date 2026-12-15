@@ -1,0 +1,508 @@
+// SPDX-License-Identifier: GPL-2.0
+/* Offline tests for upager_mglru.c.  No kernel, guest or controlled data.
+ * cc -std=c11 -Wall -Wextra -Werror [-fsanitize=address,undefined] \
+ *    upager_mglru.c test-mglru.c -o test-mglru
+ */
+#include "upager_mglru.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int failures, checks;
+
+#define CHECK(c) do { \
+	checks++; \
+	if (!(c)) { \
+		failures++; \
+		fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); \
+	} \
+} while (0)
+
+#define EL UPM_F_ELIGIBLE
+
+static struct upm_vec *mk(uint32_t window, uint32_t cap, uint32_t shadow)
+{
+	struct upm_cfg c = { .window = window, .capacity = cap, .shadow_capacity = shadow };
+	int err = 1;
+	struct upm_vec *v = upm_create(&c, &err);
+
+	CHECK(v && err == UPM_OK);
+	return v;
+}
+
+static int addp(struct upm_vec *v, uint64_t ck, uint32_t type, uint32_t refs, uint32_t fl)
+{
+	struct upm_page p = { .cookie = ck, .type = type, .refs = refs, .flags = fl };
+
+	return upm_add(v, &p);
+}
+
+/* oldest generation of a type: file normally, anon needs SWAPCACHE */
+static int add_old(struct upm_vec *v, uint64_t ck, uint32_t type, uint32_t refs, uint32_t fl)
+{
+	return addp(v, ck, type, refs, fl | EL | (type == UPM_ANON ? UPM_F_SWAPCACHE : 0));
+}
+
+static int sel(struct upm_vec *v, uint32_t sw, struct upm_pick *pk, uint32_t cap,
+	       struct upm_select_info *si)
+{
+	return upm_select(v, sw, 1 << 20, pk, cap, si);
+}
+
+/* Evict n pages of a type (confirm all), leaving one sentinel in the old gen,
+ * then optionally refault the first `refault` of them with the given refs.
+ */
+static uint64_t next_ck = 1000;
+
+static void evict_refault(struct upm_vec *v, uint32_t type, uint32_t n, uint32_t refs,
+			  uint32_t refault)
+{
+	uint64_t base = next_ck;
+	struct upm_pick *pk = calloc(n + 1, sizeof(*pk));
+	struct upm_select_info si;
+	uint32_t i, got = 0, sw = type == UPM_FILE ? 0 : UPM_SWAPPINESS_ANON_ONLY;
+
+	for (i = 0; i <= n; i++)
+		CHECK(add_old(v, next_ck++, type, refs, 0) == UPM_OK);
+	/* tier cutoff must not hide them: use sentinel-protected cap of n */
+	while (got < n) {
+		int rc = upm_select(v, sw, 1 << 20, pk + got, n - got, &si);
+
+		CHECK(rc == UPM_OK && si.picked);
+		if (rc != UPM_OK)
+			break;
+		got += si.picked;
+	}
+	for (i = 0; i < got; i++)
+		CHECK(upm_confirm(v, pk[i].cookie) == UPM_OK);
+	for (i = 0; i <= n; i++)	/* drop the leftover sentinel, keep min_seq stable */
+		(void)upm_invalidate(v, base + i);
+	for (i = 0; i < refault && i < got; i++) {
+		/* re-add the same cookie as a refault into a young gen */
+		CHECK(addp(v, pk[i].cookie, type, 0, EL | UPM_F_REFAULT | UPM_F_ACTIVE) == UPM_OK);
+	}
+	free(pk);
+}
+
+static void test_basic_select_confirm(void)
+{
+	struct upm_vec *v = mk(4, 64, 16);
+	struct upm_pick pk[8];
+	struct upm_select_info si;
+	const struct upm_stats *st = upm_get_stats(v);
+	struct upm_page_info pi;
+
+	CHECK(upm_max_seq(v) == 3 && upm_min_seq(v, 0) == 0 && upm_nr_gens(v, 1) == 4);
+	CHECK(add_old(v, 1, UPM_FILE, 0, 0) == UPM_OK);
+	CHECK(addp(v, 2, UPM_ANON, 0, EL) == UPM_OK);		/* anon not in swapcache: gen 2 */
+	CHECK(upm_page_info(v, 2, &pi) == UPM_OK && pi.seq == 2 && pi.gen_age == 1);
+	CHECK(upm_page_info(v, 1, &pi) == UPM_OK && pi.seq == 0 && pi.gen_age == 3);
+	CHECK(sel(v, 100, pk, 8, &si) == UPM_OK && si.picked == 1 && pk[0].cookie == 1);
+	CHECK(si.type == UPM_FILE && pk[0].type == UPM_FILE);
+	CHECK(st->selected == 1 && st->reclaimed == 0 && upm_selected_count(v) == 1);
+	CHECK(upm_confirm(v, 1) == UPM_OK);
+	CHECK(st->reclaimed == 1 && upm_tracked(v) == 1 && upm_selected_count(v) == 0);
+	/* the oldest generation emptied, so min_seq moved before the confirm */
+	CHECK(upm_min_seq(v, UPM_FILE) == 2);	/* both empty old gens skipped; anon page holds gen 2 */
+	CHECK(upm_hist_evicted(v, upm_min_seq(v, UPM_FILE) % UPM_HIST, UPM_FILE, 0) == 1);
+	CHECK(upm_selfcheck(v) == 0);
+	upm_destroy(v);
+}
+
+static void test_more_than_four_generations(void)
+{
+	uint32_t w, round;
+
+	for (w = 3; w <= 4; w++) {
+		struct upm_vec *v = mk(w, 256, 0);
+		uint64_t ck = 1;
+		uint32_t gens_seen = 0;
+
+		for (round = 0; round < 12; round++) {
+			uint32_t i;
+
+			for (i = 0; i < 6; i++) {
+				CHECK(addp(v, ck++, i & 1, round % 3, EL) == UPM_OK);
+			}
+			CHECK(upm_age(v, 100) == UPM_OK);
+			CHECK(upm_nr_gens(v, 0) <= w && upm_nr_gens(v, 1) <= w);
+			CHECK(upm_selfcheck(v) == 0);
+			if (upm_nr_gens(v, 0) > gens_seen)
+				gens_seen = upm_nr_gens(v, 0);
+		}
+		CHECK(upm_max_seq(v) == (w - 1) + 12);	/* far more than 4 sequence numbers */
+		CHECK(gens_seen == w);
+		/* oldest pages were carried forward by inc_min_seq, counted as protected */
+		CHECK(upm_min_seq(v, 0) > 0 && upm_min_seq(v, 1) > 0);
+		CHECK(upm_get_stats(v)->min_seq_incs >= 12);
+		upm_destroy(v);
+	}
+}
+
+static void test_window_two_cannot_evict(void)
+{
+	struct upm_vec *v = mk(2, 8, 0);
+	struct upm_pick pk[2];
+	struct upm_select_info si;
+
+	CHECK(add_old(v, 1, UPM_FILE, 0, 0) == UPM_OK);
+	CHECK(sel(v, 100, pk, 2, &si) == UPM_NEED_AGING && si.picked == 0);
+	CHECK(upm_age(v, 100) == UPM_OK);
+	/* kernel: eviction needs at least MIN_NR_GENS+1 generations */
+	CHECK(sel(v, 100, pk, 2, &si) == UPM_NEED_AGING);
+	CHECK(upm_get_stats(v)->selected == 0);
+	upm_destroy(v);
+}
+
+static void test_cross_type_and_swappiness_extremes(void)
+{
+	struct upm_vec *v = mk(4, 64, 0);
+	struct upm_pick pk[8];
+	struct upm_select_info si;
+
+	CHECK(add_old(v, 1, UPM_ANON, 0, 0) == UPM_OK);
+	CHECK(add_old(v, 2, UPM_FILE, 0, 0) == UPM_OK);
+	CHECK(sel(v, 0, pk, 8, &si) == UPM_OK && si.picked == 1 && pk[0].cookie == 2);	/* file only */
+	CHECK(upm_reject(v, 2, UPM_REJ_BUSY) == UPM_OK);
+	CHECK(sel(v, UPM_SWAPPINESS_ANON_ONLY, pk, 8, &si) == UPM_OK && si.picked == 1 &&
+	      pk[0].cookie == 1 && pk[0].type == UPM_ANON);
+	CHECK(upm_confirm(v, 1) == UPM_OK);
+	CHECK(upm_get_type_to_scan(v, 0) == UPM_FILE && upm_get_type_to_scan(v, 1) == UPM_FILE);
+	CHECK(upm_get_type_to_scan(v, 200) == UPM_ANON && upm_get_type_to_scan(v, 201) == UPM_ANON);
+	/* anon type empty at swappiness 100: falls through to the other type */
+	CHECK(add_old(v, 3, UPM_FILE, 0, 0) == UPM_OK);
+	CHECK(sel(v, UPM_SWAPPINESS_ANON_ONLY, pk, 8, &si) != UPM_OK && si.picked == 0);
+	upm_destroy(v);
+}
+
+static void test_swappiness_contrast(void)
+{
+	/* both types refault equally: the split is decided by the gain, flips near 76 */
+	struct upm_vec *v = mk(4, 1024, 512);
+	struct upm_ctrl_pos a, f;
+
+	evict_refault(v, UPM_FILE, 100, 0, 100);
+	evict_refault(v, UPM_ANON, 100, 0, 100);
+	upm_read_ctrl_pos(v, UPM_ANON, UPM_TIERS, 50, &a);
+	upm_read_ctrl_pos(v, UPM_FILE, UPM_TIERS, 150, &f);
+	CHECK(a.refaulted == 100 && a.total == 100 && f.refaulted == 100 && f.total == 100);
+	CHECK(upm_get_type_to_scan(v, 50) == UPM_FILE);
+	CHECK(upm_get_type_to_scan(v, 150) == UPM_ANON);
+	CHECK(upm_get_type_to_scan(v, 76) == UPM_FILE && upm_get_type_to_scan(v, 77) == UPM_ANON);
+	upm_destroy(v);
+
+	/* only file refaults: reclaim anon at any middle swappiness */
+	v = mk(4, 1024, 512);
+	evict_refault(v, UPM_FILE, 100, 0, 100);
+	evict_refault(v, UPM_ANON, 100, 0, 0);
+	CHECK(upm_get_type_to_scan(v, 100) == UPM_ANON && upm_get_type_to_scan(v, 2) == UPM_ANON);
+	upm_destroy(v);
+
+	/* only anon refaults: keep scanning file */
+	v = mk(4, 1024, 512);
+	evict_refault(v, UPM_FILE, 100, 0, 0);
+	evict_refault(v, UPM_ANON, 100, 0, 100);
+	CHECK(upm_get_type_to_scan(v, 100) == UPM_FILE && upm_get_type_to_scan(v, 150) == UPM_FILE);
+	upm_destroy(v);
+}
+
+static void test_young_and_access_promotion(void)
+{
+	struct upm_vec *v = mk(4, 32, 0);
+	struct upm_page_info pi;
+	struct upm_obs o = { .cookie = 1, .type = UPM_FILE, .eligible = true };
+	struct upm_pick pk[4];
+	struct upm_select_info si;
+
+	CHECK(add_old(v, 1, UPM_FILE, 0, 0) == UPM_OK);
+	CHECK(add_old(v, 2, UPM_FILE, 0, 0) == UPM_OK);
+	o.young = true;
+	CHECK(upm_observe(v, &o) == UPM_OK);	/* first young only marks referenced */
+	CHECK(upm_page_info(v, 1, &pi) == UPM_OK && pi.gen_age == 3 && pi.refs == 1 && !pi.workingset);
+	CHECK(upm_observe(v, &o) == UPM_OK);	/* second one promotes */
+	CHECK(upm_page_info(v, 1, &pi) == UPM_OK && pi.gen_age == 0 && pi.workingset && pi.refs == 0);
+	CHECK(upm_get_stats(v)->young_promoted == 1 && upm_get_stats(v)->young_referenced == 1);
+	CHECK(sel(v, 0, pk, 4, &si) == UPM_OK && si.picked == 1 && pk[0].cookie == 2);
+	/* the promoted page is not nominated and a selected page cannot be observed */
+	CHECK(upm_observe(v, &(struct upm_obs){ .cookie = 2, .type = UPM_FILE }) == UPM_E_STATE);
+	/* fd accesses: 1 -> referenced, 4 total -> refs 4, a fifth -> workingset */
+	CHECK(add_old(v, 3, UPM_ANON, 0, 0) == UPM_OK);
+	CHECK(upm_observe(v, &(struct upm_obs){ .cookie = 3, .type = UPM_ANON, .fd_accesses = 1 }) == UPM_OK);
+	CHECK(upm_page_info(v, 3, &pi) == UPM_OK && pi.refs == 1 && pi.tier == 0);
+	CHECK(upm_observe(v, &(struct upm_obs){ .cookie = 3, .type = UPM_ANON, .fd_accesses = 3 }) == UPM_OK);
+	CHECK(upm_page_info(v, 3, &pi) == UPM_OK && pi.refs == 4 && pi.tier == 2 && !pi.workingset);
+	CHECK(upm_observe(v, &(struct upm_obs){ .cookie = 3, .type = UPM_ANON, .fd_accesses = 1 }) == UPM_OK);
+	CHECK(upm_page_info(v, 3, &pi) == UPM_OK && pi.workingset && pi.tier == 3);
+	upm_destroy(v);
+}
+
+static void test_tier_protection_and_refault(void)
+{
+	struct upm_vec *v = mk(4, 2048, 1024);
+	struct upm_pick pk[16];
+	struct upm_select_info si;
+	struct upm_page_info pi;
+
+	CHECK(upm_get_tier_idx(v, UPM_FILE) == 3);	/* no history: no tier is protected */
+	evict_refault(v, UPM_FILE, 100, 0, 0);		/* tier 0: evicted, never refaulted */
+	evict_refault(v, UPM_FILE, 100, 2, 100);	/* tier 1 (refs 2): all refaulted */
+	CHECK(upm_hist_evicted(v, 0, UPM_FILE, 0) == 100);
+	CHECK(upm_hist_refaulted(v, 0, UPM_FILE, 1) == 100);
+	CHECK(upm_get_tier_idx(v, UPM_FILE) == 0);	/* tiers >= 1 are protected */
+
+	CHECK(add_old(v, 7001, UPM_FILE, 0, 0) == UPM_OK);	/* tier 0 */
+	CHECK(add_old(v, 7002, UPM_FILE, 2, 0) == UPM_OK);	/* tier 1 */
+	CHECK(add_old(v, 7003, UPM_FILE, 3, 0) == UPM_OK);	/* tier 2 */
+	CHECK(add_old(v, 7004, UPM_FILE, 0, 0) == UPM_OK);
+	CHECK(upm_observe(v, &(struct upm_obs){ .cookie = 7004, .type = UPM_FILE, .fd_accesses = 5,
+			  .eligible = true }) == UPM_OK);	/* refs 4 + workingset: tier 3 */
+	CHECK(sel(v, 0, pk, 16, &si) == UPM_OK);
+	{
+		uint32_t i;
+		bool saw[4] = { false, false, false, false };
+
+		for (i = 0; i < si.picked; i++)
+			if (pk[i].cookie >= 7001 && pk[i].cookie <= 7004)
+				saw[pk[i].cookie - 7001] = true;
+		CHECK(saw[0] && !saw[1] && !saw[2] && !saw[3]);
+	}
+	/* tiers 1 and 2 are counted; the full-ref workingset page is lazily promoted, uncounted */
+	CHECK(si.protected_pages == 2 && si.sorted == 3);
+	CHECK(upm_page_info(v, 7002, &pi) == UPM_OK && pi.gen_age == 2 && pi.refs == 0);
+	CHECK(upm_page_info(v, 7004, &pi) == UPM_OK && pi.gen_age == 2 && pi.workingset);
+	CHECK(upm_hist_protected(v, 0, UPM_FILE, 1) == 1 && upm_hist_protected(v, 0, UPM_FILE, 2) == 1 &&
+	      upm_hist_protected(v, 0, UPM_FILE, 3) == 0);
+	CHECK(upm_selfcheck(v) == 0);
+	upm_destroy(v);
+
+	/* a full ref count with workingset is lazily promoted and not counted */
+	v = mk(4, 16, 0);
+	CHECK(add_old(v, 1, UPM_FILE, 0, 0) == UPM_OK);
+	CHECK(upm_observe(v, &(struct upm_obs){ .cookie = 1, .type = UPM_FILE, .fd_accesses = 5,
+			  .eligible = true }) == UPM_OK);
+	CHECK(add_old(v, 2, UPM_FILE, 0, 0) == UPM_OK);
+	CHECK(sel(v, 0, pk, 4, &si) == UPM_OK && si.picked == 1 && pk[0].cookie == 2);
+	CHECK(si.sorted == 1 && si.protected_pages == 0 && upm_hist_protected(v, 0, UPM_FILE, 3) == 0);
+	CHECK(upm_hist_protected(v, 0, UPM_FILE, 2) == 0);
+	upm_destroy(v);
+}
+
+static void test_selected_vs_reclaimed_vs_rejected(void)
+{
+	struct upm_vec *v = mk(4, 64, 8);
+	struct upm_pick pk[8];
+	struct upm_select_info si;
+	struct upm_page_info pi;
+	const struct upm_stats *st = upm_get_stats(v);
+	uint32_t i;
+
+	for (i = 1; i <= 4; i++)
+		CHECK(add_old(v, i, UPM_FILE, 0, 0) == UPM_OK);
+	CHECK(sel(v, 0, pk, 3, &si) == UPM_OK && si.picked == 3);
+	CHECK(st->selected == 3 && st->reclaimed == 0 && upm_selected_count(v) == 3);
+	CHECK(upm_confirm(v, pk[0].cookie) == UPM_OK);
+	CHECK(upm_reject(v, pk[1].cookie, UPM_REJ_KEEP) == UPM_OK);
+	CHECK(upm_reject(v, pk[2].cookie, UPM_REJ_ACTIVATED) == UPM_OK);
+	CHECK(st->selected == 3 && st->reclaimed == 1 && st->rejected[UPM_REJ_KEEP] == 1 &&
+	      st->rejected[UPM_REJ_ACTIVATED] == 1);
+	/* evicted feedback only for the confirmed one */
+	CHECK(upm_hist_evicted(v, 0, UPM_FILE, 0) == 1);
+	/* rejected pages never return to the oldest generation */
+	CHECK(upm_page_info(v, pk[1].cookie, &pi) == UPM_OK && pi.gen_age == 1 && !pi.selected);
+	CHECK(upm_page_info(v, pk[2].cookie, &pi) == UPM_OK && pi.gen_age == 1);
+	/* one-way transitions */
+	CHECK(upm_confirm(v, pk[0].cookie) == UPM_E_NOENT);
+	CHECK(upm_confirm(v, pk[1].cookie) == UPM_E_STATE);
+	CHECK(upm_reject(v, pk[1].cookie, UPM_REJ_KEEP) == UPM_E_STATE);
+	CHECK(upm_reject(v, pk[1].cookie, (enum upm_reject_reason)9) == UPM_E_INVAL);
+	CHECK(upm_selfcheck(v) == 0);
+	upm_destroy(v);
+}
+
+static void test_errors_and_bounds(void)
+{
+	struct upm_cfg bad = { .window = 5, .capacity = 4 };
+	struct upm_vec *v;
+	struct upm_pick pk[2];
+	struct upm_select_info si;
+	int err = 0;
+
+	CHECK(upm_create(&bad, &err) == NULL && err == UPM_E_INVAL);
+	bad.window = 1;
+	CHECK(upm_create(&bad, &err) == NULL && err == UPM_E_INVAL);
+	bad.window = 4; bad.capacity = 0;
+	CHECK(upm_create(&bad, &err) == NULL && err == UPM_E_INVAL);
+	v = mk(4, 3, 0);
+	CHECK(addp(v, 1, UPM_FILE, 0, EL) == UPM_OK);
+	CHECK(addp(v, 1, UPM_ANON, 0, EL) == UPM_E_DUP);		/* duplicate input */
+	CHECK(addp(v, 2, 2, 0, EL) == UPM_E_INVAL);			/* bad type */
+	CHECK(addp(v, 2, UPM_FILE, 5, EL) == UPM_E_INVAL);		/* refs > 4 */
+	CHECK(addp(v, 2, UPM_FILE, 0, 0x80) == UPM_E_INVAL);		/* unknown flag */
+	CHECK(addp(v, 2, UPM_FILE, 0, EL) == UPM_OK);
+	CHECK(addp(v, 3, UPM_FILE, 0, EL) == UPM_OK);
+	CHECK(addp(v, 4, UPM_FILE, 0, EL) == UPM_E_FULL);		/* overflow */
+	CHECK(upm_tracked(v) == 3);
+	CHECK(upm_observe(v, &(struct upm_obs){ .cookie = 99, .type = UPM_FILE }) == UPM_E_NOENT);
+	CHECK(upm_observe(v, &(struct upm_obs){ .cookie = 1, .type = UPM_ANON }) == UPM_E_INVAL);
+	CHECK(upm_invalidate(v, 2) == UPM_OK);
+	CHECK(upm_invalidate(v, 2) == UPM_E_NOENT);			/* stale */
+	CHECK(upm_confirm(v, 2) == UPM_E_NOENT);
+	CHECK(upm_confirm(v, 1) == UPM_E_STATE);			/* resident, never selected */
+	CHECK(addp(v, 4, UPM_FILE, 0, EL) == UPM_OK);			/* slot reused */
+	CHECK(upm_select(v, 202, 10, pk, 2, &si) == UPM_E_INVAL);
+	CHECK(upm_select(v, 100, 0, pk, 2, &si) == UPM_E_INVAL);
+	CHECK(upm_select(v, 100, 10, pk, 0, &si) == UPM_E_INVAL);
+	CHECK(upm_age(v, 999) == UPM_E_INVAL);
+	CHECK(upm_get_stats(v)->err_dup == 1 && upm_get_stats(v)->err_full == 1 &&
+	      upm_get_stats(v)->err_noent >= 3);
+	CHECK(upm_selfcheck(v) == 0);
+	upm_destroy(v);
+}
+
+static void test_never_nominate_hot(void)
+{
+	struct upm_vec *v = mk(4, 64, 0);
+	struct upm_pick pk[8];
+	struct upm_select_info si;
+	uint32_t i;
+
+	/* every old page is hot (refs 4 + workingset): nothing may be picked */
+	for (i = 0; i < 5; i++) {
+		CHECK(add_old(v, 10 + i, UPM_FILE, 0, 0) == UPM_OK);
+		CHECK(upm_observe(v, &(struct upm_obs){ .cookie = 10 + i, .type = UPM_FILE,
+				  .fd_accesses = 5, .eligible = true }) == UPM_OK);
+	}
+	CHECK(sel(v, 0, pk, 8, &si) != UPM_OK && si.picked == 0 && si.sorted == 5);
+	CHECK(upm_get_stats(v)->selected == 0 && upm_selected_count(v) == 0);
+	CHECK(upm_tracked(v) == 5);
+	/* ineligible pages are rotated, not picked */
+	for (i = 0; i < 5; i++)
+		CHECK(addp(v, 100 + i, UPM_FILE, 0, 0) == UPM_OK);	/* oldest gen, not eligible */
+	{
+		struct upm_vec *w = mk(4, 16, 0);
+
+		for (i = 0; i < 4; i++)
+			CHECK(addp(w, 1 + i, UPM_FILE, 0, 0) == UPM_OK);
+		CHECK(sel(w, 0, pk, 8, &si) != UPM_OK && si.picked == 0 && si.ineligible_pages == 4);
+		CHECK(upm_get_stats(w)->ineligible_moves == 4 && upm_selfcheck(w) == 0);
+		upm_destroy(w);
+	}
+	upm_destroy(v);
+}
+
+static void test_aging_need_and_order(void)
+{
+	struct upm_vec *v = mk(4, 32, 0);
+	struct upm_pick pk[8];
+	struct upm_select_info si;
+	uint64_t n;
+	uint32_t i;
+
+	/* three pages in the oldest gen, scanned oldest-first (list tail first) */
+	for (i = 1; i <= 3; i++)
+		CHECK(add_old(v, i, UPM_FILE, 0, 0) == UPM_OK);
+	CHECK(sel(v, 0, pk, 8, &si) == UPM_OK && si.picked == 3);
+	CHECK(pk[0].cookie == 1 && pk[1].cookie == 2 && pk[2].cookie == 3);
+	for (i = 0; i < 3; i++)
+		CHECK(upm_confirm(v, pk[i].cookie) == UPM_OK);
+	/* all gens: oldest emptied, min_seq advanced by the select */
+	CHECK(upm_min_seq(v, UPM_FILE) >= 1);
+	CHECK(upm_nr_gens(v, UPM_FILE) == 2 && upm_should_age(v, 0, &n) && n == 0);
+	CHECK(sel(v, 0, pk, 8, &si) == UPM_NEED_AGING && si.need_aging);
+	CHECK(upm_age(v, 0) == UPM_OK);
+	CHECK(upm_nr_gens(v, UPM_FILE) == 3);
+	/* eviction is possible again, yet kernel keeps aging when min_seq + 2 == max_seq - 0 */
+	CHECK(upm_should_age(v, 0, &n) == (upm_min_seq(v, UPM_FILE) + 2 == upm_max_seq(v)));
+	CHECK(sel(v, 0, pk, 8, &si) != UPM_OK && si.picked == 0);
+	CHECK(upm_selfcheck(v) == 0);
+	upm_destroy(v);
+}
+
+static void test_shadow_bounds_and_stale_refault(void)
+{
+	struct upm_vec *v = mk(4, 64, 4);
+	struct upm_pick pk[16];
+	struct upm_select_info si;
+	uint32_t i;
+	const struct upm_stats *st = upm_get_stats(v);
+
+	for (i = 1; i <= 7; i++)
+		CHECK(add_old(v, i, UPM_FILE, 0, 0) == UPM_OK);
+	CHECK(sel(v, 0, pk, 6, &si) == UPM_OK && si.picked == 6);
+	for (i = 0; i < 6; i++)
+		CHECK(upm_confirm(v, pk[i].cookie) == UPM_OK);
+	CHECK(st->shadow_dropped == 2);		/* bounded: oldest two forgotten */
+	CHECK(addp(v, 1, UPM_FILE, 0, EL | UPM_F_REFAULT) == UPM_OK && st->refault_hits == 0);
+	CHECK(addp(v, 6, UPM_FILE, 0, EL | UPM_F_REFAULT) == UPM_OK && st->refault_recent == 1);
+	CHECK(upm_hist_refaulted(v, upm_min_seq(v, UPM_FILE) % 4, UPM_FILE, 0) == 1);
+	/* a shadow is single use */
+	CHECK(upm_invalidate(v, 6) == UPM_OK);
+	CHECK(addp(v, 6, UPM_FILE, 0, EL | UPM_F_REFAULT) == UPM_OK && st->refault_hits == 1);
+	for (i = 0; i < 6; i++)
+		CHECK(upm_age(v, 100) == UPM_OK);
+	CHECK(addp(v, 5, UPM_FILE, 0, EL | UPM_F_REFAULT) == UPM_OK);
+	CHECK(st->refault_stale == 1 && st->refault_recent == 1);	/* too old to count */
+	CHECK(upm_selfcheck(v) == 0);
+	upm_destroy(v);
+}
+
+static void test_hash_stress(void)
+{
+	enum { CAP = 256, N = 20000 };
+	struct upm_vec *v = mk(4, CAP, 0);
+	static uint8_t present[1024];
+	uint64_t x = 12345;
+	uint32_t i, count = 0;
+
+	for (i = 0; i < N; i++) {
+		uint64_t ck;
+		int rc;
+
+		x = x * 6364136223846793005ULL + 1442695040888963407ULL;
+		ck = (x >> 33) % 1024;
+		if (x & 0x100000000ULL) {
+			rc = addp(v, ck + 1, (x >> 20) & 1, 0, EL);
+			if (present[ck])
+				CHECK(rc == UPM_E_DUP);
+			else if (count == CAP)
+				CHECK(rc == UPM_E_FULL);
+			else {
+				CHECK(rc == UPM_OK);
+				present[ck] = 1;
+				count++;
+			}
+		} else {
+			rc = upm_invalidate(v, ck + 1);
+			if (present[ck]) {
+				CHECK(rc == UPM_OK);
+				present[ck] = 0;
+				count--;
+			} else
+				CHECK(rc == UPM_E_NOENT);
+		}
+		if ((i & 255) == 0)
+			CHECK(upm_selfcheck(v) == 0 && upm_tracked(v) == count);
+	}
+	CHECK(upm_selfcheck(v) == 0);
+	upm_destroy(v);
+}
+
+int main(void)
+{
+	test_basic_select_confirm();
+	test_more_than_four_generations();
+	test_window_two_cannot_evict();
+	test_cross_type_and_swappiness_extremes();
+	test_swappiness_contrast();
+	test_young_and_access_promotion();
+	test_tier_protection_and_refault();
+	test_selected_vs_reclaimed_vs_rejected();
+	test_errors_and_bounds();
+	test_never_nominate_hot();
+	test_aging_need_and_order();
+	test_shadow_bounds_and_stale_refault();
+	test_hash_stress();
+	printf("test-mglru: %d checks, %d failures\n", checks, failures);
+	return failures ? 1 : 0;
+}

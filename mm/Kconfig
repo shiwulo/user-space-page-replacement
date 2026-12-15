@@ -1396,6 +1396,16 @@ config LRU_GEN_STATS
 config LRU_GEN_WALKS_MMU
 	def_bool y
 	depends on LRU_GEN && ARCH_HAS_HW_PTE_YOUNG
+
+config UPAGER_MGLRU
+	bool "Experimental observations for userspace multi-gen LRU"
+	depends on LRU_GEN_WALKS_MMU && MEMCG && DEBUG_FS && 64BIT
+	select MMU_NOTIFIER
+	help
+	  Let a privileged owner opt in to accessed-bit sampling on two
+	  bounded registered ranges. Invalidation revokes the registration.
+	  Userspace manages aging generations and eviction policy. This
+	  experimental interface is intended for disposable test guests.
 # }
 
 config ARCH_SUPPORTS_PER_VMA_LOCK

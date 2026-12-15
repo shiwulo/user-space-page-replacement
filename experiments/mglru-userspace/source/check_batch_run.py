@@ -406,7 +406,7 @@ def verify(path, suite):
         cases = [suite]
     if suite == "controls":
         cases = ["bulk-late", "bulk-expire", "bulk-exhaust", "bulk-stale", "bulk-locked"]
-    if suite.startswith(("hot-", "swap-", "mix-", "quota-", "qd-")) or suite in ("service", "hint", "busy", "handoff", "stream", "stream-stall"):
+    if suite.startswith(("hot-", "swap-", "mix-", "quota-", "qd-")) or suite in ("mglru-epoch", "service", "hint", "busy", "handoff", "stream", "stream-stall"):
         cases = [suite]
     if suite.startswith("policyd"):
         cases = [suite.partition("-")[2] or "cold"]
@@ -417,7 +417,7 @@ def verify(path, suite):
         verify_cap(lines, suite)
         print(path, "1 negative control cases passed")
         return
-    records = iter(s for s in lines if s.startswith(("QD_", "MIX_", "CROSS ", "BG_", "TRANSFER ", "BUSY ", "CONTENTION ", "COLD ", "ANON_", "EXPIRED ", "FOLLOW ", "CHAIN ", "DEACTIVATE ", "HOT", "AGED ", "WAITS ", "RESELECT ", "SWAP", "ACCOUNT ", "PAGEOUT ", "POINT ", "PAUSED ", "DIRECT ", "HANDOFF", "WAVE ", "POLICY ", "STAGED ", "RETIRED ", "STOP ", "BATCH", "READY ", "SERVICE", "PRE ", "ZONE", "PRESS ", "START ", "END ", "DAEMON ")))
+    records = iter(s for s in lines if s.startswith(("MGLRU_", "QD_", "MIX_", "CROSS ", "BG_", "TRANSFER ", "BUSY ", "CONTENTION ", "COLD ", "ANON_", "EXPIRED ", "FOLLOW ", "CHAIN ", "DEACTIVATE ", "HOT", "AGED ", "WAITS ", "RESELECT ", "SWAP", "ACCOUNT ", "PAGEOUT ", "POINT ", "PAUSED ", "DIRECT ", "HANDOFF", "WAVE ", "POLICY ", "STAGED ", "RETIRED ", "STOP ", "BATCH", "READY ", "SERVICE", "PRE ", "ZONE", "PRESS ", "START ", "END ", "DAEMON ")))
 
     def take(prefix):
         line = next(records, "")
@@ -441,6 +441,10 @@ def verify(path, suite):
     take("BATCH_BOOT ")
     for mode in cases:
         check(take("START ") == "START " + mode, mode)
+        if suite == "mglru-epoch":
+            from check_mglru_epoch import verify_mglru_epoch
+            verify_mglru_epoch(take)
+            continue
         if suite.startswith("hot-"):
             verify_hot(take, mode)
             continue

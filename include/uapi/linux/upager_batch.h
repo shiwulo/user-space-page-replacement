@@ -582,6 +582,43 @@ struct up_region_file_epoch {
 /* Same reply as VOLUME. Permit four additional nonblocking lock attempts
  * only for this direct-reclaim target while its policy is committed.
  */
+/* Optional raw observations for a userspace multi-gen LRU. The owner
+ * registers both ranges, then enables a single (memcg, node) scope.
+ * Slots are logical offsets for this region fd, never physical identities.
+ * Row 0 is anonymous, row 1 is the read-only block mapping. Empty PTEs
+ * are zero. A swapped PTE carries no device, offset or folio identity.
+ * ACTIVE is raw PG_active. ELIGIBLE is a classic-LRU hint, not a pin.
+ * Unsupported or contended mappings do not contribute young bits.
+ */
+#define UP_MGLRU_PAGES 8192
+#define UP_MGLRU_PRESENT    0x0001
+#define UP_MGLRU_YOUNG      0x0002
+#define UP_MGLRU_SWAPPED    0x0004
+#define UP_MGLRU_ACTIVE     0x0008
+#define UP_MGLRU_WORKINGSET 0x0010
+#define UP_MGLRU_ELIGIBLE   0x0020
+#define UP_MGLRU_DIRTY      0x0040
+#define UP_MGLRU_WRITEBACK  0x0080
+#define UP_MGLRU_REFS_SHIFT 8
+#define UP_MGLRU_REFS_MASK  0x0700
+#define UP_MGLRU_UNSUPPORTED 0x0800
+struct up_mglru_epoch {
+	__aligned_u64 seq;
+	__u32 nid, pages[2], reserved;
+	__u16 state[2][UP_MGLRU_PAGES];
+};
+/* The array is larger than the ioctl size field. Pass a pointer to
+ * exactly one up_mglru_epoch. A failed walk or copy may consume young
+ * bits. A sequence gap means the reader must invalidate its history.
+ */
+struct up_mglru_query {
+	__aligned_u64 data;
+	__u32 bytes, reserved;
+};
+#define UP_PRE_MGLRU_ENABLE _IOW(0xb7, 109, __u32) /* owner supplies node */
+#define UP_PRE_MGLRU_EPOCH _IOW(0xb7, 110, struct up_mglru_query)
+#define UP_PRE_MGLRU_REVOKE _IO(0xb7, 111) /* owner, terminal */
+
 /* DIRECT_ONCE with a 1536-page total per class across four masks. */
 #define UP_PRE_BIND_DIRECT_POOL _IOW(0xb7, 98, struct up_node_bind)
 

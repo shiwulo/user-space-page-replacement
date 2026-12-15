@@ -19,6 +19,10 @@ for name in upager-quota mix-fixture batch-daemon batch-fixture pressure-fixture
     "${CC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror -static -Iinclude \
         "$src/$name.c" -o "root/bin/$name"
 done
+if [[ $suite == mglru-epoch ]]; then
+    "${CC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror -static -Iinclude \
+        "$src/mglru-epoch-fixture.c" -o "root/bin/mglru-epoch-fixture"
+fi
 truncate -s 256M swap.raw
 drives=(-drive file=swap.raw,if=virtio,format=raw,cache=none)
 if [[ $suite == kswapd* ]]; then
