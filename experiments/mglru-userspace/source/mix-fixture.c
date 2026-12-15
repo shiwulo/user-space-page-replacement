@@ -7,6 +7,8 @@
 
 enum { COLD = 3072, COLD_LEN = COLD * PAGE, DROP = 128 * PAGE };
 
+static unsigned anon_pages = COLD;
+
 static unsigned long value(const char *path)
 {
 	FILE *fp = fopen(path, "r");
@@ -43,11 +45,21 @@ static __attribute__((noinline)) void load_data(unsigned char *anon, unsigned ch
 	*(volatile unsigned char *)scratch = 1;
 	check(!resident(file, PAGES), "fresh data disk");
 	control(CG "cgroup.procs", "0");
-	for (unsigned i = 0; i < COLD_LEN; i++)
+	for (unsigned i = 0; i < anon_pages * PAGE; i++)
 		anon[i] = tag(i);
 	for (unsigned i = 0; i < LEN; i++)
 		check(file[i] == tag(i), "initial data");
-	check(!madvise(anon, COLD_LEN, MADV_COLD) && !madvise(file, LEN, MADV_COLD), "cold");
+	check(!madvise(anon, anon_pages * PAGE, MADV_COLD) && !madvise(file, LEN, MADV_COLD), "cold");
+	if (anon_pages > COLD) {
+		int mem = open("/proc/self/mem", O_RDONLY | O_CLOEXEC);
+
+		check(mem >= 0, "warm anon");
+		for (unsigned pass = 0; pass < 3; pass++)
+			for (unsigned i = COLD_LEN; i < LEN; i += PAGE)
+				check(pread(mem, scratch, 1, (off_t)(uintptr_t)(anon + i)) == 1 &&
+				      *scratch == tag(i), "active anon");
+		close(mem);
+	}
 	/* Keep more file pages active than inactive to avoid cache_trim_mode. */
 	for (unsigned pass = 0; pass < 3; pass++)
 		for (unsigned i = COLD_LEN; i < LEN; i += PAGE)
@@ -55,7 +67,7 @@ static __attribute__((noinline)) void load_data(unsigned char *anon, unsigned ch
 	check(!madvise(scratch, PAGE, MADV_COLD), "drain");
 	signal_fd(ready);
 	await_fd(resume);
-	for (unsigned i = 0; i < COLD_LEN; i++)
+	for (unsigned i = 0; i < anon_pages * PAGE; i++)
 		if (anon[i] != tag(i))
 			_exit(3);
 	for (unsigned i = 0; i < LEN; i++)
@@ -118,11 +130,12 @@ struct state {
 static struct state snapshot(const char *phase, int pm, unsigned char *anon, unsigned char *file)
 {
 	struct state s = {};
-	uint64_t entries[COLD];
+	uint64_t entries[PAGES];
+	size_t length = anon_pages * sizeof(*entries);
 	off_t off = (off_t)((uintptr_t)anon / PAGE) * 8;
 
-	check(pread(pm, entries, sizeof(entries), off) == sizeof(entries), "pagemap");
-	for (unsigned i = 0; i < COLD; i++) {
+	check(pread(pm, entries, length, off) == (ssize_t)length, "pagemap");
+	for (unsigned i = 0; i < anon_pages; i++) {
 		s.present += entries[i] >> 63;
 		s.swapped += (entries[i] >> 62) & 1;
 	}
@@ -196,7 +209,13 @@ int main(int argc, char **argv)
 	int ready[2], resume[2];
 	int disk = open("/dev/vdb", O_RDONLY | O_CLOEXEC);
 	unsigned char *file = map_data(disk);
-	unsigned char *anon = mmap(NULL, COLD_LEN, PROT_READ | PROT_WRITE,
+	int quad_guard = argc == 2 && !strcmp(argv[1], "qd-quad-guard");
+	int quad = argc == 2 && (!strcmp(argv[1], "qd-burst-quad-full") ||
+				 !strcmp(argv[1], "qd-burst-quad-half"));
+
+	if (quad || quad_guard)
+		anon_pages = PAGES;
+	unsigned char *anon = mmap(NULL, anon_pages * PAGE, PROT_READ | PROT_WRITE,
 				   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	struct up_pre_mix m = {};
 	struct up_quota_result ledger = {};
@@ -213,7 +232,7 @@ int main(int argc, char **argv)
 	int tri_guard = budget_guard || early_guard || (argc == 2 && !strcmp(argv[1], "qd-tri-guard"));
 	int wide_guard = argc == 2 && !strcmp(argv[1], "qd-wide-guard");
 	int blocked = wide_guard || (argc == 2 && !strcmp(argv[1], "qd-blocked"));
-	int burst = argc == 2 && (!strcmp(argv[1], "qd-burst-tri-trim") ||
+	int burst = argc == 2 && (quad || !strcmp(argv[1], "qd-burst-tri-trim") ||
 				  !strcmp(argv[1], "qd-burst-tri-slim") ||
 				  !strcmp(argv[1], "qd-burst-tri-early") ||
 				  !strcmp(argv[1], "qd-burst-tri-light") ||
@@ -228,7 +247,9 @@ int main(int argc, char **argv)
 				  !strcmp(argv[1], "qd-burst-plan-only"));
 	const char *policy = NULL;
 
-	if (tri_guard)
+	if (quad_guard)
+		policy = "quad-half";
+	else if (tri_guard)
 		policy = budget_guard ? "tri-slim" : early_guard ? "tri-light" : "tri-half";
 	else if (blocked)
 		policy = wide_guard ? "wide-file" : "plan-file";
@@ -243,7 +264,7 @@ int main(int argc, char **argv)
 	      !strcmp(argv[1], "mix-noswap")), "mode");
 	check(anon != MAP_FAILED && !pipe2(ready, O_CLOEXEC) && !pipe2(resume, O_CLOEXEC), "setup");
 	unsigned quota = !strcmp(argv[1], "mix-file") ? 24 : 8;
-	int noswap = tri_guard || !strcmp(argv[1], "mix-noswap");
+	int noswap = quad_guard || tri_guard || !strcmp(argv[1], "mix-noswap");
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	control("/proc/sys/vm/swappiness", blocked ? "200" : "100");
 	pid_t child = fork();
@@ -268,9 +289,11 @@ int main(int argc, char **argv)
 	int cg = open(CG, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	check(pm >= 0 && ctl >= 0 && cg >= 0, "control");
 	struct state a = snapshot("before", pm, anon, file);
-	check(a.present == COLD && !a.swapped && !a.swap && !a.cache && a.disk == PAGES &&
-	      !a.aa && a.ia == COLD_LEN && a.af == LEN - COLD_LEN && a.fi == COLD_LEN &&
+	check(a.present == anon_pages && !a.swapped && !a.swap && !a.cache && a.disk == PAGES &&
+	      a.aa == (anon_pages - COLD) * PAGE && a.ia == COLD_LEN && a.af == LEN - COLD_LEN && a.fi == COLD_LEN &&
 	      a.bytes > DROP, "baseline");
+	if (quad_guard)
+		quad_guards(ctl, cg);
 	if (tri_guard)
 		tri_guards(ctl, cg, early_guard, budget_guard);
 	if (wide_guard)
@@ -341,7 +364,7 @@ int main(int argc, char **argv)
 	check(b.steal - a.steal == afreed + ffreed && b.scan - a.scan == ascan + fscan &&
 	      ascan >= m.anon.taken && fscan >= m.file.taken &&
 	      afreed >= m.anon.reclaimed && ffreed >= m.file.reclaimed &&
-	      b.disk + ffreed == PAGES && b.swapped + b.present == COLD &&
+	      b.disk + ffreed == PAGES && b.swapped + b.present == anon_pages &&
 	      b.swap == b.swapped * PAGE && b.cache + afreed * PAGE == b.swap &&
 	      b.in == a.in && b.out >= a.out && b.out - a.out >= m.pageout, "class totals");
 	if (policy) {

@@ -38,9 +38,10 @@ static void ub_quota_release(struct ub_ticket *t)
 			folio_put(t->pages[i]);
 	spin_lock(&ub_ticket_lock);
 	if (q->late) {
-		ub_quota_drop(&q->ledger.base.anon);
-		ub_quota_drop(&q->ledger.base.file);
-		ub_quota_drop(&q->ledger.active);
+		ub_quota_drop(&q->ledger.tri.base.anon);
+		ub_quota_drop(&q->ledger.tri.base.file);
+		ub_quota_drop(&q->ledger.tri.active);
+		ub_quota_drop(&q->ledger.active_anon);
 	}
 	q->releasing = false;
 	q->released = true;
@@ -53,7 +54,8 @@ static long ub_quota_retire(struct ub_ticket *t, unsigned int cmd, unsigned long
 	struct ub_quota *q = t->quota;
 	bool release, ready;
 
-	if (cmd != (t->windows == UP_TRI_WINDOWS ? UP_PRE_TRI_RETIRE : UP_PRE_QUOTA_RETIRE))
+	if (cmd != (q->quad ? UP_PRE_QUAD_RETIRE :
+		    t->windows == UP_TRI_WINDOWS ? UP_PRE_TRI_RETIRE : UP_PRE_QUOTA_RETIRE))
 		return -EOPNOTSUPP;
 	spin_lock(&ub_ticket_lock);
 	if (!t->committed) {
@@ -72,7 +74,8 @@ static long ub_quota_retire(struct ub_ticket *t, unsigned int cmd, unsigned long
 	else if (!ready)
 		return -EAGAIN;
 	return copy_to_user((void __user *)arg, &q->ledger,
-			    q->age ? sizeof(q->ledger) : sizeof(q->ledger.base)) ? -EFAULT : 0;
+			    q->quad ? sizeof(q->ledger) :
+			    q->age ? sizeof(q->ledger.tri) : sizeof(q->ledger.tri.base)) ? -EFAULT : 0;
 }
 
 static bool ub_quota_valid(const u16 *anon, const u16 *file,
@@ -97,7 +100,7 @@ static bool ub_quota_take(struct ub_ticket *t, struct scan_control *sc,
 			  unsigned long *nr, const unsigned long *caps)
 {
 	struct ub_quota *q = t->quota;
-	struct up_quota_result *r = &q->ledger.base;
+	struct up_quota_result *r = &q->ledger.tri.base;
 	unsigned int b = nr[LRU_INACTIVE_ANON] + nr[LRU_INACTIVE_FILE];
 	unsigned int a = q->anon[b], f = q->file[b];
 
@@ -112,15 +115,28 @@ static bool ub_quota_take(struct ub_ticket *t, struct scan_control *sc,
 		r->overflow = 1;
 		return false;
 	}
+	if (q->age_anon && (sc->may_deactivate & DEACTIVATE_ANON)) {
+		unsigned long before = nr[LRU_ACTIVE_ANON];
+
+		if (before > 512 || q->age_anon[before] > q->ledger.active_anon.queued)
+			return false;
+	}
 	if (q->age && (sc->may_deactivate & DEACTIVATE_FILE)) {
 		unsigned long before = nr[LRU_ACTIVE_FILE];
-		struct up_age_row *row = &q->ledger.aging[r->count];
+		struct up_age_row *row = &q->ledger.tri.aging[r->count];
 
-		if (before > 512 || q->age[before] > q->ledger.active.queued)
+		if (before > 512 || q->age[before] > q->ledger.tri.active.queued)
 			return false;
 		row->before = before;
 		row->assigned = q->age[before];
 		nr[LRU_ACTIVE_FILE] = row->assigned;
+	}
+	if (q->age_anon && (sc->may_deactivate & DEACTIVATE_ANON)) {
+		struct up_age_row *row = &q->ledger.aging_anon[r->count];
+
+		row->before = nr[LRU_ACTIVE_ANON];
+		row->assigned = q->age_anon[row->before];
+		nr[LRU_ACTIVE_ANON] = row->assigned;
 	}
 	kref_get(&t->refs);
 	q->running = true;
@@ -142,7 +158,7 @@ static noinline unsigned long ub_quota_run(struct ub_ticket *t, struct lruvec *l
 					   unsigned long n)
 {
 	struct up_quota_round *row = &t->quota->row;
-	struct up_quota_result *r = &t->quota->ledger.base;
+	struct up_quota_result *r = &t->quota->ledger.tri.base;
 	bool file = is_file_lru(lru);
 	struct up_pre_stats *s = file ? &r->file : &r->anon;
 	unsigned int offset = (file ? r->anon.selected : 0) + s->taken;
@@ -183,19 +199,24 @@ static noinline unsigned long ub_quota_run(struct ub_ticket *t, struct lruvec *l
 
 /* The reserved ticket holds the pages through the block plug. */
 static noinline void ub_quota_age(struct ub_ticket *t, struct lruvec *lv,
-				  struct scan_control *sc, unsigned long n)
+				  struct scan_control *sc, enum lru_list lru,
+				  unsigned long n)
 {
-	struct up_tri_result *r = &t->quota->ledger;
-	struct up_age_row *row = &r->aging[r->base.count];
-	struct up_pre_stats *active = &r->active;
-	unsigned int offset = r->base.anon.selected + r->base.file.selected + active->taken;
+	struct up_quad_result *q = &t->quota->ledger;
+	struct up_tri_result *r = &q->tri;
+	bool file = is_file_lru(lru);
+	struct up_age_row *row = file ? &r->aging[r->base.count] :
+				       &q->aging_anon[r->base.count];
+	struct up_pre_stats *active = file ? &r->active : &q->active_anon;
+	unsigned int offset = r->base.anon.selected + r->base.file.selected +
+			      (file ? 0 : r->active.selected) + active->taken;
 	struct folio **pages = t->pages + offset;
 	unsigned int i, isolated = 0, aged = 0;
 
 	if (WARN_ON_ONCE(!n || n > active->queued || n > SWAP_CLUSTER_MAX ||
 			 row->taken + n > row->assigned))
 		return;
-	shrink_active_list(n, lv, sc, LRU_ACTIVE_FILE, pages, &aged);
+	shrink_active_list(n, lv, sc, lru, pages, &aged);
 	for (i = 0; i < n; i++) {
 		if (pages[i]) {
 			folio_put(pages[i]);
@@ -216,15 +237,17 @@ static noinline void ub_quota_age(struct ub_ticket *t, struct lruvec *lv,
 static void ub_quota_finish(struct ub_ticket *t)
 {
 	struct ub_quota *q = t->quota;
-	struct up_quota_result *r = &q->ledger.base;
+	struct up_quota_result *r = &q->ledger.tri.base;
 	bool release;
 
 	spin_lock(&ub_ticket_lock);
 	r->rows[r->count++] = q->row;
 	q->running = false;
-	t->stats.queued = r->anon.queued + r->file.queued + q->ledger.active.queued;
+	t->stats.queued = r->anon.queued + r->file.queued +
+			  q->ledger.tri.active.queued + q->ledger.active_anon.queued;
 	release = (q->closing || !r->anon.queued || !r->file.queued ||
-		   (q->age && !q->ledger.active.queued)) && ub_quota_detach(t);
+		   (q->age && !q->ledger.tri.active.queued) ||
+		   (q->age_anon && !q->ledger.active_anon.queued)) && ub_quota_detach(t);
 	spin_unlock(&ub_ticket_lock);
 	if (release)
 		ub_quota_release(t);

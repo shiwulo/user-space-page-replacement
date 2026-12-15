@@ -1415,3 +1415,29 @@ UP_PRE_BIND_BUDGET 在 EARLY 的同一格式允許每個非零原始額度 B 提
 - qd-wide-guard 符合序列 `a126325019f8778e08f444ee6610c198ab7f190e9c0a85fddf3e8735b8235b79`
 - quota-off 符合序列 `166aa326bd11947f78c80fba6369a52e58d50ea604773b287f8775f83b883049`
 - small 符合序列 `91f6a4db5e22e86b1ac75e64c6fb7bd78b1b85048a5e304d79fd24385ffcefeb`
+
+### 四類頁面聯合預選（119–120）
+
+單節點 classic LRU，四次連降 memory.max。使用者空間為非活躍匿名、非活躍檔案、活躍檔案及活躍匿名各交四窗，每窗 512 選 384。活躍匿名由串列另一端取樣，減少與原生尾端老化重疊。活躍檔案與活躍匿名首窗各跳過 64 個位置。壓力後逐位元組核對兩類資料。
+
+各三次開機，全額活躍匿名降級 341/341，半額 181/350（逐輪向上取整）。兩者活躍檔案均為 402/794。全額取用非活躍匿名 192、實收檔案 577，半額為 190、571，匿名實收均零。無帳外非活躍掃描或實收。兩者仍各有 1024 頁額外的活躍匿名減量，與 refill 及 deactivate 差額一致。此處無法將差額逐筆歸因。另兩次防護測試覆蓋拒收、逾期、重送及提交後停用 swap，後者均由原生路徑收回 191 檔案頁。僅為隔離診斷。
+
+- 119 映像 SHA-256 `d78a6653bd40356355e36a1d5777587298ba437f722ea0cd48804dacda8e4146`
+- qd-burst-quad-full 符合序列 `15ebf24cf0be3693e8185c404051886eb776cc2cd374babf0a88c9d3b0fd119c`
+- qd-burst-quad-half 符合序列 `3d123ca05b81c944f50ab1a6affaaa830852a7f6532d45903e7c4c0417d3537a`
+
+- 120 映像 SHA-256 `d78a6653bd40356355e36a1d5777587298ba437f722ea0cd48804dacda8e4146`
+- hot-daemon 符合序列 `13b6f4875f3ebffb9ea6cef475e4275c273248051dd1d6b29c40f567f37bc582`
+- kswapd-handoff 符合序列 `93b5f33e933406076d6ae6f5c6250d0cb00968ef6218e7c0450e3ac7394b7ce9`
+- qd-burst-quad-full 符合序列 `8f721319acdf1a717c56a3a2366bbe71f00db9c7f20f8777f65f1f87201ad118`
+- qd-burst-quad-full 符合序列 `337481ffe4d532e0f673b195d04c1d04650374778f9b6cb524c1de943c501ef8`
+- qd-burst-quad-half 符合序列 `5c6cb692c46ca728f074208177977b63eb029c5691ec2ab26b4adc95dd681da8`
+- qd-burst-quad-half 符合序列 `066a374f262efbccb891644c5595273cfeb7221584e2a4dae404b920ae8f6b3d`
+- qd-burst-tri-light 符合序列 `61fc6265ab346d75deaeb4f4c2b448862a5429291fbdac0ebd3ea9dba5db3bdd`
+- qd-burst-tri-trim 符合序列 `fe20b827cacbf2bccc0730e5541f36c39406789337bb1bb9eb228b7ad36efe87`
+- qd-burst-wide-balanced 符合序列 `326e3693dce57771342a84b5bc01d942a01be8929eede57abed92178211e3cba`
+- qd-quad-guard 符合序列 `61bb0accdd67bd03cd4510e39d4d4b71680b2e079b65719d56bfddef1ff53fde`
+- qd-quad-guard 符合序列 `df4b1d9340ad94f7e93c879a533b7061eabbb8ce00f0710511c172b922dbfb6b`
+- quota-off 符合序列 `a67421997ae2490bae5b885104ebbe8fbbf361746968c737dccc63ebf80aee89`
+- small 符合序列 `d61541b3e0f107465a3095e3db5eecd4510dbd8d71a3ff99e57d29f5e1ded24f`
+- swap-hot 符合序列 `a8eb1520d1b4f9642e9cea769c06e6c213cb8b6be721aa4c8b201a16f980c929`

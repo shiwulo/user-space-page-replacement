@@ -12,7 +12,8 @@ PLANS = ("plan-file", "plan-anon", "plan-balanced", "plan-only")
 WIDE = ("wide-anon", "wide-file", "wide-balanced")
 BUDGET = ("tri-trim", "tri-slim")
 EARLY = ("tri-early", "tri-light") + BUDGET
-TRI = ("tri-full", "tri-half") + EARLY
+QUAD = ("quad-full", "quad-half")
+TRI = ("tri-full", "tri-half") + EARLY + QUAD
 U64 = (1 << 64) - 1
 UINT = r"([0-9]{1,20})"
 
@@ -76,10 +77,10 @@ def cold_mask(flags, seq, start=0):
 
 def pick(line, gen, name, window=None):
     extra = "" if window is None else f" window={window}"
-    alphabet = "014589cd" if name == "anon" else "23" if name == "active" else "01"
+    alphabet = "014589cd" if name == "anon" else "2367abef" if name == "active_anon" else "23" if name == "active" else "01"
     m = re.fullmatch(rf"QD_PICK gen={gen} name={name}{extra} seq={UINT} flags=([{alphabet}]{{512}}) "
                      r"mask=([0-9a-f]{128})", line)
-    start = 64 if name == "active" and window == 0 else 0
+    start = 64 if name.startswith("active") and window == 0 else 0
     check(m and 0 < int(m[1]) <= U64 and m[3] == cold_mask(m[2], int(m[1]), start), line)
     mask = sum(int(m[3][j:j+16], 16) << (4*j) for j in range(0, 128, 16))
     return int(m[1]), [int(f, 16) for i, f in enumerate(m[2]) if mask >> i & 1]
@@ -103,6 +104,9 @@ def verify_daemon(take, policy):
     result = []
     tri = policy in TRI
     names = NAMES + ("active",) if tri else NAMES
+    if policy in QUAD:
+        names += ("active_anon",)
+    anon_age = "tri-full" if policy == "quad-full" else "tri-half"
     width = 4 if policy in WIDE + TRI else 1
     capacity = width * 384
     digest = table_hash(policy)
@@ -129,6 +133,8 @@ def verify_daemon(take, policy):
         f = a + width
         line = take("QD_STAGED ")
         extra = f" seq_active={f+width} active={capacity} age_hash={age_hash(policy)}" if tri else ""
+        if policy in QUAD:
+            extra += f" seq_active_anon={f+2*width} active_anon={capacity} age_anon_hash={age_hash(anon_age)}"
         check(line == f"QD_STAGED gen={gen} policy={policy} seq_anon={a} seq_file={f} "
               f"hash={digest} anon={capacity} file={capacity}{extra}", line)
         line = take("QD_RETIRE ")
@@ -136,14 +142,14 @@ def verify_daemon(take, policy):
                          rf"count={UINT} overflow=0", line)
         check(m and int(m[2]) <= 2000 and int(m[3]) <= 64, line)
         entry = dict(gen=gen, reason=m[1], waits=int(m[2]), count=int(m[3]), overflow=0,
-                     seq_anon=a, seq_file=f, anon_fifo=selected, rows=[], aging=[], pageout=0)
+                     seq_anon=a, seq_file=f, anon_fifo=selected, rows=[], aging=[], aging_anon=[], pageout=0)
         totals = {k: dict(taken=0, isolated=0, reclaimed=0) for k in names}
         for idx in range(entry["count"]):
             check(all(totals[k]["taken"] < capacity for k in names), totals)
             row = fields(take("QD_ROW "), "gen " + ROW)
             check(row.pop("gen") == gen and row["idx"] == idx and max(row.values()) < 2**32, row)
             b = row["before_anon"] + row["before_file"]
-            minimum = 0 if policy in EARLY else 2 if policy in POLICIES else 1
+            minimum = 0 if policy in EARLY + QUAD else 2 if policy in POLICIES else 1
             check(minimum <= b <= 512 and 1 <= row["priority"] <= 12, row)
             check(sum(amounts(policy, b)) == budget(policy, b), row)
             for name, n in zip(NAMES, amounts(policy, b)):
@@ -160,18 +166,19 @@ def verify_daemon(take, policy):
             check(row["pageout"] <= row["isolated_anon"], row)
             entry["rows"].append(row)
             entry["pageout"] += row["pageout"]
-            if tri:
-                x = fields(take("QD_AGE "), "gen idx before assigned taken isolated aged")
-                active = totals["active"]
+            for kind in names[2:]:
+                aa = kind == "active_anon"
+                x = fields(take("QD_AGE_ANON " if aa else "QD_AGE "), "gen idx before assigned taken isolated aged")
+                active = totals[kind]
                 check(x["gen"] == gen and x["idx"] == idx and x["before"] <= 512 and
                       x["aged"] <= x["isolated"] <= x["taken"] <= x["assigned"] ==
-                      age_budget(policy, x["before"]) <= capacity - active["taken"], x)
-                if not b:
+                      age_budget(anon_age if aa else policy, x["before"]) <= capacity - active["taken"], x)
+                if not b and not aa:
                     check(0 < x["taken"] == x["assigned"], x)
                 check(x["taken"] >= min(x["assigned"], 32), x)
                 active["taken"] += x["taken"]
                 active["isolated"] += x["isolated"]
-                entry["aging"].append(x)
+                entry["aging_anon" if aa else "aging"].append(x)
         for name in names:
             prefix = f"QD_CLASS gen={gen} name={name} "
             t = fields("CLASS " + take(prefix)[len(prefix):], CLASS)

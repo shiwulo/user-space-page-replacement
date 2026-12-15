@@ -15,13 +15,15 @@
 
 enum policy {
 	ANON, FILE_FIRST, BALANCED, PLAN_ANON, PLAN_FILE, PLAN_BALANCED, PLAN_ONLY,
-	WIDE_ANON, WIDE_FILE, WIDE_BALANCED, TRI_FULL, TRI_HALF, TRI_EARLY, TRI_LIGHT, TRI_TRIM, TRI_SLIM, POLICY_COUNT
+	WIDE_ANON, WIDE_FILE, WIDE_BALANCED, TRI_FULL, TRI_HALF, TRI_EARLY, TRI_LIGHT, TRI_TRIM, TRI_SLIM,
+	QUAD_FULL, QUAD_HALF, POLICY_COUNT
 };
 static const char *const policies[] = {
 	"anon", "file", "balanced", "plan-anon", "plan-file", "plan-balanced", "plan-only",
-	"wide-anon", "wide-file", "wide-balanced", "tri-full", "tri-half", "tri-early", "tri-light", "tri-trim", "tri-slim"
+	"wide-anon", "wide-file", "wide-balanced", "tri-full", "tri-half", "tri-early", "tri-light", "tri-trim", "tri-slim",
+	"quad-full", "quad-half"
 };
-static const char *const names[] = {"anon", "file", "active"};
+static const char *const names[] = {"anon", "file", "active", "active_anon"};
 
 static int64_t now_ms(void)
 {
@@ -36,6 +38,7 @@ union wire_reply {
 	struct up_quota_reply quota;
 	struct up_wide_reply wide;
 	struct up_tri_reply tri;
+	struct up_quad_reply quad;
 };
 
 struct reply {
@@ -44,20 +47,23 @@ struct reply {
 	size_t size;
 	unsigned windows; /* per class */
 	unsigned offers;
-	__u16 *age;
+	__u16 *age, *age_anon;
 };
 
 static struct reply reply_for(union wire_reply *buf, enum policy p)
 {
 	memset(buf, 0, sizeof(*buf));
+	if (p >= QUAD_FULL)
+		return (struct reply){ buf->quad.masks, buf->quad.anon, buf->quad.file,
+				       sizeof(buf->quad), 4, 16, buf->quad.age, buf->quad.age_anon };
 	if (p >= TRI_FULL)
 		return (struct reply){ buf->tri.masks, buf->tri.anon, buf->tri.file,
-				       sizeof(buf->tri), 4, 12, buf->tri.age };
+				       sizeof(buf->tri), 4, 12, buf->tri.age, NULL };
 	if (p >= WIDE_ANON)
 		return (struct reply){ buf->wide.masks, buf->wide.anon, buf->wide.file,
-				       sizeof(buf->wide), 4, 8, NULL };
+				       sizeof(buf->wide), 4, 8, NULL, NULL };
 	return (struct reply){ buf->quota.masks, buf->quota.anon, buf->quota.file,
-			       sizeof(buf->quota), 1, 2, NULL };
+			       sizeof(buf->quota), 1, 2, NULL, NULL };
 }
 
 static int prepare(const struct up_batch_offer *q, struct reply r,
@@ -66,8 +72,9 @@ static int prepare(const struct up_batch_offer *q, struct reply r,
 	if (q[0].seq <= last || q[0].seq > UINT64_MAX - (r.offers - 1))
 		return EPROTO;
 	for (unsigned k = 0; k < r.offers; k++) {
-		unsigned required = (k >= r.windows ? UP_BATCH_FILE : 0) |
-				    (k >= 2 * r.windows ? UP_BATCH_ACTIVE : 0);
+		unsigned kind = k / r.windows;
+		unsigned file = kind == 1 || kind == 2;
+		unsigned required = (file ? UP_BATCH_FILE : 0) | (kind >= 2 ? UP_BATCH_ACTIVE : 0);
 		uint64_t mask[8];
 
 		if (q[k].seq != q[0].seq + k || q[k].count != 512 || q[k].limit != 384)
@@ -75,13 +82,13 @@ static int prepare(const struct up_batch_offer *q, struct reply r,
 		for (unsigned i = 0; i < 512; i++) {
 			unsigned f = q[k].flags[i];
 			unsigned allowed = UP_BATCH_REFERENCED |
-				(required ? 0 : UP_BATCH_DIRTY | UP_BATCH_UNMAPPED_SWAP);
+				(file ? 0 : UP_BATCH_DIRTY | UP_BATCH_UNMAPPED_SWAP);
 
 			if ((f & ~allowed) != required)
 				return EPROTO;
 		}
 		/* Allow early native active-only scans to take the LRU tail. */
-		unsigned skip = r.age && k == 2 * r.windows ? 64 : 0;
+		unsigned skip = kind >= 2 && k % r.windows == 0 ? 64 : 0;
 
 		if (up_select_batch(q[k].flags + skip, 512 - skip, 384, UP_POLICY_COLD_FIRST,
 				    UINT64_C(927351) + q[k].seq, mask))
@@ -93,10 +100,15 @@ static int prepare(const struct up_batch_offer *q, struct reply r,
 		r.masks[k].seq = q[k].seq;
 		memcpy(r.masks[k].mask, mask, sizeof(mask));
 	}
+	if (r.age_anon) {
+		for (unsigned b = 1; b <= 512; b++)
+			r.age_anon[b] = policy == QUAD_FULL ? b : (b + 1) / 2;
+		policy = TRI_LIGHT;
+	}
 	if (r.age) {
 		for (unsigned b = 1; b <= 512; b++)
 			r.age[b] = (policy == TRI_FULL || policy == TRI_EARLY) ? b : (b + 1) / 2;
-		if (policy >= TRI_TRIM) {
+		if (policy == TRI_TRIM || policy == TRI_SLIM) {
 			for (unsigned b = 1; b <= 512; b++) {
 				unsigned total = policy == TRI_TRIM ? (3 * b + 3) / 4 : (b + 1) / 2;
 				unsigned file = (3 * total + 2) / 4;
@@ -131,6 +143,16 @@ static int prepare(const struct up_batch_offer *q, struct reply r,
 	return 0;
 }
 
+static uint64_t age_hash(const __u16 *age)
+{
+	uint64_t hash = UINT64_C(14695981039346656037);
+
+	for (unsigned i = 0; i <= 512; i++)
+		for (unsigned j = 0; j < 16; j += 8)
+			hash = (hash ^ ((age[i] >> j) & 255)) * UINT64_C(1099511628211);
+	return hash;
+}
+
 static void staged(uint64_t gen, const struct up_batch_offer *q, struct reply r, enum policy p)
 {
 	uint64_t hash = UINT64_C(14695981039346656037);
@@ -156,22 +178,22 @@ static void staged(uint64_t gen, const struct up_batch_offer *q, struct reply r,
 	printf("QD_STAGED gen=%" PRIu64 " policy=%s seq_anon=%llu seq_file=%llu hash=%016" PRIx64
 	       " anon=%u file=%u", gen, policies[p], q[0].seq, q[r.windows].seq,
 	       hash, 384 * r.windows, 384 * r.windows);
-	if (r.age) {
-		uint64_t age_hash = UINT64_C(14695981039346656037);
-
-		for (unsigned i = 0; i <= 512; i++)
-			for (unsigned j = 0; j < 16; j += 8)
-				age_hash = (age_hash ^ ((r.age[i] >> j) & 255)) * UINT64_C(1099511628211);
+	if (r.age)
 		printf(" seq_active=%llu active=%u age_hash=%016" PRIx64,
-		       q[2 * r.windows].seq, 384 * r.windows, age_hash);
-	}
+		       q[2 * r.windows].seq, 384 * r.windows, age_hash(r.age));
+	if (r.age_anon)
+		printf(" seq_active_anon=%llu active_anon=%u age_anon_hash=%016" PRIx64,
+		       q[3 * r.windows].seq, 384 * r.windows, age_hash(r.age_anon));
 	putchar('\n');
 }
 
-static int report(uint64_t gen, const char *reason, unsigned waits, const struct up_tri_result *result,
-		  int tri)
+static int report(uint64_t gen, const char *reason, unsigned waits,
+		  const struct up_quad_result *result, unsigned classes)
 {
-	const struct up_quota_result *q = &result->base;
+	const struct up_quota_result *q = &result->tri.base;
+	const struct up_pre_stats *stats[] = {
+		&q->anon, &q->file, &result->tri.active, &result->active_anon
+	};
 	unsigned out = 0;
 
 	printf("QD_RETIRE gen=%" PRIu64 " reason=%s waits=%u count=%u overflow=%u\n",
@@ -186,17 +208,17 @@ static int report(uint64_t gen, const char *reason, unsigned waits, const struct
 		       r->cap_anon, r->cap_file, r->priority, r->assigned_anon, r->assigned_file,
 		       r->taken_anon, r->taken_file, r->isolated_anon, r->isolated_file,
 		       r->reclaimed_anon, r->reclaimed_file, r->pageout);
-		if (tri) {
-			const struct up_age_row *a = &result->aging[i];
+		for (unsigned k = 2; k < classes; k++) {
+			const struct up_age_row *a = k == 2 ? &result->tri.aging[i] : &result->aging_anon[i];
 
-			printf("QD_AGE gen=%" PRIu64 " idx=%u before=%u assigned=%u taken=%u "
-			       "isolated=%u aged=%u\n", gen, i, a->before, a->assigned, a->taken,
-			       a->isolated, a->aged);
+			printf("%s gen=%" PRIu64 " idx=%u before=%u assigned=%u taken=%u "
+			       "isolated=%u aged=%u\n", k == 2 ? "QD_AGE" : "QD_AGE_ANON", gen, i,
+			       a->before, a->assigned, a->taken, a->isolated, a->aged);
 		}
 		out += r->pageout;
 	}
-	for (unsigned k = 0; k < (tri ? 3u : 2u); k++) {
-		const struct up_pre_stats *s = k == 2 ? &result->active : k ? &q->file : &q->anon;
+	for (unsigned k = 0; k < classes; k++) {
+		const struct up_pre_stats *s = stats[k];
 
 		printf("QD_CLASS gen=%" PRIu64 " name=%s selected=%u taken=%u queued=%u dropped=%u "
 		       "isolated=%u reclaimed=%u direct=%u kswapd=%u fallback=%llu\n",
@@ -308,11 +330,11 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p)
 	enum event why;
 
 	for (;;) {
-		struct up_batch_offer q[12];
+		struct up_batch_offer q[16];
 		union wire_reply buf;
 		struct reply r = reply_for(&buf, p);
 		size_t bytes = r.offers * sizeof(*q);
-		struct up_tri_result result = {};
+		struct up_quad_result result = {};
 		unsigned waits = 0;
 		int rc = wait_event(ep, sig, next, &why);
 
@@ -323,7 +345,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p)
 		int64_t start = now_ms();
 		if (start < 0)
 			return errno;
-		int fd = ioctl(ctl, p >= TRI_TRIM ? UP_PRE_BIND_BUDGET :
+		int fd = ioctl(ctl, r.age_anon ? UP_PRE_BIND_QUAD :
+			       p >= TRI_TRIM ? UP_PRE_BIND_BUDGET :
 			       p >= TRI_EARLY ? UP_PRE_BIND_EARLY :
 			       r.age ? UP_PRE_BIND_TRI : p >= WIDE_ANON ? UP_PRE_BIND_WIDE :
 			       p >= PLAN_ANON ? UP_PRE_BIND_PLAN : UP_PRE_BIND_QUOTA, &cg);
@@ -358,15 +381,16 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p)
 		last = q[r.offers - 1].seq;
 		staged(++gen, q, r, p);
 		rc = wait_event(ep, sig, start + 1400, &why);
-		int err = r.age ? retire_cmd(fd, UP_PRE_TRI_RETIRE, &result, &waits) :
-				  retire(fd, &result.base, &waits);
+		int err = r.age_anon ? retire_cmd(fd, UP_PRE_QUAD_RETIRE, &result, &waits) :
+			  r.age ? retire_cmd(fd, UP_PRE_TRI_RETIRE, &result.tri, &waits) :
+			  retire(fd, &result.tri.base, &waits);
 		if (close(fd) && !rc)
 			rc = errno;
 		if (err)
 			return err;
 		if (rc)
 			return rc;
-		rc = report(gen, reasons[why], waits, &result, !!r.age);
+		rc = report(gen, reasons[why], waits, &result, r.offers / r.windows);
 		if (rc)
 			return rc;
 		if (why == STOP)
@@ -404,7 +428,7 @@ int main(int argc, char **argv)
 		;
 	if (argc != 5 || !path || !name || p >= POLICY_COUNT) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

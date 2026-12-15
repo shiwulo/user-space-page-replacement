@@ -5956,9 +5956,10 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 				nr[lru] -= nr_to_scan;
 
 #if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
-				if (mixed && mixed->quota && mixed->quota->age &&
-				    lru == LRU_ACTIVE_FILE && (sc->may_deactivate & DEACTIVATE_FILE)) {
-					ub_quota_age(mixed, lruvec, sc, nr_to_scan);
+				if (mixed && mixed->quota && is_active_lru(lru) &&
+				    (sc->may_deactivate & (1 << is_file_lru(lru))) &&
+				    (is_file_lru(lru) ? mixed->quota->age : mixed->quota->age_anon)) {
+					ub_quota_age(mixed, lruvec, sc, lru, nr_to_scan);
 					continue;
 				}
 				if (mixed && !is_active_lru(lru)) {

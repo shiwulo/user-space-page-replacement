@@ -290,3 +290,42 @@ static void tri_guards(int ctl, int cg, int early, int budget)
 	      !close(fd), "tri replay");
 	printf("MIX_TRI guards=%d unused=4608\n", budget ? 10 : 7);
 }
+
+static void quad_guards(int ctl, int cg)
+{
+	struct up_batch_offer offers[UP_QUAD_WINDOWS];
+	struct up_quad_reply r = {};
+	struct up_quad_result result, again;
+	int fd = ioctl(ctl, UP_PRE_BIND_QUAD, &cg);
+
+	check(fd >= 0 && read(fd, offers, sizeof(offers)) == sizeof(offers), "quad offers");
+	for (unsigned i = 0; i < UP_QUAD_WINDOWS; i++) {
+		r.masks[i].seq = offers[i].seq;
+		for (unsigned j = 0; j < 6; j++)
+			r.masks[i].mask[j] = UINT64_MAX;
+	}
+	for (unsigned b = 1; b <= 512; b++)
+		r.age[b] = r.age_anon[b] = (b + 1) / 2;
+	r.file[1] = 1;
+	check(write(fd, &r, sizeof(struct up_tri_reply)) < 0 && errno == EMSGSIZE, "short quad");
+	r.masks[15].seq++;
+	check(write(fd, &r, sizeof(r)) < 0 && errno == ESTALE, "quad last sequence");
+	r.masks[15].seq--;
+	r.masks[15].mask[0]--;
+	check(write(fd, &r, sizeof(r)) < 0 && errno == EINVAL, "quad last mask");
+	r.masks[15].mask[0]++;
+	r.age_anon[33] = 16;
+	check(write(fd, &r, sizeof(r)) < 0 && errno == EINVAL, "anon floor");
+	r.age_anon[33] = 34;
+	check(write(fd, &r, sizeof(r)) < 0 && errno == EINVAL, "anon ceiling");
+	r.age_anon[33] = 17;
+	check(write(fd, &r, sizeof(r)) == sizeof(r), "quad commit");
+	check(ioctl(fd, UP_PRE_TRI_RETIRE, &result.tri) < 0 && errno == EOPNOTSUPP, "old retire");
+	usleep(2200000);
+	check(!ioctl(fd, UP_PRE_QUAD_RETIRE, &result) && !result.tri.base.count &&
+	      result.tri.base.anon.dropped == 1536 && result.tri.base.file.dropped == 1536 &&
+	      result.tri.active.dropped == 1536 && result.active_anon.dropped == 1536 &&
+	      !ioctl(fd, UP_PRE_QUAD_RETIRE, &again) && !memcmp(&result, &again, sizeof(result)) &&
+	      !close(fd), "quad expiry replay");
+	printf("MIX_QUAD guards=6 dropped=6144\n");
+}

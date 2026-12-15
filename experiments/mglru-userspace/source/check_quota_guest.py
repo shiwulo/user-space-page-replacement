@@ -9,14 +9,18 @@ def verify_guest(take, suite):
     tri_guard = budget_guard or suite in ("qd-tri-guard", "qd-early-guard")
     wide_guard = suite == "qd-wide-guard"
     blocked = wide_guard or suite == "qd-blocked"
-    a, v0 = baseline(take)
+    quad_guard = suite == "qd-quad-guard"
+    quad = quad_guard or suite.startswith("qd-burst-quad-")
+    a, v0 = baseline(take, quad)
+    if quad_guard:
+        check(take("MIX_QUAD ") == "MIX_QUAD guards=6 dropped=6144", suite)
     if tri_guard:
         check(take("MIX_TRI ") == f"MIX_TRI guards={10 if budget_guard else 7} unused=4608", suite)
     if wide_guard:
         check(take("MIX_WIDE ") == "MIX_WIDE guards=26 unused=3072", suite)
     limit = fields(take("MIX_LIMIT "), "bytes noswap swappiness")
     check(limit == dict(bytes=(a["bytes"] // PAGE - 128) * PAGE,
-                        noswap=int(tri_guard), swappiness=200 if blocked else 100), limit)
+                        noswap=int(quad_guard or tri_guard), swappiness=200 if blocked else 100), limit)
     burst = suite.startswith("qd-burst-")
     if burst:
         last, end = a["bytes"], 0
@@ -45,9 +49,11 @@ def verify_guest(take, suite):
         policy = suite[9:]
     if tri_guard:
         policy = "tri-slim" if budget_guard else "tri-light" if suite == "qd-early-guard" else "tri-half"
+    if quad_guard:
+        policy = "quad-half"
     only = policy == "plan-only"
     gens = verify_daemon(take, policy)
-    # The sleeping worker owns at most 3072 anonymous and 8192 file pages.
+    # The sleeping worker owns at most the initial anonymous mapping and 8192 file pages.
     for g in gens:
         # Both active and inactive file weights are strictly fractional.
         # The sleeping worker cannot promote additional active file pages.
@@ -55,15 +61,17 @@ def verify_guest(take, suite):
             bound = (a["active_file"] // PAGE) >> r["priority"]
             check(x["before"] <= max(0, bound - 1), (r, x))
         for r in g["rows"]:
-            check(r["cap_anon"] <= (3072 >> r["priority"]) and
+            check(r["cap_anon"] <= (a["present"] >> r["priority"]) and
                   r["cap_file"] <= (8192 >> r["priority"]), r)
     check(len(gens) >= 2 and gens[0]["reason"] == "timer" and
-          not gens[0]["count"] and (blocked or tri_guard or gens[1]["count"] > 0), suite)
+          not gens[0]["count"] and (blocked or quad_guard or tri_guard or gens[1]["count"] > 0), suite)
     current = fields(take("MIX_EXIT "), "current")["current"]
     check(0 < current <= limit["bytes"], current)
     if burst:
         check(current == last, current)
-    if tri_guard:
+    if tri_guard or quad_guard:
+        if quad_guard:
+            check(all(not g["active_anon"]["dropped"] for g in gens), suite)
         check(gens[1]["reason"] == "pri" and all(not g["count"] for g in gens), suite)
         check(all(not g[k]["dropped"] for g in gens for k in ("anon", "file", "active")), suite)
         used = {k: dict(taken=0, reclaimed=0) for k in ("anon", "file")}
@@ -104,7 +112,15 @@ def verify_guest(take, suite):
         rounded = [r for r in rows if not min(r["before_anon"], r["before_file"])]
         print(f"{suite} one_page={len(tiny)} rounded={len(rounded)}")
     aging = None
-    if policy.startswith("tri-"):
+    aa = None
+    if quad:
+        rows = [x for g in gens for x in g["aging_anon"]]
+        aa = {k: sum(x[k] for x in rows) for k in ("before", "assigned", "taken", "isolated", "aged")}
+        check(all(not g["active_anon"]["dropped"] for g in gens), suite)
+        check(aa["taken"] == aa["isolated"] == aa["aged"] > 0, aa)
+        if policy == "quad-half":
+            check(aa["assigned"] < aa["before"], aa)
+    if quad or policy.startswith("tri-"):
         rows = [x for g in gens for x in g["aging"]]
         aging = {k: sum(x[k] for x in rows) for k in ("before", "assigned", "taken", "isolated", "aged")}
         check(all(not g["active"]["dropped"] for g in gens), suite)
@@ -124,7 +140,7 @@ def verify_guest(take, suite):
             print(f"{suite} inactive={before} assigned={assigned} taken={taken}")
         if policy in ("tri-half", "tri-light") + BUDGET:
             check(aging["assigned"] < aging["before"], aging)
-    other = check_pressure(take, suite, a, v0, used, pageout, False, aging)
+    other = check_pressure(take, suite, a, v0, used, pageout, False, aging, aa)
     if policy in EARLY:
         check(not any(other.values()), other)
     print(f"{suite} rounds={[g['count'] for g in gens]} used={used} other={other}")

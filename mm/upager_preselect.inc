@@ -13,10 +13,10 @@ struct ub_chain {
 
 struct ub_quota {
 	struct up_batch_reply *table;
-	const u16 *anon, *file, *age;
-	struct up_tri_result ledger;
+	const u16 *anon, *file, *age, *age_anon;
+	struct up_quad_result ledger;
 	struct up_quota_round row;
-	bool flexible, early, plan, running, closing, releasing, released, late;
+	bool quad, flexible, early, plan, running, closing, releasing, released, late;
 };
 
 /* Bounded selection for the guest pressure experiment. */
@@ -171,12 +171,14 @@ static int ub_ticket_close(struct inode *inode, struct file *file)
 
 static int ub_pre_snapshot(struct file *file, unsigned int windows, bool background,
 		     struct mem_cgroup *target, struct ub_ticket *parent,
-		       unsigned long *exclude, enum lru_list lru, bool chain)
+		       unsigned long *exclude, enum lru_list lru, bool chain, bool quad)
 {
 	struct scan_control sc = { .reclaim_idx = MAX_NR_ZONES - 1 };
 	struct ub_ticket *t;
 	struct lruvec *lv;
 	struct folio *f;
+	struct list_head *head, *pos;
+	bool from_head;
 	unsigned int seen = 0, i, count = 0;
 	unsigned int limit = windows == 1 ? 64 : windows * UP_BATCH_MAX;
 	unsigned int scan_limit = limit * 2 + (parent ? parent->stats.selected : 0);
@@ -197,13 +199,15 @@ static int ub_pre_snapshot(struct file *file, unsigned int windows, bool backgro
 			goto out;
 		}
 	}
-	if (target && (windows == 2 || windows == UP_WIDE_WINDOWS || windows == UP_TRI_WINDOWS)) {
+	if (target && (quad || windows == 2 || windows == UP_WIDE_WINDOWS || windows == UP_TRI_WINDOWS)) {
 		t->quota = kzalloc(sizeof(*t->quota), GFP_KERNEL);
 		if (!t->quota) {
 			rc = -ENOMEM;
 			goto out;
 		}
 	}
+	if (quad)
+		t->quota->quad = true;
 	t->capacity = limit;
 	t->offer = kvcalloc(windows, sizeof(*t->offer), GFP_KERNEL);
 	t->pages = kvcalloc(limit, sizeof(*t->pages), GFP_KERNEL);
@@ -237,11 +241,18 @@ static int ub_pre_snapshot(struct file *file, unsigned int windows, bool backgro
 	lru_add_drain();
 	spin_lock_irq(&lv->lru_lock);
 	if (t->mixed || t->quota)
-		limit /= windows == UP_TRI_WINDOWS ? 3 : 2;
+		limit /= quad ? 4 : windows == UP_TRI_WINDOWS ? 3 : 2;
 next_class:
-	list_for_each_entry_reverse(f, &lv->lists[lru], lru) {
+	/* Native anon rebalancing starts at the tail and runs after
+	 * the reserved scan. Offer the opposite end for this class.
+	 */
+	head = &lv->lists[lru];
+	from_head = quad && lru == LRU_ACTIVE_ANON;
+	for (pos = from_head ? head->next : head->prev; pos != head;
+	     pos = from_head ? pos->next : pos->prev) {
 		struct up_batch_offer *q;
 
+		f = list_entry(pos, struct folio, lru);
 		if (++seen > scan_limit || count == limit)
 			break;
 		if (exclude && test_bit(hash_ptr(f, 16), exclude))
@@ -260,8 +271,14 @@ next_class:
 		seen = 0;
 		goto next_class;
 	}
-	if (windows == UP_TRI_WINDOWS && lru == LRU_INACTIVE_FILE && count == limit) {
+	if ((quad || windows == UP_TRI_WINDOWS) && lru == LRU_INACTIVE_FILE && count == limit) {
 		lru = LRU_ACTIVE_FILE;
+		limit += limit / 2;
+		seen = 0;
+		goto next_class;
+	}
+	if (quad && lru == LRU_ACTIVE_FILE && count == limit) {
+		lru = LRU_ACTIVE_ANON;
 		limit = t->capacity;
 		seen = 0;
 		goto next_class;
@@ -309,7 +326,7 @@ out:
 }
 
 static int ub_create(struct file *file, unsigned int windows, bool background,
-		     struct mem_cgroup *target, struct ub_ticket *parent, enum lru_list lru, bool chain)
+		     struct mem_cgroup *target, struct ub_ticket *parent, enum lru_list lru, bool chain, bool quad)
 {
 	unsigned long *exclude = NULL;
 	unsigned int i, first = 0, end = 0;
@@ -347,7 +364,7 @@ static int ub_create(struct file *file, unsigned int windows, bool background,
 		for (i = first; i < end; i++)
 			__set_bit(hash_ptr(parent->pages[i], 16), exclude);
 	}
-	rc = ub_pre_snapshot(file, windows, background, target, parent, exclude, lru, chain);
+	rc = ub_pre_snapshot(file, windows, background, target, parent, exclude, lru, chain, quad);
 out:
 	kvfree(exclude);
 	mutex_unlock(&ub_build_lock);
@@ -356,17 +373,17 @@ out:
 
 static int ub_ticket_open(struct inode *inode, struct file *file)
 {
-	return ub_create(file, 1, false, NULL, NULL, LRU_INACTIVE_FILE, false);
+	return ub_create(file, 1, false, NULL, NULL, LRU_INACTIVE_FILE, false, false);
 }
 
 static int ub_bulk_open(struct inode *inode, struct file *file)
 {
-	return ub_create(file, UP_PRE_WINDOWS, false, NULL, NULL, LRU_INACTIVE_FILE, false);
+	return ub_create(file, UP_PRE_WINDOWS, false, NULL, NULL, LRU_INACTIVE_FILE, false, false);
 }
 
 static int ub_background_open(struct inode *inode, struct file *file)
 {
-	return ub_create(file, UP_BG_WINDOWS, true, NULL, NULL, LRU_INACTIVE_FILE, false);
+	return ub_create(file, UP_BG_WINDOWS, true, NULL, NULL, LRU_INACTIVE_FILE, false, false);
 }
 
 static ssize_t ub_ticket_read(struct file *file, char __user *buf, size_t n, loff_t *off)
@@ -389,11 +406,12 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 	unsigned int authorized = 0, first = 0;
 	bool empty_table = false, release = false;
 	bool wide = t->quota && t->windows == UP_WIDE_WINDOWS;
+	bool quad = t->quota && t->quota->quad;
 	bool tri = t->quota && t->windows == UP_TRI_WINDOWS;
-	unsigned int per_class = t->windows / (tri ? 3 : 2);
-	const u16 *anon = NULL, *file_budget = NULL, *age = NULL;
+	unsigned int per_class = t->windows / (quad ? 4 : tri ? 3 : 2);
+	const u16 *anon = NULL, *file_budget = NULL, *age = NULL, *age_anon = NULL;
 
-	if (n != (tri ? sizeof(struct up_tri_reply) :
+	if (n != (quad ? sizeof(struct up_quad_reply) : tri ? sizeof(struct up_tri_reply) :
 		  wide ? sizeof(struct up_wide_reply) : t->quota ? sizeof(struct up_quota_reply) :
 		  sizeof(r[0]) * t->windows * (t->chain ? 2 : 1)))
 		return -EMSGSIZE;
@@ -426,15 +444,19 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 		}
 	}
 	if (t->quota) {
-		if (tri) {
+		if (quad) {
+			struct up_quad_reply *r4 = (struct up_quad_reply *)r;
+
+			anon = r4->anon;
+			file_budget = r4->file;
+			age = r4->age;
+			age_anon = r4->age_anon;
+		} else if (tri) {
 			struct up_tri_reply *r3 = (struct up_tri_reply *)r;
 
 			anon = r3->anon;
 			file_budget = r3->file;
 			age = r3->age;
-			for (i = 0; i <= 512; i++)
-				if (age[i] > i || age[i] < DIV_ROUND_UP(i, 2))
-					goto invalid;
 		} else if (wide) {
 			struct up_wide_reply *w = (struct up_wide_reply *)r;
 
@@ -446,6 +468,10 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 			anon = q->anon;
 			file_budget = q->file;
 		}
+		for (i = 0; age && i <= 512; i++)
+			if (age[i] > i || age[i] < DIV_ROUND_UP(i, 2) ||
+			    (age_anon && (age_anon[i] > i || age_anon[i] < DIV_ROUND_UP(i, 2))))
+				goto invalid;
 		if (!ub_quota_valid(anon, file_budget, t->quota, per_class * 384))
 			goto invalid;
 		empty_table = !memchr_inv(anon, 0, 513 * sizeof(*anon)) &&
@@ -504,15 +530,21 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 		t->mix.file.queued = t->mix.file.selected;
 	}
 	if (t->quota) {
-		struct up_quota_result *result = &t->quota->ledger.base;
+		struct up_quota_result *result = &t->quota->ledger.tri.base;
 
 		t->quota->table = r;
 		t->quota->anon = anon;
 		t->quota->file = file_budget;
 		result->anon.selected = result->anon.queued = first;
 		result->file.selected = result->file.queued = first;
-		if (tri) {
-			struct up_pre_stats *active = &t->quota->ledger.active;
+		if (quad) {
+			struct up_pre_stats *aa = &t->quota->ledger.active_anon;
+
+			t->quota->age_anon = age_anon;
+			aa->selected = aa->queued = first;
+		}
+		if (tri || quad) {
+			struct up_pre_stats *active = &t->quota->ledger.tri.active;
 
 			t->quota->age = age;
 			active->selected = active->queued = first;
@@ -826,7 +858,8 @@ static const struct file_operations ub_bound_ops = {
 static int ub_install(struct mem_cgroup *memcg, struct ub_ticket *parent,
 		      enum lru_list lru, bool chain, bool background, unsigned int joint_cmd)
 {
-	bool early = joint_cmd == UP_PRE_BIND_EARLY || joint_cmd == UP_PRE_BIND_BUDGET;
+	bool quad = joint_cmd == UP_PRE_BIND_QUAD;
+	bool early = quad || joint_cmd == UP_PRE_BIND_EARLY || joint_cmd == UP_PRE_BIND_BUDGET;
 	bool tri = joint_cmd == UP_PRE_BIND_TRI || early;
 	struct file *ticket;
 	int fd, rc;
@@ -839,11 +872,11 @@ static int ub_install(struct mem_cgroup *memcg, struct ub_ticket *parent,
 		rc = PTR_ERR(ticket);
 		goto put_fd;
 	}
-	rc = ub_create(ticket, tri ? UP_TRI_WINDOWS :
+	rc = ub_create(ticket, quad ? UP_QUAD_WINDOWS : tri ? UP_TRI_WINDOWS :
 		       joint_cmd == UP_PRE_BIND_WIDE ? UP_WIDE_WINDOWS :
 		       joint_cmd ? (joint_cmd == UP_PRE_BIND_MIX ? 1 : 2) :
 		       (background || is_active_lru(lru)) ? UP_BG_WINDOWS : UP_PRE_WINDOWS,
-		       background, memcg, parent, lru, chain);
+		       background, memcg, parent, lru, chain, quad);
 	if (rc) {
 		fput(ticket);
 		goto put_fd;
@@ -893,7 +926,8 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    cmd != UP_PRE_BIND_BACKGROUND && cmd != UP_PRE_BIND_MIX &&
 	    cmd != UP_PRE_BIND_QUOTA && cmd != UP_PRE_BIND_PLAN &&
 	    cmd != UP_PRE_BIND_WIDE && cmd != UP_PRE_BIND_TRI &&
-	    cmd != UP_PRE_BIND_EARLY && cmd != UP_PRE_BIND_BUDGET && cmd != UP_PRE_FILE_BUSY)
+	    cmd != UP_PRE_BIND_EARLY && cmd != UP_PRE_BIND_BUDGET &&
+	    cmd != UP_PRE_BIND_QUAD && cmd != UP_PRE_FILE_BUSY)
 		return -ENOTTY;
 	if (!(ctl->f_mode & FMODE_WRITE) || !capable(CAP_SYS_ADMIN))
 		return -EPERM;
@@ -914,6 +948,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 		goto put_css;
 	switch (cmd) {
 	case UP_PRE_BIND_MIX:
+	case UP_PRE_BIND_QUAD:
 	case UP_PRE_BIND_BUDGET:
 	case UP_PRE_BIND_EARLY:
 	case UP_PRE_BIND_TRI:

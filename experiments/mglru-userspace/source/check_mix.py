@@ -18,25 +18,34 @@ def tagged(take, prefix, keys):
     return fields("ROW " + line[len(prefix) + 1:], keys)
 
 
-def baseline(take):
+def baseline(take, quad=False):
     a = tagged(take, "MIX_STATE phase=before", STATE)
     v0 = tagged(take, "MIX_VM phase=before", VM)
-    check(a["active_anon"] == a["swapped"] == a["swap"] == a["cached"] == 0, a)
+    check(a["active_anon"] == (5120 * PAGE if quad else 0) and a["swapped"] == a["swap"] == a["cached"] == 0, a)
     check(a["inactive_anon"] == a["inactive_file"] == 3072 * PAGE and
-          a["active_file"] == 5120 * PAGE and a["present"] == 3072 and
+          a["active_file"] == 5120 * PAGE and a["present"] == (8192 if quad else 3072) and
           a["resident"] == 8192 and a["bytes"] > 128 * PAGE, a)
     return a, v0
 
 
-def check_pressure(take, suite, a, v0, used, pageout, noswap, aging=None):
+def check_pressure(take, suite, a, v0, used, pageout, noswap, aging=None, aa=None):
     z = tagged(take, "MIX_STATE phase=after", STATE)
     v1 = tagged(take, "MIX_VM phase=after", VM)
     delta = pressure_delta(a, v0, z, v1, pageout, noswap)
     if aging is not None:
         refill = delta["refill"] - aging["taken"]
         deact = delta["deact"] - aging["aged"]
-        check(0 <= deact <= refill and z["active_file"] + delta["deact"] * PAGE == a["active_file"],
-              (aging, delta, z))
+        file_drop = a["active_file"] - z["active_file"]
+        anon_drop = a["active_anon"] - z["active_anon"]
+        if aa is not None:
+            refill -= aa["taken"]
+            deact -= aa["aged"]
+            check(anon_drop >= aa["aged"] * PAGE and anon_drop % PAGE == 0, aa)
+            print(f"{suite} active_anon={aa} other_anon={anon_drop // PAGE - aa['aged']}")
+        else:
+            check(not anon_drop, z)
+        check(0 <= deact <= refill and file_drop >= aging["aged"] * PAGE and
+              file_drop + anon_drop == delta["deact"] * PAGE, (aging, delta, z))
         if suite in ("qd-burst-tri-early", "qd-burst-tri-light", "qd-burst-tri-trim", "qd-burst-tri-slim"):
             check(refill == deact == 0, (refill, deact))
         print(f"{suite} active={aging} other_refill={refill} other_deact={deact}")
@@ -115,7 +124,7 @@ def pressure_delta(a, v0, z, v1, pageout, noswap):
     check(min(delta.values()) >= 0 and not delta["bg"], delta)
     check(delta["scan"] == delta["scan_anon"] + delta["scan_file"] and
           delta["steal"] == delta["steal_anon"] + delta["steal_file"] > 0, delta)
-    check(z["resident"] + delta["steal_file"] == 8192 and z["present"] + z["swapped"] == 3072 and
+    check(z["resident"] + delta["steal_file"] == 8192 and z["present"] + z["swapped"] == a["present"] and
           z["swap"] == z["swapped"] * PAGE == z["cached"] + delta["steal_anon"] * PAGE and
           z["in"] == a["in"] and z["swapped"] == z["out"] - a["out"] >= pageout, z)
     if noswap:

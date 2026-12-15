@@ -168,4 +168,19 @@ struct up_tri_result {
  * No inactive scans may be introduced when b == 0.
  */
 #define UP_PRE_BIND_BUDGET _IOW(0xb7, 31, __s32)
+/* QUAD appends four active-anon windows to the EARLY format.
+ * Only scan-loop aging participates. The later anon rebalance is native.
+ */
+#define UP_QUAD_WINDOWS 16
+#define UP_PRE_BIND_QUAD _IOW(0xb7, 32, __s32)
+struct up_quad_reply {
+	struct up_batch_reply masks[UP_QUAD_WINDOWS];
+	__u16 anon[513], file[513], age[513], age_anon[513];
+};
+struct up_quad_result {
+	struct up_tri_result tri;
+	struct up_pre_stats active_anon;
+	struct up_age_row aging_anon[64];
+};
+#define UP_PRE_QUAD_RETIRE _IOR(0xb7, 33, struct up_quad_result)
 #endif
