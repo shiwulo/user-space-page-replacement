@@ -28,7 +28,7 @@ def numbers(line):
     return result
 
 
-def trace(lines):
+def trace(lines, *, pending_controls=False):
     cpus = Counter()
     for c in (0, 1):
         start = lines.index(f"R0_CPU {c}") + 1
@@ -51,7 +51,8 @@ def trace(lines):
         require(m and m[2] in TAGS, "unknown trace record")
         captured[int(m[1])] += 1
         f = numbers(m[3])
-        require(f["abi_version"] == f["ctx_class"] == 1, "context")
+        untrusted = pending_controls and m[2] == "victim_reply_drop" and f["drop_reason"] == 4
+        require(f["abi_version"] == 1 and f["ctx_class"] == int(not untrusted), "context")
         events.append((m[2], f))
     header, = (s for s in lines if s.startswith("# entries-in-buffer/"))
     require(header.split() == ["#", "entries-in-buffer/entries-written:",
@@ -60,7 +61,7 @@ def trace(lines):
     return events
 
 
-def write(events, wid):
+def write(events, wid, *, allow_stale=False):
     begin, end = events[0][1], events[-1][1]
     require(events[0][0] == TAGS[0] and events[-1][0] == TAGS[-1] and
             begin["wait_nominal_budget_ns"] == NOMINAL and begin["memcg_id"] > 0, wid)
@@ -93,13 +94,14 @@ def write(events, wid):
                 isolated = slot
                 continue
             term = e["terminal"]
-            require(e["wait_ns"] >= 0 and e["reply_consumed"] == int(term in (1, 2)), wid)
+            require(e["wait_ns"] >= 0 and e["reply_consumed"] == int(term in (1, 2) or (allow_stale and term == 3)), wid)
             if term == 1:
                 require(isolated == slot and 0 <= slot < pending["nr_slots"] and
                         e["reclaimed_pages"] in (0, 1), wid)
             else:
                 require(isolated is None and e["reclaimed_pages"] == 0, wid)
                 require((term == 2 and slot == pending["nr_slots"]) or
+                        (allow_stale and term == 3 and 0 <= slot < pending["nr_slots"]) or
                         (term == 7 and slot == -1), wid)
             total += e["wait_ns"]
             chosen += e["reclaimed_pages"]
