@@ -268,6 +268,37 @@ static bool ub_retry_reservation(struct lruvec *lv, struct scan_control *sc, con
 	if (current_is_kswapd() || (!sc->proactive && !sc->target_mem_cgroup))
 		return false;
 	p = get_cpu_ptr(&ub_writer_probes);
+	/* A busy-only writer observes the daemon policy without replacing it. */
+	if ((!ub_writer_owner(p) || !p->retry || !p->direct) && !sc->proactive &&
+	    sc->target_mem_cgroup == lruvec_memcg(lv) &&
+		   (READ_ONCE(ub_try_keys[0]) == (unsigned long)lv ||
+		    READ_ONCE(ub_try_keys[1]) == (unsigned long)lv)) {
+		unsigned int i;
+
+		for (i = 0; i < 4; i++) {
+			cpu_relax();
+			if (spin_trylock(&ub_ticket_lock)) {
+				struct ub_ticket *t = ub_for_node(lv);
+
+				put_cpu_ptr(&ub_writer_probes);
+				/* A hint can outlive its ticket. Never transfer a retry
+				 * to an uncommitted or non-participating replacement.
+				 */
+				if (!t || !t->committed || !t->direct_try || t->retired ||
+				    t->expired || time_after_eq(jiffies, t->deadline) ||
+				    t->memcg != sc->target_mem_cgroup ||
+				    t->nid != lruvec_pgdat(lv)->node_id || t->quota->closing) {
+					spin_unlock(&ub_ticket_lock);
+					return false;
+				}
+				if (nr)
+					t->tries.scan[i]++;
+				else
+					t->tries.tail[i]++;
+				return true;
+			}
+		}
+	}
 	if (ub_writer_owner(p) && p->direct == !sc->proactive) {
 		if (p->retry) {
 			unsigned int i, limit = p->burst ? ARRAY_SIZE(p->data.acquired) : 1;
@@ -305,34 +336,6 @@ static bool ub_retry_reservation(struct lruvec *lv, struct scan_control *sc, con
 				s->active_anon += nr[LRU_ACTIVE_ANON];
 		} else {
 			s->tails++;
-		}
-	} else if (!sc->proactive && sc->target_mem_cgroup == lruvec_memcg(lv) &&
-		   (READ_ONCE(ub_try_keys[0]) == (unsigned long)lv ||
-		    READ_ONCE(ub_try_keys[1]) == (unsigned long)lv)) {
-		unsigned int i;
-
-		for (i = 0; i < 4; i++) {
-			cpu_relax();
-			if (spin_trylock(&ub_ticket_lock)) {
-				struct ub_ticket *t = ub_for_node(lv);
-
-				put_cpu_ptr(&ub_writer_probes);
-				/* A hint can outlive its ticket. Never transfer a retry
-				 * to an uncommitted or non-participating replacement.
-				 */
-				if (!t || !t->committed || !t->direct_try || t->retired ||
-				    t->expired || time_after_eq(jiffies, t->deadline) ||
-				    t->memcg != sc->target_mem_cgroup ||
-				    t->nid != lruvec_pgdat(lv)->node_id || t->quota->closing) {
-					spin_unlock(&ub_ticket_lock);
-					return false;
-				}
-				if (nr)
-					t->tries.scan[i]++;
-				else
-					t->tries.tail[i]++;
-				return true;
-			}
 		}
 	}
 	put_cpu_ptr(&ub_writer_probes);

@@ -10,7 +10,7 @@ enum { COLD = 3072, COLD_LEN = COLD * PAGE, DROP = 128 * PAGE };
 static int target_node = -1, touch_side = -1;
 static unsigned char *application_bits;
 static int both_readers, ratio_test, adaptive, shift_heat, direct_burst, volume_test, auto_scan, auto_age, active_map, page_flags, anon_map;
-static int delta_file, sample_file, sample_anon, trace_try, reserve_try, plain_writer, cool_anon, retain_anon, observe_anon, recent_anon, protect_anon, use_region, region_fds[2] = {-1, -1}, region_launch = -1;
+static int no_extra, miss_probe, delta_file, sample_file, sample_anon, trace_try, reserve_try, plain_writer, cool_anon, retain_anon, observe_anon, recent_anon, protect_anon, use_region, region_fds[2] = {-1, -1}, region_launch = -1;
 static unsigned anon_pages = COLD;
 static int refresh_bg, remap_reuse, history_run;
 static unsigned prefix;
@@ -477,8 +477,12 @@ int main(int argc, char **argv)
 	volume_test = argc == 2 && (!strcmp(argv[1], "qd-direct-volume0") || !strcmp(argv[1], "qd-direct-volume1"));
 	retain_anon = argc == 2 && (!strcmp(argv[1], "qd-direct-retain0") ||
 				    !strcmp(argv[1], "qd-direct-retain1"));
-	delta_file = argc == 2 && (!strcmp(argv[1], "qd-direct-delta0") ||
-				   !strcmp(argv[1], "qd-direct-delta1"));
+	no_extra = argc == 2 && (!strcmp(argv[1], "qd-direct-noextra0") ||
+				 !strcmp(argv[1], "qd-direct-noextra1"));
+	miss_probe = no_extra || (argc == 2 && (!strcmp(argv[1], "qd-direct-miss0") ||
+				   !strcmp(argv[1], "qd-direct-miss1")));
+	delta_file = miss_probe || (argc == 2 && (!strcmp(argv[1], "qd-direct-delta0") ||
+				   !strcmp(argv[1], "qd-direct-delta1")));
 	sample_file = delta_file || (argc == 2 && (!strcmp(argv[1], "qd-direct-allpte0") ||
 				    !strcmp(argv[1], "qd-direct-allpte1")));
 	sample_anon = sample_file || (argc == 2 && (!strcmp(argv[1], "qd-direct-sample0") ||

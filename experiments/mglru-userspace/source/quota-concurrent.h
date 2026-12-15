@@ -165,7 +165,7 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 				control(i ? SCOPE_B "cgroup.procs" : CG "cgroup.procs", "0");
 			}
 			if (ctl >= 0)
-				check(!ioctl(ctl, direct_burst ? UP_PRE_DIRECT_BURST_BEGIN :
+				check(!ioctl(ctl, direct_burst && !miss_probe ? UP_PRE_DIRECT_BURST_BEGIN :
 					     pair->direct && retry ? UP_PRE_DIRECT_RETRY_BEGIN :
 					     pair->direct ? UP_PRE_DIRECT_BUSY_BEGIN :
 					     retry ? UP_PRE_RETRY_BEGIN : UP_PRE_BUSY_BEGIN), "begin writer probe");
@@ -187,13 +187,13 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 
 			if (ctl >= 0) {
 				struct up_writer_burst empty;
-				unsigned long cmd = direct_burst ? UP_PRE_DIRECT_BURST_END :
+				unsigned long cmd = direct_burst && !miss_probe ? UP_PRE_DIRECT_BURST_END :
 						    pair->direct && retry ? UP_PRE_DIRECT_RETRY_END :
 						    pair->direct ? UP_PRE_DIRECT_BUSY_END :
 						    retry ? UP_PRE_RETRY_END : UP_PRE_BUSY_END;
 				unsigned long wrong = pair->direct || retry ? UP_PRE_BUSY_END : UP_PRE_RETRY_END;
 				r->retry = retry;
-				if (direct_burst)
+				if (direct_burst && !miss_probe)
 					check(ioctl(ctl, UP_PRE_DIRECT_RETRY_END, &empty) == -1 &&
 					      errno == ESTALE, "direct_burst identity");
 				if (pair->direct && retry)

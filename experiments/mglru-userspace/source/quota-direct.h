@@ -241,8 +241,8 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 		close(w[full].touched);
 	}
 	if (mode >= SCOPE_DIRECT_PARALLEL) {
-		concurrent_run(&pair, cg, p, w, start, !plain_writer && mode >= SCOPE_DIRECT_LOCK ? ctl : -1,
-			       mode == SCOPE_DIRECT_RETRY);
+		concurrent_run(&pair, cg, p, w, start, (!plain_writer || miss_probe) && mode >= SCOPE_DIRECT_LOCK ? ctl : -1,
+			       !miss_probe && mode == SCOPE_DIRECT_RETRY);
 	} else {
 		scope_sample(&p[0], w);
 		for (unsigned i = 0; i < 2; i++) {

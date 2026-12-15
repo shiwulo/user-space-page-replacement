@@ -3109,3 +3109,24 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - 317 映像 SHA-256 `bd57cf1dcc28a094f76371055702a6563ef3d2434090118422e4abe04cc33951`
 - qd-direct-delta0 符合序列 `9e93bad5074b61e1e8a87a7ea545779c2c130e3f9d71125c8aa37b6776bb7bba`
 - qd-direct-delta1 失敗序列 `6b5752c660f7429cb18fd2d1d9136003f3c1e220e3d93952c7e88373700078dd`
+
+### P10 第 318–320 組　寫入者旁觀計數
+
+318–319 寫入者只記錄漏接，額外取鎖仍由 daemon 選用。四窗皆過，未見漏接。319 另有移除旁觀計數的方向 1 失敗，側 0 有 7 頁未入選卻失去駐留。探針與排程皆可能影響時序，無法回推未測請求。
+
+320 保留旁觀計數，取消額外嘗試。方向 0 過，方向 1 側 0 兩次未取得鎖，非活躍匿名、檔案、活躍檔案、活躍匿名請求為 5、7、13、5。相對票內取用的直接掃描與降級差額為 12、18。票外 7 個缺頁全在讀取集合，配置端匿名加快取少 20480 位元組。側 1 另有 1 頁在取用前綴內仍駐留。整窗失敗。
+
+audit_file_prefix.py 另外列出配置差額，不會放寬完整檢查。六份旁觀紀錄各以 mutate_file_audit.py 驗 13 種錯誤。最初將結束時間加 1 ns 仍可在合法區間內，改為明確越界後 78 種變體皆拒絕。
+
+- 318 映像 SHA-256 `399811b595e2c79e5ab22cdd1942f8da7616064d2d8d5d3dcc58f1439849782f`
+- qd-direct-miss0 符合序列 `efeb461f13b5c6d8c9a973a6a093fbe941cc71eca42411898f3386f8033dbfc8`
+- qd-direct-miss1 符合序列 `b4fdcd78dd5a1a5f28bcbf8b6656f87931e2a507beb789f0ba7dcaff47cd7f9a`
+
+- 319 映像 SHA-256 `399811b595e2c79e5ab22cdd1942f8da7616064d2d8d5d3dcc58f1439849782f`
+- qd-direct-delta1 失敗序列 `ccd3998caf16b4fae00b6c0ca07cfa1a3c7d08cd85d2044551244023c9beac83`
+- qd-direct-miss0 符合序列 `ebc27b7bc780ebba3c4b1680bcd343d88a69533756351622f91c7fa6856ba177`
+- qd-direct-miss1 符合序列 `c65b2b9a39ef1e94960fdd8b594fd32c56de852c7d04b09b50eb773dd9e5c971`
+
+- 320 映像 SHA-256 `399811b595e2c79e5ab22cdd1942f8da7616064d2d8d5d3dcc58f1439849782f`
+- qd-direct-noextra0 符合序列 `9079aa8aa6bbf41c9f027a658e6df9cace159353a4fce73eda00b7a29ed89763`
+- qd-direct-noextra1 失敗序列 `7ccd64c864335b8fe9856ac56861a6ec5653eedf2b7f330c4d3fbe2f8ac2858b`
