@@ -398,8 +398,10 @@ static struct file *ub_ring_take(struct lruvec *lv, const unsigned long *nr)
 	struct file *file = NULL;
 	unsigned int i;
 
-	if (!spin_trylock(&ub_job_lock))
+	if (!spin_trylock(&ub_job_lock)) {
+		ub_path(!nr, "route=miss gate=busy take=1");
 		return NULL;
+	}
 	for (i = 0; i < ARRAY_SIZE(ub_armed); i++) {
 		struct ub_ring *b;
 
@@ -416,6 +418,12 @@ static struct file *ub_ring_take(struct lruvec *lv, const unsigned long *nr)
 		break;
 	}
 	spin_unlock(&ub_job_lock);
+	/* The first matching slot can be losing its final file reference.
+	 * Only use the saved index here, never reread the unlocked registry.
+	 */
+	if (!file)
+		ub_path(!nr, "route=miss gate=%s take=1",
+			i == ARRAY_SIZE(ub_armed) ? "unmatched" : "closing");
 	return file;
 }
 
@@ -563,14 +571,24 @@ static noinline unsigned long ub_ring_reclaim(struct lruvec *lv, struct scan_con
 	LIST_HEAD(list);
 	int rc;
 
-	if (!READ_ONCE(ub_nr_armed) || sc->proactive || !sc->may_unmap ||
-	    !(sc->gfp_mask & __GFP_FS) || fatal_signal_pending(current))
+	/* A zero hint skips the registry entirely. It is an observation at
+	 * this boundary, not a guarantee about the next call or other CPUs.
+	 */
+	if (!READ_ONCE(ub_nr_armed)) {
+		ub_path(!bg && sc->max_charge, "route=miss gate=empty take=0");
 		return 0;
+	}
+	if (sc->proactive || !sc->may_unmap ||
+	    !(sc->gfp_mask & __GFP_FS) || fatal_signal_pending(current)) {
+		ub_path(!bg && sc->max_charge, "route=miss gate=flags take=0");
+		return 0;
+	}
 	if (bg) {
 		if (!current_is_kswapd() || cgroup_reclaim(sc))
 			return 0;
 	} else if (sc->target_mem_cgroup != memcg || !sc->max_charge ||
 		   !current->mm || current_is_kswapd() || current_is_khugepaged()) {
+		ub_path(sc->max_charge, "route=miss gate=context take=0");
 		return 0;
 	}
 	file = ub_ring_take(lv, bg ? bg->nr : NULL);
