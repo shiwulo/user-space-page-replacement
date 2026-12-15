@@ -30,6 +30,11 @@ enum charge_mode {
 	CHG_REVOKE_WHILE_RUNNING_STUCK = 8,
 	CHG_TIMEOUT_WHILE_RUNNING_STUCK = 9,
 	CHG_SIGNAL_WHILE_RUNNING_STUCK = 10,
+	CHG_RUN_EXTRA_CLEAR,
+	CHG_RUN_BAD_INDEX,
+	CHG_RUN_UNSUPPORTED,
+	CHG_RUN_TWO_THEN_TIMEOUT,
+	CHG_RUN_TWO_THEN_SIGNAL,
 };
 
 enum sim_workload_kind {
@@ -61,12 +66,16 @@ struct sim_kernel {
 
 	int job_phase;	/* 0 = IDLE, 1 = ARMED, 2 = RUNNING */
 	struct up_mglru_apply armed_req;
+	struct up_mglru_apply run[UP_RING_FILE_RUN_MAX];
+	uint32_t run_count, run_index, runs;
 	uint64_t arm_time_ns;
 
 	enum charge_mode mode;
 	enum sim_workload_kind wl;
 	enum anon_sim_case anon_case;
 	uint32_t refreshes, arms, arm_swaps, arm_bgs, drains;
+	uint32_t arm_bg_swaps;
+	int bg_swap_rc;
 	uint32_t cancels, cancel_ebusy, finish_after_ebusy;
 	uint32_t poll_calls_while_armed;
 	uint32_t refreshes_while_drain_avail;
@@ -359,7 +368,7 @@ static int sim_arm(void *priv)
 	return 0;
 }
 
-static int sim_arm_swap(void *priv)
+static int sim_arm_swap_common(void *priv, bool bg)
 {
 	struct sim_kernel *k = priv;
 	uint32_t head = k->cq->sq_head, tail = k->cq->tail, i, valid;
@@ -374,20 +383,23 @@ static int sim_arm_swap(void *priv)
 	for (i = 0; i < k->armed_req.count; i++) {
 		uint16_t sl = k->armed_req.slot[i];
 
-		if (sl < 32U || sl >= 64U)
+		if (sl < 32U || sl >= 64U || (bg && (k->live_state[0][sl] & UP_MGLRU_ACTIVE)))
 			k->non_cold_nominated_bug = true;
 	}
 	k->ready = 0;
 	k->drain_avail = false;
 	memset(k->drain_slot_ok, 0, sizeof(k->drain_slot_ok));
 	k->job_phase = 1;
-	k->arm_swaps++;
+	if (bg)
+		k->arm_bg_swaps++;
+	else
+		k->arm_swaps++;
 	k->arm_time_ns = mono_ns();
 	__atomic_store_n(&k->cq->sq_head, head + 1U, __ATOMIC_RELEASE);
 
 	valid = k->armed_req.count == 32U ? ~0U : ((1U << k->armed_req.count) - 1U);
 	if (k->anon_case == ANON_PARTIAL_AND_DRAIN) {
-		if (k->arm_swaps == 1U && k->armed_req.count == 8U) {
+		if (k->arm_swaps + k->arm_bg_swaps == 1U && k->armed_req.count == 8U) {
 			/* bits 0,3 reclaimed in charge; bit 1 recent; bits 2,4,5,6,7 pageout only */
 			iso = 0xffU;
 			rec = 0x09U;
@@ -447,7 +459,7 @@ static int sim_arm_swap(void *priv)
 			/* Leave original bit 6 (4th pending slot, DRAIN index 3) busy
 			 * in wave 1 so DRAIN tests partial completion & index order! */
 			k->swapcache_clean[sl] = !(k->anon_case == ANON_PARTIAL_AND_DRAIN &&
-						   k->arm_swaps == 1U && i == 6U);
+						   k->arm_swaps + k->arm_bg_swaps == 1U && i == 6U);
 		}
 	}
 
@@ -472,6 +484,18 @@ static int sim_arm_swap(void *priv)
 		(void)!write(k->sig_pfd[1], &sig, 1);
 	}
 	return 0;
+}
+
+static int sim_arm_swap(void *priv)
+{
+	return sim_arm_swap_common(priv, false);
+}
+
+static int sim_arm_bg_swap(void *priv)
+{
+	struct sim_kernel *k = priv;
+
+	return k->bg_swap_rc ? k->bg_swap_rc : sim_arm_swap_common(k, true);
 }
 
 static int sim_drain(void *priv)
@@ -567,6 +591,106 @@ static int sim_arm_bg(void *priv)
 	return 0;
 }
 
+static void sim_finish_run(struct sim_kernel *k, int code)
+{
+	uint32_t n = k->run_index++, tail = k->cq->tail;
+	const struct up_mglru_apply *req = &k->run[n];
+	struct up_ring_event *e = sim_ev(k, tail, req->seq, UP_RING_DONE);
+
+	e->slot = (uint16_t)n;
+	if (n == 1U && k->mode == CHG_RUN_BAD_INDEX)
+		e->slot = 0;
+	e->state = (uint16_t)k->run_count;
+	e->done.count = req->count;
+	e->done.status = code;
+	if (!code) {
+		uint32_t mask = req->count == 32U ? ~0U : (1U << req->count) - 1U;
+
+		e->done.reclaimed = e->done.isolated = mask;
+		if (k->mode == CHG_PARTIAL_FIRST && n == 0) {
+			e->done.isolated &= ~1U;
+			e->done.reclaimed &= ~3U;
+			e->done.recent = 2U;
+		}
+		for (uint32_t i = 0; i < req->count; i++) {
+			uint16_t sl = req->slot[i];
+
+			if (e->done.reclaimed & (1U << i)) {
+				k->live_state[1][sl - UP_MGLRU_PAGES] = 0;
+				k->live_pa[sl] = 0;
+				k->generation++;
+			}
+		}
+	}
+	if (k->run_index == k->run_count) {
+		k->run_count = 0;
+		k->job_phase = 0;
+	}
+	__atomic_store_n(&k->cq->tail, tail + 1U, __ATOMIC_RELEASE);
+	sim_wake(k);
+}
+
+static int sim_arm_file_run(void *priv)
+{
+	struct sim_kernel *k = priv;
+	uint32_t head = k->cq->sq_head;
+	uint32_t tail = __atomic_load_n(&k->sq->tail, __ATOMIC_ACQUIRE);
+	uint32_t nr = tail - head;
+	bool seen[UP_MGLRU_PAGES] = { false };
+
+	if (k->mode == CHG_RUN_UNSUPPORTED)
+		return -ENOTTY;
+	if (k->job_phase || !nr || nr > UP_RING_FILE_RUN_MAX)
+		return -EINVAL;
+	for (uint32_t n = 0; n < nr; n++) {
+		const struct up_mglru_apply *req = &k->sq->cmd[(head + n) & (UP_RING_SQ_SIZE - 1U)];
+
+		if (!req->count || req->count > UP_MGLRU_BATCH || req->seq != k->ready)
+			return -EINVAL;
+		for (uint32_t i = 0; i < req->count; i++) {
+			uint32_t idx = req->slot[i] - UP_MGLRU_PAGES;
+
+			if (idx < 32U || idx >= k->pages[1] || seen[idx] ||
+			    !(k->live_state[1][idx] & UP_MGLRU_PRESENT)) {
+				k->non_cold_nominated_bug = true;
+				return -EINVAL;
+			}
+			seen[idx] = true;
+		}
+		k->run[n] = *req;
+	}
+	k->ready = 0;
+	k->runs++;
+	k->run_count = nr;
+	k->run_index = 0;
+	k->job_phase = 1;
+	__atomic_store_n(&k->cq->sq_head, tail, __ATOMIC_RELEASE);
+	if (k->mode == CHG_NONE_TIMEOUT)
+		return 0;
+	if (k->mode == CHG_REVOKE_WHILE_ARMED_IDLE) {
+		sim_do_revoke(k);
+		return 0;
+	}
+	for (uint32_t n = 0; n < nr; n++) {
+		if (n == 2U) {
+			if (k->mode == CHG_RUN_TWO_THEN_TIMEOUT)
+				break;
+			if (k->mode == CHG_RUN_TWO_THEN_SIGNAL) {
+				char sig = SIGTERM;
+
+				(void)!write(k->sig_pfd[1], &sig, 1);
+				break;
+			}
+			if (k->mode == CHG_TIMEOUT_WHILE_RUNNING_STUCK) {
+				k->job_phase = 2;
+				break;
+			}
+		}
+		sim_finish_run(k, k->mode == CHG_RUN_EXTRA_CLEAR && n ? -ESTALE : 0);
+	}
+	return 0;
+}
+
 static int sim_cancel(void *priv)
 {
 	struct sim_kernel *k = priv;
@@ -580,7 +704,12 @@ static int sim_cancel(void *priv)
 	if (k->job_phase == 0)
 		return -ENOENT;
 	k->cancels++;
-	sim_complete_charge(k, -ECANCELED, 0, 0, 0, 0);
+	if (k->run_count) {
+		while (k->run_count)
+			sim_finish_run(k, -ECANCELED);
+	} else {
+		sim_complete_charge(k, -ECANCELED, 0, 0, 0, 0);
+	}
 	return 0;
 }
 
@@ -683,6 +812,8 @@ static struct up_ring_client *sim_client(struct sim_kernel *k)
 		.arm_swap = sim_arm_swap,
 		.arm_bg = sim_arm_bg,
 		.drain = sim_drain,
+		.arm_file_run = sim_arm_file_run,
+		.arm_bg_swap = sim_arm_bg_swap,
 	};
 	int err = -1;
 	struct up_ring_client *r = up_ring_open_custom(k->pfd[0], k->cq, k->sq, &ops, &err);
@@ -1888,6 +2019,211 @@ static void test_bg_inactive_file_only_and_cli_modes(void)
 	}
 }
 
+static void test_bg_swap_mode(void)
+{
+	for (unsigned trial = 0; trial < 2; trial++) {
+		struct sim_kernel k;
+		struct up_ring_client *r;
+		struct rd_ctx c;
+		struct rd_cfg cfg = {
+			.ring_fd = 3, .interval_ms = 2, .hold_ms = 50, .batch = 8,
+			.mode = RD_MODE_BG_ANON, .drain_enabled = true, .drain_ms = 2,
+			.max_samples = 8, .max_dones = 1,
+		};
+		int err;
+		char *buf = NULL;
+		size_t len = 0;
+		FILE *out = open_memstream(&buf, &len);
+
+		sim_setup_anon_swap(&k, ANON_PARTIAL_AND_DRAIN);
+		for (unsigned i = 48; i < 64; i++)
+			k.live_state[0][i] &= (uint16_t)~UP_MGLRU_ACTIVE;
+		k.bg_swap_rc = trial ? -EINVAL : 0;
+		r = sim_client(&k);
+		CHECK(rd_init(&c, &cfg, r, k.sig_pfd[0], &err) == 0);
+		CHECK(rd_run_loop(&c, out) == (int)trial);
+		fclose(out);
+		CHECK(!k.arm_swaps && !k.arms && !k.arm_bgs);
+		CHECK(!k.non_cold_nominated_bug && !k.drain_proto_bug);
+		CHECK(!k.refreshes_while_drain_avail && !upm_selected_count(c.v));
+		CHECK(strstr(buf, " mode=bg-anon drain=1 drain_ms=2") != NULL);
+		if (!trial) {
+			CHECK(k.arm_bg_swaps == 1 && k.drains == 1);
+			CHECK(c.charge_confirmed_total == 2 && c.drain_confirmed_total == 4);
+			CHECK(c.confirmed_total == 6 && c.rejected_total == 2);
+			CHECK(strstr(buf, "reason=kswapd pending=5") != NULL);
+		} else {
+			CHECK(!k.arm_bg_swaps && !k.drains && !c.dones);
+			CHECK(c.rejected_total == 8 && !c.confirmed_total);
+			CHECK(strstr(buf, "ARMED status=arm_error ") != NULL);
+		}
+		check_no_address_leak(buf);
+		rd_free(&c);
+		up_ring_close(r);
+		sim_free(&k);
+		free(buf);
+	}
+}
+
+static void test_run_cli(void)
+{
+	struct rd_cfg cfg;
+	int fd = open("/dev/null", O_RDONLY);
+	char fdstr[16];
+	const char *args[] = {
+		"upager-ringd", "--ring-fd", fdstr, "--batch", "32",
+		"--interval-ms", "10", "--swappiness", "0",
+		"--file-batches", "4", "--mode", "file",
+	};
+	FILE *out = tmpfile();
+
+	CHECK(fd >= 0 && out != NULL);
+	snprintf(fdstr, sizeof(fdstr), "%d", fd);
+	CHECK(rd_parse_cli(9, args, &cfg, out) == 0 && cfg.file_batches == 1);
+	CHECK(rd_parse_cli(13, args, &cfg, out) == 0 && cfg.file_batches == 4);
+	args[10] = "1";
+	CHECK(rd_parse_cli(13, args, &cfg, out) == 0 && cfg.file_batches == 1);
+	args[10] = "5";
+	CHECK(rd_parse_cli(13, args, &cfg, out) == 2);
+	args[10] = "0";
+	CHECK(rd_parse_cli(13, args, &cfg, out) == 2);
+	args[10] = "2";
+	args[12] = "bg";
+	CHECK(rd_parse_cli(13, args, &cfg, out) == 2);
+	args[12] = "bg-anon";
+	CHECK(rd_parse_cli(13, args, &cfg, out) == 2);
+	args[12] = "anon";
+	CHECK(rd_parse_cli(13, args, &cfg, out) == 2);
+	fclose(out);
+	close(fd);
+}
+
+static void test_run_mode(enum charge_mode mode, uint32_t cold, uint32_t limit,
+			  uint32_t armed, uint32_t done, uint32_t confirmed,
+			  uint32_t rejected, uint32_t pending)
+{
+	struct sim_kernel k;
+	struct rd_cfg cfg = {
+		.ring_fd = 3, .interval_ms = 2, .hold_ms = 8, .batch = 32,
+		.file_batches = 4, .max_samples = 9, .max_dones = limit,
+		.max_cancel_retries = 3,
+	};
+	struct rd_ctx c;
+	struct up_ring_client *r;
+	char *buf = NULL;
+	size_t len = 0;
+	FILE *out = open_memstream(&buf, &len);
+	int err, expected = pending || mode == CHG_RUN_UNSUPPORTED;
+	bool first_run = false;
+	uint32_t issued = 0, outstanding = 0, next = 0, consumed = 0;
+	const char *line;
+
+	sim_init(&k, mode);
+	k.pages[1] = 32U + cold;
+	for (uint32_t i = 32; i < k.pages[1]; i++) {
+		k.live_state[1][i] = UP_MGLRU_PRESENT | UP_MGLRU_YOUNG | UP_MGLRU_ELIGIBLE;
+		k.live_pa[UP_MGLRU_PAGES + i] = sim_pa(1000U + i);
+	}
+	r = sim_client(&k);
+	CHECK(rd_init(&c, &cfg, r, k.sig_pfd[0], &err) == 0);
+	CHECK(rd_run_loop(&c, out) == expected);
+	fclose(out);
+	CHECK(!k.non_cold_nominated_bug && !k.hot_reclaimed_bug);
+	CHECK(!k.arms && !k.arm_swaps && !k.arm_bgs && !k.drains);
+	CHECK(c.runs == k.runs && c.runs == up_ring_get_stats(r)->arm_file_runs);
+	CHECK(c.armed_total == armed && c.dones == done);
+	CHECK(c.confirmed_total == confirmed && c.rejected_total == rejected);
+	CHECK(c.unsettled_picks == pending && upm_selected_count(c.v) == pending);
+	CHECK(up_ring_is_armed(r) == (pending != 0));
+	CHECK(upm_selfcheck(c.v) == 0 && !c.add_errors && !c.confirm_errors);
+	CHECK(upm_get_stats(c.v)->reclaimed == confirmed);
+	CHECK(upm_get_stats(c.v)->selected == confirmed + rejected + pending);
+	CHECK(strstr(buf, " slots=16384 file_batches=4\n") != NULL);
+	CHECK(strstr(buf, "DRAIN ") == NULL);
+	if (mode == CHG_RUN_UNSUPPORTED) {
+		CHECK(strstr(buf, "ARMED status=arm_error ") != NULL);
+		CHECK(strstr(buf, "EXIT status=error reason=fatal ") != NULL);
+		CHECK(strstr(buf, " runs=0\n") != NULL);
+	}
+	if (mode == CHG_PARTIAL_FIRST) {
+		CHECK(upm_get_stats(c.v)->rejected[UPM_REJ_ACTIVATED] == 1);
+		CHECK(upm_get_stats(c.v)->rejected[UPM_REJ_BUSY] == 1);
+	}
+	if (mode == CHG_RUN_TWO_THEN_SIGNAL || mode == CHG_RUN_TWO_THEN_TIMEOUT ||
+	    mode == CHG_REVOKE_WHILE_ARMED_IDLE) {
+		CHECK(k.cancels == 1 && c.canceled_total == rejected / 32U);
+		CHECK(strstr(buf, mode == CHG_RUN_TWO_THEN_SIGNAL ? "reason=shutdown_cancel" :
+			     mode == CHG_RUN_TWO_THEN_TIMEOUT ? "reason=timeout_cancel" :
+			     "reason=revoke_cancel") != NULL);
+	}
+	if (pending)
+		CHECK(strstr(buf, "EXIT status=error reason=unsettled ") != NULL);
+	if (mode == CHG_RUN_EXTRA_CLEAR)
+		CHECK(strstr(buf, "DONE status=stale ") != NULL);
+	check_no_address_leak(buf);
+	for (line = strtok(buf, "\n"); line; line = strtok(NULL, "\n")) {
+		unsigned idx, nr;
+		const char *suffix = strstr(line, " run_index=");
+
+		if (!strncmp(line, "SAMPLE ", 7)) {
+			const char *s = strstr(line, " slots=");
+			const char *upm = strstr(line, " upm=");
+
+			CHECK(!outstanding);
+			if (!first_run && s && upm && strstr(line, " picks=128 ")) {
+				uint32_t commas = 0;
+
+				for (; s < upm; s++)
+					commas += *s == ',';
+				CHECK(commas == 127U);
+				first_run = true;
+			}
+		} else if (!strncmp(line, "ARMED status=ok ", 16) || !strncmp(line, "DONE ", 5)) {
+			CHECK(suffix && sscanf(suffix, " run_index=%u run_count=%u", &idx, &nr) == 2);
+			if (!suffix || sscanf(suffix, " run_index=%u run_count=%u", &idx, &nr) != 2)
+				break;
+			CHECK(nr >= 1 && nr <= 4 && idx < nr);
+			if (line[0] == 'A') {
+				CHECK(idx == outstanding);
+				outstanding++;
+				issued++;
+			} else {
+				CHECK(idx == next && nr == outstanding + next);
+				consumed++;
+				next++;
+				if (!--outstanding)
+					next = 0;
+			}
+		}
+	}
+	if (cold >= 128 && limit >= 4)
+		CHECK(first_run);
+	CHECK(issued == armed && consumed == done && outstanding == armed - done);
+	rd_free(&c);
+	up_ring_close(r);
+	sim_free(&k);
+	free(buf);
+}
+
+static void test_file_runs(void)
+{
+	test_run_cli();
+	/* Full runs, one-command runs, partial tails and max-dones clipping. */
+	test_run_mode(CHG_IMMEDIATE_OK, 128, 4, 4, 4, 128, 0, 0);
+	test_run_mode(CHG_IMMEDIATE_OK, 256, 8, 8, 8, 256, 0, 0);
+	test_run_mode(CHG_IMMEDIATE_OK, 7, 1, 1, 1, 7, 0, 0);
+	test_run_mode(CHG_IMMEDIATE_OK, 75, 3, 3, 3, 75, 0, 0);
+	test_run_mode(CHG_IMMEDIATE_OK, 128, 2, 2, 2, 64, 0, 0);
+	test_run_mode(CHG_PARTIAL_FIRST, 128, 4, 4, 4, 126, 2, 0);
+	test_run_mode(CHG_RUN_EXTRA_CLEAR, 128, 4, 4, 4, 32, 96, 0);
+	test_run_mode(CHG_RUN_TWO_THEN_TIMEOUT, 128, 4, 4, 4, 64, 64, 0);
+	test_run_mode(CHG_RUN_TWO_THEN_SIGNAL, 128, 4, 4, 4, 64, 64, 0);
+	test_run_mode(CHG_REVOKE_WHILE_ARMED_IDLE, 128, 4, 4, 4, 0, 128, 0);
+	test_run_mode(CHG_RUN_BAD_INDEX, 128, 4, 4, 1, 32, 0, 96);
+	test_run_mode(CHG_TIMEOUT_WHILE_RUNNING_STUCK, 128, 4, 4, 2, 64, 0, 64);
+	test_run_mode(CHG_RUN_UNSUPPORTED, 128, 4, 0, 0, 0, 128, 0);
+}
+
 int main(void)
 {
 	test_multi_round_cold_reclaim_and_partial_accounting();
@@ -1899,6 +2235,8 @@ int main(void)
 	test_anon_arm_swap_and_drain_cycle();
 	test_anon_drain_estale_no_candidates_and_shutdown();
 	test_bg_inactive_file_only_and_cli_modes();
+	test_file_runs();
+	test_bg_swap_mode();
 	printf("test-ringd: %d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }

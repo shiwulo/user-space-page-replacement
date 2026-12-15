@@ -5,19 +5,21 @@
  *
  *   upager-ringd --ring-fd N --interval-ms M --batch B --swappiness S \
  *                [--hold-ms H] [--max-samples K] [--max-dones K] \
- *                [--mode file|anon|bg] [--drain-ms D]
+ *                [--mode file|anon|bg|bg-anon] [--drain-ms D] [--file-batches 1..4]
  *
  * No stdin prompt.  Attaches to an inherited ring_fd opened by the non-root
  * memcg owner after ENABLE.  Uses timerfd + select() to refresh delta state,
  * feeds anon & file observations into user-space MGLRU (window=4), pre-arms
  * 1..32 homogeneous nominations (UP_RING_ARM for file, UP_RING_ARM_SWAP for
- * anon, UP_RING_ARM_BG for inactive-file background kswapd), holds them up to
+ * anon, UP_RING_ARM_BG for inactive-file background kswapd, UP_RING_ARM_BG_SWAP
+ * for inactive-anon background kswapd). Optional direct file runs pre-arm
+ * up to four commands on one inventory with UP_RING_ARM_FILE_RUN. Holds up to
  * hold_ms (muting empty-CQ invalidation wakeups to prevent busy-loops),
  * actively cancels expired holds via UP_RING_CANCEL (-ECANCELED), optionally
- * performs one-shot post-ARM_SWAP clean-swapcache UP_RING_DRAIN after
- * --drain-ms without resampling, and settles upm_confirm / upm_reject strictly
- * from actual reclaimed masks.  Never logs or prints any VA, PA, PFN or swap
- * entry; preserves default file-only output compatibility.
+ * performs one-shot post-ARM_SWAP / post-ARM_BG_SWAP clean-swapcache
+ * UP_RING_DRAIN after --drain-ms without resampling, and settles upm_confirm /
+ * upm_reject strictly from actual reclaimed masks.  Never logs or prints any
+ * VA, PA, PFN or swap entry; preserves default file-only output compatibility.
  */
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
@@ -45,11 +47,14 @@
 #define RD_DEFAULT_HOLD_MS	500U
 #define RD_MUTE_SLICE_MS	5U
 #define RD_MAX_CANCEL_RETRIES	50U
+#define RD_MAX_PICKS		(UP_RING_FILE_RUN_MAX * UP_MGLRU_BATCH)
+#define RD_SLOT_TEXT		(8U * RD_MAX_PICKS + 1U)
 
 enum rd_mode {
 	RD_MODE_FILE = 0,
 	RD_MODE_ANON = 1,
 	RD_MODE_BG = 2,
+	RD_MODE_BG_ANON = 3,
 };
 
 struct rd_cfg {
@@ -57,6 +62,7 @@ struct rd_cfg {
 	uint32_t interval_ms;
 	uint32_t hold_ms;
 	uint32_t batch;
+	uint32_t file_batches;
 	uint32_t swappiness;
 	uint32_t max_samples;
 	uint32_t max_dones;
@@ -84,11 +90,14 @@ struct rd_ctx {
 	bool armed;
 	bool ring_poll_muted;
 	bool revoke_pending;
+	bool priority_pending;
 	bool unsettled_reported;
 	uint64_t arm_deadline_ns;
 	uint64_t armed_seq;
 	uint32_t npicks;
-	struct upm_pick picks[UP_MGLRU_BATCH];
+	/* FIFO of still-selected cookies. A file run shares one deadline. */
+	struct upm_pick picks[RD_MAX_PICKS];
+	uint32_t run_count, run_index, run_size[UP_RING_FILE_RUN_MAX];
 	uint32_t cancel_busy_retries;
 	uint32_t unsettled_picks;
 
@@ -101,6 +110,7 @@ struct rd_ctx {
 
 	/* Accounting */
 	uint64_t samples, armed_total, dones, canceled_total;
+	uint64_t runs;
 	uint64_t confirmed_total, rejected_total;
 	uint64_t charge_confirmed_total, drain_runs_total;
 	uint64_t drain_confirmed_total, drain_unreclaimed_total;
@@ -131,30 +141,47 @@ static uint32_t rd_max_cancel_retries(const struct rd_ctx *c)
 	return c->cfg.max_cancel_retries ? c->cfg.max_cancel_retries : RD_MAX_CANCEL_RETRIES;
 }
 
+static bool rd_mode_is_anon(enum rd_mode m)
+{
+	return m == RD_MODE_ANON || m == RD_MODE_BG_ANON;
+}
+
+static bool rd_mode_is_bg(enum rd_mode m)
+{
+	return m == RD_MODE_BG || m == RD_MODE_BG_ANON;
+}
+
+static bool rd_file_run(const struct rd_ctx *c)
+{
+	return c->cfg.file_batches > 1U;
+}
+
 static const char *rd_mode_name(enum rd_mode m)
 {
 	if (m == RD_MODE_ANON)
 		return "anon";
 	if (m == RD_MODE_BG)
 		return "bg";
+	if (m == RD_MODE_BG_ANON)
+		return "bg-anon";
 	return "file";
 }
 
 static uint32_t rd_target_type(const struct rd_ctx *c)
 {
-	return c->cfg.mode == RD_MODE_ANON ? UPM_ANON : UPM_FILE;
+	return rd_mode_is_anon(c->cfg.mode) ? UPM_ANON : UPM_FILE;
 }
 
 static uint32_t rd_policy_swappiness(const struct rd_ctx *c)
 {
-	if (c->cfg.mode == RD_MODE_ANON)
+	if (rd_mode_is_anon(c->cfg.mode))
 		return UPM_SWAPPINESS_ANON_ONLY;
 	return UPM_MIN_SWAPPINESS;
 }
 
 static const char *rd_active_done_reason(const struct rd_ctx *c)
 {
-	return c->cfg.mode == RD_MODE_BG ? "kswapd" : "charge";
+	return rd_mode_is_bg(c->cfg.mode) ? "kswapd" : "charge";
 }
 
 static uint32_t popcount_u32(uint32_t x)
@@ -217,12 +244,17 @@ static int rd_init(struct rd_ctx *c, const struct rd_cfg *cfg,
 	int err = 0;
 
 	memset(c, 0, sizeof(*c));
-	if (!cfg || (sig_read_fd >= 0 && !rd_fd_selectable(sig_read_fd))) {
+	if (!cfg || cfg->file_batches > UP_RING_FILE_RUN_MAX ||
+	    (cfg->file_batches > 1U && cfg->mode != RD_MODE_FILE) ||
+	    !cfg->batch || cfg->batch > UP_MGLRU_BATCH ||
+	    (sig_read_fd >= 0 && !rd_fd_selectable(sig_read_fd))) {
 		if (err_out)
 			*err_out = -EINVAL;
 		return -1;
 	}
 	c->cfg = *cfg;
+	if (!c->cfg.file_batches)
+		c->cfg.file_batches = 1;
 	if (!c->cfg.hold_ms)
 		c->cfg.hold_ms = RD_DEFAULT_HOLD_MS;
 	c->timer_fd = -1;
@@ -328,18 +360,23 @@ static void fmt_slots(char *buf, size_t n, const struct upm_pick *p, uint32_t cn
 					i ? "," : "", p[i].cookie);
 }
 
-static void reject_current_picks(struct rd_ctx *c, uint32_t *rej_out)
+static uint32_t reject_picks(struct rd_ctx *c, uint32_t count)
 {
 	uint32_t i, rej = 0;
 
-	for (i = 0; i < c->npicks; i++) {
+	for (i = 0; i < count; i++) {
 		if (upm_reject(c->v, c->picks[i].cookie, UPM_REJ_KEEP) == UPM_OK)
 			rej++;
 	}
-	c->npicks = 0;
 	c->rejected_total += rej;
-	if (rej_out)
-		*rej_out = rej;
+	return rej;
+}
+
+static void rd_end_record(const struct rd_ctx *c, uint32_t index, FILE *out)
+{
+	if (rd_file_run(c))
+		fprintf(out, " run_index=%u run_count=%u", index, c->run_count);
+	fputc('\n', out);
 }
 
 static const char *done_status_name(int code)
@@ -360,7 +397,7 @@ static const char *done_status_name(int code)
 static void settle_done(struct rd_ctx *c, const struct up_mglru_result *res,
 			int done_code, const char *reason, FILE *out)
 {
-	uint32_t total_picks = c->npicks;
+	uint32_t total_picks = c->run_size[c->run_index];
 	uint32_t valid_mask = total_picks == 32U ? 0xffffffffU :
 			      (total_picks ? ((1U << total_picks) - 1U) : 0U);
 	uint32_t i, confirmed = 0, rejected = 0;
@@ -370,7 +407,7 @@ static void settle_done(struct rd_ctx *c, const struct up_mglru_result *res,
 	uint32_t recent = done_code == 0 ? res->recent : 0;
 	uint32_t po_unrec_mask = done_code == 0 ? ((po & ~rec) & valid_mask) : 0U;
 	uint32_t pageout_unreclaimed = popcount_u32(po_unrec_mask);
-	bool hold_drain = (done_code == 0 && c->cfg.mode == RD_MODE_ANON &&
+	bool hold_drain = (done_code == 0 && rd_mode_is_anon(c->cfg.mode) &&
 			   c->cfg.drain_enabled);
 	char slots[512];
 
@@ -405,12 +442,12 @@ static void settle_done(struct rd_ctx *c, const struct up_mglru_result *res,
 		if (!hold_drain)
 			c->drain_unreclaimed_total += pageout_unreclaimed;
 	} else {
-		reject_current_picks(c, &rejected);
+		rejected = reject_picks(c, total_picks);
 		if (done_code == -ECANCELED)
 			c->canceled_total++;
 	}
 
-	if (c->cfg.mode == RD_MODE_ANON) {
+	if (rd_mode_is_anon(c->cfg.mode)) {
 		fprintf(out, "DONE status=%s code=%d epoch=%" PRIu64 " count=%u slots=%s "
 			"isolated=0x%08x pageout=0x%08x reclaimed=0x%08x recent=0x%08x "
 			"confirmed=%u rejected=%u reason=%s pending=%u pageout_unreclaimed=%u\n",
@@ -420,18 +457,24 @@ static void settle_done(struct rd_ctx *c, const struct up_mglru_result *res,
 	} else {
 		fprintf(out, "DONE status=%s code=%d epoch=%" PRIu64 " count=%u slots=%s "
 			"isolated=0x%08x pageout=0x%08x reclaimed=0x%08x recent=0x%08x "
-			"confirmed=%u rejected=%u reason=%s\n",
+			"confirmed=%u rejected=%u reason=%s",
 			done_status_name(done_code), done_code, c->armed_seq,
 			total_picks, slots, iso, po, rec, recent,
 			confirmed, rejected, reason);
+		rd_end_record(c, c->run_index, out);
 	}
 	fflush(out);
 
-	c->npicks = 0;
+	c->npicks -= total_picks;
+	c->run_index++;
+	c->dones++;
+	c->cancel_busy_retries = 0;
+	if (c->run_index < c->run_count) {
+		memmove(c->picks, c->picks + total_picks, c->npicks * sizeof(*c->picks));
+		return;
+	}
 	c->armed = false;
 	c->ring_poll_muted = false;
-	c->cancel_busy_retries = 0;
-	c->dones++;
 
 	if (hold_drain) {
 		if (c->drain_count == 0) {
@@ -560,6 +603,111 @@ static void rd_cancel_pending_drain(struct rd_ctx *c, FILE *out)
 	fflush(out);
 }
 
+static void rd_fail_unsettled(struct rd_ctx *c, int err_code, const char *reason, FILE *out);
+
+/* Keep the per-command MGLRU decisions in FIFO order. Never age between
+ * calls: ST_SELECTED keeps the earlier nominations out of subsequent scans. */
+static const char *rd_select_picks(struct rd_ctx *c, uint32_t pol_sw)
+{
+	const char *status = "no_candidate";
+
+	c->npicks = c->run_count = c->run_index = 0;
+	if (c->epochs_since_reset <= RD_WARMUP_EPOCHS)
+		return "warmup";
+	while (c->run_count < c->cfg.file_batches &&
+	       (!c->cfg.max_dones || c->dones + c->run_count < c->cfg.max_dones)) {
+		struct upm_select_info si;
+		int st = upm_select(c->v, pol_sw, UPM_MAX_BATCH, c->picks + c->npicks,
+				    c->cfg.batch, &si);
+
+		if (st < 0) {
+			reject_picks(c, c->npicks);
+			c->npicks = c->run_count = 0;
+			return "error";
+		}
+		if (!si.picked) {
+			if (!c->npicks && st == UPM_NEED_AGING)
+				status = "need_aging";
+			break;
+		}
+		c->run_size[c->run_count++] = si.picked;
+		c->npicks += si.picked;
+		status = "ok";
+		if (si.need_aging)
+			break;
+	}
+	return status;
+}
+
+static int rd_submit_picks(struct rd_ctx *c, FILE *out)
+{
+	struct up_mglru_apply req[UP_RING_FILE_RUN_MAX] = { 0 };
+	uint32_t n, i, offset = 0;
+	int rc;
+
+	c->armed_seq = c->ep->seq;
+	for (n = 0; n < c->run_count; n++) {
+		req[n].seq = c->armed_seq;
+		req[n].count = c->run_size[n];
+		for (i = 0; i < req[n].count; i++)
+			req[n].slot[i] = (uint16_t)c->picks[offset++].cookie;
+	}
+	if (rd_file_run(c))
+		rc = up_ring_arm_file_run(c->ring, req, c->run_count);
+	else if (c->cfg.mode == RD_MODE_ANON)
+		rc = up_ring_arm_swap(c->ring, req);
+	else if (c->cfg.mode == RD_MODE_BG)
+		rc = up_ring_arm_bg(c->ring, req);
+	else if (c->cfg.mode == RD_MODE_BG_ANON)
+		rc = up_ring_arm_bg_swap(c->ring, req);
+	else
+		rc = up_ring_arm(c->ring, req);
+	if (!rc) {
+		c->armed = true;
+		c->ring_poll_muted = false;
+		c->revoke_pending = c->priority_pending = false;
+		c->cancel_busy_retries = 0;
+		c->arm_deadline_ns = mono_ns() + (uint64_t)c->cfg.hold_ms * 1000000ULL;
+		c->armed_total += c->run_count;
+		if (rd_file_run(c))
+			c->runs++;
+	}
+	offset = 0;
+	for (n = 0; n < c->run_count; n++) {
+		char slots[512];
+
+		fmt_slots(slots, sizeof(slots), c->picks + offset, req[n].count);
+		fprintf(out, "ARMED status=%s errno=%d epoch=%" PRIu64 " count=%u "
+			"slots=%s hold_ms=%u", rc ? "arm_error" : "ok", -rc,
+			c->armed_seq, req[n].count, slots, c->cfg.hold_ms);
+		rd_end_record(c, n, out);
+		offset += req[n].count;
+	}
+	fflush(out);
+	if (!rc) {
+		uint64_t now = mono_ns();
+
+		return set_timer_ms(c->timer_fd,
+				    now < c->arm_deadline_ns ? c->arm_deadline_ns - now : 0, 0);
+	}
+	if (up_ring_is_armed(c->ring)) {
+		c->armed = true;
+		rd_fail_unsettled(c, rc, "arm_ack", out);
+		return -1;
+	}
+	reject_picks(c, c->npicks);
+	c->npicks = 0;
+	if (up_ring_is_revoked(c->ring))
+		return 1;
+	if (rd_file_run(c) && rc != -ESTALE && rc != -EAGAIN && rc != -ENOSPC &&
+	    rc != -EBUSY)
+		return -1;
+	if (c->cfg.mode == RD_MODE_BG_ANON &&
+	    (rc == -ENOTTY || rc == -EOPNOTSUPP || rc == -ENOSYS || rc == -EINVAL))
+		return -1;
+	return 0;
+}
+
 /* Feed reconstructed epoch into user-space MGLRU, select cold picks and ARM.
  * Returns 0 to continue, 1 on clean revoke, -1 on fatal error. */
 static int rd_process_epoch(struct rd_ctx *c, FILE *out)
@@ -569,7 +717,7 @@ static int rd_process_epoch(struct rd_ctx *c, FILE *out)
 	bool gap = false, aged = false;
 	uint32_t kind, i, young = 0, inval = 0, present[2] = { 0, 0 };
 	const char *upm = "ok";
-	char slots[512];
+	char slots[RD_SLOT_TEXT];
 
 	if (c->have_epoch && (full || e->seq != c->last_seq + 1U || e->nid != c->last_nid)) {
 		gap = true;
@@ -586,9 +734,11 @@ static int rd_process_epoch(struct rd_ctx *c, FILE *out)
 			uint32_t slot = kind * UP_MGLRU_PAGES + i, refs;
 			bool pres = (s & UP_MGLRU_PRESENT) && !(s & UP_MGLRU_SWAPPED) &&
 				    !(s & UP_MGLRU_UNSUPPORTED);
-			bool elig = (s & UP_MGLRU_ELIGIBLE) && !(s & UP_MGLRU_WRITEBACK) &&
-				    !(c->cfg.mode == RD_MODE_BG && kind == UPM_FILE &&
-				      (s & UP_MGLRU_ACTIVE));
+			bool excl_active = (c->cfg.mode == RD_MODE_BG && kind == UPM_FILE) ||
+					   (c->cfg.mode == RD_MODE_BG_ANON && kind == UPM_ANON);
+			bool elig = pres && (s & UP_MGLRU_ELIGIBLE) &&
+				    !(s & UP_MGLRU_WRITEBACK) &&
+				    !(excl_active && (s & UP_MGLRU_ACTIVE));
 			bool yg = pres && (s & UP_MGLRU_YOUNG);
 			struct upm_page_info pi;
 			bool known = upm_page_info(c->v, slot, &pi) == UPM_OK;
@@ -669,19 +819,7 @@ static int rd_process_epoch(struct rd_ctx *c, FILE *out)
 			aged = true;
 		}
 
-		c->npicks = 0;
-		if (c->epochs_since_reset <= RD_WARMUP_EPOCHS) {
-			upm = "warmup";
-		} else {
-			struct upm_select_info si;
-			int st = upm_select(c->v, pol_sw, UPM_MAX_BATCH,
-					    c->picks, c->cfg.batch, &si);
-
-			c->npicks = si.picked;
-			upm = st == UPM_OK ? "ok" :
-			      st == UPM_NEED_AGING ? "need_aging" :
-			      st == UPM_NO_CANDIDATE ? "no_candidate" : "error";
-		}
+		upm = rd_select_picks(c, pol_sw);
 	}
 
 	fmt_slots(slots, sizeof(slots), c->picks, c->npicks);
@@ -696,48 +834,9 @@ static int rd_process_epoch(struct rd_ctx *c, FILE *out)
 		c->npicks, slots, upm);
 	fflush(out);
 
-	if (c->npicks > 0) {
-		struct up_mglru_apply req;
-		int rc;
-
-		memset(&req, 0, sizeof(req));
-		req.seq = e->seq;
-		req.count = c->npicks;
-		for (i = 0; i < c->npicks; i++)
-			req.slot[i] = (uint16_t)c->picks[i].cookie;
-
-		if (c->cfg.mode == RD_MODE_ANON)
-			rc = up_ring_arm_swap(c->ring, &req);
-		else if (c->cfg.mode == RD_MODE_BG)
-			rc = up_ring_arm_bg(c->ring, &req);
-		else
-			rc = up_ring_arm(c->ring, &req);
-		if (rc == 0) {
-			c->armed = true;
-			c->ring_poll_muted = false;
-			c->revoke_pending = false;
-			c->cancel_busy_retries = 0;
-			c->armed_seq = e->seq;
-			c->arm_deadline_ns = mono_ns() + (uint64_t)c->cfg.hold_ms * 1000000ULL;
-			c->armed_total++;
-			fprintf(out, "ARMED status=ok errno=0 epoch=%" PRIu64 " count=%u "
-				"slots=%s hold_ms=%u\n",
-				(uint64_t)e->seq, c->npicks, slots, c->cfg.hold_ms);
-			fflush(out);
-			if (set_timer_ms(c->timer_fd,
-					 (uint64_t)c->cfg.hold_ms * 1000000ULL, 0) < 0)
-				return -1;
-		} else {
-			reject_current_picks(c, NULL);
-			fprintf(out, "ARMED status=arm_error errno=%d epoch=%" PRIu64 " count=%u "
-				"slots=%s hold_ms=%u\n",
-				-rc, (uint64_t)e->seq, req.count, slots, c->cfg.hold_ms);
-			fflush(out);
-			if (up_ring_is_revoked(c->ring))
-				return 1;
-		}
-	}
-	return 0;
+	if (!strcmp(upm, "error"))
+		return -1;
+	return c->npicks ? rd_submit_picks(c, out) : 0;
 }
 
 static int rd_step_unarmed(struct rd_ctx *c, bool via_readable, FILE *out)
@@ -793,7 +892,7 @@ static int schedule_armed_slice(struct rd_ctx *c)
 static void rd_fail_unsettled(struct rd_ctx *c, int err_code, const char *reason, FILE *out)
 {
 	int pos_err = err_code < 0 ? -err_code : (err_code > 0 ? err_code : EIO);
-	char slots[512];
+	char slots[RD_SLOT_TEXT];
 
 	if (c->unsettled_reported)
 		return;
@@ -832,157 +931,112 @@ static int rd_after_armed_settled(struct rd_ctx *c, FILE *out)
 	return rearm_periodic_timer(c) < 0 ? -1 : 0;
 }
 
-/* Handle ring_fd or timer_fd wakeup while a batch is ARMED.
- * Returns 0 to continue, 1 on settled revoke, -1 on fatal/unsettled error. */
+static const char *rd_done_reason(const struct rd_ctx *c, int code, bool shutdown)
+{
+	if (code != -ECANCELED)
+		return rd_active_done_reason(c);
+	if (shutdown)
+		return "shutdown_cancel";
+	if (c->revoke_pending)
+		return "revoke_cancel";
+	return c->priority_pending ? "stale_cancel" : "timeout_cancel";
+}
+
+/* Handle ring_fd or timer_fd wakeup while ARMED. Drain every currently
+ * published result before trying CANCEL. No deadline extension per DONE. */
 static int rd_step_armed(struct rd_ctx *c, bool ring_ready, bool timer_ready, FILE *out)
 {
 	struct up_mglru_result res;
-	int done_code = 0, rc;
-	bool got_done = false;
+	int code, rc;
+	bool got, progressed = false;
 
-	rc = up_ring_poll_armed(c->ring, &res, &done_code, &got_done);
-	if (rc == 0 && got_done) {
-		const char *why = done_code == -ECANCELED ?
-				  (c->revoke_pending ? "revoke_cancel" : "timeout_cancel") :
-				  rd_active_done_reason(c);
-
-		settle_done(c, &res, done_code, why, out);
-		return rd_after_armed_settled(c, out);
-	}
-	if (rc < 0) {
-		if (rc != -ESTALE) {
+	for (;;) {
+		rc = up_ring_poll_armed(c->ring, &res, &code, &got);
+		if (rc == -ESTALE) {
+			c->revoke_pending = true;
+			c->ring_poll_muted = true;
+		} else if (rc < 0) {
 			rd_fail_unsettled(c, rc, "poll_error", out);
 			return -1;
 		}
-		/* HUP/ERR revoke observed while armed: preserve armed accounting,
-		 * mute permanent HUP readability on ring_fd, and actively try
-		 * bounded UP_RING_CANCEL or collect the real CQ DONE. */
-		c->revoke_pending = true;
-		c->ring_poll_muted = true;
-	}
-
-	if (!c->revoke_pending) {
-		/* Woken by select() on ring_fd before DONE was published (e.g. mapping
-		 * invalidation changed generation): mute ring_fd in select() and rely on
-		 * bounded timer slices so we never busy-spin. */
-		if (ring_ready && !c->ring_poll_muted) {
-			c->ring_poll_muted = true;
-			c->muted_wakeups++;
-			return schedule_armed_slice(c) < 0 ? -1 : 0;
-		}
-		if (!timer_ready && mono_ns() < c->arm_deadline_ns)
-			return 0;
-		if (mono_ns() < c->arm_deadline_ns)
-			return schedule_armed_slice(c) < 0 ? -1 : 0;
-	}
-
-	/* Either revoke was observed or hold window expired: actively CANCEL. */
-	rc = up_ring_cancel(c->ring, &res, &done_code);
-	if (rc == 0) {
-		const char *why = done_code == -ECANCELED ?
-				  (c->revoke_pending ? "revoke_cancel" : "timeout_cancel") :
-				  rd_active_done_reason(c);
-
-		settle_done(c, &res, done_code, why, out);
-		return rd_after_armed_settled(c, out);
-	}
-	if (rc == -EBUSY) {
-		/* Reclaim is actively running right now; wait briefly in bounded slices. */
-		if (++c->cancel_busy_retries >= rd_max_cancel_retries(c)) {
-			if (up_ring_poll_armed(c->ring, &res, &done_code, &got_done) == 0 &&
-			    got_done) {
-				const char *why = done_code == -ECANCELED ?
-						  (c->revoke_pending ? "revoke_cancel" :
-								       "timeout_cancel") :
-						  rd_active_done_reason(c);
-
-				settle_done(c, &res, done_code, why, out);
-				return rd_after_armed_settled(c, out);
+		if (!got) {
+			if (!c->revoke_pending && !c->priority_pending &&
+			    mono_ns() < c->arm_deadline_ns) {
+				/* Avoid spinning on an empty level-triggered wakeup. */
+				if (ring_ready && !progressed && !c->ring_poll_muted) {
+					c->ring_poll_muted = true;
+					c->muted_wakeups++;
+				}
+				if (!timer_ready && !c->ring_poll_muted)
+					return 0;
+				return schedule_armed_slice(c) < 0 ? -1 : 0;
 			}
-			rd_fail_unsettled(c, -EBUSY,
-					  c->revoke_pending ? "revoke_busy" : "cancel_busy",
-					  out);
-			return -1;
+			if (c->cancel_busy_retries >= rd_max_cancel_retries(c)) {
+				rd_fail_unsettled(c, -EBUSY,
+						  c->revoke_pending ? "revoke_busy" : "cancel_busy",
+						  out);
+				return -1;
+			}
+			rc = up_ring_cancel(c->ring, &res, &code);
+			if (rc == -EBUSY) {
+				if (++c->cancel_busy_retries >= rd_max_cancel_retries(c))
+					continue; /* Final CQ check without another CANCEL. */
+				c->ring_poll_muted = true;
+				return set_timer_ms(c->timer_fd,
+						    (uint64_t)RD_MUTE_SLICE_MS * 1000000ULL, 0);
+			}
+			if (rc < 0) {
+				rd_fail_unsettled(c, rc, c->revoke_pending ?
+						  "revoke_cancel_error" : "cancel_error", out);
+				return -1;
+			}
 		}
-		c->ring_poll_muted = true;
-		return set_timer_ms(c->timer_fd,
-				    (uint64_t)RD_MUTE_SLICE_MS * 1000000ULL,
-				    0) < 0 ? -1 : 0;
+		settle_done(c, &res, code, rd_done_reason(c, code, false), out);
+		if (!c->armed)
+			return rd_after_armed_settled(c, out);
+		progressed = true;
 	}
-
-	rd_fail_unsettled(c, rc, c->revoke_pending ? "revoke_cancel_error" : "cancel_error", out);
-	return -1;
 }
 
-/* Ensure no armed batch or pending drain is left dangling on daemon exit.
- * Never fabricates a fake -ESTALE DONE: if bounded retries fail to obtain a
- * real CQ completion, explicitly reports UNSETTLED and returns -1. */
+/* Drain the accepted prefix, cancel the remaining suffix and collect ALL
+ * real DONEs. A missing result remains unsettled even after revocation. */
 static int rd_disarm_for_shutdown(struct rd_ctx *c, FILE *out)
 {
 	struct up_mglru_result res;
-	uint32_t max_tries;
-	int done_code = 0, last_rc = -EBUSY, rc;
+	int code, rc;
 
-	if (!c->armed) {
-		rd_cancel_pending_drain(c, out);
-		return 0;
-	}
 	if (c->unsettled_reported)
 		return -1;
+	while (c->armed) {
+		bool got;
 
-	max_tries = rd_max_cancel_retries(c);
-	while (c->cancel_busy_retries < max_tries) {
-		bool got_done = false;
-		struct timespec ts = { 0, (long)RD_MUTE_SLICE_MS * 1000000L };
-
-		rc = up_ring_poll_armed(c->ring, &res, &done_code, &got_done);
-		if (rc == 0 && got_done) {
-			const char *why = done_code == -ECANCELED ?
-					  "shutdown_cancel" : rd_active_done_reason(c);
-
-			settle_done(c, &res, done_code, why, out);
-			rd_cancel_pending_drain(c, out);
-			return 0;
-		}
+		rc = up_ring_poll_armed(c->ring, &res, &code, &got);
 		if (rc < 0 && rc != -ESTALE) {
 			rd_fail_unsettled(c, rc, "shutdown_error", out);
 			return -1;
 		}
+		if (!got) {
+			if (c->cancel_busy_retries >= rd_max_cancel_retries(c)) {
+				rd_fail_unsettled(c, -EBUSY, "shutdown_busy", out);
+				return -1;
+			}
+			rc = up_ring_cancel(c->ring, &res, &code);
+			if (rc == -EBUSY) {
+				struct timespec ts = { 0, (long)RD_MUTE_SLICE_MS * 1000000L };
 
-		rc = up_ring_cancel(c->ring, &res, &done_code);
-		if (rc == 0) {
-			const char *why = done_code == -ECANCELED ?
-					  "shutdown_cancel" : rd_active_done_reason(c);
-
-			settle_done(c, &res, done_code, why, out);
-			rd_cancel_pending_drain(c, out);
-			return 0;
+				if (++c->cancel_busy_retries < rd_max_cancel_retries(c))
+					nanosleep(&ts, NULL);
+				continue;
+			}
+			if (rc < 0) {
+				rd_fail_unsettled(c, rc, "shutdown_error", out);
+				return -1;
+			}
 		}
-		last_rc = rc;
-		if (rc != -EBUSY) {
-			rd_fail_unsettled(c, rc, "shutdown_error", out);
-			return -1;
-		}
-		c->cancel_busy_retries++;
-		if (c->cancel_busy_retries >= max_tries)
-			break;
-		nanosleep(&ts, NULL);
+		settle_done(c, &res, code, rd_done_reason(c, code, true), out);
 	}
-
-	{
-		bool got_done = false;
-
-		if (up_ring_poll_armed(c->ring, &res, &done_code, &got_done) == 0 && got_done) {
-			const char *why = done_code == -ECANCELED ?
-					  "shutdown_cancel" : rd_active_done_reason(c);
-
-			settle_done(c, &res, done_code, why, out);
-			rd_cancel_pending_drain(c, out);
-			return 0;
-		}
-	}
-	rd_fail_unsettled(c, last_rc, "shutdown_busy", out);
-	return -1;
+	rd_cancel_pending_drain(c, out);
+	return 0;
 }
 
 static int rd_run_loop(struct rd_ctx *c, FILE *out)
@@ -1001,9 +1055,12 @@ static int rd_run_loop(struct rd_ctx *c, FILE *out)
 
 	if (c->cfg.mode == RD_MODE_FILE) {
 		fprintf(out, "READY status=ok window=%u ring_fd=%d interval_ms=%u hold_ms=%u "
-			"swappiness=%u batch=%u slots=%u\n",
+			"swappiness=%u batch=%u slots=%u",
 			RD_WINDOW, c->cfg.ring_fd, c->cfg.interval_ms, c->cfg.hold_ms,
 			c->cfg.swappiness, c->cfg.batch, RD_SLOTS);
+		if (rd_file_run(c))
+			fprintf(out, " file_batches=%u", c->cfg.file_batches);
+		fputc('\n', out);
 	} else {
 		fprintf(out, "READY status=ok window=%u ring_fd=%d interval_ms=%u hold_ms=%u "
 			"swappiness=%u batch=%u slots=%u mode=%s drain=%u drain_ms=%u\n",
@@ -1023,7 +1080,7 @@ static int rd_run_loop(struct rd_ctx *c, FILE *out)
 	}
 
 	for (;;) {
-		fd_set rfds;
+		fd_set rfds, xfds;
 		int max_fd;
 		bool watch_ring = !c->drain_pending && (!c->armed || !c->ring_poll_muted);
 		bool ring_ready, timer_ready;
@@ -1051,9 +1108,12 @@ static int rd_run_loop(struct rd_ctx *c, FILE *out)
 		}
 		max_fd = c->timer_fd;
 		FD_ZERO(&rfds);
+		FD_ZERO(&xfds);
 		FD_SET(c->timer_fd, &rfds);
 		if (watch_ring && rd_fd_selectable(rfd)) {
 			FD_SET(rfd, &rfds);
+			if (rd_file_run(c) && c->armed)
+				FD_SET(rfd, &xfds);
 			if (rfd > max_fd)
 				max_fd = rfd;
 		}
@@ -1063,7 +1123,7 @@ static int rd_run_loop(struct rd_ctx *c, FILE *out)
 				max_fd = c->sig_fd;
 		}
 
-		n = select(max_fd + 1, &rfds, NULL, NULL, NULL);
+		n = select(max_fd + 1, &rfds, NULL, &xfds, NULL);
 		if (n < 0) {
 			if (errno == EINTR)
 				continue;
@@ -1086,6 +1146,8 @@ static int rd_run_loop(struct rd_ctx *c, FILE *out)
 		ring_ready = watch_ring && rd_fd_selectable(rfd) && FD_ISSET(rfd, &rfds);
 
 		if (c->armed) {
+			if (watch_ring && rd_fd_selectable(rfd) && FD_ISSET(rfd, &xfds))
+				c->priority_pending = true;
 			rc = rd_step_armed(c, ring_ready, timer_ready, out);
 		} else if (c->drain_pending) {
 			rc = timer_ready ? rd_step_drain(c, out) : 0;
@@ -1128,6 +1190,8 @@ out:
 		(rst ? rst->empty_wakeups : 0) + (c ? c->muted_wakeups : 0));
 	if (c && c->unsettled_reported)
 		fprintf(out, " unsettled=%u", c->unsettled_picks);
+	if (c && rd_file_run(c))
+		fprintf(out, " runs=%" PRIu64, c->runs);
 	if (c && c->cfg.mode != RD_MODE_FILE) {
 		fprintf(out, " charge_confirmed=%" PRIu64 " drain_runs=%" PRIu64
 			" drain_confirmed=%" PRIu64 " drain_unreclaimed=%" PRIu64,
@@ -1158,7 +1222,8 @@ static int usage_err(FILE *out)
 {
 	fprintf(out, "ERROR status=usage msg=upager-ringd --ring-fd N --interval-ms 1..60000 "
 		"--batch 1..32 --swappiness 0..201 [--hold-ms 5..9000] [--max-samples K] "
-		"[--max-dones K] [--mode file|anon|bg] [--drain-ms 0..9000]\n");
+		"[--max-dones K] [--mode file|anon|bg|bg-anon] [--drain-ms 0..9000] "
+		"[--file-batches 1..4]\n");
 	fflush(out);
 	return 2;
 }
@@ -1168,8 +1233,10 @@ static int rd_parse_cli(int argc, const char *const *argv, struct rd_cfg *cfg_ou
 	struct rd_cfg cfg = {
 		.ring_fd = -1,
 		.hold_ms = RD_DEFAULT_HOLD_MS,
+		.file_batches = 1,
 	};
 	bool got_fd = false, got_int = false, got_batch = false, got_sw = false;
+	bool got_file_batches = false;
 	int i;
 
 	if (!argv || !cfg_out || argc < 9 || (argc % 2) != 1)
@@ -1191,6 +1258,11 @@ static int rd_parse_cli(int argc, const char *const *argv, struct rd_cfg *cfg_ou
 			if (parse_u32(argv[i + 1], 1, UP_MGLRU_BATCH, &cfg.batch))
 				return usage_err(out);
 			got_batch = true;
+		} else if (!strcmp(argv[i], "--file-batches")) {
+			if (got_file_batches ||
+			    parse_u32(argv[i + 1], 1, UP_RING_FILE_RUN_MAX, &cfg.file_batches))
+				return usage_err(out);
+			got_file_batches = true;
 		} else if (!strcmp(argv[i], "--swappiness")) {
 			if (parse_u32(argv[i + 1], 0, 201, &cfg.swappiness))
 				return usage_err(out);
@@ -1211,6 +1283,8 @@ static int rd_parse_cli(int argc, const char *const *argv, struct rd_cfg *cfg_ou
 				cfg.mode = RD_MODE_ANON;
 			else if (!strcmp(argv[i + 1], "bg"))
 				cfg.mode = RD_MODE_BG;
+			else if (!strcmp(argv[i + 1], "bg-anon"))
+				cfg.mode = RD_MODE_BG_ANON;
 			else
 				return usage_err(out);
 		} else if (!strcmp(argv[i], "--drain-ms")) {
@@ -1222,7 +1296,8 @@ static int rd_parse_cli(int argc, const char *const *argv, struct rd_cfg *cfg_ou
 		}
 	}
 	if (!got_fd || !got_int || !got_batch || !got_sw ||
-	    (cfg.drain_enabled && cfg.mode != RD_MODE_ANON) ||
+	    (got_file_batches && cfg.mode != RD_MODE_FILE) ||
+	    (cfg.drain_enabled && !rd_mode_is_anon(cfg.mode)) ||
 	    !rd_fd_selectable(cfg.ring_fd) ||
 	    fcntl(cfg.ring_fd, F_GETFD) < 0)
 		return usage_err(out);

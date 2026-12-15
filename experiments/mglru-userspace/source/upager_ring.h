@@ -13,7 +13,8 @@
  *   and maintains an O(1) page-aligned physical-address -> relative slot table
  *   solely for currently ELIGIBLE slots (never logs or prints PA/PFN/VA).
  * - Supports synchronous UP_RING_ENTER / UP_RING_DRAIN and asynchronous
- *   one-shot UP_RING_ARM / UP_RING_ARM_SWAP / UP_RING_ARM_BG / UP_RING_CANCEL.
+ *   one-shot UP_RING_ARM / UP_RING_ARM_SWAP / UP_RING_ARM_BG /
+ *   UP_RING_ARM_BG_SWAP and queued UP_RING_ARM_FILE_RUN / UP_RING_CANCEL.
  */
 #ifndef UPAGER_RING_H
 #define UPAGER_RING_H
@@ -24,13 +25,23 @@
 
 #include <linux/upager_batch.h>
 
+#ifndef UP_RING_ARM_BG_SWAP
+#define UP_RING_ARM_BG_SWAP _IO(0xb7, 124)
+#endif
+#ifndef UP_RING_ARM_FILE_RUN
+#define UP_RING_ARM_FILE_RUN _IO(0xb7, 125)
+#define UP_RING_FILE_RUN_MAX 4
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 #define UPR_SLOTS (2U * UP_MGLRU_PAGES)
 
-/* Optional syscall hooks for offline unit tests (NULL uses real fd ioctl/poll). */
+/* Optional syscall hooks for offline unit tests (ops == NULL uses real fd
+ * ioctl/poll; a NULL ioctl hook in custom ops fails with -ENOTTY without
+ * invoking any other callback). */
 struct up_ring_ops {
 	int (*refresh)(void *priv);
 	int (*resync)(void *priv);
@@ -42,6 +53,8 @@ struct up_ring_ops {
 	int (*arm_swap)(void *priv);
 	int (*arm_bg)(void *priv);
 	int (*drain)(void *priv);
+	int (*arm_bg_swap)(void *priv);
+	int (*arm_file_run)(void *priv);
 };
 
 struct up_ring_stats {
@@ -52,6 +65,8 @@ struct up_ring_stats {
 	uint64_t empty_wakeups, overflows, revokes, proto_errors;
 	uint64_t arms, cancels, armed_busy_rejects;
 	uint64_t arm_swaps, arm_bgs, drains;
+	uint64_t arm_bg_swaps;
+	uint64_t arm_file_runs;
 };
 
 struct up_ring_client;
@@ -137,6 +152,16 @@ int up_ring_apply(struct up_ring_client *r, const struct up_mglru_apply *req,
  * On failure, cleans up the unconsumed SQ entry via RESYNC and returns -errno. */
 int up_ring_arm(struct up_ring_client *r, const struct up_mglru_apply *req);
 
+/* Submit 1..4 disjoint file batches from the current inventory as one run.
+ * Each poll_armed/cancel returns at most one DONE, in command order. Keep
+ * calling while up_ring_is_armed() holds, including during shutdown. An
+ * ambiguous SQ acknowledgement returns -EPROTO with armed still set.
+ * A rejected run triggers RESYNC. If that fails, REFRESH retries RESYNC
+ * and the pending SQ entries cannot be executed with ENTER.
+ * No automatic downgrade to a single ARM on unsupported kernels. */
+int up_ring_arm_file_run(struct up_ring_client *r,
+			 const struct up_mglru_apply *reqs, uint32_t nr);
+
 /* Stage one homogeneous anon-only up_mglru_apply (slots 0..8191) into SQ and
  * issue UP_RING_ARM_SWAP(0) for owner memory.max anonymous swap reclaim.
  * Unlocks a one-shot UP_RING_DRAIN window when DONE completes with status == 0
@@ -147,9 +172,16 @@ int up_ring_arm_swap(struct up_ring_client *r, const struct up_mglru_apply *req)
  * and issue UP_RING_ARM_BG(0) for background kswapd inactive-file reclaim. */
 int up_ring_arm_bg(struct up_ring_client *r, const struct up_mglru_apply *req);
 
-/* True right after an UP_RING_ARM_SWAP batch completes with DONE.status == 0
- * and (DONE.pageout & ~DONE.reclaimed) != 0, before any REFRESH, RESYNC,
- * ENTER, ARM*, DRAIN or REVOKE. */
+/* Stage one homogeneous inactive-anon up_mglru_apply (slots 0..8191) into SQ
+ * and issue UP_RING_ARM_BG_SWAP(0) for background kswapd inactive-anon swap
+ * reclaim.  Never falls back to direct ARM_SWAP or file ARM/ARM_BG.  Unlocks
+ * a one-shot UP_RING_DRAIN window when DONE completes with status == 0 and
+ * (DONE.pageout & ~DONE.reclaimed) != 0. */
+int up_ring_arm_bg_swap(struct up_ring_client *r, const struct up_mglru_apply *req);
+
+/* True right after an UP_RING_ARM_SWAP or UP_RING_ARM_BG_SWAP batch completes
+ * with DONE.status == 0 and (DONE.pageout & ~DONE.reclaimed) != 0, before any
+ * REFRESH, RESYNC, ENTER, ARM*, DRAIN or REVOKE. */
 bool up_ring_can_drain(const struct up_ring_client *r);
 
 /* Consume one staged SQ command via UP_RING_DRAIN(0) and read its UP_RING_DONE
@@ -164,8 +196,9 @@ int up_ring_drain(struct up_ring_client *r, const struct up_mglru_apply *req,
 		  struct up_mglru_result *res_out, int *done_status_out);
 
 /* Non-blocking check for UP_RING_DONE while armed (never calls REFRESH).
- * - If DONE is in CQ: consumes it, clears armed state, sets *got_done_out=true,
- *   populates *res_out and *done_status_out, and returns 0.
+ * - If DONE is in CQ: consumes it, sets *got_done_out=true, populates
+ *   *res_out and *done_status_out, and returns 0. Only the last DONE
+ *   of a file run clears armed state.
  * - If CQ is empty and poll reports POLLHUP/POLLERR: latches revoked while
  *   keeping armed=true (*got_done_out=false) and returns -ESTALE so the caller
  *   can still issue UP_RING_CANCEL or wait boundedly for an in-flight DONE.
@@ -178,7 +211,8 @@ int up_ring_poll_armed(struct up_ring_client *r, struct up_mglru_result *res_out
  * charge completed right before CANCEL).  Remains usable after revoke while an
  * accepted ARM is still outstanding.  Returns -EBUSY (keeping armed=true) if
  * the charge is actively running in kernel (caller should wait briefly and
- * poll_armed / retry boundedly). */
+ * poll_armed / retry boundedly). For a file run, a queued DONE takes
+ * precedence over CANCEL. Recheck armed and cancel the suffix as needed. */
 int up_ring_cancel(struct up_ring_client *r, struct up_mglru_result *res_out,
 		   int *done_status_out);
 
