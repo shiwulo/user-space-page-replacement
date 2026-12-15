@@ -1063,3 +1063,70 @@ upager-policyd 可並用 --background 和 --prefetch，首票由背景綁定取�
 - small 符合序列 `7b3ed0266f6a122b9e9941cab261053856ba26ef209f4fcb9973fd6fc553ef3d`
 - stream 符合序列 `e7a6d804b9579836b9d11e0781e45de010d4ba90f8973f748dc3347f66b57d0e`
 - swap-pipe 符合序列 `5d446d6c7622c36ec9b5a99c1863ccbaf34a83d0839ce0559503f926d42c51ff`
+
+### 多輪整數額度與釋放時機（96–99）
+
+單節點傳統 LRU 的非根 memory.max 直接回收中，外部控制器以 UP_PRE_BIND_QUOTA 對 inactive 匿名、乾淨檔案各 512 個候選各選 384 個，並為總額 2 到 512 分別指定兩個整數。零對拒絕，其餘各至少一頁且總和保持原值。偏重類別取 min(B−1, floor((3B+2)/4))。核心保留優先級、初始總額、保護上限、swap 與隔離安全檢查。只有雙類正額 SCAN_FRACT 可用。每輪以 trylock 保留整輪，兩類分段按實取扣帳，最多記 64 輪。競爭失敗及其他入口仍可走原生路徑，無法排除在途引用影響。
+
+96 啟動時尚未接好檢查器，以下依事後重播。偏檔案通過，偏匿名及拒絕的 swap PTE / pswpout 分別為 413/383、279/64。懷疑未用引用影響原生回收，未證實因果。97 起首次無法配額時釋放餘額，兩組三模式及 small 通過。98 增加全零立即釋放、禁止 swap、提交前後關閉、到期與重複退役檢查。25 次開機中 22 次符合，兩次施壓前匿名頁 3073 超出指定 3072，另一次背景第二窗僅收 121 頁。
+
+99 改在加入群組前預觸堆疊與讀取緩衝，保留相同基線。16 次開機共 24 案通過。四次偏檔案均有六輪取匿名 47、檔案 137，檔案回收 137，無額外掃描。四次偏匿名均有七輪取 286、96，另有原生掃描 127、128 及檔案實收 128。四次全零均無取用。匿名送出不等於實收。此處由測試控制器預先提交，尚無連續重提名證據。96–97 依當時檢查格式重播，98–99 加查控制流程。
+
+- 96 映像 SHA-256 `978c38e555dcedfaa1cb0803fbec458f4edaf4a6d01d8f8f2b15172bfceb33bd`
+- quota-anon 失敗序列 `7c703e5b88958ac0f05c60a6f8c69f76d594d73db4830f540425307f63eab3d4`
+- quota-file 符合序列 `442cb084d16e063cd0616f05358d86cad3fe8137e5861503e7967d6f1f4c14c2`
+- quota-off 失敗序列 `1017ed9616c700dbb208a79fd4c223c4d7074a6cfcf21a00701f05bac392569e`
+
+- 97 映像 SHA-256 `5f64febe3f247b76625c8363f724202358efee55f5260db2c8ed9d876366be5a`
+- quota-anon 符合序列 `765b28c8072ac76a8011ae4f7597c18959c931e03c2e612f6b0ebd5454b866e2`
+- quota-anon 符合序列 `15593650fdd9679a737a671a44870a93bb382d1f864b5a03443656cc9ce6e57f`
+- quota-file 符合序列 `dd1c9617c07bc18eb0b9aa9ea3171ef1b698be197e21286c9b5c30c4adac998e`
+- quota-file 符合序列 `2e9a21d2ff4e72fdda3673ed920272a457fff1d0374629b38d8b56144a7ef9d8`
+- quota-off 符合序列 `8b0063bc327c87e5f142b04969482e54869c25dbe7b6c1375f4d6076dc247484`
+- quota-off 符合序列 `dff88b76111c110369453a75bb890ac5e8bea8a680375ee677a6a97a6b726116`
+- small 符合序列 `e6e50a9dd6c51be6e910a9a6d82e8dc6eab91cb64b60f130822f162241f68f77`
+
+- 98 映像 SHA-256 `2ff6cf8116e3f59eac18f825b302cffc27ef6e0c725b7afc86ce1f339c4bc103`
+- bulk 符合序列 `a9145f4d4080bce6f5e081b24415473739fc98ac2bd1ddf5bb44de9ab95d7da4`
+- charge 符合序列 `3ee41b01b1b8ea39a35d8cca8e09ee2341e1e9eda0e02676eac1ec07d4ea4307`
+- controls 符合序列 `59d3c2a3d38e49c8681c64a0ffded3c0903fd20db7766926210106f30eb1592e`
+- handoff 符合序列 `06a95abc1638ba632d3624357b37617adf4c21f684bab8d56b9216499a763433`
+- hot-chain 符合序列 `17013c9b4a17e7d7b0363d1593eba366ea5174ecfeeb447a54f9db8501b06138`
+- kswapd-handoff 符合序列 `20f862e6c86a6458dcd4a707e981c3317d3a4bb2e619e64f55f23e1eb4a6fe1e`
+- kswapd-pair-fixed 符合序列 `b8ae541154af561381c124732ae32f8e73292477e6f76c61647e200f5641525d`
+- kswapd-pair 失敗序列 `2709eb403e2b7fe59d827bdf68f9b93d18c5883ffd4650a31e6e274b3866dd2a`
+- mix-anon 符合序列 `37562afb23f7cd2f12e2accfd06f55caca69b63c63c70a66e1273f23b2145e67`
+- mix-file 符合序列 `c19f7512aae4609d54579349074d241c7944096f8e04ef8bd598d76a1ef5604d`
+- mix-noswap 符合序列 `e0d297e8e9178110fdec9accf4500d42e8236dc81b4eb1ee9d3f85681bb6e5e7`
+- mixed 符合序列 `8429f525c5b86a58283f761ee4226d1478bd08e7ecd6b0f3074414ad0b73d293`
+- pressure 符合序列 `dacdc444f5048d39cb0c773c30f9d21edf1489397b8505061dab5838dc0d4ddf`
+- quota-anon 符合序列 `d0e1e5cbfdcf89c7d38bffb5d79a34f6e250ba7ae283d45cad2a45344a1f57b0`
+- quota-anon 符合序列 `1031f9cfd8ef4098b5ce13a3f18a2a1bc75896b9dcc937a5e2602c2c385276b8`
+- quota-anon 符合序列 `1f9e75a3494adbe00897eb019897558d4f5e02e58fa3abe4a08f184e0a68a12e`
+- quota-file 符合序列 `db24e9af68ede71d854ca1f9b7e7958953672dcd6ea2ae134682e74a8d5aa7f8`
+- quota-file 符合序列 `efbb192b2ef48e0ba26af13f3debf1d940b8f26d6c89fd831c3e03e66f1abece`
+- quota-file 失敗序列 `518c33321868c34ad22c00c7bdabae535c105afe7baab05ff47f6869b64b5688`
+- quota-off 符合序列 `77b0d65747d8871e68624639754aeb874c5304b9bec9954ece359c4d5119c40a`
+- quota-off 符合序列 `d0ba3c3a1922a22e3c6d0472e92c857ac02846ea5fadffa959833ac28c13a968`
+- quota-off 失敗序列 `acd067d9881ca1ce5d3cb05083288a201d5f44fb19778cad2a5224b4ecf401da`
+- small 符合序列 `99e8e3a77595948c55419658665482d35929be9ac2ae057fa744dd09887d621b`
+- stream 符合序列 `b83b038d0d6eba0d4c663380a6a832645c98221e18de8e176af71edb220122d4`
+- swap-pipe 符合序列 `0a678b8f002d9801bbd162a0f7361130111e320d1225fcc7857ed4129ba1e3a3`
+
+- 99 映像 SHA-256 `2ff6cf8116e3f59eac18f825b302cffc27ef6e0c725b7afc86ce1f339c4bc103`
+- mix-anon 符合序列 `02eba389587cc10b9e93bb0752c9a20bb4a6e1a618daa5d94c383c7a5d57bc0e`
+- mix-file 符合序列 `f8c380cf543017f0595fa0106031c77589fff197688031971399ee3227b6d38b`
+- mix-noswap 符合序列 `b94e3bc06bf3089160cc6d080d6e64f6d56393100ad723f0fdb1cb561a88f575`
+- quota-anon 符合序列 `ddee248853fa94f6020e7d60528bf5dece110e9c15f2591166c90e41cfd09f04`
+- quota-anon 符合序列 `a9bb76235000fcc60ac58fb36ec4f54e5d7bf9be99c766a6c16fe1b333f03d58`
+- quota-anon 符合序列 `78aaf3356fa4c7c9e222476c92bef17e720bb1d81be3e5f8fd6061149c9c251f`
+- quota-anon 符合序列 `b67e9d075f74f88b93bc5a580e6ada099d5d5da2187d1d26ed0dbb96f3bfbe24`
+- quota-file 符合序列 `6c96da15882d33418e48d24a79edde0ec84ca17de0cb68426fde976bf598a325`
+- quota-file 符合序列 `78dddf12cb51ad926b410a4dd6296970eafa44d4e97a011f3b473237d8c6671a`
+- quota-file 符合序列 `8b656558fad771ba112e1eaed9e1f3bece58ba0986a59d9291583e7ce1fd4a85`
+- quota-file 符合序列 `d2a5dd9a572be0fe3224edfc231267099f6d0860300daa35862f8b17887f6be6`
+- quota-off 符合序列 `225d2e85a0b7443cfb30954edc2bc339b614530c40df95f9157cfe5d1b1f2485`
+- quota-off 符合序列 `ce30a2518caeb2a095dea9e79543c511705ee8f7724af7545db5ab4c303bfc49`
+- quota-off 符合序列 `16c6de5d8704cafd2cd6f27ecdc51064b804b209ecb9193014e4193cb23aee91`
+- quota-off 符合序列 `4b8bfeea73da517ae8b2c15aaee748d9bcb5126c57d22542cbe5d989d99a0203`
+- small 符合序列 `c8ae1a537291bdea4b82e0abac40503c7facdfea8a13c597ad72f23fbc542e0b`

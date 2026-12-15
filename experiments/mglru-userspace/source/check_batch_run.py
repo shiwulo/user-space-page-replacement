@@ -399,7 +399,7 @@ def verify(path, suite):
         cases = [suite]
     if suite == "controls":
         cases = ["bulk-late", "bulk-expire", "bulk-exhaust", "bulk-stale", "bulk-locked"]
-    if suite.startswith(("hot-", "swap-", "mix-")) or suite in ("service", "hint", "busy", "handoff", "stream", "stream-stall"):
+    if suite.startswith(("hot-", "swap-", "mix-", "quota-")) or suite in ("service", "hint", "busy", "handoff", "stream", "stream-stall"):
         cases = [suite]
     if suite.startswith("policyd"):
         cases = ["random" if suite == "policyd-random" else "cold"]
@@ -524,6 +524,10 @@ def verify(path, suite):
                 check(b["bg"] == b["fallback"] == 0, b)
             check(take("SERVICE_COMPLETE ") == "SERVICE_COMPLETE data_ok=1 oom=0", mode)
             check(take("END ") == "END service 0", mode)
+            continue
+        if suite.startswith("quota-"):
+            from check_quota import verify_quota
+            verify_quota(take, suite)
             continue
         if suite.startswith("mix-"):
             from check_mix import verify_mix
@@ -669,6 +673,6 @@ def verify(path, suite):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "mix-anon", "mix-file", "mix-noswap", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk", "charge", "kswapd", "kswapd-handoff", "kswapd-native", "kswapd-empty", "kswapd-expire", "kswapd-wide", "kswapd-cross", "kswapd-limit", "kswapd-daemon", "kswapd-stall", "kswapd-repeat", "kswapd-pcp", "kswapd-pair", "kswapd-pair-fixed", "controls", "hot-expire", "hot-fault", "hot-paired", "hot-chain", "hot-half", "hot-zero", "hot-daemon", "hot-policy", "hot-native", "hot-empty", "hot-even", "hot-odd", "swap-pipe", "swap-cascade", "swap-hot", "swap-warm", "swap-recycle", "swap-native", "swap-policy", "swap-drain", "stream", "stream-stall", "hint", "busy", "handoff", "service", "policyd", "policyd-random"):
-        sys.exit("usage: check_batch_run.py small|large|mix-anon|mix-file|mix-noswap|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd[-handoff|-native|-empty|-expire|-daemon|-stall|-wide|-cross|-limit|-repeat|-pcp|-pair|-pair-fixed]|controls|hot-{expire,fault,paired,chain,half,zero,daemon,policy,native,empty,even,odd}|swap-{pipe,cascade,hot,warm,native,policy,drain,recycle}|stream[-stall]|hint|busy|handoff|service|policyd[-random] serial.raw")
+    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "mix-anon", "mix-file", "mix-noswap", "quota-anon", "quota-file", "quota-off", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk", "charge", "kswapd", "kswapd-handoff", "kswapd-native", "kswapd-empty", "kswapd-expire", "kswapd-wide", "kswapd-cross", "kswapd-limit", "kswapd-daemon", "kswapd-stall", "kswapd-repeat", "kswapd-pcp", "kswapd-pair", "kswapd-pair-fixed", "controls", "hot-expire", "hot-fault", "hot-paired", "hot-chain", "hot-half", "hot-zero", "hot-daemon", "hot-policy", "hot-native", "hot-empty", "hot-even", "hot-odd", "swap-pipe", "swap-cascade", "swap-hot", "swap-warm", "swap-recycle", "swap-native", "swap-policy", "swap-drain", "stream", "stream-stall", "hint", "busy", "handoff", "service", "policyd", "policyd-random"):
+        sys.exit("usage: check_batch_run.py small|large|mix-anon|mix-file|mix-noswap|quota-anon|quota-file|quota-off|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd[-handoff|-native|-empty|-expire|-daemon|-stall|-wide|-cross|-limit|-repeat|-pcp|-pair|-pair-fixed]|controls|hot-{expire,fault,paired,chain,half,zero,daemon,policy,native,empty,even,odd}|swap-{pipe,cascade,hot,warm,native,policy,drain,recycle}|stream[-stall]|hint|busy|handoff|service|policyd[-random] serial.raw")
     verify(Path(sys.argv[2]), sys.argv[1])

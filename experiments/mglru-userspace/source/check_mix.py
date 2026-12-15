@@ -18,16 +18,44 @@ def tagged(take, prefix, keys):
     return fields("ROW " + line[len(prefix) + 1:], keys)
 
 
-def verify_mix(take, suite):
-    check(suite in MODES, suite)
-    noswap = suite == "mix-noswap"
-    fq = 24 if suite == "mix-file" else 8
+def baseline(take):
     a = tagged(take, "MIX_STATE phase=before", STATE)
     v0 = tagged(take, "MIX_VM phase=before", VM)
     check(a["active_anon"] == a["swapped"] == a["swap"] == a["cached"] == 0, a)
     check(a["inactive_anon"] == a["inactive_file"] == 3072 * PAGE and
           a["active_file"] == 5120 * PAGE and a["present"] == 3072 and
           a["resident"] == 8192 and a["bytes"] > 128 * PAGE, a)
+    return a, v0
+
+
+def check_pressure(take, suite, a, v0, used, pageout, noswap):
+    z = tagged(take, "MIX_STATE phase=after", STATE)
+    v1 = tagged(take, "MIX_VM phase=after", VM)
+    delta = {k: v1[k] - v0[k] for k in v0}
+    check(min(delta.values()) >= 0 and not delta["bg"], delta)
+    check(delta["scan"] == delta["scan_anon"] + delta["scan_file"] and
+          delta["steal"] == delta["steal_anon"] + delta["steal_file"] > 0, delta)
+    check(z["resident"] + delta["steal_file"] == 8192 and z["present"] + z["swapped"] == 3072 and
+          z["swap"] == z["swapped"] * PAGE == z["cached"] + delta["steal_anon"] * PAGE and
+          z["in"] == a["in"] and z["swapped"] == z["out"] - a["out"] >= pageout, z)
+    if noswap:
+        check(z["swapped"] == delta["scan_anon"] == 0 and delta["steal_file"] > 0, z)
+    check(take("MIX_READ ") == "MIX_READ data_ok=1 oom=0 killed=0", suite)
+    other = fields(take("MIX_OTHER "), "scan_anon scan_file steal_anon steal_file")
+    for name, t in used.items():
+        for event, field in (("scan", "taken"), ("steal", "reclaimed")):
+            key = event + "_" + name
+            check(other[key] + t[field] == delta[key], (key, other, delta))
+        check(other["steal_" + name] <= other["scan_" + name], other)
+    check(take("END ") == f"END {suite} 0", suite)
+    return other
+
+
+def verify_mix(take, suite):
+    check(suite in MODES, suite)
+    noswap = suite == "mix-noswap"
+    fq = 24 if suite == "mix-file" else 8
+    a, v0 = baseline(take)
     line = take("MIX_OFFER ")
     m = re.fullmatch(rf"MIX_OFFER seq=([1-9][0-9]{{0,19}}) anon={32-fq} file={fq} "
                      r"file_slots=([0-9a-f]{16}) mask=([0-9a-f]{16})", line)
@@ -66,25 +94,7 @@ def verify_mix(take, suite):
         used[name] = t
     check(b["pageout"] == used["anon"]["taken"] and
           used["file"]["reclaimed"] == used["file"]["taken"], used)
-    z = tagged(take, "MIX_STATE phase=after", STATE)
-    v1 = tagged(take, "MIX_VM phase=after", VM)
-    delta = {k: v1[k] - v0[k] for k in v0}
-    check(min(delta.values()) >= 0 and not delta["bg"], delta)
-    check(delta["scan"] == delta["scan_anon"] + delta["scan_file"] and
-          delta["steal"] == delta["steal_anon"] + delta["steal_file"] > 0, delta)
-    check(z["resident"] + delta["steal_file"] == 8192 and z["present"] + z["swapped"] == 3072 and
-          z["swap"] == z["swapped"] * PAGE == z["cached"] + delta["steal_anon"] * PAGE and
-          z["in"] == a["in"] and z["swapped"] == z["out"] - a["out"] >= b["pageout"], z)
-    if noswap:
-        check(z["swapped"] == delta["scan_anon"] == 0 and delta["steal_file"] > 0, z)
-    check(take("MIX_READ ") == "MIX_READ data_ok=1 oom=0 killed=0", suite)
-    other = fields(take("MIX_OTHER "), "scan_anon scan_file steal_anon steal_file")
-    for name, t in used.items():
-        for event, field in (("scan", "taken"), ("steal", "reclaimed")):
-            key = event + "_" + name
-            check(other[key] + t[field] == delta[key], (key, other, delta))
-        check(other["steal_" + name] <= other["scan_" + name], other)
-    check(take("END ") == f"END {suite} 0", suite)
+    other = check_pressure(take, suite, a, v0, used, b["pageout"], noswap)
     print(f"{suite} before={before} taken_anon={used['anon']['taken']} "
           f"taken_file={used['file']['taken']} pageout={b['pageout']} other={other}")
 

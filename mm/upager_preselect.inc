@@ -11,10 +11,18 @@ struct ub_chain {
 	bool aging;
 };
 
+struct ub_quota {
+	struct up_quota_reply *table;
+	struct up_quota_result result;
+	struct up_quota_round row;
+	bool running, closing, releasing, released, late;
+};
+
 /* Bounded selection for the guest pressure experiment. */
 struct ub_ticket {
 	struct kref refs;
 	struct ub_chain *chain;
+	struct ub_quota *quota;
 	struct up_pre_transfer transfer;
 	bool from_chain, mixed;
 	struct up_pre_mix mix;
@@ -36,6 +44,8 @@ static bool ub_complete(const struct ub_ticket *t)
 {
 	const struct ub_chain *c = t->chain;
 
+	if (t->quota)
+		return t->quota->released;
 	return t->stats.taken == t->stats.direct + t->stats.kswapd &&
 	       (!c || c->second.taken == c->second.direct);
 }
@@ -90,6 +100,9 @@ static void ub_ticket_put(struct kref *ref)
 		spin_unlock(&ub_ticket_lock);
 	}
 	mem_cgroup_put(t->memcg);
+	if (t->quota)
+		kfree(t->quota->table);
+	kfree(t->quota);
 	kfree(t->chain);
 	kvfree(t->offer);
 	kvfree(t->pages);
@@ -100,6 +113,8 @@ static void ub_ticket_put(struct kref *ref)
 	}
 }
 
+#include "upager_quota.inc"
+
 /* Detach under the lock, then drop references outside it. */
 static void ub_expire(struct work_struct *work)
 {
@@ -108,6 +123,14 @@ static void ub_expire(struct work_struct *work)
 
 	spin_lock(&ub_ticket_lock);
 	t->expired = true;
+	if (t->quota && t->committed) {
+		bool release = ub_quota_detach(t);
+
+		spin_unlock(&ub_ticket_lock);
+		if (release)
+			ub_quota_release(t);
+		return;
+	}
 	if (t->chain) {
 		struct ub_chain *c = t->chain;
 
@@ -173,6 +196,13 @@ static int ub_pre_snapshot(struct file *file, unsigned int windows, bool backgro
 			goto out;
 		}
 	}
+	if (target && windows == 2) {
+		t->quota = kzalloc(sizeof(*t->quota), GFP_KERNEL);
+		if (!t->quota) {
+			rc = -ENOMEM;
+			goto out;
+		}
+	}
 	t->capacity = limit;
 	t->offer = kvcalloc(windows, sizeof(*t->offer), GFP_KERNEL);
 	t->pages = kvcalloc(limit, sizeof(*t->pages), GFP_KERNEL);
@@ -197,7 +227,7 @@ static int ub_pre_snapshot(struct file *file, unsigned int windows, bool backgro
 		rc = -ENOSPC;
 		goto out;
 	}
-	/* Only the joint external binding uses a single window. */
+	/* Joint bindings use one shared window or one per class. */
 	t->mixed = target && windows == 1;
 	t->lru = lru;
 	t->windows = windows;
@@ -205,8 +235,8 @@ static int ub_pre_snapshot(struct file *file, unsigned int windows, bool backgro
 	lv = mem_cgroup_lruvec(t->memcg, NODE_DATA(first_node(node_states[N_MEMORY])));
 	lru_add_drain();
 	spin_lock_irq(&lv->lru_lock);
-	if (t->mixed)
-		limit = 32;
+	if (t->mixed || t->quota)
+		limit /= 2;
 next_class:
 	list_for_each_entry_reverse(f, &lv->lists[lru], lru) {
 		struct up_batch_offer *q;
@@ -223,14 +253,14 @@ next_class:
 		q->flags[q->count++] = ub_folio_flags(f, lru);
 		t->pages[count++] = f;
 	}
-	if (t->mixed && lru == LRU_INACTIVE_ANON && count == 32) {
+	if ((t->mixed || t->quota) && lru == LRU_INACTIVE_ANON && count == limit) {
 		lru = LRU_INACTIVE_FILE;
-		limit = 64;
+		limit = t->capacity;
 		seen = 0;
 		goto next_class;
 	}
 	spin_unlock_irq(&lv->lru_lock);
-	if (!count || (t->mixed && count != 64)) {
+	if (!count || ((t->mixed || t->quota) && count != t->capacity)) {
 		rc = -EAGAIN;
 		goto out;
 	}
@@ -249,7 +279,7 @@ next_class:
 	}
 	for (i = 0; i < windows; i++) {
 		t->offer[i].seq = ++ub_serial;
-		t->offer[i].limit = min(t->offer[i].count, windows == 1 ? 32U : 256U);
+		t->offer[i].limit = min(t->offer[i].count, t->quota ? 384U : windows == 1 ? 32U : 256U);
 	}
 	t->stats.queued = count;
 	t->deadline = jiffies + 2 * HZ;
@@ -349,9 +379,11 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 	int rc = -ESTALE;
 
 	DECLARE_BITMAP(allowed, UP_BG_WINDOWS * 256);
-	unsigned int authorized = 0;
+	unsigned int authorized = 0, first = 0;
+	bool empty_table = false, release = false;
 
-	if (n != sizeof(r[0]) * t->windows * (t->chain ? 2 : 1))
+	if (n != (t->quota ? sizeof(struct up_quota_reply) :
+		  sizeof(r[0]) * t->windows * (t->chain ? 2 : 1)))
 		return -EMSGSIZE;
 	r = memdup_user(buf, n);
 	if (IS_ERR(r))
@@ -381,6 +413,13 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 			goto invalid;
 		}
 	}
+	if (t->quota) {
+		struct up_quota_reply *table = (struct up_quota_reply *)r;
+
+		if (!ub_quota_valid(table))
+			goto invalid;
+		empty_table = !memchr_inv(table->anon, 0, sizeof(table->anon));
+	}
 	if (t->mixed && (hweight64(r->mask[0]) != 32 ||
 			 !lower_32_bits(r->mask[0]) || !upper_32_bits(r->mask[0])))
 		goto invalid;
@@ -405,11 +444,17 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 					authorized++;
 				}
 				picks[keep++] = f;
+				if (!i)
+					first++;
 			}
 		}
 	}
 	spin_lock(&ub_ticket_lock);
 	t->writing = false;
+	if (t->quota && (first != 384 || keep != 768)) {
+		rc = -EINVAL;
+		goto fail;
+	}
 	if (t->committed || t->expired || time_after_eq(jiffies, t->deadline) ||
 	    css_is_dying(&t->memcg->css))
 		goto fail;
@@ -426,10 +471,21 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 		t->mix.anon.queued = t->mix.anon.selected;
 		t->mix.file.queued = t->mix.file.selected;
 	}
+	if (t->quota) {
+		struct up_quota_result *result = &t->quota->result;
+
+		t->quota->table = (struct up_quota_reply *)r;
+		result->anon.selected = result->anon.queued = first;
+		result->file.selected = result->file.queued = keep - first;
+	}
 	t->stats.selected = keep;
 	WRITE_ONCE(t->stats.queued, keep);
 	t->committed = true;
+	if (empty_table)
+		release = ub_quota_detach(t);
 	spin_unlock(&ub_ticket_lock);
+	if (release)
+		ub_quota_release(t);
 	if (!keep)
 		wake_up_interruptible_poll(&t->notifications, EPOLLPRI);
 	for (i = 0; i < t->windows; i++)
@@ -437,7 +493,8 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 			if (!(r[i].mask[j / 64] & BIT_ULL(j % 64)))
 				folio_put(source[i * UP_BATCH_MAX + j]);
 	kvfree(source);
-	kfree(r);
+	if (!t->quota)
+		kfree(r);
 	return n;
 
 invalid:
@@ -539,6 +596,8 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 	struct up_pre_stats stats;
 	bool notify = false, complete;
 
+	if (t->quota)
+		return ub_quota_retire(t, cmd, arg);
 	if (t->mixed) {
 		struct up_pre_mix out;
 		bool ready;
@@ -703,7 +762,7 @@ static __poll_t ub_ticket_poll(struct file *file, poll_table *wait)
 
 	poll_wait(file, &t->notifications, wait);
 	spin_lock(&ub_ticket_lock);
-	if (t->retired || (t->mixed && t->stats.taken)) {
+	if (t->retired || (t->mixed && t->stats.taken) || (t->quota && (t->quota->running || t->quota->closing))) {
 		if (ub_complete(t))
 			mask = EPOLLPRI;
 	} else if (t->expired || time_after_eq(jiffies, t->deadline) ||
@@ -725,7 +784,7 @@ static const struct file_operations ub_bound_ops = {
 };
 
 static int ub_install(struct mem_cgroup *memcg, struct ub_ticket *parent,
-		      enum lru_list lru, bool chain, bool background, bool mixed)
+		      enum lru_list lru, bool chain, bool background, unsigned int joint_windows)
 {
 	struct file *ticket;
 	int fd, rc;
@@ -738,7 +797,7 @@ static int ub_install(struct mem_cgroup *memcg, struct ub_ticket *parent,
 		rc = PTR_ERR(ticket);
 		goto put_fd;
 	}
-	rc = ub_create(ticket, mixed ? 1 :
+	rc = ub_create(ticket, joint_windows ? joint_windows :
 		       (background || is_active_lru(lru)) ? UP_BG_WINDOWS : UP_PRE_WINDOWS,
 		       background, memcg, parent, lru, chain);
 	if (rc) {
@@ -766,7 +825,7 @@ static long ub_successor(struct file *file, unsigned int cmd)
 	if (cmd == UP_PRE_CACHE_NEXT && (!t->chain || t->lru != LRU_ACTIVE_ANON))
 		return -EOPNOTSUPP;
 	return ub_install(t->memcg, t, cmd == UP_PRE_CACHE_NEXT ? LRU_INACTIVE_ANON : t->lru,
-			  false, t->background, false);
+			  false, t->background, 0);
 }
 
 /* Resolve an explicit controller, never the controller of an ancestor. */
@@ -779,7 +838,8 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 
 	if (cmd != UP_PRE_BIND && cmd != UP_PRE_BIND_ANON && cmd != UP_PRE_BIND_AGE_FILE &&
 	    cmd != UP_PRE_BIND_CHAIN && cmd != UP_PRE_BIND_CHAIN_ANON &&
-	    cmd != UP_PRE_BIND_BACKGROUND && cmd != UP_PRE_BIND_MIX && cmd != UP_PRE_FILE_BUSY)
+	    cmd != UP_PRE_BIND_BACKGROUND && cmd != UP_PRE_BIND_MIX &&
+	    cmd != UP_PRE_BIND_QUOTA && cmd != UP_PRE_FILE_BUSY)
 		return -ENOTTY;
 	if (!(ctl->f_mode & FMODE_WRITE) || !capable(CAP_SYS_ADMIN))
 		return -EPERM;
@@ -800,21 +860,23 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 		goto put_css;
 	switch (cmd) {
 	case UP_PRE_BIND_MIX:
-		rc = ub_install(memcg, NULL, LRU_INACTIVE_ANON, false, false, true);
+	case UP_PRE_BIND_QUOTA:
+		rc = ub_install(memcg, NULL, LRU_INACTIVE_ANON, false, false,
+				cmd == UP_PRE_BIND_QUOTA ? 2 : 1);
 		break;
 	case UP_PRE_BIND_CHAIN_ANON:
-		rc = ub_install(memcg, NULL, LRU_ACTIVE_ANON, true, false, false);
+		rc = ub_install(memcg, NULL, LRU_ACTIVE_ANON, true, false, 0);
 		break;
 	case UP_PRE_BIND_CHAIN:
 	case UP_PRE_BIND_AGE_FILE:
-		rc = ub_install(memcg, NULL, LRU_ACTIVE_FILE, cmd == UP_PRE_BIND_CHAIN, false, false);
+		rc = ub_install(memcg, NULL, LRU_ACTIVE_FILE, cmd == UP_PRE_BIND_CHAIN, false, 0);
 		break;
 	case UP_PRE_BIND_ANON:
-		rc = ub_install(memcg, NULL, LRU_INACTIVE_ANON, false, false, false);
+		rc = ub_install(memcg, NULL, LRU_INACTIVE_ANON, false, false, 0);
 		break;
 	default:
 		rc = ub_install(memcg, NULL, LRU_INACTIVE_FILE, false,
-				cmd == UP_PRE_BIND_BACKGROUND, false);
+				cmd == UP_PRE_BIND_BACKGROUND, 0);
 		break;
 	}
 put_css:
@@ -855,7 +917,7 @@ static noinline bool ub_consume(struct lruvec *lv, struct scan_control *sc,
 		return false;
 	}
 	t = ub_live;
-	if (!t || t->mixed || t->retired || !t->committed || t->memcg != lruvec_memcg(lv) ||
+	if (!t || t->mixed || t->quota || t->retired || !t->committed || t->memcg != lruvec_memcg(lv) ||
 	    css_is_dying(&t->memcg->css) ||
 	    lru_gen_enabled() || t->background != !!current_is_kswapd())
 		goto skip;
@@ -968,32 +1030,56 @@ skip:
 	return false;
 }
 
-/* Reserve both inactive legs or neither. Since their sum fits one
- * cluster, shrink_lruvec visits both before testing its stop condition.
- * The single reference covers both legs, even across close and expiry.
+/* Reserve both inactive legs or neither. Quota owners span the entire
+ * scan. The smaller one-shot mode below always fits in one cluster
+ * and is finished on the file leg before testing the stop condition.
  */
 static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_control *sc,
-					     unsigned long *nr, const unsigned long *caps)
+					     unsigned long *nr, const unsigned long *caps,
+					     bool fractional)
 {
 	unsigned long a = nr[LRU_INACTIVE_ANON], f = nr[LRU_INACTIVE_FILE];
 	struct mem_cgroup *memcg = lruvec_memcg(lv);
 	unsigned int total, anon, file, i;
 	struct ub_ticket *t;
 	struct up_pre_mix *m;
+	bool eligible;
 
-	if (!a || !f || a > 32 || f > 32 || a + f > SWAP_CLUSTER_MAX ||
-	    a + f < 4 || lru_gen_enabled() || sc->proactive || current_is_kswapd() ||
-	    !memcg || sc->target_mem_cgroup != memcg || !sc->may_swap ||
-	    !sc->may_unmap || !sc->may_writepage || !(sc->gfp_mask & __GFP_IO) ||
-	    mem_cgroup_get_nr_swap_pages(memcg) < (long)(a + f) ||
-	    !spin_trylock(&ub_ticket_lock))
+	if ((!a && !f) || lru_gen_enabled() || sc->proactive || current_is_kswapd() ||
+	    !memcg || sc->target_mem_cgroup != memcg)
+		return NULL;
+	eligible = fractional && a && f && a <= 512 && f <= 512 && a + f <= 512 &&
+		   sc->may_swap && sc->may_unmap && sc->may_writepage &&
+		   (sc->gfp_mask & __GFP_IO) &&
+		   mem_cgroup_get_nr_swap_pages(memcg) >= (long)(a + f);
+	if (!spin_trylock(&ub_ticket_lock))
 		return NULL;
 	t = ub_live;
-	if (!t || !t->mixed || !t->committed || !t->stats.queued ||
+	if (!t || (!t->mixed && !t->quota) || !t->committed || !t->stats.queued ||
 	    t->memcg != memcg || css_is_dying(&memcg->css) || t->retired ||
 	    t->expired || time_after_eq(jiffies, t->deadline))
 		goto skip;
 
+	if (t->quota) {
+		if (t->quota->running || t->quota->closing)
+			goto skip;
+		if (!eligible || !ub_quota_take(t, sc, nr, caps)) {
+			/* A native pass must not contend with our unused
+			 * nominations for pageout and mapping removal.
+			 */
+			if (!ub_quota_detach(t))
+				goto skip;
+			kref_get(&t->refs);
+			spin_unlock(&ub_ticket_lock);
+			ub_quota_release(t);
+			kref_put(&t->refs, ub_ticket_put);
+			return NULL;
+		}
+		spin_unlock(&ub_ticket_lock);
+		return t;
+	}
+	if (!eligible || a + f < 4 || a + f > SWAP_CLUSTER_MAX)
+		goto skip;
 	m = &t->mix;
 	total = a + f;
 	file = DIV_ROUND_CLOSEST(total * m->file.selected, 32U);

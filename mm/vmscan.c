@@ -5909,8 +5909,8 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 
 	balance = get_scan_count(lruvec, sc, nr, caps);
 #if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
-	if (balance == SCAN_FRACT && READ_ONCE(ub_live))
-		mixed = ub_mix_take(lruvec, sc, nr, caps);
+	if (READ_ONCE(ub_live))
+		mixed = ub_mix_take(lruvec, sc, nr, caps, balance == SCAN_FRACT);
 #else
 	(void)balance;
 #endif
@@ -5956,6 +5956,11 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 
 #if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
 				if (mixed && !is_active_lru(lru)) {
+					if (mixed->quota) {
+						nr_reclaimed += ub_quota_run(mixed, lruvec, sc,
+									     lru, nr_to_scan);
+						continue;
+					}
 					nr_reclaimed += ub_mix_run(mixed, lruvec, sc, lru, nr_to_scan);
 					if (is_file_lru(lru))
 						mixed = NULL;
@@ -6022,6 +6027,10 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 		nr[lru] -= min(nr[lru], nr_scanned);
 	}
 	blk_finish_plug(&plug);
+#if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
+	if (mixed && mixed->quota)
+		ub_quota_finish(mixed);
+#endif
 	sc->nr_reclaimed += nr_reclaimed;
 
 	/*

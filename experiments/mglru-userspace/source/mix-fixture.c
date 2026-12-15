@@ -17,10 +17,21 @@ static unsigned long value(const char *path)
 	return n;
 }
 
-static void load_data(unsigned char *anon, unsigned char *file, int disk, int ready, int resume)
+/* Fault writable stack pages in the worker before it joins the measured
+ * group. A newly dirtied stack page can otherwise enter the anon FIFO.
+ */
+static __attribute__((noinline)) void prepare_stack(void)
+{
+	volatile unsigned char pages[8 * PAGE];
+
+	for (size_t i = 0; i < sizeof(pages); i += PAGE)
+		pages[i] = 0;
+	pages[sizeof(pages) - 1] = 0;
+}
+
+static __attribute__((noinline)) void load_data(unsigned char *anon, unsigned char *file, int disk, int ready, int resume)
 {
 	cpu_set_t cpus;
-	unsigned char c;
 	unsigned char *scratch = mmap(NULL, PAGE, PROT_READ | PROT_WRITE,
 				      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 
@@ -28,7 +39,8 @@ static void load_data(unsigned char *anon, unsigned char *file, int disk, int re
 	CPU_SET(1, &cpus);
 	check(!sched_setaffinity(0, sizeof(cpus), &cpus), "pin");
 	check(scratch != MAP_FAILED, "scratch");
-	*scratch = 1;
+	prepare_stack();
+	*(volatile unsigned char *)scratch = 1;
 	check(!resident(file, PAGES), "fresh data disk");
 	control(CG "cgroup.procs", "0");
 	for (unsigned i = 0; i < COLD_LEN; i++)
@@ -39,7 +51,7 @@ static void load_data(unsigned char *anon, unsigned char *file, int disk, int re
 	/* Keep more file pages active than inactive to avoid cache_trim_mode. */
 	for (unsigned pass = 0; pass < 3; pass++)
 		for (unsigned i = COLD_LEN; i < LEN; i += PAGE)
-			check(pread(disk, &c, 1, i) == 1 && c == tag(i), "warm");
+			check(pread(disk, scratch, 1, i) == 1 && *scratch == tag(i), "warm");
 	check(!madvise(scratch, PAGE, MADV_COLD), "drain");
 	signal_fd(ready);
 	await_fd(resume);
@@ -176,6 +188,8 @@ static void wait_idle(void)
 	check(0, "swap busy");
 }
 
+#include "quota-test.h"
+
 int main(int argc, char **argv)
 {
 	int ready[2], resume[2];
@@ -184,9 +198,11 @@ int main(int argc, char **argv)
 	unsigned char *anon = mmap(NULL, COLD_LEN, PROT_READ | PROT_WRITE,
 				   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	struct up_pre_mix m = {};
+	struct up_quota_result ledger = {};
+	enum quota_mode table = argc == 2 ? parse_quota(argv[1]) : Q_NONE;
 	char path[80], limit[32];
 
-	check(argc == 2 && (!strcmp(argv[1], "mix-file") || !strcmp(argv[1], "mix-anon") ||
+	check(argc == 2 && (table || !strcmp(argv[1], "mix-file") || !strcmp(argv[1], "mix-anon") ||
 	      !strcmp(argv[1], "mix-noswap")), "mode");
 	check(anon != MAP_FAILED && !pipe2(ready, O_CLOEXEC) && !pipe2(resume, O_CLOEXEC), "setup");
 	unsigned quota = !strcmp(argv[1], "mix-file") ? 24 : 8;
@@ -218,7 +234,9 @@ int main(int argc, char **argv)
 	check(a.present == COLD && !a.swapped && !a.swap && !a.cache && a.disk == PAGES &&
 	      !a.aa && a.ia == COLD_LEN && a.af == LEN - COLD_LEN && a.fi == COLD_LEN &&
 	      a.bytes > DROP, "baseline");
-	int fd = nominate(ctl, cg, quota);
+	if (table == Q_OFF)
+		quota_guards(ctl, cg);
+	int fd = table ? nominate_quota(ctl, cg, table, 1) : nominate(ctl, cg, quota);
 	if (noswap)
 		control(CG "memory.swap.max", "0");
 	unsigned long target = (a.bytes - DROP) / PAGE * PAGE;
@@ -228,17 +246,21 @@ int main(int argc, char **argv)
 	control(CG "memory.max", limit);
 	unsigned long current = value(CG "memory.current");
 	control(CG "memory.max", "max");
-	for (unsigned i = 0; ioctl(fd, UP_PRE_MIX_RETIRE, &m); i++) {
-		check((errno == EAGAIN || errno == EINTR) && i < 2000, "retire");
-		usleep(1000);
-	}
-	struct up_pre_mix again;
+	if (table) {
+		retire_quota(fd, &ledger, &m, current);
+	} else {
+		for (unsigned i = 0; ioctl(fd, UP_PRE_MIX_RETIRE, &m); i++) {
+			check((errno == EAGAIN || errno == EINTR) && i < 2000, "retire");
+			usleep(1000);
+		}
+		struct up_pre_mix again;
 
-	check(!ioctl(fd, UP_PRE_MIX_RETIRE, &again) && !memcmp(&again, &m, sizeof(m)), "retire replay");
+		check(!ioctl(fd, UP_PRE_MIX_RETIRE, &again) && !memcmp(&again, &m, sizeof(m)), "retire replay");
+		printf("MIX_BUDGET before_anon=%u before_file=%u cap_anon=%u cap_file=%u "
+		       "priority=%u pageout=%u current=%lu\n", m.before_anon, m.before_file,
+		       m.cap_anon, m.cap_file, m.priority, m.pageout, current);
+	}
 	check(!close(fd), "close selection");
-	printf("MIX_BUDGET before_anon=%u before_file=%u cap_anon=%u cap_file=%u "
-	       "priority=%u pageout=%u current=%lu\n", m.before_anon, m.before_file,
-	       m.cap_anon, m.cap_file, m.priority, m.pageout, current);
 	report("anon", &m.anon);
 	report("file", &m.file);
 	wait_idle();
@@ -253,7 +275,8 @@ int main(int argc, char **argv)
 
 	unsigned n = m.anon.taken + m.file.taken;
 	unsigned expected_file = (n * quota + 16) / 32;
-	check(valid(&m.anon, 32 - quota) && valid(&m.file, quota) && m.pageout <= m.anon.isolated,
+	check(valid(&m.anon, table ? 384 : 32 - quota) && valid(&m.file, table ? 384 : quota) &&
+	      m.pageout <= m.anon.isolated,
 	      "ticket totals");
 	check(!oom && !killed && current <= target && a.bg == b.bg &&
 	      b.steal_f >= a.steal_f && b.steal_a >= a.steal_a &&
@@ -270,7 +293,9 @@ int main(int argc, char **argv)
 	printf("MIX_OTHER scan_anon=%lu scan_file=%lu steal_anon=%lu steal_file=%lu\n",
 	       ascan - m.anon.taken, fscan - m.file.taken,
 	       afreed - m.anon.reclaimed, ffreed - m.file.reclaimed);
-	if (noswap)
+	if (table)
+		audit_quota(&ledger, table);
+	else if (noswap)
 		check(!n && !m.pageout && !b.swapped && !ascan && b.out == a.out && ffreed,
 		      "swap guard");
 	else

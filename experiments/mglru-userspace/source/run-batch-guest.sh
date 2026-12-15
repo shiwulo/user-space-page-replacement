@@ -4,8 +4,8 @@
 set -euo pipefail
 umask 077
 case ${1:-} in
-    small|large|mix-anon|mix-file|mix-noswap|file|age|age-anon|follow|mixed|pressure|bulk|charge|hot-expire|hot-fault|hot-paired|hot-chain|hot-half|hot-zero|hot-native|hot-daemon|hot-empty|hot-policy|hot-even|hot-odd|swap-pipe|swap-cascade|swap-warm|swap-hot|swap-native|swap-recycle|swap-drain|swap-policy|stream|stream-stall|hint|busy|handoff|policyd|policyd-random|service|controls|kswapd|kswapd-handoff|kswapd-native|kswapd-empty|kswapd-expire|kswapd-wide|kswapd-cross|kswapd-limit|kswapd-daemon|kswapd-stall|kswapd-repeat|kswapd-pcp|kswapd-pair|kswapd-pair-fixed) suite=$1 ;;
-    *) echo "usage: KERNEL=... BUSYBOX=... $0 small|large|mix-anon|mix-file|mix-noswap|file|age|age-anon|follow|mixed|pressure|bulk|charge|hot-expire|hot-fault|hot-paired|hot-chain|hot-half|hot-zero|hot-native|hot-daemon|hot-empty|hot-policy|hot-even|hot-odd|swap-pipe|swap-cascade|swap-warm|swap-hot|swap-native|swap-recycle|swap-drain|swap-policy|stream|stream-stall|hint|busy|handoff|policyd|policyd-random|service|controls|kswapd|kswapd-handoff|kswapd-native|kswapd-empty|kswapd-expire|kswapd-wide|kswapd-cross|kswapd-limit|kswapd-daemon|kswapd-stall|kswapd-repeat|kswapd-pcp|kswapd-pair|kswapd-pair-fixed" >&2; exit 2 ;;
+    small|large|mix-anon|mix-file|mix-noswap|quota-anon|quota-file|quota-off|file|age|age-anon|follow|mixed|pressure|bulk|charge|hot-expire|hot-fault|hot-paired|hot-chain|hot-half|hot-zero|hot-native|hot-daemon|hot-empty|hot-policy|hot-even|hot-odd|swap-pipe|swap-cascade|swap-warm|swap-hot|swap-native|swap-recycle|swap-drain|swap-policy|stream|stream-stall|hint|busy|handoff|policyd|policyd-random|service|controls|kswapd|kswapd-handoff|kswapd-native|kswapd-empty|kswapd-expire|kswapd-wide|kswapd-cross|kswapd-limit|kswapd-daemon|kswapd-stall|kswapd-repeat|kswapd-pcp|kswapd-pair|kswapd-pair-fixed) suite=$1 ;;
+    *) echo "usage: KERNEL=... BUSYBOX=... $0 small|large|mix-anon|mix-file|mix-noswap|quota-anon|quota-file|quota-off|file|age|age-anon|follow|mixed|pressure|bulk|charge|hot-expire|hot-fault|hot-paired|hot-chain|hot-half|hot-zero|hot-native|hot-daemon|hot-empty|hot-policy|hot-even|hot-odd|swap-pipe|swap-cascade|swap-warm|swap-hot|swap-native|swap-recycle|swap-drain|swap-policy|stream|stream-stall|hint|busy|handoff|policyd|policyd-random|service|controls|kswapd|kswapd-handoff|kswapd-native|kswapd-empty|kswapd-expire|kswapd-wide|kswapd-cross|kswapd-limit|kswapd-daemon|kswapd-stall|kswapd-repeat|kswapd-pcp|kswapd-pair|kswapd-pair-fixed" >&2; exit 2 ;;
 esac
 src=$(cd "$(dirname "$0")" && pwd)
 run=$(mktemp -d "$PWD/batch-run.XXXXXXXX")
@@ -27,7 +27,7 @@ if [[ $suite == kswapd* ]]; then
 else
     touch "root/$suite"
 fi
-if [[ $suite == mix-* || $suite == file || $suite == age || $suite == follow || $suite == mixed || $suite == pressure || $suite == bulk || $suite == charge || $suite == kswapd* || $suite == controls || $suite == service || $suite == policyd* || $suite == hint || $suite == busy || $suite == handoff || $suite == stream* || $suite == hot* ]]; then
+if [[ $suite == mix-* || $suite == quota-* || $suite == file || $suite == age || $suite == follow || $suite == mixed || $suite == pressure || $suite == bulk || $suite == charge || $suite == kswapd* || $suite == controls || $suite == service || $suite == policyd* || $suite == hint || $suite == busy || $suite == handoff || $suite == stream* || $suite == hot* ]]; then
     python3 - <<'PY'
 with open("data.raw", "xb") as disk:
     disk.write(bytes(1 + (i // 4096 * 13 + i // 251) % 251 for i in range(33554432)))

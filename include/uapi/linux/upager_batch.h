@@ -97,4 +97,30 @@ struct up_batch_reply {
 	__aligned_u64 seq;
 	__aligned_u64 mask[UP_BATCH_WORDS];
 };
+
+/* IA then IF. Class masks and the split for each total scan budget are
+ * independent. Each mask selects 384 of 512. Zero pairs decline the
+ * corresponding total. A declined or infeasible direct pass ends the
+ * ticket, releasing unused slots before native fallback. An all-zero
+ * table releases its slots at commit. Retirement reports unused slots
+ * as queued even after early release, and expiry as dropped.
+ */
+#define UP_PRE_BIND_QUOTA _IOW(0xb7, 24, __s32)
+struct up_quota_reply {
+	struct up_batch_reply masks[2];
+	__u16 anon[513], file[513];
+};
+
+struct up_quota_round {
+	__u32 before_anon, before_file, cap_anon, cap_file, priority;
+	__u32 assigned_anon, assigned_file, taken_anon, taken_file;
+	__u32 isolated_anon, isolated_file, reclaimed_anon, reclaimed_file, pageout;
+};
+
+struct up_quota_result {
+	struct up_pre_stats anon, file;
+	__u32 count, overflow;
+	struct up_quota_round rows[64];
+};
+#define UP_PRE_QUOTA_RETIRE _IOR(0xb7, 25, struct up_quota_result)
 #endif
