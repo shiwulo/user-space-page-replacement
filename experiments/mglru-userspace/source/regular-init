@@ -27,7 +27,9 @@ case "$mode" in
     regular-rejoin*) /bin/regular-rejoin "$mode" || rc=$? ;;
     regular-scope) /bin/regular-scope || rc=$? ;;
     regular-live[01]|regular-off[01]|regular-late[01]|regular-flip[01]|regular-renew[01]|regular-empty[01]|\
-    regular-replace[01]|regular-race[01]|regular-hot[01])
+    regular-replace[01]|regular-race[01]|regular-hot[01]|\
+    regular-series[01]|regular-sprint[01]|regular-plain[01]|regular-follow[01]|\
+    regular-short[01]|regular-trim[01])
         name=${mode#regular-}
         /bin/regular-live "${name%?}" "${name#${name%?}}" "$seed" || rc=$?
         if [ -e /daemon.err ] || [ -e /daemon.out ]; then

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Only linked into the disposable regular-race daemon. Keep the old ARM
+/* Only linked into the disposable race and sprint daemons. Keep the old ARM
  * live while the independently paced owner reaches memory.max. */
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
@@ -8,12 +8,8 @@
 
 #include "upager_ring.h"
 
-int __real_up_ring_peek(struct up_ring_client *r, struct up_ring_peek *out);
-
-int __wrap_up_ring_peek(struct up_ring_client *r, struct up_ring_peek *out)
+static int delay_success(int rc)
 {
-	int rc = __real_up_ring_peek(r, out);
-
 	if (!rc) {
 		struct timespec until;
 		int saved = errno, err;
@@ -34,3 +30,19 @@ int __wrap_up_ring_peek(struct up_ring_client *r, struct up_ring_peek *out)
 	}
 	return rc;
 }
+
+#ifdef REGULAR_SPRINT
+int __real_up_ring_peek_run(struct up_ring_client *r, struct up_ring_run_peek *out);
+
+int __wrap_up_ring_peek_run(struct up_ring_client *r, struct up_ring_run_peek *out)
+{
+	return delay_success(__real_up_ring_peek_run(r, out));
+}
+#else
+int __real_up_ring_peek(struct up_ring_client *r, struct up_ring_peek *out);
+
+int __wrap_up_ring_peek(struct up_ring_client *r, struct up_ring_peek *out)
+{
+	return delay_success(__real_up_ring_peek(r, out));
+}
+#endif
