@@ -42,11 +42,11 @@ static pid_t start_quota(const char *policy)
 	return daemon;
 }
 
-static void stop_quota(pid_t pid, unsigned long current)
+static void stop_quota(pid_t pid, unsigned long current, int stopping)
 {
 	char line[1024];
 
-	check(!kill(pid, SIGTERM), "stop daemon");
+	check(stopping || !kill(pid, SIGTERM), "stop daemon");
 	int success = join(pid);
 	FILE *f = fopen("/quota.log", "r");
 

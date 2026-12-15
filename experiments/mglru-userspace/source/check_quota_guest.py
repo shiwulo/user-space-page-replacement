@@ -27,7 +27,9 @@ def verify_guest(take, suite):
     tail_guard = suite == "qd-tail-guard"
     quad_guard = tail_guard or suite == "qd-quad-guard"
     restart = suite == "qd-restart"
-    quad = restart or quad_guard or suite.startswith(("qd-burst-quad-", "qd-burst-tail-", "qd-long-tail-"))
+    expired = suite == "qd-expire"
+    stall = expired or suite == "qd-stall"
+    quad = stall or restart or quad_guard or suite.startswith(("qd-burst-quad-", "qd-burst-tail-", "qd-long-tail-"))
     a, v0 = baseline(take, quad)
     if restart:
         info = fields(take("MIX_RESTART "), "old new busy killed stale unused")
@@ -42,7 +44,9 @@ def verify_guest(take, suite):
     limit = fields(take("MIX_LIMIT "), "bytes noswap swappiness")
     check(limit == dict(bytes=(a["bytes"] // PAGE - drop) * PAGE,
                         noswap=int(quad_guard or tri_guard), swappiness=200 if blocked else 100), limit)
-    burst = restart or paced or suite.startswith("qd-burst-")
+    burst = stall or restart or paced or suite.startswith("qd-burst-")
+    if stall:
+        paused = fields(take("MIX_PAUSE "), "stopped")["stopped"]
     if burst:
         last, end = a["bytes"], 0
         for i in range(24 if paced else 4):
@@ -73,13 +77,21 @@ def verify_guest(take, suite):
         waves.append((w, z, v))
     policy = "wide-file" if wide_guard else "plan-file" if blocked else suite[10:] if series else suite[3:]
     if burst:
-        policy = "tail-half" if restart else suite[8:] if paced else suite[9:]
+        policy = "tail-half" if restart or stall else suite[8:] if paced else suite[9:]
     if tri_guard:
         policy = "tri-slim" if budget_guard else "tri-light" if suite == "qd-early-guard" else "tri-half"
     if quad_guard:
         policy = "tail-half" if tail_guard else "quad-half"
     only = policy == "plan-only"
+    if stall:
+        resume = fields(take("MIX_RESUME "), "end")["end"]
+        check(0 < paused <= start < end <= resume < 2**64, suite)
+        check(start - paused >= 2_200_000_000 if expired else resume - paused < 1_400_000_000, suite)
     gens = verify_daemon(take, policy)
+    if stall:
+        check(len(gens) == 2 and gens[1]["reason"] in ("pri", "stop"), suite)
+        check(not gens[0]["tail"]["calls"] and all(not gens[0][k]["dropped"]
+              for k in ("anon", "file", "active", "active_anon")), suite)
     if restart:
         check(gens and gens[0]["seq_anon"] >= info["new"] + 16, info)
     # The sleeping worker owns at most the initial anonymous mapping and 8192 file pages.
@@ -93,13 +105,21 @@ def verify_guest(take, suite):
             check(r["cap_anon"] <= (a["present"] >> r["priority"]) and
                   r["cap_file"] <= (8192 >> r["priority"]), r)
     check(len(gens) >= 2 and gens[0]["reason"] == "timer" and
-          not gens[0]["count"] and (blocked or quad_guard or tri_guard or gens[1]["count"] > 0), suite)
+          not gens[0]["count"] and (expired or blocked or quad_guard or tri_guard or gens[1]["count"] > 0), suite)
     current = fields(take("MIX_EXIT "), "current")["current"]
     check(0 < current <= limit["bytes"], current)
     if burst:
         check(current == last, current)
         if paced:
             long_coverage(gens)
+    if expired:
+        check(not gens[1]["count"] and not gens[1]["tail"]["calls"] and
+              all(gens[1][k]["dropped"] == 1536 for k in ("anon", "file", "active", "active_anon")), suite)
+        used = {k: dict(taken=0, reclaimed=0) for k in ("anon", "file")}
+        other = check_pressure(take, suite, a, v0, used, 0, False)
+        check(other["scan_anon"] > 0 and other["steal_file"] > 0, other)
+        print(f"{suite} dropped=6144 native={other}")
+        return
     if tri_guard or quad_guard:
         if tail_guard:
             check(all(not g["tail"]["calls"] for g in gens), suite)

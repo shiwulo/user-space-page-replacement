@@ -1502,3 +1502,24 @@ UP_PRE_BIND_BUDGET 在 EARLY 的同一格式允許每個非零原始額度 B 提
 - qd-restart 符合序列 `83aef7c36af16d97880445cfe9ce441e8be7b810b32e0d6fa407287260e1ef05`
 - qd-restart 符合序列 `8f1c816ea8b2b928a7711447c00d5d94013d2f35136dc1cc9411e447f9ca764a`
 - qd-tail-guard 符合序列 `35b3bc234b84c6cc0f7205b16ca6b51e64fedf39539a073793495cec39b74082`
+
+### 暫停常駐 daemon（127–128）
+
+第二次提交後以 SIGSTOP 暫停 upager-quota，waitpid 核對停止。四次降限都在暫停區間內，完成後才送出停止請求及 SIGCONT，回收兩代帳本。每種時序各三次開機。
+
+- 有效票每次有 28 列和 32 次迴圈外降級。匿名取用 185，檔案實收 554，活躍匿名及檔案降級 706、402。掃描、實收、降級均無額外差額。
+- 先等至少 2.2 秒再施壓，第二代每次四類共丟棄 6144 個候選，取用和迴圈外呼叫均零。原生檔案掃描及實收每次 642，匿名掃描與實收配對為 371/153、374/78、368/167。三次均完成逐位元組讀回，無 OOM。
+
+等待時間只用於建立逾期對照。停止時仍持有 fd。這裡驗證 daemon 沒有執行時的壓力進展，不推斷無任何核心等待，未量測關閉和隔離同時發生的交錯。
+
+- 127 映像 SHA-256 `40f598f0f472c3a8f34ee8c26ac4aac35cc66d978465eeeca6c72f7123336a58`
+- qd-expire 符合序列 `245ddab5790e0faf1abaab54985552c5b8e4357131a210e50990d2ae0462aec0`
+- qd-stall 符合序列 `c5d2ac94052f3b9802bcc6869e61087c38c81d7c2359292fb896891b537f6864`
+
+- 128 映像 SHA-256 `40f598f0f472c3a8f34ee8c26ac4aac35cc66d978465eeeca6c72f7123336a58`
+- qd-expire 符合序列 `20453fea2b2e4f7b939e5def3912c1c6b1a87f14a260d80473673b06fe676868`
+- qd-expire 符合序列 `ab57f7d6871ca82166dd6780653b0e1668e788d02a25b78dbca893bea5a2a75f`
+- qd-long-tail-half 符合序列 `9596419952e847877f627dd4e219492ecd91da7ff192b43e5b96559fa46e1d22`
+- qd-restart 符合序列 `246debfd4cb9500a0190868b92f614952b0ff0bbcbc0b261bac461456d42defa`
+- qd-stall 符合序列 `e05fa4b6f7a79734574797ed0a1010c158d1d9e21f86aa12b12718ec46db5896`
+- qd-stall 符合序列 `4e71151220fd504a7f1401911be4140af2ad6a5492c74a488a3643b364e1cf6c`

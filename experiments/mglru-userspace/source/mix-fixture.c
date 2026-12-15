@@ -213,7 +213,9 @@ int main(int argc, char **argv)
 	int quad_guard = tail_guard || (argc == 2 && !strcmp(argv[1], "qd-quad-guard"));
 	int long_tail = argc == 2 && !strcmp(argv[1], "qd-long-tail-half");
 	int restart = argc == 2 && !strcmp(argv[1], "qd-restart");
-	int quad = restart || long_tail || (argc == 2 && (!strcmp(argv[1], "qd-burst-tail-full") ||
+	int expired = argc == 2 && !strcmp(argv[1], "qd-expire");
+	int stall = expired || (argc == 2 && !strcmp(argv[1], "qd-stall"));
+	int quad = stall || restart || long_tail || (argc == 2 && (!strcmp(argv[1], "qd-burst-tail-full") ||
 				 !strcmp(argv[1], "qd-burst-tail-half") ||
 				 !strcmp(argv[1], "qd-burst-quad-full") ||
 				 !strcmp(argv[1], "qd-burst-quad-half")));
@@ -253,7 +255,7 @@ int main(int argc, char **argv)
 				  !strcmp(argv[1], "qd-burst-plan-only"));
 	const char *policy = NULL;
 
-	if (restart)
+	if (restart || stall)
 		policy = "tail-half";
 	else if (quad_guard)
 		policy = tail_guard ? "tail-half" : "quad-half";
@@ -322,6 +324,17 @@ int main(int argc, char **argv)
 	       value("/proc/sys/vm/swappiness"));
 	unsigned long current;
 
+	uint64_t paused = 0;
+	if (stall) {
+		int status;
+
+		check(!kill(daemon, SIGSTOP) && waitpid(daemon, &status, WUNTRACED) == daemon &&
+		      WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP, "paused daemon");
+		paused = stamp_ns();
+		if (expired)
+			check(!usleep(2200000), "ticket timeout");
+		printf("MIX_PAUSE stopped=%llu\n", (unsigned long long)paused);
+	}
 	if (burst)
 		current = quota_burst(a.bytes, paced);
 	else if (series)
@@ -332,7 +345,14 @@ int main(int argc, char **argv)
 		control(CG "memory.max", "max");
 	}
 	if (policy) {
-		stop_quota(daemon, current);
+		if (stall) {
+			int status;
+			check(waitpid(daemon, &status, WCONTINUED | WNOHANG) == 0,
+			      "unexpected daemon transition");
+			printf("MIX_RESUME end=%llu\n", (unsigned long long)stamp_ns());
+			check(!kill(daemon, SIGTERM) && !kill(daemon, SIGCONT), "resume daemon");
+		}
+		stop_quota(daemon, current, stall);
 	} else if (table) {
 		retire_quota(fd, &ledger, &m, current);
 	} else {
