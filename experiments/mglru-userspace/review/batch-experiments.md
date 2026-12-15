@@ -2241,3 +2241,19 @@ bg-refresh 沿用命令 44。當上一次回收退役時 IF 剩餘少於 IA，da
 - kswapd-bg-reuse-new 符合序列 `c6381ac0492132336e0ca9ef599cba739bf8191b6cdefa15c8020eb34e80b5d1`
 - kswapd-bg-reuse-zero 符合序列 `40b33e01913d4c9173a659258c2d09d0be12a00cda693ee7bb371313a8a8bf9d`
 - kswapd-bg-reuse 符合序列 `727b4cffd9e9ec8db9384955e6a141b09e428214ff1ac91100fd95fb59f52ac6`
+
+### P9 在停頓期間保留和到期（210–211）
+
+第二波在 bg-reuse-new 提交後，以 SIGSTOP 並等待客體確認 daemon 已停止。要求 1.4 秒內完成施壓、靜止與取樣，隨後再等至少 2.2 秒，核對期間沒有繼續或退出，再恢復 daemon 並等待退役紀錄。要求有二取餘額到期、全部佇列歸零、無提前拒絕、兩列未用數均轉入 dropped，且目標群組的掃描、實收與寫出全部可歸因。只驗證到期後可見的結算，沒有直接量到最後一次 put 的時間。
+
+210 初次核對有兩窗因重播器覆寫第一波快照變數而報錯。分離驗證函式後重播同一份原始序列，分別有 326、488 個二取名額到期，後者在停頓期間已二取實收 536 頁。另一窗實收 821 後提前拒絕，餘 203，未滿足到期條件。211 重新開機兩窗各有 1,024 個二取名額到期，另一次第一波後仍能取得大票，未進入第二波。六次中四次滿足到期條件，保留初判與失敗。73 項離線測試通過。尚未證明停頓中遇到重映射或寫回未完成時的結果。
+
+- 210 映像 SHA-256 `2ba04e4e9feb979f23841b4c3df4ac28d8a6da95742038c3d26d7208f3df66ce`
+- kswapd-bg-reuse-expire 失敗序列 `9e5a07b6abee4c5c50650d1ecdd6c0089c37713b31878a58c97f44afb4f5ac7c`
+- kswapd-bg-reuse-expire 初判快照變數覆寫，修正後回放符合，序列 `e83cbaac8c7a7388dfa31b82c5a4488ddc103fd9cbc628143bb374f6c1c322cf`
+- kswapd-bg-reuse-expire 初判快照變數覆寫，修正後回放符合，序列 `31c5b5208d775875171f886715acd23602ce0f17c65a80a0f9027a49b0df4cea`
+
+- 211 映像 SHA-256 `2ba04e4e9feb979f23841b4c3df4ac28d8a6da95742038c3d26d7208f3df66ce`
+- kswapd-bg-reuse-expire 符合序列 `f1f3603b250103cf241bba1004c08a9a37b662741aec4a811c8f4e3739fb1300`
+- kswapd-bg-reuse-expire 失敗序列 `c4c4375bb1d8cec5f27cb5460ad99e3d04705c4ec6e8800d3bfbc890f8912c47`
+- kswapd-bg-reuse-expire 符合序列 `bf8c5099752103a58f92ec5843f6c01a0682dae8136f9739f9313f79eec4685f`

@@ -64,7 +64,7 @@ def read_wave(take, wave, *, previous=None, refresh=True):
     return ticket["staged"], a, v0, w, c, vm, cg
 
 
-def account(suite, a, v0, z, v, w, c, g, *, paired=False):
+def account(suite, a, v0, z, v, w, c, g, *, paired=False, expired=False):
     check(v["refill"] - v0["refill"] == c["pgrefill"] and
           v["deact"] - v0["deact"] == c["pgdeactivate"], v)
     check(v["scan"] == v0["scan"] and v["steal"] == v0["steal"] and
@@ -77,7 +77,7 @@ def account(suite, a, v0, z, v, w, c, g, *, paired=False):
     check(z["out"] - a["out"] == z["swapped"] - a["swapped"] >= g["pageout"], z)
     if paired:
         from check_quota_guest import totals
-        used_pair, sent = totals([g], allow_cache=True)
+        used_pair, sent = totals([g], allow_cache=True, expired=expired)
         retry = g.get("reuse", {}).get("reclaimed", 0)
         initial = used_pair["anon"]["reclaimed"] - retry
         check(0 <= initial <= a["cached"] // PAGE, a)

@@ -24,10 +24,28 @@ def stopped_long(g, c, before, after, maximum=64):
           after["out"] - before["out"] == g["pageout"], c)
 
 
+def expired_reuse(t, c2, z, final):
+    from check_refresh import NAMES
+    retry = t["reuse"]
+    a = t["anon"]
+    check(t["reason"] == "pri" and not t["stop"]["reason"] and
+          not any(t[k]["queued"] for k in NAMES) and
+          not any(t[k]["dropped"] for k in NAMES[1:]) and
+          0 < retry["dropped"] == retry["selected"] - retry["taken"] and
+          a["dropped"] == retry["dropped"] + max(0, 3584 - a["taken"]), t["anon"])
+    check(c2["pgscan"] == a["taken"] + t["file"]["taken"] and
+          c2["pgsteal"] == a["reclaimed"] + t["file"]["reclaimed"] and
+          c2["pgrefill"] == c2["pgdeactivate"] == 0 and
+          final["out"] - z["out"] == t["pageout"], c2)
+    print("expired retry", retry)
+
+
 def verify_bg(take, suite):
     from check_refresh import NAMES, account, read_wave
-    keep = suite[7:] in KEEP
-    paired = suite[7:] in PAIRED
+    expiry = suite == "kswapd-bg-reuse-expire"
+    policy = "bg-reuse-new" if expiry else suite[7:]
+    keep = policy in KEEP
+    paired = policy in PAIRED
     span = paired or suite.startswith("kswapd-bg-span")
     files = span or suite == "kswapd-bg-file"
     trim = files or suite == "kswapd-bg-trim"
@@ -66,10 +84,16 @@ def verify_bg(take, suite):
         if keep:
             before = resident(take, 0)
         check(take("MIX_COMPACT ") == "MIX_COMPACT large_errno=11", suite)
+        if expiry:
+            start = fields(take("MIX_PAUSE "), "stopped")["stopped"]
         if carry:
             _, _, _, w2, c2, sys2, cg2 = read_wave(take, 2, previous=(z, v), refresh=False)
             check(sys2[0] == vm[1] and cg2[0] == cg[1], "inter-wave activity")
-        fresh = verify_daemon(take, suite[7:] if span else "bg-file" if files else "bg-trim" if trim else "bg-compact", stop=carry)
+        if expiry:
+            timing = fields(take("MIX_RESUME "), "finished end")
+            check(0 < start < timing["finished"] < start + 1_400_000_000 and
+                  timing["end"] >= timing["finished"] + 2_200_000_000, timing)
+        fresh = verify_daemon(take, policy if span else "bg-file" if files else "bg-trim" if trim else "bg-compact", stop=carry)
         check(len(fresh) == 2, suite)
         retired_live = suite[7:] in LONG and fresh[1]["reason"] == "stop"
         reason = "pri" if carry and not retired_live else "stop"
@@ -81,7 +105,7 @@ def verify_bg(take, suite):
             check(2560 < available < 3072, z)
             expected[1] = (available+1)//2 if suite.endswith("-half") else available
             if paired:
-                expected[0] = 3584 if suite[7:] in LONG else 2560
+                expected[0] = 3584 if policy in LONG else 2560
             if paired or keep:
                 expected[1] -= 1
             check(fresh[1]["file"]["selected"] == expected[1], suite)
@@ -102,11 +126,14 @@ def verify_bg(take, suite):
             print("kept offset", saved, "first", ids[0], "last", ids[-1], "removed", len(before-after))
         if carry:
             t = fresh[1]
-            taken = account("compact second", z, v, final, vm2, w2, c2, t, paired=paired)
+            if expiry:
+                expired_reuse(t, c2, z, final)
+            taken = account("compact second", z, v, final, vm2, w2, c2, t,
+                            paired=paired, expired=expiry)
             if retired_live:
                 stopped_long(t, c2, z, final, 96 if suite[7:] in LOG else 64)
             if trim or guard:
-                check(not t["tail"]["calls"] and all(not t[k]["dropped"] for k in NAMES), suite)
+                check(not t["tail"]["calls"] and (expiry or all(not t[k]["dropped"] for k in NAMES)), suite)
                 if paired:
                     rows = t["rows"]
                     check(taken[0] > 0 and taken[2:] == [0, 0] and

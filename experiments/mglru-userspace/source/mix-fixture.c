@@ -306,7 +306,8 @@ int main(int argc, char **argv)
 	int file_only = argc == 2 && !strcmp(argv[1], "kswapd-bg-file");
 	int positions = argc == 2 && (!strcmp(argv[1], "kswapd-bg-span-first") ||
 					  !strcmp(argv[1], "kswapd-bg-span-last"));
-	const char *span = argc == 2 && (positions || !strcmp(argv[1], "kswapd-bg-log") || !strcmp(argv[1], "kswapd-bg-reuse") || !strcmp(argv[1], "kswapd-bg-reuse-zero") || !strcmp(argv[1], "kswapd-bg-reuse-new") || !strcmp(argv[1], "kswapd-bg-long") || !strcmp(argv[1], "kswapd-bg-pair") || !strcmp(argv[1], "kswapd-bg-span") ||
+	int expire_reuse = argc == 2 && !strcmp(argv[1], "kswapd-bg-reuse-expire");
+	const char *span = expire_reuse ? "bg-reuse-new" : argc == 2 && (positions || !strcmp(argv[1], "kswapd-bg-log") || !strcmp(argv[1], "kswapd-bg-reuse") || !strcmp(argv[1], "kswapd-bg-reuse-zero") || !strcmp(argv[1], "kswapd-bg-reuse-new") || !strcmp(argv[1], "kswapd-bg-long") || !strcmp(argv[1], "kswapd-bg-pair") || !strcmp(argv[1], "kswapd-bg-span") ||
 		!strcmp(argv[1], "kswapd-bg-span-half") || !strcmp(argv[1], "kswapd-bg-span-cap")) ?
 		argv[1] + 7 : NULL;
 	int reuseguard = argc == 2 && !strcmp(argv[1], "kswapd-bg-reuseguard");
@@ -538,9 +539,29 @@ int main(int argc, char **argv)
 			pid_t follow = start_quota(span ? span : file_only ? "bg-file" : trim ? "bg-trim" : carry ? "bg-compact-stop" : "bg-compact", 1);
 
 			printf("MIX_COMPACT large_errno=%d\n", EAGAIN);
+			uint64_t paused_at = 0;
+			if (expire_reuse) {
+				int status;
+
+				check(!kill(follow, SIGSTOP) && waitpid(follow, &status, WUNTRACED) == follow &&
+				      WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP, "pause reuse");
+				paused_at = stamp_ns();
+				printf("MIX_PAUSE stopped=%llu\n", (unsigned long long)paused_at);
+			}
 			if (carry) {
 				zone_prepare(2);
 				zone_fire(2);
+			}
+			if (expire_reuse) {
+				int status;
+				uint64_t finished = stamp_ns();
+
+				check(finished - paused_at < 1400000000 && !usleep(2200000), "reuse timeout");
+				check(waitpid(follow, &status, WCONTINUED | WNOHANG) == 0, "reuse resumed early");
+				printf("MIX_RESUME finished=%llu end=%llu\n", (unsigned long long)finished,
+				       (unsigned long long)stamp_ns());
+				check(!kill(follow, SIGCONT), "reuse resume");
+				check(wait_records("QD_DONE ", 2) == 2, "reuse retirement");
 			}
 			stop_quota(follow, value(CG "memory.current"), 0);
 			wait_idle();

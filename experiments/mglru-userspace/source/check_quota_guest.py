@@ -221,7 +221,7 @@ def verify_guest(take, suite):
     print(f"{suite} rounds={[g['count'] for g in gens]} used={used} other={other}")
 
 
-def totals(gens, allow_cache, only=False):
+def totals(gens, allow_cache, only=False, *, expired=False):
     for g in gens:
         offset = 0
         for row in g["rows"]:
@@ -238,7 +238,8 @@ def totals(gens, allow_cache, only=False):
     for name in ("anon", "file"):
         for g in gens:
             t = g[name]
-            check(not t["dropped"] and t["isolated"] == t["taken"], t)
+            dropped = expired and name == "anon" and g.get("reuse", {}).get("dropped", 0)
+            check((not t["dropped"] or dropped) and t["isolated"] == t["taken"], t)
         used[name] = {k: sum(g[name][k] for g in gens) for k in ("taken", "reclaimed")}
     pageout = sum(g["pageout"] for g in gens)
     check(pageout + used["anon"]["reclaimed"] == used["anon"]["taken"] and
