@@ -26,8 +26,13 @@ def verify_guest(take, suite):
     blocked = wide_guard or suite == "qd-blocked"
     tail_guard = suite == "qd-tail-guard"
     quad_guard = tail_guard or suite == "qd-quad-guard"
-    quad = quad_guard or suite.startswith(("qd-burst-quad-", "qd-burst-tail-", "qd-long-tail-"))
+    restart = suite == "qd-restart"
+    quad = restart or quad_guard or suite.startswith(("qd-burst-quad-", "qd-burst-tail-", "qd-long-tail-"))
     a, v0 = baseline(take, quad)
+    if restart:
+        info = fields(take("MIX_RESTART "), "old new busy killed stale unused")
+        check(0 < info["old"] and info["old"] + 16 <= info["new"] < 2**64 - 16 and
+              info["busy"] == info["killed"] == info["stale"] == 1 and info["unused"] == 6144, info)
     if quad_guard:
         check(take("MIX_QUAD ") == f"MIX_QUAD guards={7 if tail_guard else 6} dropped=6144", suite)
     if tri_guard:
@@ -37,7 +42,7 @@ def verify_guest(take, suite):
     limit = fields(take("MIX_LIMIT "), "bytes noswap swappiness")
     check(limit == dict(bytes=(a["bytes"] // PAGE - drop) * PAGE,
                         noswap=int(quad_guard or tri_guard), swappiness=200 if blocked else 100), limit)
-    burst = paced or suite.startswith("qd-burst-")
+    burst = restart or paced or suite.startswith("qd-burst-")
     if burst:
         last, end = a["bytes"], 0
         for i in range(24 if paced else 4):
@@ -68,13 +73,15 @@ def verify_guest(take, suite):
         waves.append((w, z, v))
     policy = "wide-file" if wide_guard else "plan-file" if blocked else suite[10:] if series else suite[3:]
     if burst:
-        policy = suite[8:] if paced else suite[9:]
+        policy = "tail-half" if restart else suite[8:] if paced else suite[9:]
     if tri_guard:
         policy = "tri-slim" if budget_guard else "tri-light" if suite == "qd-early-guard" else "tri-half"
     if quad_guard:
         policy = "tail-half" if tail_guard else "quad-half"
     only = policy == "plan-only"
     gens = verify_daemon(take, policy)
+    if restart:
+        check(gens and gens[0]["seq_anon"] >= info["new"] + 16, info)
     # The sleeping worker owns at most the initial anonymous mapping and 8192 file pages.
     for g in gens:
         # Both active and inactive file weights are strictly fractional.

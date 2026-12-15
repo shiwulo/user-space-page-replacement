@@ -212,7 +212,8 @@ int main(int argc, char **argv)
 	int tail_guard = argc == 2 && !strcmp(argv[1], "qd-tail-guard");
 	int quad_guard = tail_guard || (argc == 2 && !strcmp(argv[1], "qd-quad-guard"));
 	int long_tail = argc == 2 && !strcmp(argv[1], "qd-long-tail-half");
-	int quad = long_tail || (argc == 2 && (!strcmp(argv[1], "qd-burst-tail-full") ||
+	int restart = argc == 2 && !strcmp(argv[1], "qd-restart");
+	int quad = restart || long_tail || (argc == 2 && (!strcmp(argv[1], "qd-burst-tail-full") ||
 				 !strcmp(argv[1], "qd-burst-tail-half") ||
 				 !strcmp(argv[1], "qd-burst-quad-full") ||
 				 !strcmp(argv[1], "qd-burst-quad-half")));
@@ -252,7 +253,9 @@ int main(int argc, char **argv)
 				  !strcmp(argv[1], "qd-burst-plan-only"));
 	const char *policy = NULL;
 
-	if (quad_guard)
+	if (restart)
+		policy = "tail-half";
+	else if (quad_guard)
 		policy = tail_guard ? "tail-half" : "quad-half";
 	else if (tri_guard)
 		policy = budget_guard ? "tri-slim" : early_guard ? "tri-light" : "tri-half";
@@ -299,6 +302,8 @@ int main(int argc, char **argv)
 	check(a.present == anon_pages && !a.swapped && !a.swap && !a.cache && a.disk == PAGES &&
 	      a.aa == (anon_pages - COLD) * PAGE && a.ia == COLD_LEN && a.af == LEN - COLD_LEN && a.fi == COLD_LEN &&
 	      a.bytes > DROP, "baseline");
+	if (restart)
+		restart_quota(ctl, cg);
 	if (quad_guard)
 		quad_guards(ctl, cg, tail_guard);
 	if (tri_guard)

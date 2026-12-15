@@ -142,3 +142,57 @@ static unsigned long quota_burst(unsigned long bytes, int paced)
 		       (unsigned long long)steps[i].start, (unsigned long long)steps[i].end);
 	return bytes;
 }
+
+/* Only the child holds the old selection fd. Share reply bytes, never
+ * the fd, so killing it exercises final close before the new bind.
+ */
+#include <sys/wait.h>
+static void restart_quota(int ctl, int cg)
+{
+	struct up_batch_offer offers[UP_QUAD_WINDOWS];
+	struct up_quad_reply *old = mmap(NULL, sizeof(*old), PROT_READ | PROT_WRITE,
+					 MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	struct up_tail_result result = {};
+	int status, fd;
+
+	check(old != MAP_FAILED, "reply buffer");
+	pid_t owner = fork();
+
+	check(owner >= 0, "writer");
+	if (!owner) {
+		fd = ioctl(ctl, UP_PRE_BIND_TAIL, &cg);
+		check(fd >= 0 && read(fd, offers, sizeof(offers)) == sizeof(offers), "old offer");
+		for (unsigned i = 0; i < UP_QUAD_WINDOWS; i++) {
+			old->masks[i].seq = offers[i].seq;
+			for (unsigned j = 0; j < 6; j++)
+				old->masks[i].mask[j] = UINT64_MAX;
+		}
+		for (unsigned b = 1; b <= 512; b++)
+			old->age[b] = old->age_anon[b] = (b + 1) / 2;
+		old->file[1] = 1;
+		check(write(fd, old, sizeof(*old)) == sizeof(*old), "old commit");
+		raise(SIGSTOP);
+		_exit(1);
+	}
+	check(waitpid(owner, &status, WUNTRACED) == owner && WIFSTOPPED(status) &&
+	      WSTOPSIG(status) == SIGSTOP, "writer stopped");
+	check(ioctl(ctl, UP_PRE_BIND_TAIL, &cg) < 0 && errno == EBUSY, "exclusive writer");
+	check(!kill(owner, SIGKILL) && waitpid(owner, &status, 0) == owner &&
+	      WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL, "writer exit");
+	fd = ioctl(ctl, UP_PRE_BIND_TAIL, &cg);
+	check(fd >= 0 && read(fd, offers, sizeof(offers)) == sizeof(offers), "new offer");
+	unsigned long long first = old->masks[0].seq, next = offers[0].seq;
+	check(next >= first + UP_QUAD_WINDOWS, "new sequence range");
+	check(write(fd, old, sizeof(*old)) < 0 && errno == ESTALE, "old reply");
+	for (unsigned i = 0; i < UP_QUAD_WINDOWS; i++) {
+		check(old->masks[i].seq == first + i && offers[i].seq == next + i, "window order");
+		old->masks[i].seq = offers[i].seq;
+	}
+	check(write(fd, old, sizeof(*old)) == sizeof(*old), "new commit");
+	check(!ioctl(fd, UP_PRE_TAIL_RETIRE, &result) && !result.calls &&
+	      !result.quad.tri.base.count && result.quad.tri.base.anon.queued == 1536 &&
+	      result.quad.tri.base.file.queued == 1536 && result.quad.tri.active.queued == 1536 &&
+	      result.quad.active_anon.queued == 1536, "unused ticket");
+	check(!close(fd) && !munmap(old, sizeof(*old)), "writer cleanup");
+	printf("MIX_RESTART old=%llu new=%llu busy=1 killed=1 stale=1 unused=6144\n", first, next);
+}

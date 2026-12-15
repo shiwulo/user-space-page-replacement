@@ -1486,3 +1486,19 @@ UP_PRE_BIND_BUDGET 在 EARLY 的同一格式允許每個非零原始額度 B 提
 - qd-long-tail-half 符合序列 `fd9516a367a1834486cf4d7cd568d481999caee3a0a0df14b7c3bd561dea8ac2`
 - qd-long-tri-light 符合序列 `792d08ebc428cb23cdf65c1cff4ab8664601a28a5e4ea04eedd70934dc4d52a7`
 - qd-long-tri-light 符合序列 `4f6af1b854a9ae0336275e0d7353f8d4972da77d5e0c0435802fa49a47cab0e9`
+
+### 四類 writer 斷線後重綁（125–126）
+
+舊 writer 子行程獨占 selection fd，提交後自行暫停。控制端確認相同目標再次綁定得到 EBUSY，送 SIGKILL 並核對退出狀態，再重新綁定。前後各 16 窗序號範圍起點為 1 與 17。只共享回覆位元組，原封重送得到 ESTALE，僅更新序號就可提交。無消費退役四類共餘 6144 頁。接著啟動獨立半額 daemon，核對第三段序號不重疊，執行四連降。
+
+125 首次 guest 正常結束，檢查器未把 restart 歸入四連降，錯認策略名稱而拒收。修正後原序列可重讀，另以 126 三次重開機驗證。三次都匿名取 185、檔案實收 554，降級活躍匿名 706、檔案 402，無額外掃描、實收或降級。此處終止的是測試 writer，退出時尚未施壓，不能據此推論在途回收或共享 fd 的關閉行為。
+
+- 125 映像 SHA-256 `40f598f0f472c3a8f34ee8c26ac4aac35cc66d978465eeeca6c72f7123336a58`
+- qd-restart 原拒收、修正後重讀符合序列 `4ea4c4d28564890907de9891c05c1259e6a0fa340f2d340191512ec61ae090f0`
+
+- 126 映像 SHA-256 `40f598f0f472c3a8f34ee8c26ac4aac35cc66d978465eeeca6c72f7123336a58`
+- qd-burst-tail-half 符合序列 `ff596250b85b16d817004ff13912473440e67a305746cdcf89685273bdd97cdc`
+- qd-restart 符合序列 `5a666d50c939890b409794ef78ef28efba33fcb856ed4204277aef32426a09ff`
+- qd-restart 符合序列 `83aef7c36af16d97880445cfe9ce441e8be7b810b32e0d6fa407287260e1ef05`
+- qd-restart 符合序列 `8f1c816ea8b2b928a7711447c00d5d94013d2f35136dc1cc9411e447f9ca764a`
+- qd-tail-guard 符合序列 `35b3bc234b84c6cc0f7205b16ca6b51e64fedf39539a073793495cec39b74082`
