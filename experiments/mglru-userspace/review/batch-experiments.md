@@ -4107,3 +4107,22 @@ AGY-57 將兩個方向登記為 mglru-max-cold0 和 mglru-max-cold1。經由 run
 - 442 映像 SHA-256 `dfa3efb487e4c74d09b3e9cf97b58140694b4460eac7627080ceae261cd791ba`
 - mglru-ringd-cold0 符合序列 `693d9314f4cc84766b8093f391378513b2509b77fd37355df0244df073ca29e0`
 - mglru-ringd-cold1 符合序列 `4c6698617a2826b6774857c690eb2399d249168738d404486c854243d6f3dd10`
+
+### 443–444 · 讓政策程序提前得知待處理提名已失效
+
+已提交而尚未被核心取走的批次，若登記範圍內發生映射失效，現在可透過 poll 的 POLLPRI 或 select 的 exceptfds 收到提示。已進入執行階段的批次會抑制此提示，避免自身解除映射也觸發取消。一般讀取與完成記帳維持第 432 組的規則。收到提示與核心取走批次可能同時發生。程序仍須依 CANCEL 結果和唯一的 DONE 結算。
+
+第 443 組兩次開機各通過 21 項核心測試。以真實 notifier 回呼函式注入範圍，檢查登記區間之間的空隙不觸發事件，重疊時收到優先喚醒、沒有新增完成事件，取消後才得到一筆完成。另驗證執行中的遮罩和撤銷優先順序。
+
+- 443 映像 SHA-256 `8af7839dea534e867c189564868a0639008993d25a6df79bd0c80f4f34f67ffd`，符合序列 `680d05565b9aa171e231b0762c3fe24c3b085eb1c3623123592f5d2297cabb1d`
+
+- 443 映像 SHA-256 `8af7839dea534e867c189564868a0639008993d25a6df79bd0c80f4f34f67ffd`，符合序列 `ff525f86667e3508a68816090d4623d542b768afcbf73d45e5b33c697da7252a`
+
+第 444 組以一般測試映像跑共享環、工作程序內的配額回收兩方向和獨立常駐程序兩方向，共五次開機均通過。這些既有程式未要求 exceptfds。仍待使用者端實際監聽提示並重新取樣。
+
+- 444 映像 SHA-256 `ad966e622f8b64019f172b7239d05fbaf2cff8c072d3a9560c9b14255495a29f`
+- mglru-max-cold0 符合序列 `9b5506c25e342131e5d021dfb023fc465e16c338ad957d39090ce1162a2f0c6c`
+- mglru-max-cold1 符合序列 `7025edb10e9136b1dce1bfe217b2a8b8e3f90cbc501314a0c8cfa800998ac843`
+- mglru-ring 符合序列 `ded6a1502a600041e78a8065e13b7dc39f7f984d23e5ccb3e695ff4858407619`
+- mglru-ringd-cold0 符合序列 `a4e59dcbab729941d287e38a4a3c472f2cffa8f79cfed648cb7cff1478b025e2`
+- mglru-ringd-cold1 符合序列 `499c8a28d7182f798fca4ea7543cc6d3dad5de9081659f55b51b525d4522fabe`

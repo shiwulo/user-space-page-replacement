@@ -70,6 +70,7 @@ static __poll_t ub_ring_poll(struct file *file, poll_table *wait)
 	struct ub_mglru_scope *s = b->scope;
 	unsigned long flags;
 	u32 used, posted;
+	enum ub_job_phase phase;
 	bool busy;
 	__poll_t mask = 0;
 
@@ -80,9 +81,16 @@ static __poll_t ub_ring_poll(struct file *file, poll_table *wait)
 	spin_lock_irqsave(&s->change_lock, flags);
 	used = b->cq->tail - smp_load_acquire(&b->sq->cq_head);
 	posted = smp_load_acquire(&b->sq->tail) - b->cq->sq_head;
-	busy = READ_ONCE(b->phase) != UB_JOB_IDLE;
+	phase = READ_ONCE(b->phase);
+	busy = phase != UB_JOB_IDLE;
 	if (used || (!busy && s->generation != b->generation))
 		mask |= EPOLLIN | EPOLLRDNORM;
+	/* A stale, unclaimed batch cannot pass ub_charge_isolate().
+	 * Let an interested daemon cancel and resample early. Claim
+	 * can race this hint. A running job may cause its own CLEARs.
+	 */
+	if (phase == UB_JOB_ARMED && s->generation != b->generation)
+		mask |= EPOLLPRI;
 	spin_unlock_irqrestore(&s->change_lock, flags);
 	if (used > UP_RING_CQ_SIZE || posted > UP_RING_SQ_SIZE)
 		return EPOLLERR;

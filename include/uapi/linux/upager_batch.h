@@ -657,7 +657,11 @@ struct up_mglru_result {
  * slot. There is no waiting for userspace in reclaim. While armed only
  * CANCEL is accepted. CANCEL posts DONE with -ECANCELED unless already
  * running (-EBUSY) or absent (-ENOENT). On failed ARM the SQ is intact.
- * While busy, poll suppresses writable and empty-CQ invalidation hints.
+ * While busy, poll suppresses writable and empty-CQ readable hints.
+ * POLLPRI (select exceptfds) optionally signals a mapping change
+ * since sampling while the batch is still awaiting a claim. A caller
+ * can try CANCEL and refresh after DONE. Claim may race this hint.
+ * A running batch suppresses POLLPRI even on its own invalidations.
  * Cancel before closing if a mapping or duplicate fd will survive.
  * HUP and ERR take precedence over readiness even with unread events.
  * Revocation does not undo work already performed. CANCEL remains

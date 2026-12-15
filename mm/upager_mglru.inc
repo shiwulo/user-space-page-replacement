@@ -53,7 +53,7 @@ static int ub_mglru_invalidate(struct mmu_notifier *mn,
 	if (range->event == MMU_NOTIFY_UNMAP)
 		ub_mglru_revoke(s);
 	else
-		wake_up_interruptible_poll(&s->changed, EPOLLIN | EPOLLRDNORM);
+		wake_up_interruptible_poll(&s->changed, EPOLLIN | EPOLLRDNORM | EPOLLPRI);
 	return 0;
 }
 

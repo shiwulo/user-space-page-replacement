@@ -238,12 +238,12 @@ static void ub_ring_test_poll_busy(struct kunit *test)
 	ub_ring_test_publish(test);
 	KUNIT_EXPECT_EQ(test, ub_ring_poll(&f->file, NULL), 0U);
 	f->scope.generation++;
-	KUNIT_EXPECT_EQ(test, ub_ring_poll(&f->file, NULL), 0U);
+	KUNIT_EXPECT_EQ(test, ub_ring_poll(&f->file, NULL), EPOLLPRI);
 	/* An already published inventory must still be readable. */
 	f->ring.cq->tail = 1;
-	KUNIT_EXPECT_EQ(test, ub_ring_poll(&f->file, NULL), in);
+	KUNIT_EXPECT_EQ(test, ub_ring_poll(&f->file, NULL), in | EPOLLPRI);
 	f->sq.cq_head = 1;
-	KUNIT_EXPECT_EQ(test, ub_ring_poll(&f->file, NULL), 0U);
+	KUNIT_EXPECT_EQ(test, ub_ring_poll(&f->file, NULL), EPOLLPRI);
 	KUNIT_ASSERT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_CANCEL, 0), 0);
 	ub_ring_test_done(test, 1, -ECANCELED);
 	KUNIT_EXPECT_EQ(test, ub_ring_poll(&f->file, NULL), in | out);
@@ -252,6 +252,47 @@ static void ub_ring_test_poll_busy(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ub_ring_poll(&f->file, NULL), in | out);
 	f->ring.generation = f->scope.generation;
 	KUNIT_EXPECT_EQ(test, ub_ring_poll(&f->file, NULL), out);
+}
+
+static int ub_ring_test_wake(wait_queue_entry_t *wait, unsigned int mode, int flags, void *key)
+{
+	__poll_t *mask = wait->private;
+
+	*mask |= key_to_poll(key);
+	return 0;
+}
+
+static void ub_ring_test_priority(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct ub_mglru_scope *s = &f->scope;
+	struct mmu_notifier_range range = {
+		.event = MMU_NOTIFY_CLEAR, .mm = f->region.mm,
+		.start = f->region.end, .end = f->region.file_start,
+	};
+	wait_queue_entry_t waiter;
+	__poll_t mask = 0;
+
+	ub_ring_test_publish(test);
+	init_waitqueue_func_entry(&waiter, ub_ring_test_wake);
+	waiter.private = &mask;
+	add_wait_queue(&s->changed, &waiter);
+	/* The gap between the two registered ranges is out of scope. */
+	ub_mglru_invalidate(&s->notifier, &range);
+	ub_mglru_invalidated(&s->notifier, &range);
+	KUNIT_EXPECT_EQ(test, mask, 0U);
+	KUNIT_EXPECT_EQ(test, ub_ring_poll(&f->file, NULL), 0U);
+	range.end += PAGE_SIZE;
+	ub_mglru_invalidate(&s->notifier, &range);
+	remove_wait_queue(&s->changed, &waiter);
+	KUNIT_EXPECT_TRUE(test, mask & EPOLLPRI);
+	KUNIT_EXPECT_EQ(test, ub_ring_poll(&f->file, NULL), EPOLLPRI);
+	ub_mglru_invalidated(&s->notifier, &range);
+	KUNIT_EXPECT_EQ(test, ub_ring_poll(&f->file, NULL), EPOLLPRI);
+	KUNIT_EXPECT_EQ(test, f->ring.cq->tail, 0U);
+	KUNIT_ASSERT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_CANCEL, 0), 0);
+	ub_ring_test_done(test, 0, -ECANCELED);
+	KUNIT_EXPECT_EQ(test, ub_ring_poll(&f->file, NULL) & EPOLLPRI, 0U);
 }
 
 static void ub_ring_test_revoke_running(struct kunit *test)
@@ -263,6 +304,8 @@ static void ub_ring_test_revoke_running(struct kunit *test)
 	ub_ring_test_require_arm(test);
 	/* Model a claim that beat revocation, with a partial result in hand. */
 	f->ring.phase = UB_JOB_RUNNING;
+	f->scope.generation++;
+	KUNIT_EXPECT_EQ(test, ub_ring_poll(&f->file, NULL), 0U);
 	f->job.result = (struct up_mglru_result){
 		.seq = 42, .count = 2, .isolated = 3, .reclaimed = 2,
 	};
@@ -689,6 +732,7 @@ static struct kunit_case ub_ring_test_cases[] = {
 	KUNIT_CASE(ub_ring_test_expiry),
 	KUNIT_CASE(ub_ring_test_cancel),
 	KUNIT_CASE(ub_ring_test_poll_busy),
+	KUNIT_CASE(ub_ring_test_priority),
 	KUNIT_CASE(ub_ring_test_revoke_running),
 	KUNIT_CASE(ub_ring_test_running),
 	KUNIT_CASE(ub_ring_test_classes),
