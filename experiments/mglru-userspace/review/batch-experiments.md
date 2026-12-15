@@ -3844,3 +3844,15 @@ AGY-52 修正測試的殘留輸出、錯誤遮罩及匿名頁升代時機。一�
 - mglru-epoch 符合序列 `7eaffbc7bacceab3e36bd7202efd9222b571dd28ae4f0c7a1a96c3a0a6a6d9c6`
 - mglru-file-cold0 符合序列 `b79175eea6a7f7774e2dcaa5291bc3393d91e9d74bb69ead65b1a2e7ae2e0b09`
 - mglru-file-cold1 符合序列 `d7625988b9a2a5ed8a0b6c40319bce7c7110ecf9bbf4ed02aa06184459344893`
+
+### 406–408 · 客體是否提供精確的資料位址樣本？
+
+第 406 組在編譯中途因路徑緩衝區的截斷警告停止，沒有開機或序列紀錄。AGY-54 修正後，第 407、408 組以第 405 組的映像各自開機。客體已啟用 CONFIG_PERF_EVENTS，PMU 回報 granite_rapids、type 4、max_precise 0。有 mem-loads 別名，實際開啟精確事件兩次均失敗，errno 6。兩次 CPU_CLOCK 分別收到 2 個軟體樣本，資料位址及實體位址有效數均為零。檢查器通過表示正確辨識了能力限制。
+
+這兩次開機沒有取得可用的 PEBS 資料位址，無法推論其他 PMU 或實體機的結果。熱度來源先用使用者空間定時觸發的 young 取樣。軟體計時中斷的指令位置不當成資料位置。客體只輸出統計，不記錄實際位址。
+
+- 407 映像 SHA-256 `124d2198bb7fe86fd2cde637323d18afb5c2f4344429fb2215dfaaf1895ac07c`
+- mglru-perf-probe 符合序列 `860eddaeadf95a76e16c8854cca8c63336993768aff4f9c44330cabc8f5d9726`
+
+- 408 映像 SHA-256 `124d2198bb7fe86fd2cde637323d18afb5c2f4344429fb2215dfaaf1895ac07c`
+- mglru-perf-probe 符合序列 `87e53fc35504c484120253394cc579c2cc22a10cd824f26b2a2af65e781a2b94`

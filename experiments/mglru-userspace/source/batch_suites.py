@@ -19,7 +19,7 @@ def register(disk, cpus, nodes, concurrent, names):
 
 # @ expands a pair of mirrored cases.
 register('none', 2, 1, False, """
-age-anon large small swap-cascade swap-drain swap-hot swap-native swap-pipe swap-policy
+age-anon large mglru-perf-probe small swap-cascade swap-drain swap-hot swap-native swap-pipe swap-policy
 swap-recycle swap-warm
 """)
 

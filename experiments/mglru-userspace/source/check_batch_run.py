@@ -406,7 +406,7 @@ def verify(path, suite):
         cases = [suite]
     if suite == "controls":
         cases = ["bulk-late", "bulk-expire", "bulk-exhaust", "bulk-stale", "bulk-locked"]
-    if suite.startswith(("hot-", "swap-", "mix-", "quota-", "qd-")) or suite in ("mglru-epoch", "mglru-file-cold0", "mglru-file-cold1", "service", "hint", "busy", "handoff", "stream", "stream-stall"):
+    if suite.startswith(("hot-", "swap-", "mix-", "quota-", "qd-")) or suite in ("mglru-epoch", "mglru-file-cold0", "mglru-file-cold1", "mglru-perf-probe", "service", "hint", "busy", "handoff", "stream", "stream-stall"):
         cases = [suite]
     if suite.startswith("policyd"):
         cases = [suite.partition("-")[2] or "cold"]
@@ -448,6 +448,10 @@ def verify(path, suite):
         if suite in ("mglru-file-cold0", "mglru-file-cold1"):
             from check_mglru_file import verify_mglru_file
             verify_mglru_file(take, suite)
+            continue
+        if suite == "mglru-perf-probe":
+            from check_mglru_perf import verify_mglru_perf
+            verify_mglru_perf(take)
             continue
         if suite.startswith("hot-"):
             verify_hot(take, mode)
