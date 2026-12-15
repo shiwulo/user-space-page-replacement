@@ -112,6 +112,8 @@ static int workload(const char *mode, int ready, int resume)
 		else
 			check(write(fd, replies, out) == out, "stage");
 		check(write(fd, replies, out) == -1 && errno == ESTALE, "duplicate");
+		memset(replies[0].mask, 0xff, sizeof(replies[0].mask));
+		check(write(fd, replies, out) == -1 && errno == ESTALE, "stale before mask");
 		if (late)
 			selected = 0;
 		if (expire)

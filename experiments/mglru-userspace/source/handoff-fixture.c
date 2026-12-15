@@ -67,7 +67,7 @@ static void pin(unsigned cpu)
 	check(!sched_setaffinity(0, sizeof(cpus), &cpus), "pin");
 }
 
-static unsigned contend(int ctl, int fd, unsigned char *p, int phase)
+static unsigned contend(int ctl, int fd, unsigned char *p, int phase, int hint)
 {
 	int sync[2];
 	__u64 before, after;
@@ -84,7 +84,10 @@ static unsigned contend(int ctl, int fd, unsigned char *p, int phase)
 		pin(1);
 		alarm(3);
 		for (unsigned i = 0; !__atomic_load_n(done, __ATOMIC_ACQUIRE); i++) {
-			check(!ioctl(fd, UP_PRE_STATS, &b), "poll stats");
+			if (hint)
+				check(!ioctl(fd, UP_PRE_REMAINING, &b.queued) && b.queued <= 1024, "hint");
+			else
+				check(!ioctl(fd, UP_PRE_STATS, &b), "poll stats");
 			if (i == 100)
 				signal_fd(sync[1]);
 		}
@@ -111,7 +114,8 @@ static unsigned contend(int ctl, int fd, unsigned char *p, int phase)
 int main(int argc, char **argv)
 {
 	int ready[2], resume[2];
-	int busy = argc == 2 && !strcmp(argv[1], "busy");
+	int hint = argc == 2 && !strcmp(argv[1], "hint");
+	int busy = hint || (argc == 2 && !strcmp(argv[1], "busy"));
 
 	check(!pipe(ready) && !pipe(resume), "pipes");
 	pid_t load = fork();
@@ -141,7 +145,7 @@ int main(int argc, char **argv)
 		check(a >= 0 && ioctl(a, UP_PRE_NEXT) == -1 && errno == EBUSY, "early");
 		submit(a, disk, 0);
 		if (busy) {
-			total += contend(ctl, a, p, phase);
+			total += contend(ctl, a, p, phase, hint);
 			signal_fd(resume[1]);
 			continue;
 		}

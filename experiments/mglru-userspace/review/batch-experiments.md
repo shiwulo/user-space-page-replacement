@@ -691,3 +691,80 @@ UP_PRE_FILE_BUSY 累計 guest 內非主動 memcg 直接回收 inactive file 時�
 - swap-cascade 序列 `ef75cfba6d1eb17cfe70422bf0319a6492952ea234505662f7bb45f39923e7c2`
 - swap-hot 序列 `99a14a44b07d13fa6fa76b78947a5341a8a71acf35cd27626d621001fd3f2ed3`
 - swap-recycle 序列 `3059750aa32a2bbf48a1be16a6e27e1a94fc7b98bd53362defc82156bb1e1852`
+
+### P9 票據提交與統計讀取的鎖競爭
+
+原本在共用鎖內複製輸入指標及回填選頁，改為一次只允許一名寫者，
+在鎖外整理新的指標陣列，鎖內重驗狀態與交換所有權。過期時失敗寫者
+僅釋放私有陣列，未選引用只由成功寫者釋放。兩個行程提交同一份合法
+雙遮罩，要求恰好一個成功；另一個回 ESTALE。控制窗另驗已提交或過期後
+即使遮罩超額也先回 ESTALE。這些測試未證明所有排程交錯皆已觸發。
+
+縮短鎖內工作後仍有一份 stream 失敗。三輪記到一次全機 file_busy，
+預選掃描與實收均為 5554，cgroup 直接掃描 5586，實收 5584，
+故另掃 32、另收 30。序列
+`cd021bd18cf37ff02e37f7d7a2af178eaa32e4caedd86776a66f0e543000ee32`。
+計數無法指認持鎖者。
+該輪共 28 次開機，另 27 次的 46 個案例符合檢查。因仍有取鎖失敗，
+這輪未作為發布依據。
+
+UP_PRE_REMAINING 只回傳 inactive file 的單次 queued 讀值。daemon 以此
+決定何時刷新，完整計數仍讀退役快照。提示本身不保證清單尚未過期、
+未用額度仍可使用或已結算。直接回收維持一次 trylock，不加重試或等待。
+
+同映像、同樣各三輪降限，分綁查詢及施壓行程。busy 讀完整統計，
+三次開機分別有 24、25、38 次取鎖失敗，原生實收分別為 696、733、1126。
+hint 改讀剩餘量，三次均無取鎖失敗、額外掃描或原生實收。
+八個一般 stream 窗各實收 5586 頁，全部與預選相符。暫停補水的對照保留
+原生差額。15 份紀錄共 483 次變異均被 test-contention-log.py 拒絕。
+這些資料只比較指定負載下的差額，不能推定其他控制操作沒有鎖競爭。
+
+新映像首輪 38 次開機中，37 次共 56 個案例符合門檻。
+另一次背景窗 976 頁逐一吻合、原生差額零，未達 1024 頁進展門檻。
+保留失敗序列 `ef602e0a932cb1cf10dda063bdf547b58f9a6064ef7c45de905cc7557728bb11`。
+預先追加五個同映像背景窗，三窗 1878 頁，一窗 3456 頁，一窗 976 頁。合計背景六窗四窗符合，兩窗未達 1024 頁。直接壓力的提示讀取不適用這組背景票，未認定背景穩定達標。
+
+- 映像 SHA-256 `9109012086db9e54dae74354c1a1d74d0a1aeec050fd930090cbc54921357404`
+- bulk 符合序列 `5664b4e999e75a514c39a361e5646de9a40f10ee24810e1b8261f48a36582824`
+- busy 符合序列 `15a23a44d387f74760d5c1b2d0b56b41886e0dc01b2f5397933a81164bcc334d`
+- busy 符合序列 `720894b8e3c036f03557b50e09be1e109ae892ad150930b123258249bdd933a8`
+- busy 符合序列 `47d3d42c4869af1d276bce9f6b3ebc21032efdc9f8a9b939ad36bd51390390c1`
+- charge 符合序列 `618507a5ce32e18d51ff0b7e4d7b5608249108bebe7b34d233d300ed3a72a2f2`
+- controls 符合序列 `5b48f66d60ead087c676d7162710fff8b0c67c5ccc3912e9ef8f49f9650ca003`
+- handoff 符合序列 `5151711513a5301ab6f18051ad3fb7ee23e6019df313838356620cd2d3cd7014`
+- hint 符合序列 `e222968471712f22acd937dc27522538e8d2e948c11dc4842c034547a2d11864`
+- hint 符合序列 `c649572990141080e9f8e9855d660b955e082f459eb6af7b9b47f1124fc683f8`
+- hint 符合序列 `1ff51672f0deadc460f56556b812379e42f6a9af7fb172463e0f9a4bfd987453`
+- hot-chain 符合序列 `e2a21fc5d9bcb032049993bbb794103e3aef7c7fcd7c2428a9de784531e4c570`
+- hot-chain 符合序列 `5de1d232e797c48d8dd2eb5373c42ad8bb3bb03a9309b875152dc9d5f4812e06`
+- hot-daemon 符合序列 `e33f314e873f0e6b349928047802969c4a11042666651ae16a33b47f0561a73d`
+- hot-expire 符合序列 `578b4ba8824a6378b265dcaccee831d6df245ae4a977e9873452383b049d64c2`
+- hot-fault 符合序列 `6ffae472d78a0dc4c68aefceefcc7987c88319539548113a8556452eca52cee7`
+- hot-half 符合序列 `288dbda0f8d43c32faedd6f008e97c37b51ff9a46740b7f5fb58d55c7c531950`
+- hot-paired 符合序列 `1b79d6c4d2f583377abbeff946b33418a5e48159f53874c6f46fbe3af033a9e8`
+- hot-zero 符合序列 `1fef2b6f945b0ef2b3232b561ca33fba36dd5f0b417bf2182dbaabd80c734085`
+- kswapd 失敗序列 `ef602e0a932cb1cf10dda063bdf547b58f9a6064ef7c45de905cc7557728bb11`
+- policyd-random 符合序列 `0e92a52358a541ec6070c9ca8454a9d29fcf4b123871d8f047d3f2716e259f43`
+- policyd 符合序列 `2fbd94379a49b745163ee0dad0afe1f67a3dae9ad81952b23f9b2385e1630c12`
+- pressure 符合序列 `9e7bd1bbc3016a3e8313ddf8dd3efe0a5397b5a67318fa1eaeb705716672edad`
+- service 符合序列 `b0d373b361f253d459ae822d85782954cf4eb1ee48d353c5e49fbd0c2ea2c986`
+- small 符合序列 `9e9770c67a414c82ab5d14bf6620a36c171c3077f5c371a91ed0a4582668f4c8`
+- stream-stall 符合序列 `135b49b5696834b1ca42a22bc42e8bc3cd29c915dfcb99a723ef2aa736819de2`
+- stream 符合序列 `767ac1eddd95284bafaa3c276ee4481b9ffeb89c1b1f079b0bba52a14bd78643`
+- stream 符合序列 `da1c5f783d9a7ca7dc5aee8f664bc612ecbeebbfda5603b7d4ec825711ae8129`
+- stream 符合序列 `7a412d96b9dafc3de0f3581e4ae2d3133d57760c2981f86cb1ccb791e4541ca8`
+- stream 符合序列 `0580787a208ec4817463d30d3da0cffef81fb708a95854e3bd14a3a292726589`
+- stream 符合序列 `cb530fdf5fc5cf32fbd6c83441b9b8c1322febee94a8073927cfb81b587e6364`
+- stream 符合序列 `cbd89c22969345474ca72964631bfcc3a90fc00a10a7d5cc34efbe209ab4a6a8`
+- stream 符合序列 `669290438739f7a87a5ce12a5c90f1a56cde6a9b4efe2319eba7a26791038573`
+- stream 符合序列 `ab1950aa83307df6794de4db587b1a1244edf82f2e5954766b978c896cf4ab2c`
+- swap-cascade 符合序列 `e581f47ba39fd3bac6da4199cb4063c93a435d4b1a19df2f4a1adf1567103259`
+- swap-drain 符合序列 `262a1d32c54d5917b67d7974084289eae06f80b3c1750b89a53027d617428935`
+- swap-hot 符合序列 `c324273e03d3c837d2d3a57a5a9c3f89bb0b7315a6756d19d5fddc85e39ad280`
+- swap-policy 符合序列 `1b38b5a628b1ecceb3cebc96a4989273f0443deb62a191f24ac75f3683285468`
+- swap-recycle 符合序列 `b6202908188364d266405738f403d5835cd54cb9315cea9a7a4951e44ae6c97c`
+- kswapd 符合序列 `d1b7070862a483990235da768188bf6336c8fd0477667db3e0f4d0f77df650fc`
+- kswapd 失敗序列 `5d52fbdcdd8f772c6dd4ac8cd4da06648adc60c8339095a6270b15fb4e402625`
+- kswapd 符合序列 `cca664b5f5a961d1b1db193ab9f61a2376bfa31988247e42e46f3073d822828a`
+- kswapd 符合序列 `c340270b9069737af639aef2703c6f568bed93f1bb15e3e193a7e906b93a7fbb`
+- kswapd 符合序列 `78d25c0ad5f9c2a0183c79a09c09a33a7791629f5b43a97f3d8b0a287d2b33ee`

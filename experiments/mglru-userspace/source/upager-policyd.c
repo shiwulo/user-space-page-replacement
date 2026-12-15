@@ -109,7 +109,7 @@ static int stage(int fd, enum up_select_policy policy, uint64_t *seq, unsigned *
 	return 0;
 }
 
-static int monitor(int fd, int interval, int64_t created)
+static int monitor(int fd, int interval, int64_t created, unsigned selected)
 {
 	int64_t start = now_ms(), changed = start;
 	uint32_t prior = 0;
@@ -117,15 +117,21 @@ static int monitor(int fd, int interval, int64_t created)
 	if (start < 0)
 		return errno;
 	while (!stopping) {
-		struct up_pre_stats b;
+		struct up_pre_stats b = {};
 		int64_t now = now_ms();
 
 		if (now < 0)
 			return errno;
-		if (ioctl(fd, UP_PRE_STATS, &b)) {
+		int hint = !anonymous && !aging;
+		if (hint ? ioctl(fd, UP_PRE_REMAINING, &b.queued) : ioctl(fd, UP_PRE_STATS, &b)) {
 			if (errno == EINTR)
 				continue;
 			return errno;
+		}
+		if (hint) {
+			if (b.queued > selected)
+				return EPROTO;
+			b.taken = selected - b.queued;
 		}
 		if (b.taken != prior) {
 			changed = now;
@@ -148,7 +154,7 @@ static int monitor(int fd, int interval, int64_t created)
 			   (b.taken && b.queued < 384 && now - changed >= 50))) {
 			break;
 		}
-		if (recycle || cascade || (!anonymous && !aging)) {
+		if (recycle || cascade) {
 			struct pollfd pfd = { .fd = fd, .events = POLLPRI };
 			int rc = poll(&pfd, 1, 25);
 
@@ -365,7 +371,7 @@ static int run(int ctl, int cg, enum up_select_policy policy, int depth)
 		if (!n)
 			continue;
 		if (!err && !stopping)
-			err = monitor(slots[0].fd, 1400 / depth, slots[0].created);
+			err = monitor(slots[0].fd, 1400 / depth, slots[0].created, slots[0].count);
 		int rc = finish(slots[0], &consumed, &reclaimed);
 		if (rc)
 			err = rc;

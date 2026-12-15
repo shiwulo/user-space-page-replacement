@@ -25,7 +25,7 @@ struct ub_ticket {
 	unsigned int capacity;
 	struct up_pre_stats stats;
 	unsigned long deadline;
-	bool committed, expired, background, retired, counted;
+	bool writing, committed, expired, background, retired, counted;
 	u32 unused, expired_at_retire, pageout, aged;
 };
 
@@ -93,7 +93,7 @@ static void ub_expire(struct work_struct *work)
 	start = t->head;
 	n = t->stats.queued;
 	t->head += n;
-	t->stats.queued = 0;
+	WRITE_ONCE(t->stats.queued, 0);
 	t->stats.dropped += n;
 	spin_unlock(&ub_ticket_lock);
 	wake_up_interruptible_poll(&t->notifications, EPOLLPRI);
@@ -294,8 +294,8 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 {
 	struct ub_ticket *t = file->private_data;
 	struct up_batch_reply *r;
-	struct folio **drop, **picks;
-	unsigned int i, j, d = 0, keep = 0;
+	struct folio **picks, **source;
+	unsigned int i, j, keep = 0;
 	int rc = -ESTALE;
 
 	DECLARE_BITMAP(allowed, UP_BG_WINDOWS * 256);
@@ -308,23 +308,11 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 		return PTR_ERR(r);
 	if (t->chain)
 		bitmap_zero(allowed, UP_BG_WINDOWS * 256);
-	drop = kvmalloc_array(2 * t->capacity, sizeof(*drop), GFP_KERNEL);
-	if (!drop) {
+	picks = kvmalloc_array(t->capacity, sizeof(*picks), GFP_KERNEL);
+	if (!picks) {
 		kfree(r);
 		return -ENOMEM;
 	}
-	spin_lock(&ub_ticket_lock);
-	if (t->committed || t->expired || time_after_eq(jiffies, t->deadline) ||
-	    css_is_dying(&t->memcg->css))
-		goto fail;
-	/*
-	 * Copy pointer values only. Expiry or a concurrent commit can drop
-	 * references during compaction, so never dereference these values
-	 * unless we win the final state check under the same lock.
-	 */
-	picks = drop + t->capacity;
-	memcpy(picks, t->pages, t->stats.queued * sizeof(*picks));
-	spin_unlock(&ub_ticket_lock);
 	for (i = 0; i < t->windows; i++)
 		if (r[i].seq != t->offer[i].seq)
 			goto free;
@@ -336,18 +324,27 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 				goto free;
 			for (j = 0; j < UP_BATCH_WORDS; j++)
 				if (second->mask[j] & ~r[i].mask[j]) {
-					rc = -EINVAL;
-					goto free;
+					goto invalid;
 				}
 		}
 		if (!ub_valid_mask(&r[i], &t->offer[i])) {
-			rc = -EINVAL;
-			goto free;
+			goto invalid;
 		}
 	}
+	/* Only one writer may compact the immutable offer array. Expiry
+	 * can release the folios but cannot free the array while this file
+	 * is held. Never dereference a pointer until commit succeeds.
+	 */
+	spin_lock(&ub_ticket_lock);
+	if (t->writing || t->committed || t->expired || time_after_eq(jiffies, t->deadline) ||
+	    css_is_dying(&t->memcg->css))
+		goto fail;
+	t->writing = true;
+	source = t->pages;
+	spin_unlock(&ub_ticket_lock);
 	for (i = 0; i < t->windows; i++) {
 		for (j = 0; j < t->offer[i].count; j++) {
-			struct folio *f = picks[i * UP_BATCH_MAX + j];
+			struct folio *f = source[i * UP_BATCH_MAX + j];
 
 			if (r[i].mask[j / 64] & BIT_ULL(j % 64)) {
 				if (t->chain && (r[t->windows + i].mask[j / 64] & BIT_ULL(j % 64))) {
@@ -355,34 +352,42 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 					authorized++;
 				}
 				picks[keep++] = f;
-			} else
-				drop[d++] = f;
+			}
 		}
 	}
 	spin_lock(&ub_ticket_lock);
+	t->writing = false;
 	if (t->committed || t->expired || time_after_eq(jiffies, t->deadline) ||
 	    css_is_dying(&t->memcg->css))
 		goto fail;
-	memcpy(t->pages, picks, keep * sizeof(*picks));
+	t->pages = picks;
 	if (t->chain) {
 		bitmap_copy(t->chain->allowed, allowed, UP_BG_WINDOWS * 256);
 		t->chain->authorized = authorized;
 	}
 	t->stats.selected = keep;
-	t->stats.queued = keep;
+	WRITE_ONCE(t->stats.queued, keep);
 	t->committed = true;
 	spin_unlock(&ub_ticket_lock);
 	if (!keep)
 		wake_up_interruptible_poll(&t->notifications, EPOLLPRI);
-	for (i = 0; i < d; i++)
-		folio_put(drop[i]);
-	rc = n;
-	goto free;
+	for (i = 0; i < t->windows; i++)
+		for (j = 0; j < t->offer[i].count; j++)
+			if (!(r[i].mask[j / 64] & BIT_ULL(j % 64)))
+				folio_put(source[i * UP_BATCH_MAX + j]);
+	kvfree(source);
+	kfree(r);
+	return n;
 
+invalid:
+	spin_lock(&ub_ticket_lock);
+	if (!t->committed && !t->expired && time_before(jiffies, t->deadline) &&
+	    !css_is_dying(&t->memcg->css))
+		rc = -EINVAL;
 fail:
 	spin_unlock(&ub_ticket_lock);
 free:
-	kvfree(drop);
+	kvfree(picks);
 	kfree(r);
 	return rc;
 }
@@ -473,6 +478,14 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 	struct up_pre_stats stats;
 	bool notify = false, complete;
 
+	if (cmd == UP_PRE_REMAINING) {
+		if (t->chain || t->background || t->lru != LRU_INACTIVE_FILE)
+			return -EOPNOTSUPP;
+		/* The file pins t. Only a refresh hint, including before commit
+		 * and after retirement. Use RETIRE to settle a full snapshot.
+		 */
+		return put_user(READ_ONCE(t->stats.queued), (u32 __user *)arg);
+	}
 	if (cmd == UP_PRE_CHAIN) {
 		struct up_pre_chain out = {};
 		struct ub_chain *c = t->chain;
@@ -752,7 +765,7 @@ static noinline bool ub_consume(struct lruvec *lv, struct scan_control *sc,
 	kref_get(&t->refs);
 	n = min_t(unsigned long, nr_to_scan, ARRAY_SIZE(picks));
 	n = min(n, stats->queued);
-	stats->queued -= n;
+	WRITE_ONCE(stats->queued, stats->queued - n);
 	stats->taken += n;
 	notify = !stats->queued ||
 		 (lru == LRU_INACTIVE_ANON && stats->selected == 1024 &&

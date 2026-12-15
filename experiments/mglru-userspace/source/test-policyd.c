@@ -65,6 +65,18 @@ static int fake_ioctl(int fd, unsigned long cmd, ...)
 		}
 		return 3;
 	}
+	if (cmd == UP_PRE_REMAINING) {
+		__u32 *queued = va_arg(args, __u32 *);
+
+		va_end(args);
+		assert(fd == 3 && !polls++);
+		if (scenario == BAD_STATS) {
+			errno = EIO;
+			return -1;
+		}
+		*queued = 0;
+		return 0;
+	}
 	struct up_pre_stats *b = va_arg(args, struct up_pre_stats *);
 	va_end(args);
 	assert(fd == 3);
@@ -162,7 +174,7 @@ int main(void)
 	for (int fail = 0; fail <= 1; fail++) {
 		polls = sleeps = 0;
 		readiness = fail ? POLLHUP : POLLPRI;
-		assert(monitor(3, 1400, now_ms()) == (fail ? EIO : 0));
+		assert(monitor(3, 1400, now_ms(), 1) == (fail ? EIO : 0));
 		assert(polls == 2 && sleeps == 1);
 	}
 	puts("12 daemon scenarios passed");

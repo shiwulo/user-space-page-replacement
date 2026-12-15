@@ -72,8 +72,29 @@ static int nominate(int disk, int empty, int parity)
 		q->mask[0] = prior;
 		check(ioctl(fd, UP_PRE_CHAIN, &result) == -1 && errno == EAGAIN, "early stats");
 	}
-	check((parity >= 0 ? n > 2048 : n == (empty ? 0 : 4096)) &&
-	      write(fd, r, bytes) == bytes, "submit");
+	check(parity >= 0 ? n > 2048 : n == (empty ? 0 : 4096), "quota");
+	if (fraction == 2) {
+		int start[2], status;
+
+		check(!pipe(start), "writer gate");
+		pid_t child = fork();
+		check(child >= 0, "writer");
+		if (!child) {
+			close(start[1]);
+			await_fd(start[0]);
+			ssize_t rc = write(fd, r, bytes);
+			_exit(rc == bytes ? 0 : rc == -1 && errno == ESTALE ? 1 : 2);
+		}
+		close(start[0]);
+		signal_fd(start[1]);
+		close(start[1]);
+		ssize_t rc = write(fd, r, bytes);
+		check(rc == bytes || (rc == -1 && errno == ESTALE), "parent write");
+		check(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+		      WEXITSTATUS(status) == (rc == bytes), "exactly one commit");
+	} else {
+		check(write(fd, r, bytes) == bytes, "submit");
+	}
 	if (fraction >= 0)
 		check(ioctl(fd, UP_PRE_NEXT) == -1 && errno == EBUSY, "no standby");
 	return fd;
