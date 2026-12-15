@@ -73,6 +73,17 @@ struct up_pre_transfer {
 /* One advisory queue length, no accounting or retirement guarantee. */
 #define UP_PRE_REMAINING _IOR(0xb7, 19, __u32)
 
+/* One joint offer, first 32 inactive anon then 32 inactive file.
+ * Select exactly 32, with at least one from each class. One take only.
+ * queued at retirement counts unused nominations, including released tails.
+ */
+#define UP_PRE_BIND_MIX _IOW(0xb7, 21, __s32)
+struct up_pre_mix {
+	struct up_pre_stats anon, file;
+	__u32 before_anon, before_file, cap_anon, cap_file, priority, pageout;
+};
+#define UP_PRE_MIX_RETIRE _IOR(0xb7, 22, struct up_pre_mix)
+
 struct up_batch_offer {
 	__aligned_u64 seq;
 	__u32 count;

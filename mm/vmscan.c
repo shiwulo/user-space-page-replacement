@@ -2639,8 +2639,8 @@ static unsigned long apply_proportional_protection(struct mem_cgroup *memcg,
  * nr[0] = anon inactive folios to scan; nr[1] = anon active folios to scan
  * nr[2] = file inactive folios to scan; nr[3] = file active folios to scan
  */
-static void get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
-			   unsigned long *nr)
+static enum scan_balance get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
+					unsigned long *nr, unsigned long *caps)
 {
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
@@ -2715,6 +2715,8 @@ out:
 		lruvec_size = lruvec_lru_size(lruvec, lru, sc->reclaim_idx);
 		scan = apply_proportional_protection(memcg, sc, lruvec_size);
 		scan >>= sc->priority;
+		if (!is_active_lru(lru))
+			caps[file] = min(scan, lruvec_size);
 
 		/*
 		 * If the cgroup's already been deleted, make sure to
@@ -2753,6 +2755,7 @@ out:
 
 		nr[lru] = scan;
 	}
+	return scan_balance;
 }
 
 /*
@@ -5887,7 +5890,11 @@ static void lru_gen_shrink_node(struct pglist_data *pgdat, struct scan_control *
 static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 {
 	unsigned long nr[NR_LRU_LISTS];
-	unsigned long targets[NR_LRU_LISTS];
+	unsigned long targets[NR_LRU_LISTS], caps[ANON_AND_FILE];
+	enum scan_balance balance;
+#if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
+	struct ub_ticket *mixed = NULL;
+#endif
 	unsigned long nr_to_scan;
 	enum lru_list lru;
 	unsigned long nr_reclaimed = 0;
@@ -5900,7 +5907,13 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 		return;
 	}
 
-	get_scan_count(lruvec, sc, nr);
+	balance = get_scan_count(lruvec, sc, nr, caps);
+#if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
+	if (balance == SCAN_FRACT && READ_ONCE(ub_live))
+		mixed = ub_mix_take(lruvec, sc, nr, caps);
+#else
+	(void)balance;
+#endif
 #ifdef CONFIG_LRU_GEN
 	if (nr[LRU_INACTIVE_ANON] && up_classic_scope(lruvec, sc)) {
 		unsigned long nr_chosen = up_classic_reclaim(lruvec, sc);
@@ -5941,6 +5954,14 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 				nr_to_scan = min(nr[lru], SWAP_CLUSTER_MAX);
 				nr[lru] -= nr_to_scan;
 
+#if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
+				if (mixed && !is_active_lru(lru)) {
+					nr_reclaimed += ub_mix_run(mixed, lruvec, sc, lru, nr_to_scan);
+					if (is_file_lru(lru))
+						mixed = NULL;
+					continue;
+				}
+#endif
 				nr_reclaimed += shrink_list(lru, nr_to_scan,
 							    lruvec, sc);
 			}

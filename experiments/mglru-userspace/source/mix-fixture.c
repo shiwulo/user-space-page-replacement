@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: GPL-2.0
+/* Disposable two-vCPU guest only. Run a single mode per fresh boot. */
+#define _GNU_SOURCE
+#include "policy-load.h"
+#include <linux/upager_batch.h>
+#include <sys/ioctl.h>
+
+enum { COLD = 3072, COLD_LEN = COLD * PAGE, DROP = 128 * PAGE };
+
+static unsigned long value(const char *path)
+{
+	FILE *fp = fopen(path, "r");
+	unsigned long n;
+
+	check(fp && fscanf(fp, "%lu", &n) == 1, path);
+	fclose(fp);
+	return n;
+}
+
+static void load_data(unsigned char *anon, unsigned char *file, int disk, int ready, int resume)
+{
+	cpu_set_t cpus;
+	unsigned char c;
+	unsigned char *scratch = mmap(NULL, PAGE, PROT_READ | PROT_WRITE,
+				      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+	CPU_ZERO(&cpus);
+	CPU_SET(1, &cpus);
+	check(!sched_setaffinity(0, sizeof(cpus), &cpus), "pin");
+	check(scratch != MAP_FAILED, "scratch");
+	*scratch = 1;
+	check(!resident(file, PAGES), "fresh data disk");
+	control(CG "cgroup.procs", "0");
+	for (unsigned i = 0; i < COLD_LEN; i++)
+		anon[i] = tag(i);
+	for (unsigned i = 0; i < LEN; i++)
+		check(file[i] == tag(i), "initial data");
+	check(!madvise(anon, COLD_LEN, MADV_COLD) && !madvise(file, LEN, MADV_COLD), "cold");
+	/* Keep more file pages active than inactive to avoid cache_trim_mode. */
+	for (unsigned pass = 0; pass < 3; pass++)
+		for (unsigned i = COLD_LEN; i < LEN; i += PAGE)
+			check(pread(disk, &c, 1, i) == 1 && c == tag(i), "warm");
+	check(!madvise(scratch, PAGE, MADV_COLD), "drain");
+	signal_fd(ready);
+	await_fd(resume);
+	for (unsigned i = 0; i < COLD_LEN; i++)
+		if (anon[i] != tag(i))
+			_exit(3);
+	for (unsigned i = 0; i < LEN; i++)
+		if (file[i] != tag(i))
+			_exit(4);
+	_exit(0);
+}
+
+static int nominate(int ctl, int cg, unsigned file_quota)
+{
+	struct up_batch_offer q;
+	struct up_batch_reply r = {};
+	unsigned long long file_slots = 0;
+	unsigned seen[2] = {}, quota[2] = {32 - file_quota, file_quota};
+	int fd = ioctl(ctl, UP_PRE_BIND_MIX, &cg);
+
+	check(fd >= 0 && read(fd, &q, sizeof(q)) == sizeof(q), "mixed offer");
+	check(q.seq && q.count == 64 && q.limit == 32, "shape");
+	r.seq = q.seq;
+	for (unsigned i = 0; i < q.count; i++) {
+		unsigned file = !!(q.flags[i] & UP_BATCH_FILE);
+
+		check(!(q.flags[i] & UP_BATCH_ACTIVE) &&
+		      !(file && (q.flags[i] & UP_BATCH_DIRTY)), "candidate class");
+		if (file)
+			file_slots |= UINT64_C(1) << i;
+		/* A permutation of 0..31 selects dispersed slots in either class. */
+		if ((seen[file]++ * 13 + 7) % 32 < quota[file])
+			r.mask[0] |= UINT64_C(1) << i;
+	}
+	check(seen[0] == 32 && seen[1] == 32, "class sizes");
+	struct up_pre_mix result;
+	struct up_batch_reply bad = r;
+
+	check(file_slots == UINT64_C(0xffffffff00000000), "slot order");
+	check(ioctl(fd, UP_PRE_MIX_RETIRE, &result) < 0 && errno == EINVAL, "premature retire");
+	bad.seq++;
+	check(write(fd, &bad, sizeof(bad)) < 0 && errno == ESTALE, "old sequence");
+	bad = r;
+	bad.mask[0] &= bad.mask[0] - 1;
+	check(write(fd, &bad, sizeof(bad)) < 0 && errno == EINVAL, "undersized");
+	bad.mask[0] = file_slots;
+	check(write(fd, &bad, sizeof(bad)) < 0 && errno == EINVAL, "one class");
+	bad.mask[0] = ~file_slots;
+	check(write(fd, &bad, sizeof(bad)) < 0 && errno == EINVAL, "other class");
+	check(write(fd, &r, sizeof(r)) == sizeof(r), "mixed commit");
+	check(write(fd, &r, sizeof(r)) < 0 && errno == ESTALE, "duplicate");
+	check(ioctl(fd, UP_PRE_NEXT) < 0 && errno == EOPNOTSUPP, "mixed successor");
+	printf("MIX_OFFER seq=%llu anon=%u file=%u file_slots=%016llx mask=%016llx\n",
+	       q.seq, quota[0], quota[1], file_slots, r.mask[0]);
+	return fd;
+}
+
+struct state {
+	unsigned long aa, ia, af, fi, bytes, swap, cache, out, in;
+	unsigned long scan, steal, scan_a, scan_f, steal_a, steal_f, bg, refill, deact;
+	unsigned present, swapped, disk;
+};
+
+static struct state snapshot(const char *phase, int pm, unsigned char *anon, unsigned char *file)
+{
+	struct state s = {};
+	uint64_t entries[COLD];
+	off_t off = (off_t)((uintptr_t)anon / PAGE) * 8;
+
+	check(pread(pm, entries, sizeof(entries), off) == sizeof(entries), "pagemap");
+	for (unsigned i = 0; i < COLD; i++) {
+		s.present += entries[i] >> 63;
+		s.swapped += (entries[i] >> 62) & 1;
+	}
+	s.disk = resident(file, PAGES);
+	s.bytes = value(CG "memory.current");
+	s.swap = value(CG "memory.swap.current");
+	s.aa = counter(CG "memory.stat", "active_anon");
+	s.ia = counter(CG "memory.stat", "inactive_anon");
+	s.af = counter(CG "memory.stat", "active_file");
+	s.fi = counter(CG "memory.stat", "inactive_file");
+	s.cache = counter(CG "memory.stat", "swapcached");
+	s.out = counter(CG "memory.stat", "pswpout");
+	s.in = counter(CG "memory.stat", "pswpin");
+	s.scan = counter(CG "memory.stat", "pgscan_direct");
+	s.steal = counter(CG "memory.stat", "pgsteal_direct");
+	s.refill = counter(CG "memory.stat", "pgrefill");
+	s.deact = counter(CG "memory.stat", "pgdeactivate");
+	s.scan_a = counter("/proc/vmstat", "pgscan_anon");
+	s.scan_f = counter("/proc/vmstat", "pgscan_file");
+	s.steal_a = counter("/proc/vmstat", "pgsteal_anon");
+	s.steal_f = counter("/proc/vmstat", "pgsteal_file");
+	s.bg = counter("/proc/vmstat", "pgscan_kswapd");
+	printf("MIX_STATE phase=%s active_anon=%lu inactive_anon=%lu active_file=%lu inactive_file=%lu "
+	       "bytes=%lu swap=%lu cached=%lu out=%lu in=%lu present=%u swapped=%u resident=%u\n",
+	       phase, s.aa, s.ia, s.af, s.fi, s.bytes, s.swap, s.cache, s.out, s.in,
+	       s.present, s.swapped, s.disk);
+	printf("MIX_VM phase=%s scan=%lu steal=%lu scan_anon=%lu scan_file=%lu steal_anon=%lu "
+	       "steal_file=%lu bg=%lu refill=%lu deact=%lu\n", phase, s.scan, s.steal,
+	       s.scan_a, s.scan_f, s.steal_a, s.steal_f, s.bg, s.refill, s.deact);
+	return s;
+}
+
+static void report(const char *name, const struct up_pre_stats *s)
+{
+	printf("MIX_CLASS name=%s selected=%u taken=%u queued=%u dropped=%u isolated=%u "
+	       "reclaimed=%u direct=%u kswapd=%u fallback=%llu\n", name, s->selected,
+	       s->taken, s->queued, s->dropped, s->isolated, s->reclaimed, s->direct,
+	       s->kswapd, s->fallback);
+}
+
+static int valid(const struct up_pre_stats *s, unsigned selected)
+{
+	return s->selected == selected && s->taken <= selected &&
+	       s->queued == selected - s->taken && !s->dropped && s->taken == s->direct &&
+	       !s->kswapd && s->reclaimed <= s->isolated && s->isolated <= s->taken;
+}
+
+static void wait_idle(void)
+{
+	unsigned idle = 0;
+
+	for (unsigned i = 0; i < 200; i++) {
+		FILE *f = fopen("/sys/block/vda/inflight", "r");
+		unsigned reads, writes;
+
+		check(f && fscanf(f, "%u %u", &reads, &writes) == 2, "inflight");
+		fclose(f);
+		idle = reads || writes ? 0 : idle + 1;
+		if (idle == 3)
+			return;
+		usleep(10000);
+	}
+	check(0, "swap busy");
+}
+
+int main(int argc, char **argv)
+{
+	int ready[2], resume[2];
+	int disk = open("/dev/vdb", O_RDONLY | O_CLOEXEC);
+	unsigned char *file = map_data(disk);
+	unsigned char *anon = mmap(NULL, COLD_LEN, PROT_READ | PROT_WRITE,
+				   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	struct up_pre_mix m = {};
+	char path[80], limit[32];
+
+	check(argc == 2 && (!strcmp(argv[1], "mix-file") || !strcmp(argv[1], "mix-anon") ||
+	      !strcmp(argv[1], "mix-noswap")), "mode");
+	check(anon != MAP_FAILED && !pipe2(ready, O_CLOEXEC) && !pipe2(resume, O_CLOEXEC), "setup");
+	unsigned quota = !strcmp(argv[1], "mix-file") ? 24 : 8;
+	int noswap = !strcmp(argv[1], "mix-noswap");
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	control("/proc/sys/vm/swappiness", "100");
+	pid_t child = fork();
+	check(child >= 0, "fork");
+	if (!child) {
+		close(ready[0]);
+		close(resume[1]);
+		load_data(anon, file, disk, ready[1], resume[0]);
+	}
+	close(ready[1]);
+	close(resume[0]);
+	await_fd(ready[0]);
+	for (unsigned i = 0; i < 60; i++) {
+		if (counter(CG "memory.stat", "active_file") == LEN - COLD_LEN &&
+		    counter(CG "memory.stat", "inactive_anon") == COLD_LEN)
+			break;
+		usleep(50000);
+	}
+	snprintf(path, sizeof(path), "/proc/%d/pagemap", child);
+	int pm = open(path, O_RDONLY | O_CLOEXEC);
+	int ctl = open("/sys/kernel/debug/upager_policy", O_RDWR | O_CLOEXEC);
+	int cg = open(CG, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	check(pm >= 0 && ctl >= 0 && cg >= 0, "control");
+	struct state a = snapshot("before", pm, anon, file);
+	check(a.present == COLD && !a.swapped && !a.swap && !a.cache && a.disk == PAGES &&
+	      !a.aa && a.ia == COLD_LEN && a.af == LEN - COLD_LEN && a.fi == COLD_LEN &&
+	      a.bytes > DROP, "baseline");
+	int fd = nominate(ctl, cg, quota);
+	if (noswap)
+		control(CG "memory.swap.max", "0");
+	unsigned long target = (a.bytes - DROP) / PAGE * PAGE;
+	snprintf(limit, sizeof(limit), "%lu", target);
+	printf("MIX_LIMIT bytes=%lu noswap=%d swappiness=%lu\n", target, noswap,
+	       value("/proc/sys/vm/swappiness"));
+	control(CG "memory.max", limit);
+	unsigned long current = value(CG "memory.current");
+	control(CG "memory.max", "max");
+	for (unsigned i = 0; ioctl(fd, UP_PRE_MIX_RETIRE, &m); i++) {
+		check((errno == EAGAIN || errno == EINTR) && i < 2000, "retire");
+		usleep(1000);
+	}
+	struct up_pre_mix again;
+
+	check(!ioctl(fd, UP_PRE_MIX_RETIRE, &again) && !memcmp(&again, &m, sizeof(m)), "retire replay");
+	check(!close(fd), "close selection");
+	printf("MIX_BUDGET before_anon=%u before_file=%u cap_anon=%u cap_file=%u "
+	       "priority=%u pageout=%u current=%lu\n", m.before_anon, m.before_file,
+	       m.cap_anon, m.cap_file, m.priority, m.pageout, current);
+	report("anon", &m.anon);
+	report("file", &m.file);
+	wait_idle();
+	struct state b = snapshot("after", pm, anon, file);
+	unsigned long oom = counter(CG "memory.events", "oom");
+	unsigned long killed = counter(CG "memory.events", "oom_kill");
+	if (noswap)
+		control(CG "memory.swap.max", "max");
+	signal_fd(resume[1]);
+	check(join(child), "full readback");
+	printf("MIX_READ data_ok=1 oom=%lu killed=%lu\n", oom, killed);
+
+	unsigned n = m.anon.taken + m.file.taken;
+	unsigned expected_file = (n * quota + 16) / 32;
+	check(valid(&m.anon, 32 - quota) && valid(&m.file, quota) && m.pageout <= m.anon.isolated,
+	      "ticket totals");
+	check(!oom && !killed && current <= target && a.bg == b.bg &&
+	      b.steal_f >= a.steal_f && b.steal_a >= a.steal_a &&
+	      b.scan_f >= a.scan_f && b.scan_a >= a.scan_a &&
+	      b.steal >= a.steal && b.scan >= a.scan, "pressure");
+	unsigned long afreed = b.steal_a - a.steal_a, ffreed = b.steal_f - a.steal_f;
+	unsigned long ascan = b.scan_a - a.scan_a, fscan = b.scan_f - a.scan_f;
+	check(b.steal - a.steal == afreed + ffreed && b.scan - a.scan == ascan + fscan &&
+	      ascan >= m.anon.taken && fscan >= m.file.taken &&
+	      afreed >= m.anon.reclaimed && ffreed >= m.file.reclaimed &&
+	      b.disk + ffreed == PAGES && b.swapped + b.present == COLD &&
+	      b.swap == b.swapped * PAGE && b.cache + afreed * PAGE == b.swap &&
+	      b.in == a.in && b.out >= a.out && b.out - a.out >= m.pageout, "class totals");
+	printf("MIX_OTHER scan_anon=%lu scan_file=%lu steal_anon=%lu steal_file=%lu\n",
+	       ascan - m.anon.taken, fscan - m.file.taken,
+	       afreed - m.anon.reclaimed, ffreed - m.file.reclaimed);
+	if (noswap)
+		check(!n && !m.pageout && !b.swapped && !ascan && b.out == a.out && ffreed,
+		      "swap guard");
+	else
+		check(n >= 4 && n <= 32 && m.before_anon && m.before_file &&
+		      m.before_anon + m.before_file == n && m.priority &&
+		      m.anon.taken && m.file.taken && m.anon.taken <= m.cap_anon &&
+		      m.file.taken <= m.cap_file && m.anon.isolated == m.anon.taken &&
+		      m.file.reclaimed == m.file.taken && m.pageout == m.anon.taken &&
+		      m.file.taken == expected_file && m.anon.taken == n - expected_file,
+		      "mixed intervention");
+	return 0;
+}

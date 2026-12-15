@@ -951,3 +951,35 @@ kswapd-repeat 固定負載於 guest CPU 1，每窗前都核對 8192 頁全數駐
 - small 符合序列 `66ac09cc46e2d86db7671ab29cc6ba8a8fb8b880bcf891d19069c3d159d5aba8`
 - kswapd-pcp 失敗序列 `e4a7c99b7f462ca9b099d469a65f51fa1819090112cf9dbf7659b88b5f9eae83`
 - kswapd-repeat 符合序列 `39f2cd36e79eec8403a124bd89d6de98b34c6566bb5c2433ad5f259973b94412`
+
+### P9 同輪匿名與檔案頁額度
+
+mix-file 和 mix-anon 的策略在目標 cgroup 外執行，與測試控制端同一行程。UP_PRE_BIND_MIX 在同一把 LRU 鎖下各提供 32 頁，前半為 inactive anon，後半為 inactive file。使用者空間提交 32 個分散位置，檔案頁各選 24 或 8 頁。每票只改一次 SCAN_FRACT 分配，原本兩類皆正、總額 B 在 4–32、各類不超過保護後上限與可用提名時，檔案額為 floor((B × 檔案提名數 + 16) / 32)，匿名額取餘數。整數化仍由核心處理。鎖忙、禁 swap、單類硬限制、背景與主動回收不使用此票。
+
+一次取得兩段提名的引用，未用尾端於掃描前釋放。兩段在同一次迴圈內依原有類別順序處理，完成後才允許退役結算。queued 表示未使用額度，direct 表示已處理的提名數。遇到限流提早返回時，這個數字未必等於實際掃描。只有隔離數等於取用數的正向窗才拿來核對掃描差額。未消費的清單仍可能因持有引用影響原生回收。
+
+兩輪三種負載都通過。正向窗優先序 9，原額匿名與檔案各 3，兩類上限各 6。偏重檔案改為 1、5，偏重匿名改為 4、2。提名的匿名頁全數送出，檔案頁全數實收。其餘原生檔案實收 117–245 頁，原生匿名實收 0–29。mix-noswap 在提交後將 memory.swap.max 設零，兩窗均未消費提名，原生掃描 192、實收 184 個檔案頁。各模式均驗完整讀回、錯誤序號、過早退役、單類及不足額遮罩、重複提交、禁止後繼票與重讀結算。尚未驗逐頁身分、持續額度控制或獨立常駐 daemon。
+
+同映像的主動回收 mixed 套件中，mix32 在 52 輪後回 EAGAIN，實收 95/128，包含 32 個檔案頁和 63 個匿名頁，累計 49 輪無進展。mix96 達標。背景固定 PCP 對照第二窗實收 5824，預選僅 4096，另 54 次備援呼叫。兩套件均保留失敗。
+
+- 映像 SHA-256 `1a5e9d62a3378904cf76cf59ea23d0e4d90dcf41a55503c2d68b90d40e39c203`
+- bulk 符合序列 `6820ea8ba8fc58aba91f247f6f61ec22946a42c94db62c7da192f0e0d41718b7`
+- charge 符合序列 `20f496f6e5a500ea3fdfee55cc2b1a98c6762196fd941dfec2378433b19fb0f9`
+- controls 符合序列 `e29b5dd5c54d8050759a44b378c063b92380cd90ca7e007000bf8c59159416db`
+- handoff 符合序列 `f9ad30322ad5fb419b4f22d84c23a7b74a2d23a50c58c777133efd2182dabd55`
+- hot-chain 符合序列 `c8b0e17dd19a868d224986c3908cf2066b0db8075ec9d06d66d64e7143ebebc9`
+- kswapd-daemon 符合序列 `d9cc484f050917b799341ce67bd7561ff5626f1534ed38a50f3992294c042b22`
+- kswapd-pcp 失敗序列 `846e1962ada6e2d8cab6b167a283c39ec670c902939a77f96bb05e96e5a8ff3b`
+- kswapd-repeat 符合序列 `149eed0732d0aebf48b313acf3769d704d112be9c7da4dfcc4b1fb71efe51e67`
+- kswapd-wide 符合序列 `e0c2f89eead96fb6f0732f86837e36a9379d150dea2242bb16e397c077983046`
+- mix-anon 符合序列 `7308936411a121c025c6156a09b59dd05148cee5fbcd8bc366c28cc698e9190c`
+- mix-anon 符合序列 `8832eddfe37f2d5db50af191f1cec5a40e2b03ee21d877f830499b655c96cf8e`
+- mix-file 符合序列 `199d7a785425be1337433f09c25fb8251b83f92a1f7d2518159ddec229fd0ff8`
+- mix-file 符合序列 `48ef103c72c6d5fd04b6595e1c03f2eae0199e282da4ba5c33e60820c01e2779`
+- mix-noswap 符合序列 `fe969e4f4f17b324cf5485e2421dd1f8f195021ace027f08e4ada51109c338b3`
+- mix-noswap 符合序列 `98b8a662d3b78c61356865f21e25299b1561c2ee8373adcf56708301af5619b0`
+- mixed 失敗序列 `13ef9b4acee7398b19b72b31e265915861f347284fae5ff6dd74bd3c1640bcfc`
+- pressure 符合序列 `8f8547242743363e0c39aec47315612fa8b51769320f373989f1110529ba49b7`
+- small 符合序列 `ce6ec8aaf06249735d298594560cb4fee52723d7e8f0c997bffc2a354254056c`
+- stream 符合序列 `72f85d596628f30ba4b3da4e93cb609b67404a7087b21d3def4b9a375eab4cbe`
+- swap-pipe 符合序列 `4e708e964982f02e8b24d3afce9fdad59cc12c299ce56d882900ba7c294b74b6`
