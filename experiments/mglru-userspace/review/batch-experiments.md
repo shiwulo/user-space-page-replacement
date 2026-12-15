@@ -2257,3 +2257,14 @@ bg-refresh 沿用命令 44。當上一次回收退役時 IF 剩餘少於 IA，da
 - kswapd-bg-reuse-expire 符合序列 `f1f3603b250103cf241bba1004c08a9a37b662741aec4a811c8f4e3739fb1300`
 - kswapd-bg-reuse-expire 失敗序列 `c4c4375bb1d8cec5f27cb5460ad99e3d04705c4ec6e8800d3bfbc890f8912c47`
 - kswapd-bg-reuse-expire 符合序列 `bf8c5099752103a58f92ec5843f6c01a0682dae8136f9739f9313f79eec4685f`
+
+### P9 到期前重新映射（212）
+
+沿用停頓流程，在第二波結束到恢復 daemon 之間，先等交換裝置靜止，由負載讀取 mincore 標示駐留的匿名頁並驗首位元組。核對映射增加量等於當下 swapcached 頁數，交換 PTE 同量下降，pswpin、pswpout、頁面掃描與回收不增加。保留讀取前快照核對原有回收等式，退役後再驗完整資料。
+
+三次只有一次符合全部條件。該窗有 2,387 頁重新映射、二取已實收 821、餘 203 到期。這是總量證據，沒有逐槽身分。一次僅重新映射 65 頁，二取列為空。另一次 pswpin 增加 2，拒收，顯示 mincore 取樣本身不能保證不讀裝置。後續以逐槽到期狀態與未重新映射對照檢查。
+
+- 212 映像 SHA-256 `2ba04e4e9feb979f23841b4c3df4ac28d8a6da95742038c3d26d7208f3df66ce`
+- kswapd-bg-reuse-remap 符合序列 `1f1d19d18332536c8bd0b2ff4c20fe0337ee32eb4bbc0e16657959dbe96f7569`
+- kswapd-bg-reuse-remap 失敗序列 `312fa83cc130a3fb477f396a3de83a6fd634337fe7deec7ec59e4b2719965581`
+- kswapd-bg-reuse-remap 失敗序列 `2432c6e98eff650028b02fb4eadbe8f306142be654b13aec7ce549cbec5542b5`

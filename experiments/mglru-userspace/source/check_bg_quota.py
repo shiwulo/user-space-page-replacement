@@ -42,7 +42,8 @@ def expired_reuse(t, c2, z, final):
 
 def verify_bg(take, suite):
     from check_refresh import NAMES, account, read_wave
-    expiry = suite == "kswapd-bg-reuse-expire"
+    remap = suite == "kswapd-bg-reuse-remap"
+    expiry = remap or suite == "kswapd-bg-reuse-expire"
     policy = "bg-reuse-new" if expiry else suite[7:]
     keep = policy in KEEP
     paired = policy in PAIRED
@@ -89,6 +90,11 @@ def verify_bg(take, suite):
         if carry:
             _, _, _, w2, c2, sys2, cg2 = read_wave(take, 2, previous=(z, v), refresh=False)
             check(sys2[0] == vm[1] and cg2[0] == cg[1], "inter-wave activity")
+        if remap:
+            pre = tagged(take, "MIX_STATE phase=preremap", STATE)
+            pre_vm = tagged(take, "MIX_VM phase=preremap", VM)
+            mapped = tagged(take, "MIX_STATE phase=remapped", STATE)
+            mapped_vm = tagged(take, "MIX_VM phase=remapped", VM)
         if expiry:
             timing = fields(take("MIX_RESUME "), "finished end")
             check(0 < start < timing["finished"] < start + 1_400_000_000 and
@@ -115,6 +121,15 @@ def verify_bg(take, suite):
         check(fields(take("MIX_EXIT "), "current")["current"] > 0, suite)
         final = tagged(take, "MIX_STATE phase=compact", STATE)
         vm2 = tagged(take, "MIX_VM phase=compact", VM)
+        if remap:
+            change = mapped["present"] - pre["present"]
+            check(0 < change == pre["swapped"] - mapped["swapped"] and
+                  change * PAGE == pre["cached"] and pre_vm == mapped_vm == vm2, mapped)
+            check(all(mapped[k] == final[k] for k in ("present", "swapped", "resident", "in", "out"))
+                  and all(pre[k] == mapped[k] for k in ("resident", "in", "out")), final)
+            check(fresh[1]["reuse"]["dropped"] <= change, change)
+            print("remapped resident swap entries", change)
+            final, vm2 = pre, pre_vm
         if keep:
             after = resident(take, 1)
             ids = fresh[1]["offsets"]

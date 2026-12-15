@@ -9,7 +9,12 @@ enum { COLD = 3072, COLD_LEN = COLD * PAGE, DROP = 128 * PAGE };
 
 static int target_node = -1;
 static unsigned anon_pages = COLD;
-static int refresh_bg;
+static int refresh_bg, remap_reuse;
+
+/* Fault resident swap entries back in without reading from the device.
+ * The parent independently verifies both PTE counts and pswpin.
+ */
+static unsigned char remap_vec[PAGES];
 
 static unsigned refresh_generation(unsigned *done)
 {
@@ -62,6 +67,8 @@ static __attribute__((noinline)) void load_data(unsigned char *anon, unsigned ch
 	check(!sched_setaffinity(0, sizeof(cpus), &cpus), "pin");
 	check(scratch != MAP_FAILED, "scratch");
 	prepare_stack();
+	if (remap_reuse)
+		memset(remap_vec, 1, sizeof(remap_vec));
 	*(volatile unsigned char *)scratch = 1;
 	check(!resident(file, PAGES), "fresh data disk");
 	control(procs, "0");
@@ -94,6 +101,14 @@ reload:
 	check(!madvise(scratch, PAGE, MADV_COLD), "drain");
 	signal_fd(ready);
 	await_fd(resume);
+	if (remap_reuse) {
+		check(!mincore(anon, LEN, remap_vec), "resident anon");
+		for (unsigned i = 0; i < PAGES; i++)
+			if ((remap_vec[i] & 1) && anon[i * PAGE] != tag(offset + i * PAGE))
+				_exit(5);
+		signal_fd(ready);
+		await_fd(resume);
+	}
 	for (unsigned i = 0; i < anon_pages * PAGE; i++)
 		if (anon[i] != tag(offset + i))
 			_exit(3);
@@ -306,7 +321,8 @@ int main(int argc, char **argv)
 	int file_only = argc == 2 && !strcmp(argv[1], "kswapd-bg-file");
 	int positions = argc == 2 && (!strcmp(argv[1], "kswapd-bg-span-first") ||
 					  !strcmp(argv[1], "kswapd-bg-span-last"));
-	int expire_reuse = argc == 2 && !strcmp(argv[1], "kswapd-bg-reuse-expire");
+	remap_reuse = argc == 2 && !strcmp(argv[1], "kswapd-bg-reuse-remap");
+	int expire_reuse = remap_reuse || (argc == 2 && !strcmp(argv[1], "kswapd-bg-reuse-expire"));
 	const char *span = expire_reuse ? "bg-reuse-new" : argc == 2 && (positions || !strcmp(argv[1], "kswapd-bg-log") || !strcmp(argv[1], "kswapd-bg-reuse") || !strcmp(argv[1], "kswapd-bg-reuse-zero") || !strcmp(argv[1], "kswapd-bg-reuse-new") || !strcmp(argv[1], "kswapd-bg-long") || !strcmp(argv[1], "kswapd-bg-pair") || !strcmp(argv[1], "kswapd-bg-span") ||
 		!strcmp(argv[1], "kswapd-bg-span-half") || !strcmp(argv[1], "kswapd-bg-span-cap")) ?
 		argv[1] + 7 : NULL;
@@ -551,6 +567,19 @@ int main(int argc, char **argv)
 			if (carry) {
 				zone_prepare(2);
 				zone_fire(2);
+			}
+			if (remap_reuse) {
+				wait_idle();
+				struct state before = snapshot("preremap", pm, anon, file);
+
+				check(before.cache && before.swapped && before.in == z.in, "resident swap");
+				signal_fd(resume[1]);
+				await_fd(ready[0]);
+				struct state mapped = snapshot("remapped", pm, anon, file);
+
+				check(mapped.in == before.in && mapped.present > before.present &&
+				      (mapped.present - before.present) * PAGE == before.cache &&
+				      mapped.swapped + mapped.present == anon_pages, "cache remap");
 			}
 			if (expire_reuse) {
 				int status;
