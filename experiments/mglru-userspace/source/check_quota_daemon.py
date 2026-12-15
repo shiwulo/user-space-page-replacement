@@ -12,7 +12,7 @@ PLANS = ("plan-file", "plan-anon", "plan-balanced", "plan-only")
 WIDE = ("wide-anon", "wide-file", "wide-balanced")
 BUDGET = ("tri-trim", "tri-slim")
 EARLY = ("tri-early", "tri-light") + BUDGET
-TAIL = ("tail-full", "tail-half")
+TAIL = ("tail-full", "tail-half", "bg-half")
 QUAD = ("quad-full", "quad-half") + TAIL
 TRI = ("tri-full", "tri-half") + EARLY + QUAD
 U64 = (1 << 64) - 1
@@ -193,7 +193,8 @@ def verify_daemon(take, policy):
             prefix = f"QD_CLASS gen={gen} name={name} "
             t = fields("CLASS " + take(prefix)[len(prefix):], CLASS)
             check(t["selected"] == capacity == t["taken"] + t["queued"] + t["dropped"] and
-                  t["direct"] == t["taken"] and t["kswapd"] == t["fallback"] == 0 and
+                  t["kswapd" if policy == "bg-half" else "direct"] == t["taken"] and
+                  t["direct" if policy == "bg-half" else "kswapd"] == t["fallback"] == 0 and
                   all(t[k] == v for k, v in totals[name].items()), t)
             entry[name] = t
         check(not (any(entry[k]["dropped"] for k in names) and

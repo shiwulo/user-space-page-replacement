@@ -203,6 +203,7 @@ static void wait_idle(void)
 
 #include "quota-test.h"
 #include "quota-guest.h"
+#include "quota-zone.h"
 
 int main(int argc, char **argv)
 {
@@ -215,7 +216,8 @@ int main(int argc, char **argv)
 	int restart = argc == 2 && !strcmp(argv[1], "qd-restart");
 	int expired = argc == 2 && !strcmp(argv[1], "qd-expire");
 	int stall = expired || (argc == 2 && !strcmp(argv[1], "qd-stall"));
-	int quad = stall || restart || long_tail || (argc == 2 && (!strcmp(argv[1], "qd-burst-tail-full") ||
+	int background = argc == 2 && !strcmp(argv[1], "kswapd-tail-half");
+	int quad = background || stall || restart || long_tail || (argc == 2 && (!strcmp(argv[1], "qd-burst-tail-full") ||
 				 !strcmp(argv[1], "qd-burst-tail-half") ||
 				 !strcmp(argv[1], "qd-burst-quad-full") ||
 				 !strcmp(argv[1], "qd-burst-quad-half")));
@@ -255,7 +257,9 @@ int main(int argc, char **argv)
 				  !strcmp(argv[1], "qd-burst-plan-only"));
 	const char *policy = NULL;
 
-	if (restart || stall)
+	if (background)
+		policy = "bg-half";
+	else if (restart || stall)
 		policy = "tail-half";
 	else if (quad_guard)
 		policy = tail_guard ? "tail-half" : "quad-half";
@@ -300,6 +304,8 @@ int main(int argc, char **argv)
 	int ctl = open("/sys/kernel/debug/upager_policy", O_RDWR | O_CLOEXEC);
 	int cg = open(CG, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	check(pm >= 0 && ctl >= 0 && cg >= 0, "control");
+	if (background)
+		zone_prepare();
 	struct state a = snapshot("before", pm, anon, file);
 	check(a.present == anon_pages && !a.swapped && !a.swap && !a.cache && a.disk == PAGES &&
 	      a.aa == (anon_pages - COLD) * PAGE && a.ia == COLD_LEN && a.af == LEN - COLD_LEN && a.fi == COLD_LEN &&
@@ -315,6 +321,22 @@ int main(int argc, char **argv)
 	if (table == Q_OFF)
 		quota_guards(ctl, cg);
 	pid_t daemon = policy ? start_quota(policy) : 0;
+	if (background) {
+		zone_fire();
+		stop_quota(daemon, value(CG "memory.current"), 0);
+		wait_idle();
+		struct state z = snapshot("after", pm, anon, file);
+
+		check(z.scan == a.scan && z.steal == a.steal && z.bg > a.bg &&
+		      z.disk < a.disk && z.present + z.swapped == anon_pages &&
+		      z.swap == z.swapped * PAGE && z.in == a.in, "background reclaim");
+		signal_fd(resume[1]);
+		check(join(child), "background readback");
+		check(!counter(CG "memory.events", "oom") &&
+		      !counter(CG "memory.events", "oom_kill"), "background oom");
+		printf("MIX_READ data_ok=1 oom=0 killed=0\n");
+		return 0;
+	}
 	int fd = policy ? -1 : table ? nominate_quota(ctl, cg, table, 1) : nominate(ctl, cg, quota);
 	if (noswap)
 		control(CG "memory.swap.max", "0");

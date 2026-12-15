@@ -179,7 +179,7 @@ static void sample(enum policy p, unsigned gen)
 	}
 	if (p >= TAIL_FULL) {
 		union wire_reply ref;
-		enum policy twin = p == TAIL_FULL ? QUAD_FULL : QUAD_HALF;
+		enum policy twin = p == BG_HALF ? TAIL_HALF : p == TAIL_FULL ? QUAD_FULL : QUAD_HALF;
 		struct reply old = reply_for(&ref, twin);
 
 		assert(!prepare(q, old, twin, 0));
@@ -204,7 +204,10 @@ static void sample(enum policy p, unsigned gen)
 	for (unsigned k = 0; k < n / r.windows; k++) {
 		struct up_pre_stats *s = stats[k];
 
-		s->direct = s->taken;
+		if (p == BG_HALF)
+			s->kswapd = s->taken;
+		else
+			s->direct = s->taken;
 		s->selected = 384 * r.windows;
 		if (gen == 3)
 			s->dropped = s->selected;
@@ -212,7 +215,7 @@ static void sample(enum policy p, unsigned gen)
 			s->queued = s->selected - s->taken;
 	}
 	assert(!report(gen, gen == 1 ? "timer" : gen == 4 ? "stop" : "pri", gen - 1, &ledger,
-		       n / r.windows, p >= TAIL_FULL));
+		       n / r.windows, p));
 }
 
 int main(int argc, char **argv)

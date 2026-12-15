@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <linux/upager_batch.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -16,12 +17,12 @@
 enum policy {
 	ANON, FILE_FIRST, BALANCED, PLAN_ANON, PLAN_FILE, PLAN_BALANCED, PLAN_ONLY,
 	WIDE_ANON, WIDE_FILE, WIDE_BALANCED, TRI_FULL, TRI_HALF, TRI_EARLY, TRI_LIGHT, TRI_TRIM, TRI_SLIM,
-	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, POLICY_COUNT
+	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, POLICY_COUNT
 };
 static const char *const policies[] = {
 	"anon", "file", "balanced", "plan-anon", "plan-file", "plan-balanced", "plan-only",
 	"wide-anon", "wide-file", "wide-balanced", "tri-full", "tri-half", "tri-early", "tri-light", "tri-trim", "tri-slim",
-	"quad-full", "quad-half", "tail-full", "tail-half"
+	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half"
 };
 static const char *const names[] = {"anon", "file", "active", "active_anon"};
 
@@ -188,7 +189,7 @@ static void staged(uint64_t gen, const struct up_batch_offer *q, struct reply r,
 }
 
 static int report(uint64_t gen, const char *reason, unsigned waits,
-		  const struct up_tail_result *ledger, unsigned classes, int tail)
+		  const struct up_tail_result *ledger, unsigned classes, enum policy p)
 {
 	const struct up_quad_result *result = &ledger->quad;
 	const struct up_quota_result *q = &result->tri.base;
@@ -218,7 +219,7 @@ static int report(uint64_t gen, const char *reason, unsigned waits,
 		}
 		out += r->pageout;
 	}
-	if (tail) {
+	if (p >= TAIL_FULL) {
 		const struct up_age_row *a = &ledger->tail;
 
 		printf("QD_TAIL gen=%" PRIu64 " calls=%u before=%u assigned=%u taken=%u "
@@ -236,6 +237,11 @@ static int report(uint64_t gen, const char *reason, unsigned waits,
 	printf("QD_DONE gen=%" PRIu64 " pageout=%u\n", gen, out);
 	if (ferror(stdout))
 		return EIO;
+	if (p == BG_HALF) {
+		for (unsigned k = 0; k < classes; k++)
+			if (stats[k]->direct || stats[k]->kswapd != stats[k]->taken)
+				return EPROTO;
+	}
 	return q->overflow || q->count > 64 ? EOVERFLOW : 0;
 }
 
@@ -277,6 +283,17 @@ static int stop_pipe(void)
 }
 
 enum event { TIMER, STOP, PRI };
+
+/* The retired ticket is closed. Only the latched stop pipe can wake us. */
+static int wait_stop(int sig)
+{
+	struct pollfd fd = { .fd = sig, .events = POLLIN };
+
+	while (poll(&fd, 1, -1) < 0)
+		if (errno != EINTR)
+			return errno;
+	return fd.revents & POLLIN ? 0 : EIO;
+}
 
 static int wait_event(int ep, int sig, int64_t until, enum event *why)
 {
@@ -353,7 +370,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p)
 		int64_t start = now_ms();
 		if (start < 0)
 			return errno;
-		int fd = ioctl(ctl, p >= TAIL_FULL ? UP_PRE_BIND_TAIL :
+		int fd = ioctl(ctl, p == BG_HALF ? UP_PRE_BIND_BG_TAIL :
+			       p >= TAIL_FULL ? UP_PRE_BIND_TAIL :
 			       r.age_anon ? UP_PRE_BIND_QUAD :
 			       p >= TRI_TRIM ? UP_PRE_BIND_BUDGET :
 			       p >= TRI_EARLY ? UP_PRE_BIND_EARLY :
@@ -400,12 +418,17 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p)
 			return err;
 		if (rc)
 			return rc;
-		rc = report(gen, reasons[why], waits, &result, r.offers / r.windows,
-			    p >= TAIL_FULL);
+		rc = report(gen, reasons[why], waits, &result, r.offers / r.windows, p);
 		if (rc)
 			return rc;
 		if (why == STOP)
 			break;
+		if (p == BG_HALF && gen == 2) {
+			rc = wait_stop(sig);
+			if (rc)
+				return rc;
+			break;
+		}
 		next = 0;
 		/* Give the native pass that ended this plan a head start.
 		 * This is a cooldown, not a completion notification.
@@ -439,7 +462,7 @@ int main(int argc, char **argv)
 		;
 	if (argc != 5 || !path || !name || p >= POLICY_COUNT) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

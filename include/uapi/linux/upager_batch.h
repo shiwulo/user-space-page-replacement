@@ -188,6 +188,8 @@ struct up_quad_result {
  * Its consumption is included in quad.active_anon, not in scan rows.
  */
 #define UP_PRE_BIND_TAIL _IOW(0xb7, 34, __s32)
+/* Global kswapd only, scoped to the bound non-root lruvec. */
+#define UP_PRE_BIND_BG_TAIL _IOW(0xb7, 36, __s32)
 struct up_tail_result {
 	struct up_quad_result quad;
 	struct up_age_row tail;

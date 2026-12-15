@@ -96,7 +96,17 @@ static bool ub_quota_valid(const u16 *anon, const u16 *file,
 	return true;
 }
 
-/* Called with the ticket lock held after checking the direct route. */
+/* Global direct reclaim cannot consume a background nomination. */
+static bool ub_mix_route(struct scan_control *sc, struct mem_cgroup *memcg)
+{
+	if (lru_gen_enabled() || sc->proactive || !memcg || mem_cgroup_is_root(memcg))
+		return false;
+	if (current_is_kswapd())
+		return !sc->target_mem_cgroup && !cgroup_reclaim(sc);
+	return sc->target_mem_cgroup == memcg;
+}
+
+/* Called with the ticket lock held after checking the reclaim route. */
 static bool ub_quota_take(struct ub_ticket *t, struct scan_control *sc,
 			  unsigned long *nr, const unsigned long *caps)
 {
@@ -181,7 +191,10 @@ static noinline unsigned long ub_quota_run(struct ub_ticket *t, struct lruvec *l
 	if (!isolated)
 		got = 0;
 	s->taken += n;
-	s->direct += n;
+	if (t->background)
+		s->kswapd += n;
+	else
+		s->direct += n;
 	s->queued -= n;
 	s->isolated += isolated;
 	s->reclaimed += got;
@@ -227,7 +240,10 @@ static noinline void ub_quota_age(struct ub_ticket *t, struct lruvec *lv,
 		}
 	}
 	active->taken += n;
-	active->direct += n;
+	if (t->background)
+		active->kswapd += n;
+	else
+		active->direct += n;
 	active->queued -= n;
 	active->isolated += isolated;
 	row->taken += n;
@@ -268,13 +284,13 @@ static noinline bool ub_quota_tail(struct lruvec *lv, struct scan_control *sc,
 	unsigned int n;
 
 	BUILD_BUG_ON(SWAP_CLUSTER_MAX > 512);
-	if (!weighted || lru_gen_enabled() || sc->proactive || current_is_kswapd() ||
-	    !memcg || sc->target_mem_cgroup != memcg || !sc->may_swap ||
+	if (!weighted || !ub_mix_route(sc, memcg) || !sc->may_swap ||
 	    !sc->may_unmap || !sc->may_writepage || !(sc->gfp_mask & __GFP_IO) ||
 	    mem_cgroup_get_nr_swap_pages(memcg) <= 0 || !spin_trylock(&ub_ticket_lock))
 		return false;
 	t = ub_live;
-	if (!t || !t->committed || !t->quota || !t->quota->tail ||
+	if (!t || t->background != !!current_is_kswapd() ||
+	    !t->committed || !t->quota || !t->quota->tail ||
 	    t->memcg != memcg || css_is_dying(&memcg->css) || t->retired ||
 	    t->expired || time_after_eq(jiffies, t->deadline))
 		goto skip;

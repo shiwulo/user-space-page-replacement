@@ -8,6 +8,16 @@ from check_quota_daemon import POLICIES, PLANS, WIDE, TRI, verify_text
 
 
 class TestQuotaDaemon(unittest.TestCase):
+    def test_bg_route(self):
+        log = self.logs["bg-half"]
+        for count in (47, 144):
+            old = f"direct=0 kswapd={count} "
+            self.assertIn(old, log)
+            with self.assertRaises(ValueError):
+                verify_text(log.replace(old, f"direct={count} kswapd=0 ", 1), "bg-half")
+        with self.assertRaises(ValueError):
+            verify_text(log.replace("policy=bg-half", "policy=tail-half"), "tail-half")
+
     def test_tail_rows(self):
         log = self.logs["tail-half"]
         for old, new in (("calls=2 ", "calls=1 "), ("before=64 assigned=32", "before=64 assigned=64"),

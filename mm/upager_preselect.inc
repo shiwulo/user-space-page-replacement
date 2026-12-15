@@ -858,7 +858,8 @@ static const struct file_operations ub_bound_ops = {
 static int ub_install(struct mem_cgroup *memcg, struct ub_ticket *parent,
 		      enum lru_list lru, bool chain, bool background, unsigned int joint_cmd)
 {
-	bool quad = joint_cmd == UP_PRE_BIND_QUAD || joint_cmd == UP_PRE_BIND_TAIL;
+	bool tail = joint_cmd == UP_PRE_BIND_TAIL || joint_cmd == UP_PRE_BIND_BG_TAIL;
+	bool quad = joint_cmd == UP_PRE_BIND_QUAD || tail;
 	bool early = quad || joint_cmd == UP_PRE_BIND_EARLY || joint_cmd == UP_PRE_BIND_BUDGET;
 	bool tri = joint_cmd == UP_PRE_BIND_TRI || early;
 	struct file *ticket;
@@ -887,7 +888,7 @@ static int ub_install(struct mem_cgroup *memcg, struct ub_ticket *parent,
 
 		t->quota->plan = true;
 		t->quota->early = early;
-		t->quota->tail = joint_cmd == UP_PRE_BIND_TAIL;
+		t->quota->tail = tail;
 		t->quota->flexible = joint_cmd == UP_PRE_BIND_BUDGET;
 	}
 	fd_install(fd, ticket);
@@ -928,7 +929,8 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    cmd != UP_PRE_BIND_QUOTA && cmd != UP_PRE_BIND_PLAN &&
 	    cmd != UP_PRE_BIND_WIDE && cmd != UP_PRE_BIND_TRI &&
 	    cmd != UP_PRE_BIND_EARLY && cmd != UP_PRE_BIND_BUDGET &&
-	    cmd != UP_PRE_BIND_QUAD && cmd != UP_PRE_BIND_TAIL && cmd != UP_PRE_FILE_BUSY)
+	    cmd != UP_PRE_BIND_QUAD && cmd != UP_PRE_BIND_TAIL &&
+	    cmd != UP_PRE_BIND_BG_TAIL && cmd != UP_PRE_FILE_BUSY)
 		return -ENOTTY;
 	if (!(ctl->f_mode & FMODE_WRITE) || !capable(CAP_SYS_ADMIN))
 		return -EPERM;
@@ -948,6 +950,9 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    (current->mm && mm_match_cgroup(current->mm, memcg)))
 		goto put_css;
 	switch (cmd) {
+	case UP_PRE_BIND_BG_TAIL:
+		rc = ub_install(memcg, NULL, LRU_INACTIVE_ANON, false, true, cmd);
+		break;
 	case UP_PRE_BIND_MIX:
 	case UP_PRE_BIND_TAIL:
 	case UP_PRE_BIND_QUAD:
@@ -1143,8 +1148,7 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 
 	if (age_only && (!nr[LRU_ACTIVE_FILE] || !(sc->may_deactivate & DEACTIVATE_FILE)))
 		return NULL;
-	if (lru_gen_enabled() || sc->proactive || current_is_kswapd() ||
-	    !memcg || sc->target_mem_cgroup != memcg)
+	if (!ub_mix_route(sc, memcg))
 		return NULL;
 	eligible = fractional && (age_only || (caps[0] && caps[1])) &&
 		   a <= 512 && f <= 512 && a + f <= 512 &&
@@ -1154,7 +1158,8 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 	if (!spin_trylock(&ub_ticket_lock))
 		return NULL;
 	t = ub_live;
-	if (!t || (!t->mixed && !t->quota) || !t->committed || !t->stats.queued ||
+	if (!t || t->background != !!current_is_kswapd() ||
+	    (!t->mixed && !t->quota) || !t->committed || !t->stats.queued ||
 	    t->memcg != memcg || css_is_dying(&memcg->css) || t->retired ||
 	    t->expired || time_after_eq(jiffies, t->deadline))
 		goto skip;
