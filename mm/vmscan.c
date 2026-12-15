@@ -6201,7 +6201,8 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	 */
 	if (sc->max_charge && !READ_ONCE(ub_live) && !lru_gen_enabled() &&
 	    sc->nr_reclaimed < nr_to_reclaim) {
-		unsigned long progress = ub_ring_reclaim(lruvec, sc, NULL);
+		unsigned long progress = ub_ring_reclaim(lruvec, sc, NULL,
+							 nr_to_reclaim - sc->nr_reclaimed);
 
 		ub_path(true, "route=direct prior=%lu goal=%lu freed=%lu satisfied=%u",
 			sc->nr_reclaimed, nr_to_reclaim, progress,
@@ -6241,7 +6242,7 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	 */
 	if (current_is_kswapd() && !mixed && !READ_ONCE(ub_live) &&
 	    !lru_gen_enabled() && (nr[LRU_INACTIVE_FILE] || nr[LRU_INACTIVE_ANON]))
-		nr_reclaimed += ub_ring_reclaim(lruvec, sc, &bg);
+		nr_reclaimed += ub_ring_reclaim(lruvec, sc, &bg, 0);
 #endif
 
 	/*

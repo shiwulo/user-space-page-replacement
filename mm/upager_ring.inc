@@ -44,6 +44,7 @@ struct ub_drain {
 	u64 seq;
 	unsigned long expires;
 	u32 pending;
+	bool paired;
 	u16 slot[UP_MGLRU_BATCH];
 	swp_entry_t entry[UP_MGLRU_BATCH];
 };
@@ -370,8 +371,9 @@ static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	struct ub_mglru_scope *s = b->scope;
 	bool arm = cmd == UP_RING_ARM || cmd == UP_RING_ARM_SWAP ||
 		   cmd == UP_RING_ARM_BG || cmd == UP_RING_ARM_BG_SWAP ||
-		   cmd == UP_RING_ARM_FILE_RUN || cmd == UP_RING_ARM_SWAP_SPARE;
-	struct up_ring_swap_spare swap = {};
+		   cmd == UP_RING_ARM_FILE_RUN || cmd == UP_RING_ARM_SWAP_SPARE ||
+		   cmd == UP_RING_ARM_SWAP_FILE;
+	u32 spare = U32_MAX, file_spare = 0;
 	u32 used, posted, sq_tail;
 	u32 index = 0, batches = 0, marked = 0;
 	bool rejoin = false;
@@ -460,10 +462,24 @@ static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		goto out;
 	}
 	if (cmd == UP_RING_ARM_SWAP_SPARE) {
+		struct up_ring_swap_spare swap;
+
 		if (copy_from_user(&swap, (void __user *)arg, sizeof(swap)))
 			return -EFAULT;
 		if (swap.reserved)
 			return -EINVAL;
+		spare = swap.slot;
+	} else if (cmd == UP_RING_ARM_SWAP_FILE) {
+		struct up_ring_swap_file pair;
+
+		if (copy_from_user(&pair, (void __user *)arg, sizeof(pair)))
+			return -EFAULT;
+		if ((pair.flags & ~UP_RING_SWAP_FILE_SPARE) || (!pair.flags && pair.slot) ||
+		    pair.slot >= UP_MGLRU_PAGES || pair.reserved)
+			return -EINVAL;
+		file_spare = pair.file_spare;
+		if (pair.flags)
+			spare = pair.slot;
 	} else if (arg) {
 		return -EINVAL;
 	}
@@ -486,6 +502,8 @@ static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		rc = -ESTALE;
 	} else if (used > UP_RING_CQ_SIZE || posted > UP_RING_SQ_SIZE) {
 		rc = -EINVAL;
+	} else if (cmd == UP_RING_DRAIN && b->drain.pending && b->drain.paired && used) {
+		rc = -EBUSY;
 	} else if (cmd == UP_RING_RESYNC) {
 		if (used) {
 			rc = -EBUSY;
@@ -495,7 +513,7 @@ static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	} else if (b->cq->flags & UP_RING_OVERFLOW) {
 		rc = -ENOSPC;
 	} else if (arm) {
-		rc = ub_ring_arm(file, UP_RING_CQ_SIZE - used, posted, cmd, swap.slot);
+		rc = ub_ring_arm(file, UP_RING_CQ_SIZE - used, posted, cmd, spare, file_spare);
 		ub_path(true, "route=arm op=%u posted=%u rc=%d", _IOC_NR(cmd), posted, rc);
 	} else if (cmd == UP_RING_ENTER || cmd == UP_RING_DRAIN) {
 		rc = ub_ring_enter(b, UP_RING_CQ_SIZE - used, posted, cmd == UP_RING_DRAIN);
@@ -513,7 +531,8 @@ out:
 	     cmd == UP_RING_ARM_FILE_RUN || cmd == UP_RING_PEEK_RUN ||
 	     cmd == UP_RING_REPLACE_RUN || cmd == UP_RING_REPLACE_TRIM ||
 	     cmd == UP_RING_COOL_RUN || cmd == UP_RING_REPLACE_SPARE ||
-	     cmd == UP_RING_ARM_SWAP || cmd == UP_RING_ARM_SWAP_SPARE || cmd == UP_RING_DRAIN))
+	     cmd == UP_RING_ARM_SWAP || cmd == UP_RING_ARM_SWAP_SPARE ||
+	     cmd == UP_RING_ARM_SWAP_FILE || cmd == UP_RING_DRAIN))
 		ub_trace_file_cmd(b, cmd, rc, index, batches, marked);
 	mutex_unlock(&s->region->lock);
 	if (rejoin)

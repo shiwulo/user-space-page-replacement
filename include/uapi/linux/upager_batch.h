@@ -827,7 +827,31 @@ struct up_ring_swap_spare {
 	__u32 slot, reserved;
 };
 #define UP_RING_ARM_SWAP_SPARE _IOW(0xb7, 135, struct up_ring_swap_spare)
-/* After ARM_SWAP, ARM_BG_SWAP or ARM_SWAP_SPARE and before refreshing,
+/* One direct claim, two SQ commands from the same cold inventory. First
+ * submit anonymous slots, then a read-only file list in priority order.
+ * Each has 1..32 distinct slots. Optional spare requires 32 anon slots
+ * and follows ARM_SWAP_SPARE rules. With flags zero, slot must be zero.
+ * A nonzero file_spare is a distinct cold file slot. It requires 32
+ * submitted file entries. Only a full 32-entry file prefix can use it
+ * for a matching young last entry. In that case the second DONE carries
+ * the raw file slot in spare_slot and bit 31 refers to the substitute.
+ *
+ * Two DONEs are published together with state 2 and slot 0, then 1.
+ * The first follows ARM_SWAP[_SPARE]. The second covers only the file
+ * prefix needed after actual anon frees, capped at 32 minus those frees
+ * and the outstanding direct goal. A successful file count can be zero.
+ * Errors carry the submitted count without masks. If the first fails
+ * both report its error. File failure never erases the anonymous DONE.
+ * DRAIN remains anonymous only. For a pending receipt advance cq_head
+ * past both DONEs before DRAIN or it returns -EBUSY without consuming SQ.
+ */
+#define UP_RING_SWAP_FILE_SPARE (1U << 0)
+struct up_ring_swap_file {
+	__u32 slot, flags;
+	__u32 file_spare, reserved;
+};
+#define UP_RING_ARM_SWAP_FILE _IOW(0xb7, 136, struct up_ring_swap_file)
+/* After ARM_SWAP, ARM_BG_SWAP, ARM_SWAP_SPARE or ARM_SWAP_FILE and before refreshing,
  * DRAIN accepts one SQ command with the same seq and a nonempty subset
  * of submitted but unreclaimed logical slots, in any caller-chosen
  * order without duplicates. The first valid request
@@ -869,7 +893,8 @@ struct up_ring_swap_spare {
  * before RESYNC. Successful RESYNC drops outstanding SQ commands
  * without DONE and publishes a new full inventory. Ring ioctls take a
  * zero argument except CHECK_SCOPE, PEEK, REPLACE, PEEK_RUN, REPLACE_RUN,
- * REPLACE_TRIM, COOL_RUN, REPLACE_SPARE and ARM_SWAP_SPARE take pointers.
+ * REPLACE_TRIM, COOL_RUN, REPLACE_SPARE, ARM_SWAP_SPARE and ARM_SWAP_FILE
+ * take pointers.
  */
 struct up_ring_event {
 	__aligned_u64 seq;

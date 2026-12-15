@@ -1991,7 +1991,7 @@ static int ub_swap_spare_arm(struct ub_ring_fixture *f, u32 spare)
 	int rc;
 
 	mutex_lock(&f->region.lock);
-	rc = ub_ring_arm(&f->file, UP_RING_CQ_SIZE, f->sq.tail, UP_RING_ARM_SWAP_SPARE, spare);
+	rc = ub_ring_arm(&f->file, UP_RING_CQ_SIZE, f->sq.tail, UP_RING_ARM_SWAP_SPARE, spare, 0);
 	mutex_unlock(&f->region.lock);
 	return rc;
 }
@@ -2093,6 +2093,292 @@ static void ub_ring_test_swap_stale(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, f->ring.drain.pending, 0U);
 }
 
+static void ub_pair_setup(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct up_mglru_apply *req = &f->sq.cmd[1];
+
+	ub_swap_spare_setup(test);
+	f->scope.seq = 42;
+	req->seq = 42;
+	req->count = UP_MGLRU_BATCH;
+	for (unsigned int i = 0; i < req->count; i++)
+		req->slot[i] = UP_MGLRU_PAGES + i;
+	bitmap_set(f->scope.eligible, UP_MGLRU_PAGES, UP_MGLRU_BATCH);
+	f->sq.tail = 2;
+}
+
+static int ub_pair_arm_file(struct ub_ring_fixture *f, u32 free, u32 spare, u32 file_spare)
+{
+	int rc;
+
+	mutex_lock(&f->region.lock);
+	rc = ub_ring_arm(&f->file, free, f->sq.tail - f->ring.cq->sq_head,
+			 UP_RING_ARM_SWAP_FILE, spare, file_spare);
+	mutex_unlock(&f->region.lock);
+	return rc;
+}
+
+static int ub_pair_arm(struct ub_ring_fixture *f, u32 free, u32 spare)
+{
+	return ub_pair_arm_file(f, free, spare, 0);
+}
+
+static void ub_ring_test_pair_invalid(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct up_mglru_apply *req = &f->sq.cmd[1];
+
+	ub_pair_setup(test);
+	KUNIT_EXPECT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_ARM_SWAP_FILE, 0), -EFAULT);
+	f->sq.tail = 1;
+	KUNIT_EXPECT_EQ(test, ub_pair_arm(f, 2, 0), -EINVAL);
+	f->sq.tail = 3;
+	KUNIT_EXPECT_EQ(test, ub_pair_arm(f, 2, 0), -EINVAL);
+	f->sq.tail = 2;
+	req->seq++;
+	KUNIT_EXPECT_EQ(test, ub_pair_arm(f, 2, 0), -ESTALE);
+	req->seq--;
+	req->slot[0] = 0;
+	KUNIT_EXPECT_EQ(test, ub_pair_arm(f, 2, 0), -EINVAL);
+	req->slot[0] = req->slot[1];
+	KUNIT_EXPECT_EQ(test, ub_pair_arm(f, 2, 0), -EINVAL);
+	req->slot[0] = UP_MGLRU_PAGES;
+	f->ring.last->state[1][0] = UP_MGLRU_YOUNG;
+	KUNIT_EXPECT_EQ(test, ub_pair_arm(f, 2, 0), -EINVAL);
+	f->ring.last->state[1][0] = 0;
+	f->ring.last->state[0][1] = UP_MGLRU_YOUNG;
+	KUNIT_EXPECT_EQ(test, ub_pair_arm(f, 2, U32_MAX), -EINVAL);
+	f->ring.last->state[0][1] = 0;
+	KUNIT_EXPECT_EQ(test, ub_pair_arm(f, 2, 32), -EINVAL);
+	KUNIT_EXPECT_EQ(test, f->scope.ready, 42ULL);
+	KUNIT_EXPECT_EQ(test, ub_pair_arm(f, 1, 0), -ENOSPC);
+	KUNIT_EXPECT_EQ(test, f->ring.cq->flags, UP_RING_OVERFLOW);
+	KUNIT_EXPECT_EQ(test, f->ring.cq->sq_head, 0U);
+	KUNIT_EXPECT_EQ(test, ub_nr_armed, 0U);
+}
+
+static void ub_ring_test_pair_wrap(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct up_ring_cq *cq = f->ring.cq;
+
+	ub_pair_setup(test);
+	f->sq.cmd[UP_RING_SQ_SIZE - 1] = f->sq.cmd[0];
+	f->sq.cmd[0] = f->sq.cmd[1];
+	f->sq.cmd[0].count = 1;
+	memset(&f->sq.cmd[0].slot[1], 0, (UP_MGLRU_BATCH - 1) * sizeof(u16));
+	f->sq.tail = 1;
+	f->sq.cq_head = cq->sq_head = cq->tail = U32_MAX;
+	KUNIT_ASSERT_EQ(test, ub_pair_arm(f, 2, U32_MAX), 0);
+	KUNIT_EXPECT_EQ(test, cq->sq_head, 1U);
+	KUNIT_EXPECT_FALSE(test, ub_ring_spare_tail(&f->job));
+	memset(f->sq.cmd, 0xff, sizeof(f->sq.cmd));
+	KUNIT_ASSERT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_CANCEL, 0), 0);
+	KUNIT_ASSERT_EQ(test, cq->tail, 1U);
+	for (unsigned int i = 0; i < 2; i++) {
+		struct up_ring_event *e = &cq->event[(U32_MAX + i) & (UP_RING_CQ_SIZE - 1)];
+
+		KUNIT_EXPECT_EQ(test, e->seq, 42ULL);
+		KUNIT_EXPECT_EQ(test, e->slot, i);
+		KUNIT_EXPECT_EQ(test, e->state, 2U);
+		KUNIT_EXPECT_EQ(test, e->done.status, -ECANCELED);
+		KUNIT_EXPECT_EQ(test, e->done.count, i ? 1U : 32U);
+		KUNIT_EXPECT_EQ(test, e->done.isolated | e->done.reclaimed, 0U);
+	}
+}
+
+static void ub_pair_claim(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct ub_ring_job *j = &f->job;
+
+	ub_pair_setup(test);
+	KUNIT_ASSERT_EQ(test, ub_pair_arm(f, 2, 0), 0);
+	memset(f->sq.cmd, 0xff, sizeof(f->sq.cmd));
+	spin_lock(&ub_job_lock);
+	ub_ring_claim(&f->ring, j->run.registry);
+	spin_unlock(&ub_job_lock);
+	KUNIT_ASSERT_EQ(test, ub_nr_armed, 0U);
+	KUNIT_EXPECT_EQ(test, ub_ring_cancel(&f->ring), -EBUSY);
+	ub_ring_switch_spare(&f->ring);
+	/* One immediate free and a deferred write to slot zero. */
+	j->result.isolated = BIT(0) | BIT(31);
+	j->result.reclaimed = BIT(0);
+	j->result.pageout = BIT(31);
+	j->cap.entry[31].val = 777;
+	j->target[0].removed = true;
+	j->target[31].removed = true;
+	f->scope.generation += 2;
+}
+
+static void ub_ring_test_pair_prefix(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct ub_ring_job *j = &f->job;
+	struct up_ring_event *e = f->ring.cq->event;
+	struct up_mglru_apply drain = { .seq = 42, .count = 1 };
+	u8 index[UP_MGLRU_BATCH] = {};
+
+	ub_pair_claim(test);
+	KUNIT_ASSERT_EQ(test, ub_ring_to_file(&f->ring, 5), 0);
+	KUNIT_EXPECT_EQ(test, f->ring.cq->tail, 0U);
+	KUNIT_EXPECT_EQ(test, ub_ring_phase(&f->ring), UB_JOB_RUNNING);
+	KUNIT_EXPECT_EQ(test, f->ring.armed_generation, f->scope.generation);
+	KUNIT_EXPECT_FALSE(test, j->anon || j->cap.userspace_drain || ub_ring_spare_tail(j));
+	KUNIT_EXPECT_EQ(test, j->req.count, 4U);
+	KUNIT_EXPECT_EQ(test, j->req.slot[3], UP_MGLRU_PAGES + 3U);
+	KUNIT_EXPECT_EQ(test, j->target[3].addr, f->region.file_start + 3 * PAGE_SIZE);
+	KUNIT_EXPECT_EQ(test, j->result.reclaimed | j->result.pageout, 0U);
+	j->result.isolated = j->result.reclaimed = 15;
+	ub_ring_complete(&f->ring, 0);
+	KUNIT_ASSERT_EQ(test, f->ring.cq->tail, 2U);
+	KUNIT_EXPECT_EQ(test, e[0].spare_slot, UP_RING_ANON_SPARE);
+	KUNIT_EXPECT_EQ(test, e[0].done.reclaimed, BIT(0));
+	KUNIT_EXPECT_EQ(test, e[0].done.pageout, BIT(31));
+	KUNIT_EXPECT_EQ(test, e[1].done.count, 4U);
+	KUNIT_EXPECT_EQ(test, e[1].done.reclaimed, 15U);
+	KUNIT_EXPECT_EQ(test, e[1].spare_slot, 0U);
+	KUNIT_ASSERT_EQ(test, ub_drain_validate(&f->ring, &drain, index), 0);
+	KUNIT_EXPECT_EQ(test, index[0], 31U);
+	KUNIT_EXPECT_EQ(test, f->ring.drain.entry[31].val, 777UL);
+}
+
+static void ub_ring_test_pair_satisfied(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct up_ring_event *e = &f->ring.cq->event[1];
+
+	ub_pair_claim(test);
+	KUNIT_ASSERT_EQ(test, ub_ring_to_file(&f->ring, 1), 0);
+	KUNIT_EXPECT_EQ(test, f->job.req.count, 0U);
+	ub_ring_complete(&f->ring, 0);
+	KUNIT_EXPECT_EQ(test, e->done.count, 0U);
+	KUNIT_EXPECT_EQ(test, e->done.status, 0);
+	KUNIT_EXPECT_EQ(test, f->ring.drain.pending, BIT(31));
+}
+
+static void ub_ring_test_pair_stale(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct up_ring_event *e = f->ring.cq->event;
+
+	ub_pair_claim(test);
+	f->scope.generation++;
+	KUNIT_ASSERT_EQ(test, ub_ring_to_file(&f->ring, 32), -ESTALE);
+	ub_ring_complete(&f->ring, -ESTALE);
+	KUNIT_EXPECT_EQ(test, f->ring.drain.pending, 0U);
+	KUNIT_EXPECT_EQ(test, e[0].done.status, 0);
+	KUNIT_EXPECT_EQ(test, e[0].done.reclaimed, 1U);
+	KUNIT_EXPECT_EQ(test, e[1].done.status, -ESTALE);
+	KUNIT_EXPECT_EQ(test, e[1].done.count, 32U);
+	KUNIT_EXPECT_EQ(test, e[1].done.reclaimed, 0U);
+}
+
+static void ub_ring_test_pair_cap(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+
+	ub_pair_claim(test);
+	KUNIT_ASSERT_EQ(test, ub_ring_to_file(&f->ring, ULONG_MAX), 0);
+	KUNIT_EXPECT_EQ(test, f->job.req.count, 31U);
+	ub_ring_complete(&f->ring, -EAGAIN);
+	KUNIT_EXPECT_EQ(test, f->ring.cq->event[1].done.status, -EAGAIN);
+	KUNIT_EXPECT_EQ(test, f->ring.cq->event[1].done.count, 32U);
+	KUNIT_EXPECT_EQ(test, f->ring.drain.pending, BIT(31));
+}
+
+static void ub_ring_test_pair_file_bounds(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	unsigned int slot = UP_MGLRU_PAGES + UP_MGLRU_BATCH;
+
+	ub_pair_setup(test);
+	KUNIT_EXPECT_EQ(test, ub_pair_arm_file(f, 2, 0, 1), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ub_pair_arm_file(f, 2, 0, slot - 1), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ub_pair_arm_file(f, 2, 0, U32_MAX), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ub_pair_arm_file(f, 2, 0, slot), -EINVAL);
+	__set_bit(slot, f->scope.eligible);
+	f->ring.last->state[1][UP_MGLRU_BATCH] = UP_MGLRU_YOUNG;
+	KUNIT_EXPECT_EQ(test, ub_pair_arm_file(f, 2, 0, slot), -EINVAL);
+	f->ring.last->state[1][UP_MGLRU_BATCH] = 0;
+	f->sq.cmd[1].count--;
+	f->sq.cmd[1].slot[31] = 0;
+	KUNIT_EXPECT_EQ(test, ub_pair_arm_file(f, 2, 0, slot), -EINVAL);
+	KUNIT_EXPECT_EQ(test, f->ring.cq->sq_head, 0U);
+	KUNIT_EXPECT_EQ(test, ub_ring_phase(&f->ring), UB_JOB_IDLE);
+}
+
+static void ub_pair_spares(struct kunit *test, unsigned int need)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct ub_ring_job *j = &f->job;
+	struct up_ring_event *e = f->ring.cq->event;
+	unsigned int slot = UP_MGLRU_PAGES + UP_MGLRU_BATCH;
+
+	ub_pair_setup(test);
+	__set_bit(slot, f->scope.eligible);
+	KUNIT_ASSERT_EQ(test, ub_pair_arm_file(f, 2, 0, slot), 0);
+	spin_lock(&ub_job_lock);
+	ub_ring_claim(&f->ring, j->run.registry);
+	spin_unlock(&ub_job_lock);
+	ub_ring_switch_spare(&f->ring);
+	j->result.isolated = j->result.pageout = BIT(31);
+	j->target[31].removed = true;
+	j->cap.entry[31].val = 77;
+	f->scope.generation++;
+	KUNIT_ASSERT_EQ(test, ub_ring_to_file(&f->ring, need), 0);
+	KUNIT_EXPECT_EQ(test, j->req.count, need);
+	KUNIT_EXPECT_EQ(test, ub_ring_spare_tail(j), need == 32);
+	if (need == 32) {
+		ub_ring_switch_spare(&f->ring);
+		KUNIT_EXPECT_EQ(test, j->req.slot[31], slot);
+		KUNIT_EXPECT_EQ(test, j->target[31].addr, f->region.file_start + 32 * PAGE_SIZE);
+		KUNIT_EXPECT_EQ(test, j->run.cmd[0].slot[31], slot - 1);
+	}
+	j->result.isolated = j->result.reclaimed = BIT(need - 1);
+	ub_ring_complete(&f->ring, 0);
+	KUNIT_EXPECT_EQ(test, e[0].spare_slot, UP_RING_ANON_SPARE);
+	KUNIT_EXPECT_EQ(test, e[1].spare_slot, need == 32 ? slot : 0U);
+	KUNIT_EXPECT_EQ(test, e[1].done.reclaimed, BIT(need - 1));
+	KUNIT_EXPECT_EQ(test, f->ring.drain.pending, BIT(31));
+	KUNIT_EXPECT_EQ(test, f->ring.drain.slot[31], 0U);
+}
+
+static void ub_ring_test_pair_two_spares(struct kunit *test)
+{
+	ub_pair_spares(test, 32);
+}
+
+static void ub_ring_test_pair_short_spare(struct kunit *test)
+{
+	ub_pair_spares(test, 31);
+}
+
+static void ub_ring_test_pair_ack(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct up_ring_cq *cq = f->ring.cq;
+
+	ub_pair_claim(test);
+	KUNIT_ASSERT_EQ(test, ub_ring_to_file(&f->ring, 32), 0);
+	ub_ring_complete(&f->ring, 0);
+	f->sq.cmd[2] = (struct up_mglru_apply){ .seq = 42, .count = 1 };
+	f->sq.tail = 3;
+	for (unsigned int n = 0; n < 2; n++) {
+		f->sq.cq_head = n;
+		KUNIT_EXPECT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_DRAIN, 0), -EBUSY);
+		KUNIT_EXPECT_EQ(test, cq->sq_head, 2U);
+		KUNIT_EXPECT_EQ(test, f->ring.drain.pending, BIT(31));
+	}
+	f->sq.cq_head = 2;
+	KUNIT_EXPECT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_DRAIN, 0), 0);
+	KUNIT_EXPECT_EQ(test, cq->sq_head, 3U);
+	/* The mock mm has no users. DRAIN was consumed but could not walk. */
+	KUNIT_EXPECT_EQ(test, cq->event[2].done.status, -ESTALE);
+	KUNIT_EXPECT_EQ(test, f->ring.drain.pending, 0U);
+}
+
 static void ub_ring_test_spare_race(struct kunit *test)
 {
 	struct ub_ring_fixture *f = test->priv;
@@ -2133,6 +2419,16 @@ static struct kunit_case ub_ring_test_cases[] = {
 	KUNIT_CASE(ub_ring_test_swap_inventory),
 	KUNIT_CASE(ub_ring_test_swap_zero),
 	KUNIT_CASE(ub_ring_test_swap_stale),
+	KUNIT_CASE(ub_ring_test_pair_invalid),
+	KUNIT_CASE(ub_ring_test_pair_wrap),
+	KUNIT_CASE(ub_ring_test_pair_prefix),
+	KUNIT_CASE(ub_ring_test_pair_satisfied),
+	KUNIT_CASE(ub_ring_test_pair_stale),
+	KUNIT_CASE(ub_ring_test_pair_cap),
+	KUNIT_CASE(ub_ring_test_pair_file_bounds),
+	KUNIT_CASE(ub_ring_test_pair_two_spares),
+	KUNIT_CASE(ub_ring_test_pair_short_spare),
+	KUNIT_CASE(ub_ring_test_pair_ack),
 	KUNIT_CASE(ub_ring_test_spare_race),
 	KUNIT_CASE(ub_ring_test_cool_set),
 	KUNIT_CASE(ub_ring_test_cool_cursor),

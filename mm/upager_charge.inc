@@ -17,7 +17,10 @@ struct ub_file_run {
 
 struct ub_ring_job {
 	unsigned long expires;
-	bool anon, background;
+	bool anon, background, paired;
+	u16 file_spare;
+	/* In a pair run.nr stays zero. Only cmd[0] holds the file backup. */
+	struct up_mglru_result first;
 	struct ub_file_run run;
 	struct up_mglru_apply req;
 	unsigned int scanned;
@@ -128,13 +131,54 @@ static int ub_ring_swap_spare(struct ub_ring *b, u32 spare)
 	return 0;
 }
 
-static int ub_ring_arm(struct file *file, u32 free, u32 posted, unsigned int cmd, u32 spare)
+static int ub_ring_pair_snapshot(struct ub_ring *b, u32 head, u32 spare)
+{
+	struct ub_ring_job *j = b->job;
+	struct up_mglru_apply *file = &j->run.cmd[0];
+	unsigned int i;
+	int rc;
+
+	if (j->req.seq != b->last->seq)
+		return -ESTALE;
+	for (i = 0; i < j->req.count; i++) {
+		u16 slot = j->req.slot[i];
+
+		if (slot >= b->last->pages[0] || (b->last->state[0][slot] & UP_MGLRU_YOUNG))
+			return -EINVAL;
+	}
+	memcpy(file, &b->sq->cmd[(head + 1) & (UP_RING_SQ_SIZE - 1)], sizeof(*file));
+	barrier();
+	rc = ub_mglru_validate_seq(b->scope, file, j->req.seq);
+	if (rc)
+		return rc;
+	if (spare) {
+		unsigned int idx = spare - UP_MGLRU_PAGES;
+
+		if (file->count != UP_MGLRU_BATCH || idx >= b->last->pages[1] ||
+		    !test_bit(spare, b->scope->eligible) ||
+		    (b->last->state[1][idx] & UP_MGLRU_YOUNG))
+			return -EINVAL;
+	}
+	for (i = 0; i < file->count; i++) {
+		unsigned int idx = file->slot[i] - UP_MGLRU_PAGES;
+
+		if (idx >= b->last->pages[1] || file->slot[i] == spare ||
+		    (b->last->state[1][idx] & UP_MGLRU_YOUNG))
+			return -EINVAL;
+	}
+	j->file_spare = spare;
+	return 0;
+}
+
+static int ub_ring_arm(struct file *file, u32 free, u32 posted, unsigned int cmd,
+		       u32 spare, u32 file_spare)
 {
 	struct ub_ring *b = file->private_data;
 	struct ub_mglru_scope *s = b->scope;
 	struct ub_ring_job *j = b->job;
 	u32 head = b->cq->sq_head;
 	u32 nr = cmd == UP_RING_ARM_FILE_RUN ? posted : 1;
+	bool pair = cmd == UP_RING_ARM_SWAP_FILE;
 	unsigned long flags;
 	unsigned int i, pos = ARRAY_SIZE(ub_armed);
 	int rc;
@@ -143,22 +187,27 @@ static int ub_ring_arm(struct file *file, u32 free, u32 posted, unsigned int cmd
 		return -EAGAIN;
 	if (cmd == UP_RING_ARM_SWAP_SPARE && posted != 1)
 		return -EINVAL;
+	if (pair && posted != 2)
+		return -EINVAL;
 	if (nr > UP_RING_FILE_RUN_MAX)
 		return -E2BIG;
-	if (free < nr)
+	if (free < nr + pair)
 		return ub_ring_overflow(b);
 	if (lru_gen_enabled())
 		return -EOPNOTSUPP;
 	/* A previous completion may have beaten its delayed timeout. */
 	cancel_delayed_work_sync(&b->timeout);
 	memset(j, 0, sizeof(*j));
-	j->anon = cmd == UP_RING_ARM_SWAP || cmd == UP_RING_ARM_BG_SWAP ||
+	j->paired = pair;
+	j->anon = pair || cmd == UP_RING_ARM_SWAP || cmd == UP_RING_ARM_BG_SWAP ||
 		  cmd == UP_RING_ARM_SWAP_SPARE;
 	j->background = cmd == UP_RING_ARM_BG || cmd == UP_RING_ARM_BG_SWAP;
 	if (cmd == UP_RING_ARM_FILE_RUN)
 		j->run.nr = nr;
 	rc = ub_ring_snapshot(b, head, nr);
-	if (!rc && cmd == UP_RING_ARM_SWAP_SPARE)
+	if (!rc && pair)
+		rc = ub_ring_pair_snapshot(b, head, file_spare);
+	if (!rc && (cmd == UP_RING_ARM_SWAP_SPARE || (pair && spare != U32_MAX)))
 		rc = ub_ring_swap_spare(b, spare);
 	if (rc)
 		return rc;
@@ -197,7 +246,7 @@ static int ub_ring_arm(struct file *file, u32 free, u32 posted, unsigned int cmd
 		WRITE_ONCE(b->phase, UB_JOB_ARMED);
 		ub_armed[pos] = file;
 		WRITE_ONCE(ub_nr_armed, ub_nr_armed + 1);
-		smp_store_release(&b->cq->sq_head, head + nr);
+		smp_store_release(&b->cq->sq_head, head + nr + pair);
 	}
 	spin_unlock_irqrestore(&s->change_lock, flags);
 out:
@@ -241,6 +290,7 @@ static void ub_drain_record(struct ub_ring *b, int status)
 	if (!d->pending)
 		return;
 	d->seq = res->seq;
+	d->paired = j->paired;
 	d->expires = jiffies + 10 * HZ;
 	s->watch.count = 0;
 	for (i = 0; i < res->count; i++)
@@ -298,6 +348,57 @@ finished:
 	return false;
 }
 
+/* Preserve the first result and install its DRAIN watch before any
+ * file unmap. Advance generation only across our own exact CLEARs.
+ * No new publication, lock handoff, or registry lookup between lists.
+ */
+static int ub_ring_to_file(struct ub_ring *b, unsigned long need)
+{
+	struct ub_mglru_scope *s = b->scope;
+	struct ub_ring_job *j = b->job;
+	unsigned int freed = hweight32(j->result.reclaimed);
+	unsigned int i, removed = 0;
+	unsigned long flags;
+	int rc = 0;
+
+	j->first = j->result;
+	for (i = 0; i < j->req.count; i++)
+		removed += j->target[i].removed;
+	spin_lock_irqsave(&s->change_lock, flags);
+	ub_drain_record(b, 0);
+	if (s->invalidating || READ_ONCE(s->stale) ||
+	    s->generation - b->armed_generation != removed)
+		rc = -ESTALE;
+	else if (time_after_eq(jiffies, j->expires))
+		rc = -ETIMEDOUT;
+	else
+		b->armed_generation = s->generation;
+	spin_unlock_irqrestore(&s->change_lock, flags);
+
+	j->anon = false;
+	j->req = j->run.cmd[0];
+	need = min_t(unsigned long, need, UP_MGLRU_BATCH);
+	j->req.count = freed >= need ? 0 : min_t(u32, j->req.count, need - freed);
+	j->run.spare = j->req.count == UP_MGLRU_BATCH ? j->file_spare : 0;
+	memset_startat(j, 0, scanned);
+	ub_ring_prepare(b);
+	return rc;
+}
+
+static void ub_ring_set_done(struct up_ring_event *e, const struct up_mglru_result *res,
+			     int status)
+{
+	e->done.status = status;
+	e->done.count = res->count;
+	if (!status) {
+		e->spare_slot = res->spare_slot;
+		e->done.isolated = res->isolated;
+		e->done.pageout = res->pageout;
+		e->done.reclaimed = res->reclaimed;
+		e->done.recent = res->recent;
+	}
+}
+
 /* ARM reserved all completion slots. A second producer cannot write
  * the CQ until the release store to phase below.
  */
@@ -312,23 +413,30 @@ static void ub_ring_complete(struct ub_ring *b, int status)
 	bool run = j->run.nr, more = false;
 
 	e = ub_ring_event(b, tail++, res->seq, UP_RING_DONE);
-	if (run) {
-		e->slot = j->run.index;
-		e->state = j->run.nr;
-	}
-	e->done.status = status;
-	e->done.count = res->count;
-	if (!status) {
-		e->spare_slot = res->spare_slot;
-		e->done.isolated = res->isolated;
-		e->done.pageout = res->pageout;
-		e->done.reclaimed = res->reclaimed;
-		e->done.recent = res->recent;
+	if (j->paired) {
+		/* Still on the first command means cancellation or failure
+		 * before the file prefix could be evaluated.
+		 */
+		e->state = 2;
+		ub_ring_set_done(e, j->anon ? res : &j->first, j->anon ? status : 0);
+		e = ub_ring_event(b, tail++, res->seq, UP_RING_DONE);
+		e->slot = 1;
+		e->state = 2;
+		ub_ring_set_done(e, res, status);
+		if (status)
+			e->done.count = j->run.cmd[0].count;
+	} else {
+		if (run) {
+			e->slot = j->run.index;
+			e->state = j->run.nr;
+		}
+		ub_ring_set_done(e, res, status);
 	}
 	if (run)
 		spin_lock(&ub_job_lock);
 	spin_lock_irqsave(&s->change_lock, flags);
-	ub_drain_record(b, status);
+	if (!j->paired || j->anon)
+		ub_drain_record(b, status);
 	if (run)
 		more = ub_ring_advance(b, status, &tail);
 	smp_store_release(&b->cq->tail, tail);
@@ -531,7 +639,7 @@ out:
 
 static bool ub_ring_spare_tail(const struct ub_ring_job *j)
 {
-	return j->run.spare && (j->anon || j->run.index + 1 == j->run.nr);
+	return j->run.spare && (j->anon || j->paired || j->run.index + 1 == j->run.nr);
 }
 
 /* A matching young primary held no reference. Rewrite only the claimant's
@@ -635,7 +743,7 @@ static unsigned long ub_ring_scan_left(struct ub_ring_scan *bg, enum lru_list lr
  * write can leave an entire batch resident in the swap cache.
  */
 static noinline unsigned long ub_ring_reclaim(struct lruvec *lv, struct scan_control *sc,
-					      struct ub_ring_scan *bg)
+					      struct ub_ring_scan *bg, unsigned long need)
 {
 	struct pglist_data *pgdat = lruvec_pgdat(lv);
 	struct mem_cgroup *memcg = lruvec_memcg(lv);
@@ -647,6 +755,7 @@ static noinline unsigned long ub_ring_reclaim(struct lruvec *lv, struct scan_con
 	struct mm_struct *held = NULL;
 	enum vm_event_item event;
 	unsigned int i, taken, scanned, freed = 0;
+	unsigned int first_freed = 0;
 	u16 primary;
 	bool is_file;
 	LIST_HEAD(list);
@@ -680,6 +789,7 @@ static noinline unsigned long ub_ring_reclaim(struct lruvec *lv, struct scan_con
 	}
 	b = file->private_data;
 	j = b->job;
+next_list:
 	is_file = !j->anon;
 	primary = j->req.slot[UP_MGLRU_BATCH - 1];
 	if (bg) {
@@ -777,7 +887,16 @@ finish:
 		!!bg, j->anon, j->req.seq, j->run.index, j->run.nr, j->req.count, rc,
 		j->scanned, j->result.isolated, j->result.recent, j->result.pageout,
 		j->result.reclaimed, bg ? bg->nr[ub_job_inactive(j)] : 0UL);
+	if (j->paired && j->anon && !rc) {
+		first_freed = freed;
+		freed = 0;
+		rc = ub_ring_to_file(b, need);
+		ub_path(true, "route=pair seq=%llu need=%lu anon_freed=%u offered=%u prefix=%u rc=%d",
+			j->req.seq, need, first_freed, j->run.cmd[0].count, j->req.count, rc);
+		if (!rc && j->req.count)
+			goto next_list;
+	}
 	ub_ring_complete(b, rc);
 	fput(file);
-	return freed;
+	return first_freed + freed;
 }
