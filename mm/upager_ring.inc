@@ -60,6 +60,8 @@ struct ub_ring {
 	enum ub_job_phase phase;
 	u64 generation, armed_generation;
 	bool sampling;
+	struct up_ring_peek peek;
+	bool replaced;
 };
 
 static int ub_ring_mmap(struct file *file, struct vm_area_struct *vma)
@@ -231,6 +233,7 @@ static int ub_ring_refresh(struct ub_ring *b, u32 free, bool resync, u32 sq_tail
 }
 
 #include "upager_charge.inc"
+#include "upager_replace.inc"
 #include "upager_drain.inc"
 
 static int ub_ring_enter(struct ub_ring *b, u32 free, u32 posted, bool drain)
@@ -359,6 +362,25 @@ static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		return -EPERM;
 	if (cmd == UP_RING_CHECK_SCOPE)
 		return ub_ring_check_scope(b, (void __user *)arg);
+	if (cmd == UP_RING_PEEK || cmd == UP_RING_REPLACE) {
+		struct up_mglru_apply req;
+		struct up_ring_peek __user *query = (void __user *)arg;
+		u64 seq = 0;
+
+		if (cmd == UP_RING_REPLACE) {
+			if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+				return -EFAULT;
+		} else if (get_user(seq, &query->seq) ||
+			   fault_in_safe_writeable((char __user *)query, sizeof(*query))) {
+			return -EFAULT;
+		}
+		mutex_lock(&s->region->lock);
+		if (cmd == UP_RING_PEEK)
+			rc = ub_ring_peek(b, seq, query);
+		else
+			rc = ub_ring_replace(b, &req);
+		goto out;
+	}
 	if (arg)
 		return -EINVAL;
 	if (cmd != UP_RING_REFRESH && cmd != UP_RING_RESYNC && cmd != UP_RING_ENTER &&
@@ -402,7 +424,8 @@ static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 out:
 	if (static_branch_unlikely(&upager_trace_max) &&
 	    (cmd == UP_RING_CANCEL || cmd == UP_RING_REFRESH ||
-	     cmd == UP_RING_RESYNC || cmd == UP_RING_ARM))
+	     cmd == UP_RING_RESYNC || cmd == UP_RING_ARM ||
+	     cmd == UP_RING_PEEK || cmd == UP_RING_REPLACE))
 		ub_trace_file_cmd(b, cmd, rc);
 	mutex_unlock(&s->region->lock);
 	if (rejoin)

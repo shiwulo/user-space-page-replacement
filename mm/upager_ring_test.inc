@@ -613,6 +613,7 @@ static void ub_ring_test_endpoints(struct kunit *test, unsigned int cmd)
 {
 	struct ub_ring_fixture *f = test->priv;
 	struct up_mglru_apply *req = &f->sq.cmd[0];
+	int rc;
 	bool anon = cmd == UP_RING_ARM_SWAP || cmd == UP_RING_ARM_BG_SWAP;
 	bool background = cmd == UP_RING_ARM_BG || cmd == UP_RING_ARM_BG_SWAP;
 	unsigned long start = anon ? f->region.start : f->region.file_start;
@@ -632,6 +633,10 @@ static void ub_ring_test_endpoints(struct kunit *test, unsigned int cmd)
 	KUNIT_EXPECT_EQ(test, f->scope.ready, 0ULL);
 	KUNIT_EXPECT_EQ(test, f->job.target[0].addr, start);
 	KUNIT_EXPECT_EQ(test, f->job.target[1].addr, end - PAGE_SIZE);
+	mutex_lock(&f->region.lock);
+	rc = ub_ring_peek(&f->ring, req->seq, NULL);
+	mutex_unlock(&f->region.lock);
+	KUNIT_EXPECT_EQ(test, rc, -EOPNOTSUPP);
 	for (unsigned int i = 0; i < req->count; i++) {
 		KUNIT_EXPECT_PTR_EQ(test, f->job.target[i].mm, f->region.mm);
 		KUNIT_EXPECT_PTR_EQ(test, f->job.target[i].stale, &f->scope.stale);
@@ -1339,7 +1344,151 @@ static void ub_ring_test_rejoin_split(struct kunit *test)
 	}
 }
 
+static int ub_test_replace(struct ub_ring_fixture *f, struct up_mglru_apply *req)
+{
+	int rc;
+
+	mutex_lock(&f->region.lock);
+	rc = ub_ring_replace(&f->ring, req);
+	mutex_unlock(&f->region.lock);
+	return rc;
+}
+
+static void ub_test_peek_image(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct ub_ring *b = &f->ring;
+	int rc;
+
+	ub_ring_test_publish(test);
+	b->last->seq = f->job.req.seq;
+	KUNIT_EXPECT_EQ(test, ub_test_replace(f, &f->job.req), -ESTALE);
+	/* No live mm in this fixture. Exercise the error path then supply
+	 * the cold bits we would get from two file PTEs in different words.
+	 */
+	mutex_lock(&f->region.lock);
+	rc = ub_ring_peek(b, b->last->seq, NULL);
+	mutex_unlock(&f->region.lock);
+	KUNIT_EXPECT_EQ(test, rc, -ESTALE);
+	b->peek.seq = b->last->seq;
+	b->peek.cold[0] = BIT_ULL(1);
+	b->peek.cold[ARRAY_SIZE(b->peek.cold) - 1] = BIT_ULL(63);
+}
+
+static void ub_ring_test_replace(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct ub_ring *b = &f->ring;
+	struct up_mglru_apply req;
+	unsigned long expires;
+	int rc;
+
+	ub_test_peek_image(test);
+	req = f->job.req;
+	expires = f->job.expires;
+	swap(req.slot[0], req.slot[1]);
+	mutex_lock(&f->region.lock);
+	rc = ub_ring_peek(b, req.seq, NULL);
+	mutex_unlock(&f->region.lock);
+	KUNIT_EXPECT_EQ(test, rc, -EALREADY);
+	KUNIT_ASSERT_EQ(test, ub_test_replace(f, &req), 0);
+	KUNIT_EXPECT_EQ(test, ub_test_replace(f, &req), -EALREADY);
+	KUNIT_EXPECT_EQ(test, b->phase, UB_JOB_ARMED);
+	KUNIT_EXPECT_PTR_EQ(test, ub_armed[f->job.run.registry], &f->file);
+	KUNIT_EXPECT_EQ(test, f->job.expires, expires);
+	KUNIT_EXPECT_EQ(test, f->job.target[0].addr, f->region.file_end - PAGE_SIZE);
+	KUNIT_EXPECT_EQ(test, f->job.target[1].addr, f->region.file_start + PAGE_SIZE);
+	KUNIT_EXPECT_EQ(test, b->cq->tail, 0U);
+	KUNIT_EXPECT_EQ(test, b->cq->sq_head, 1U);
+	KUNIT_EXPECT_EQ(test, f->scope.ready, 0ULL);
+	KUNIT_EXPECT_EQ(test, ub_ring_cancel(b), 0);
+	flush_delayed_work(&b->timeout);
+	ub_ring_test_done(test, 0, -ECANCELED);
+}
+
+static void ub_ring_test_replace_invalid(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct up_mglru_apply original, req;
+
+	ub_test_peek_image(test);
+	original = req = f->job.req;
+	req.seq++;
+	KUNIT_EXPECT_EQ(test, ub_test_replace(f, &req), -ESTALE);
+	req = original;
+	req.slot[1] = req.slot[0];
+	KUNIT_EXPECT_EQ(test, ub_test_replace(f, &req), -EINVAL);
+	req.slot[1] = 0;
+	req.count--;
+	KUNIT_EXPECT_EQ(test, ub_test_replace(f, &req), -EINVAL);
+	req = original;
+	__set_bit(0, f->scope.eligible);
+	req.slot[1] = 0;
+	KUNIT_EXPECT_EQ(test, ub_test_replace(f, &req), -EINVAL);
+	__set_bit(UP_MGLRU_PAGES, f->scope.eligible);
+	req.slot[1] = UP_MGLRU_PAGES;
+	KUNIT_EXPECT_EQ(test, ub_test_replace(f, &req), -EINVAL);
+	f->scope.invalidating++;
+	KUNIT_EXPECT_EQ(test, ub_test_replace(f, &original), -ESTALE);
+	f->scope.invalidating--;
+	f->scope.generation++;
+	KUNIT_EXPECT_EQ(test, ub_test_replace(f, &original), -ESTALE);
+	KUNIT_EXPECT_MEMEQ(test, &f->job.req, &original, sizeof(original));
+	KUNIT_EXPECT_FALSE(test, f->ring.replaced);
+	KUNIT_EXPECT_EQ(test, ub_ring_cancel(&f->ring), 0);
+	ub_ring_test_done(test, 0, -ECANCELED);
+}
+
+static void ub_ring_test_replace_late(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct up_mglru_apply original, req;
+
+	ub_test_peek_image(test);
+	original = req = f->job.req;
+	swap(req.slot[0], req.slot[1]);
+	spin_lock(&ub_job_lock);
+	ub_ring_claim(&f->ring, f->job.run.registry);
+	spin_unlock(&ub_job_lock);
+	KUNIT_EXPECT_EQ(test, ub_test_replace(f, &req), -EBUSY);
+	ub_ring_complete(&f->ring, 0);
+	KUNIT_EXPECT_EQ(test, ub_test_replace(f, &req), -ENOENT);
+	KUNIT_EXPECT_MEMEQ(test, &f->job.req, &original, sizeof(original));
+	ub_ring_test_done(test, 0, 0);
+}
+
+static void ub_ring_test_replace_expired(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct up_mglru_apply req;
+
+	ub_test_peek_image(test);
+	req = f->job.req;
+	f->job.expires = jiffies;
+	KUNIT_EXPECT_EQ(test, ub_test_replace(f, &req), -ETIMEDOUT);
+	flush_delayed_work(&f->ring.timeout);
+	ub_ring_test_done(test, 0, -ETIMEDOUT);
+}
+
+static void ub_ring_test_replace_run(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	int rc;
+
+	ub_run_test_arm(test);
+	mutex_lock(&f->region.lock);
+	rc = ub_ring_peek(&f->ring, f->job.req.seq, NULL);
+	mutex_unlock(&f->region.lock);
+	KUNIT_EXPECT_EQ(test, rc, -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, ub_ring_cancel(&f->ring), 0);
+}
+
 static struct kunit_case ub_ring_test_cases[] = {
+	KUNIT_CASE(ub_ring_test_replace_run),
+	KUNIT_CASE(ub_ring_test_replace),
+	KUNIT_CASE(ub_ring_test_replace_invalid),
+	KUNIT_CASE(ub_ring_test_replace_late),
+	KUNIT_CASE(ub_ring_test_replace_expired),
 	KUNIT_CASE(ub_ring_test_rejoin_needed),
 	KUNIT_CASE(ub_ring_test_rejoin_match),
 	KUNIT_CASE(ub_ring_test_rejoin_split),

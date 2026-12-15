@@ -670,7 +670,8 @@ struct up_mglru_result {
  * the next matching owner memory.max charge. Unclaimed commands time
  * out after 10 seconds. Success advances sq_head and reserves a DONE
  * slot. There is no waiting for userspace in reclaim. While armed only
- * CANCEL is accepted. CANCEL posts DONE with -ECANCELED unless already
+ * CANCEL and optional direct file PEEK/REPLACE are accepted.
+ * CANCEL posts DONE with -ECANCELED unless already
  * running (-EBUSY) or absent (-ENOENT). On failed ARM the SQ is intact.
  * While busy, poll suppresses writable and empty-CQ readable hints.
  * POLLPRI (select exceptfds) optionally signals a mapping change
@@ -728,6 +729,25 @@ struct up_ring_scope {
 	__u64 generation;
 };
 #define UP_RING_CHECK_SCOPE _IOWR(0xb7, 126, struct up_ring_scope)
+/* Single direct file ARM only. Input the armed seq. At most one
+ * successful PEEK per arm. Bit i in cold corresponds to file slot
+ * UP_MGLRU_PAGES + i. Set bits were eligible in that inventory and still
+ * mapped without a young bit at lookup. PEEK never clears accessed bits.
+ * This is a hint, not a reservation. Claim may race either operation.
+ *
+ * REPLACE takes one same-seq, same-count apply using only those bits.
+ * Success supersedes the entire unclaimed list exactly once. The same
+ * SQ/CQ indices, deadline and single DONE reservation apply. Interpret
+ * that DONE in replacement order only on success. On any error settle
+ * the last accepted list, including after -EBUSY or -ENOENT. Neither
+ * operation enqueues a command, consumes an epoch or posts a DONE.
+ */
+struct up_ring_peek {
+	__aligned_u64 seq;
+	__aligned_u64 cold[UP_MGLRU_PAGES / 64];
+};
+#define UP_RING_PEEK    _IOWR(0xb7, 128, struct up_ring_peek)
+#define UP_RING_REPLACE _IOW(0xb7, 129, struct up_mglru_apply)
 /* After ARM_SWAP or ARM_BG_SWAP succeeds and before refreshing, DRAIN
  * accepts one SQ command with the same seq and a nonempty ordered subset
  * of submitted but unreclaimed logical slots. The first valid request
@@ -768,7 +788,7 @@ struct up_ring_scope {
  * latches OVERFLOW and stops submissions. Drain or discard the CQ
  * before RESYNC. Successful RESYNC drops outstanding SQ commands
  * without DONE and publishes a new full inventory. Ring ioctls take a
- * zero argument except UP_RING_CHECK_SCOPE, which takes a scope pointer.
+ * zero argument except CHECK_SCOPE, PEEK and REPLACE, which take pointers.
  */
 struct up_ring_event {
 	__aligned_u64 seq;

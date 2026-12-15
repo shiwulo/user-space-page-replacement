@@ -598,8 +598,8 @@ unlock:
 	return isolated;
 }
 
-static int ub_mglru_validate(const struct ub_mglru_scope *s,
-			      const struct up_mglru_apply *req)
+static int ub_mglru_validate_seq(const struct ub_mglru_scope *s,
+				 const struct up_mglru_apply *req, u64 seq)
 {
 	unsigned int i, j;
 
@@ -607,7 +607,7 @@ static int ub_mglru_validate(const struct ub_mglru_scope *s,
 	    memchr_inv(req->slot + req->count, 0,
 		       (UP_MGLRU_BATCH - req->count) * sizeof(req->slot[0])))
 		return -EINVAL;
-	if (!req->seq || req->seq != s->ready)
+	if (!req->seq || req->seq != seq)
 		return -ESTALE;
 	for (i = 0; i < req->count; i++) {
 		if (req->slot[i] >= 2 * UP_MGLRU_PAGES ||
@@ -618,6 +618,12 @@ static int ub_mglru_validate(const struct ub_mglru_scope *s,
 				return -EINVAL;
 	}
 	return 0;
+}
+
+static int ub_mglru_validate(const struct ub_mglru_scope *s,
+			     const struct up_mglru_apply *req)
+{
+	return ub_mglru_validate_seq(s, req, s->ready);
 }
 
 /* Explicit, proactive requests only. No native page may substitute for an
