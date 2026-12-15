@@ -18,12 +18,12 @@
 enum policy {
 	ANON, FILE_FIRST, BALANCED, PLAN_ANON, PLAN_FILE, PLAN_BALANCED, PLAN_ONLY,
 	WIDE_ANON, WIDE_FILE, WIDE_BALANCED, TRI_FULL, TRI_HALF, TRI_EARLY, TRI_LIGHT, TRI_TRIM, TRI_SLIM,
-	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, BG_WIDE, PROACTIVE_HALF, BG_DEEP, PROACTIVE_AA_FULL, PROACTIVE_AA_75, BG_RESERVE, BG_ALT, BG_COMPACT, BG_TRIM, BG_FILE, BG_SPAN, BG_SPAN_HALF, BG_SPAN_CAP, BG_SPAN_FIRST, BG_SPAN_LAST, BG_PAIR, BG_LONG, BG_LOG, BG_REUSE, BG_REUSE_ZERO, BG_REUSE_NEW, BG_REUSE_AUDIT, POLICY_COUNT
+	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, BG_WIDE, PROACTIVE_HALF, BG_DEEP, PROACTIVE_AA_FULL, PROACTIVE_AA_75, BG_RESERVE, BG_ALT, BG_COMPACT, BG_TRIM, BG_FILE, BG_SPAN, BG_SPAN_HALF, BG_SPAN_CAP, BG_SPAN_FIRST, BG_SPAN_LAST, BG_PAIR, BG_LONG, BG_LOG, BG_REUSE, BG_REUSE_ZERO, BG_REUSE_NEW, BG_REUSE_AUDIT, BG_ORDER_CACHE, BG_ORDER_WRITE, POLICY_COUNT
 };
 static const char *const policies[] = {
 	"anon", "file", "balanced", "plan-anon", "plan-file", "plan-balanced", "plan-only",
 	"wide-anon", "wide-file", "wide-balanced", "tri-full", "tri-half", "tri-early", "tri-light", "tri-trim", "tri-slim",
-	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75", "bg-reserve", "bg-alt", "bg-compact", "bg-trim", "bg-file", "bg-span", "bg-span-half", "bg-span-cap", "bg-span-first", "bg-span-last", "bg-pair", "bg-long", "bg-log", "bg-reuse", "bg-reuse-zero", "bg-reuse-new", "bg-reuse-audit"
+	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75", "bg-reserve", "bg-alt", "bg-compact", "bg-trim", "bg-file", "bg-span", "bg-span-half", "bg-span-cap", "bg-span-first", "bg-span-last", "bg-pair", "bg-long", "bg-log", "bg-reuse", "bg-reuse-zero", "bg-reuse-new", "bg-reuse-audit", "bg-order-cache", "bg-order-write"
 };
 static const char *const names[] = {"anon", "file", "active", "active_anon"};
 
@@ -50,11 +50,22 @@ union wire_reply {
 	struct up_bg_pair_reply pair;
 	struct up_bg_long_reply longer;
 	struct up_bg_reuse_reply reuse;
+	struct up_bg_order_reply ordered;
 };
+
+static int order_mode(enum policy p)
+{
+	return p == BG_ORDER_CACHE || p == BG_ORDER_WRITE;
+}
+
+static struct up_bg_reuse_reply *reuse_wire(union wire_reply *buf, enum policy p)
+{
+	return order_mode(p) ? &buf->ordered.base : &buf->reuse;
+}
 
 static int reuse_mode(enum policy p)
 {
-	return p == BG_REUSE || p == BG_REUSE_ZERO || p == BG_REUSE_NEW || p == BG_REUSE_AUDIT;
+	return order_mode(p) || p == BG_REUSE || p == BG_REUSE_ZERO || p == BG_REUSE_NEW || p == BG_REUSE_AUDIT;
 }
 
 /* Reserve slots for potential new writes in the same order as the
@@ -74,6 +85,33 @@ static void allow_new(struct up_bg_reuse_reply *reply, const struct up_batch_off
 			reply->allow[w][i / 64] |= UINT64_C(1) << (i % 64);
 			left--;
 		}
+	}
+}
+
+/* Stable partition across all IA windows. No kernel sort or comparison. */
+static void order_anon(struct up_bg_order_reply *r, const struct up_batch_offer *q, enum policy p)
+{
+	unsigned n = 0;
+
+	allow_new(&r->base, q);
+	for (unsigned pass = 0; pass < 2; pass++) {
+		for (unsigned i = 0; i < UP_ORDER_SLOTS; i++) {
+			unsigned f = q[i / UP_BATCH_MAX].flags[i % UP_BATCH_MAX];
+			int cached = (f & (UP_BATCH_DIRTY | UP_BATCH_UNMAPPED_SWAP)) == UP_BATCH_UNMAPPED_SWAP;
+
+			if ((cached != (p == BG_ORDER_CACHE)) == pass)
+				r->order[n++] = i;
+		}
+	}
+}
+
+static void report_order(uint64_t gen, const struct up_bg_order_reply *r)
+{
+	for (unsigned i = 0; i < UP_ORDER_SLOTS; i += 128) {
+		printf("QD_ORDER gen=%" PRIu64 " start=%u slots=", gen, i);
+		for (unsigned j = 0; j < 128; j++)
+			printf("%04x", (unsigned)r->order[i + j]);
+		putchar('\n');
 	}
 }
 
@@ -101,13 +139,14 @@ static struct reply reply_for(union wire_reply *buf, enum policy p)
 {
 	memset(buf, 0, sizeof(*buf));
 	if (reuse_mode(p)) {
-		struct up_bg_long_reply *base = &buf->reuse.base;
+		struct up_bg_long_reply *base = &reuse_wire(buf, p)->base;
 
 		/* All arms select every IA slot. The fixed prefix needs no flags.
 		 */
 		if (p == BG_REUSE)
 			memset(buf->reuse.allow, 0xff, UP_REUSE_MAX / 8);
-		return (struct reply){ base->masks, base->anon, base->file, sizeof(buf->reuse),
+		return (struct reply){ base->masks, base->anon, base->file,
+				       order_mode(p) ? sizeof(buf->ordered) : sizeof(buf->reuse),
 				       UP_LONG_ANON_WINDOWS, UP_LONG_WINDOWS, 2048, NULL, NULL };
 	}
 	if (p >= BG_LONG)
@@ -699,6 +738,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		struct up_node_bind node = { .cgfd = cg, .nid = nid };
 		int fd = nid >= 0 ? ioctl(ctl, scope == 2 ? UP_PRE_BIND_TIMED : scope ? UP_PRE_BIND_SCOPE : UP_PRE_BIND_NODE, &node) :
 			 ioctl(ctl, proactive_mode(p) ? UP_PRE_BIND_PROACTIVE :
+			       order_mode(p) ? UP_PRE_BIND_BG_ORDER :
 			       p == BG_REUSE_AUDIT ? UP_PRE_BIND_BG_AUDIT :
 			       reuse_mode(p) ? UP_PRE_BIND_BG_REUSE :
 			       p == BG_LOG ? UP_PRE_BIND_BG_LOG :
@@ -744,6 +784,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			rc = n < 0 ? errno : EPROTO;
 		if (!rc)
 			rc = prepare(q, r, p, last);
+		if (!rc && order_mode(p))
+			order_anon(&buf.ordered, q, p);
 		if (!rc && (p == BG_REUSE_NEW || p == BG_REUSE_AUDIT))
 			allow_new(&buf.reuse, q);
 		if (!rc && disk >= 0)
@@ -813,9 +855,11 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			return err;
 		if (rc)
 			return rc;
+		if (order_mode(p))
+			report_order(gen, &buf.ordered);
 		rc = report(gen, reasons[why], waits, p >= BG_LOG ? &log.base : &result.base,
 			    p >= BG_FILE ? 4 : r.offers / r.windows, p, result.proactive,
-			    p >= BG_LOG ? log.more : NULL, reuse_mode(p) ? &buf.reuse : NULL,
+			    p >= BG_LOG ? log.more : NULL, reuse_mode(p) ? reuse_wire(&buf, p) : NULL,
 			    reuse_mode(p) ? &reuse : NULL);
 		if (rc)
 			return rc;
@@ -909,7 +953,7 @@ int main(int argc, char **argv)
 	    (refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only)] [--mapping PATH (first/last only)] [--single-wave]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only)] [--mapping PATH (first/last only)] [--single-wave]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

@@ -7,7 +7,8 @@ from check_mix import CLASS
 from check_quota import ROW, NAMES, split
 from check_repeat import fields, check
 
-REUSE = ("bg-reuse", "bg-reuse-zero", "bg-reuse-new", "bg-reuse-audit")
+ORDER = ("bg-order-cache", "bg-order-write")
+REUSE = ("bg-reuse", "bg-reuse-zero", "bg-reuse-new", "bg-reuse-audit") + ORDER
 LOG = ("bg-log",) + REUSE
 LONG = ("bg-long",) + LOG
 PAIRED = ("bg-pair",) + LONG
@@ -237,8 +238,11 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False):
         check(line == f"QD_STAGED gen={gen} policy={policy} seq_anon={a} seq_file={f} "
               f"hash={digest} anon={anon_capacity} file={capacity}{extra}", line)
         reuse = policy in REUSE
-        if policy in ("bg-reuse", "bg-reuse-new", "bg-reuse-audit"):
+        if reuse and policy != "bg-reuse-zero":
             capacities["anon"] += 1024
+        if policy in ORDER:
+            from check_reuse import read_order
+            order = read_order(take, gen, policy, selected)
         clusters = []
         line = take("QD_") if timed else take("QD_RETIRE ")
         while timed and line.startswith("QD_CLUSTER "):
@@ -250,6 +254,8 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False):
         check(m and int(m[2]) <= 2000 and int(m[3]) <= (96 if policy in LOG else 64), line)
         entry = dict(gen=gen, reason=m[1], waits=int(m[2]), count=int(m[3]), overflow=0,
                      first_seq=first, seq_anon=a, seq_file=f, anon_fifo=selected, rows=[], aging=[], aging_anon=[], pageout=0)
+        if policy in ORDER:
+            entry["order"] = order
         if policy in KEEP:
             entry["offsets"] = []
             for win, size in enumerate(sizes):

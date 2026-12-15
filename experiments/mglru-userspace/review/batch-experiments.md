@@ -2280,3 +2280,21 @@ bg-refresh 沿用命令 44。當上一次回收退役時 IF 剩餘少於 IA，da
 - kswapd-bg-reuse-audit-map 符合序列 `1b83ae05c4cbdabd8a554cb066a81e06fd0f40bf560eda0fa83a71e59e5363e5`
 - kswapd-bg-reuse-audit 符合序列 `79ea3935ab2caf3ceb4f653910baba233a7831229331c8815caf748a62f709ab`
 - kswapd-bg-reuse-audit 失敗序列 `13328919798c4ede8b26fc828a17298501327e00f191f435bf7fbed37b4de869`
+
+### P9 daemon 指定跨窗匿名頁順序（214–215）
+
+命令 63 在完整七窗 IA 回覆後附 3,584 個 16 位元原槽號。使用者將乾淨未映射的 swapcache 排在前面或後面，同類維持原序。核心驗證完整排列並依序放入候選列，每次預約依照該順序取一段。隔離後的鏈表處理不保證批內逐頁時序。二取授權、實際寫出及二取結果始終使用原槽號。離線重建每一個排序位置、每輪取用的集合與二取順序。76 項離線測試、45 種 ASan/UBSan 合成策略通過。
+
+八窗四窗通過，含無壓力反序提交與五次拒收。214 的 cache 優先一次二取 821 全實收，票外 275。另一次取 1,011 僅隔離實收 172。寫出優先一次準備期已觸發背景掃描，一次取 824 僅隔離實收 783。215 寫出優先兩次分別實收 128、923，票外 0、388。另一窗 cache 優先取 873 頁，全部未隔離。第一個匿名單頁需求在兩種排序下分別實收一頁或寫出一頁，不能從這些樣本推論優劣。三窗隔離不足維持嚴格拒收，待以逐槽分類查明原因。
+
+- 214 映像 SHA-256 `e2f5ba25e13856f02c9fcf3dba417dd0b7df7cd01a8edab944c73ce8a45b840a`
+- kswapd-bg-order-cache 符合序列 `0cb77310729215d40ecd568c2fb4d64f394acbb4c5474ca65157c90cfc752a9a`
+- kswapd-bg-order-cache 失敗序列 `6e5176624062bb19ee0264071c19fb938908f32ac07dfbe47bfc6314223fba13`
+- kswapd-bg-order-write 失敗序列 `71cbf92c915e2dc0fa2b456ab0b20b81c2f7934f097e93e573811a1dcbdd0bce`
+- kswapd-bg-order-write 失敗序列 `0a5d16153873c7c69699794aa7db702046f79948ae3b60085d5b8ead310f1d1e`
+
+- 215 映像 SHA-256 `e2f5ba25e13856f02c9fcf3dba417dd0b7df7cd01a8edab944c73ce8a45b840a`
+- kswapd-bg-order-cache 失敗序列 `8ea54029376dd047761faca298c14b869aed7c08e92799fdc4eee77c8ca00668`
+- kswapd-bg-order-write 符合序列 `c1fb950cb354393a50fa34a8299d2081e1ad74409d3bd24e417ad263f457726b`
+- kswapd-bg-order-write 符合序列 `dedff280eb793fcade66cae0faa4e72afc79888135505ce38dad6a180c2ae127`
+- kswapd-bg-orderguard 符合序列 `7f8e9305b4a8a6fdefa3188e5de249c47642d1c4ee3ee886a6c8ab4abc3ecb3c`

@@ -52,12 +52,12 @@ def verify_bg(take, suite):
     files = span or suite == "kswapd-bg-file"
     trim = files or suite == "kswapd-bg-trim"
     guard = suite == "kswapd-bg-trim-guard"
-    if trim or guard or suite in ("kswapd-bg-pairguard", "kswapd-bg-reuseguard"):
+    if trim or guard or suite in ("kswapd-bg-pairguard", "kswapd-bg-reuseguard", "kswapd-bg-orderguard"):
         check(take("MIX_BOOST ") == "MIX_BOOST disabled=1", suite)
     _, a, v0, w, c, vm, cg = read_wave(take, 1, refresh=False)
     check(not any(cg[0].values()), cg)
     carry = guard or trim or suite == "kswapd-bg-continue"
-    compact = carry or suite in ("kswapd-bg-pairguard", "kswapd-bg-reuseguard", "kswapd-bg-compact", "kswapd-bg-endguard", "kswapd-bg-offsetguard")
+    compact = carry or suite in ("kswapd-bg-pairguard", "kswapd-bg-reuseguard", "kswapd-bg-orderguard", "kswapd-bg-compact", "kswapd-bg-endguard", "kswapd-bg-offsetguard")
     alt = compact or suite == "kswapd-bg-alt"
     reserve = alt or suite == "kswapd-bg-reserve"
     stop = reserve or suite == "kswapd-bg-stop"
@@ -72,6 +72,8 @@ def verify_bg(take, suite):
     z = tagged(take, "MIX_STATE phase=after", STATE)
     v = tagged(take, "MIX_VM phase=after", VM)
     if compact:
+        if suite == "kswapd-bg-orderguard":
+            check(take("MIX_ORDER ") == "MIX_ORDER rejected=5 reverse=3584", suite)
         if suite == "kswapd-bg-reuseguard":
             check(take("MIX_REUSE ") == "MIX_REUSE rejected=5 alternating=1024 saved=0", suite)
         if suite == "kswapd-bg-pairguard":
@@ -190,7 +192,7 @@ def verify_bg(take, suite):
                       not t[k]["dropped"] for k in NAMES), taken)
         else:
             check(vm2 == v and all(final[k] == z[k] for k in z if k != "bytes"), final)
-    if trim or guard or suite in ("kswapd-bg-pairguard", "kswapd-bg-reuseguard"):
+    if trim or guard or suite in ("kswapd-bg-pairguard", "kswapd-bg-reuseguard", "kswapd-bg-orderguard"):
         check(take("MIX_BOOST ") == "MIX_BOOST restored=1", suite)
     check(take("MIX_READ ") == "MIX_READ data_ok=1 oom=0 killed=0", suite)
     check(take("END ") == f"END {suite} 0", suite)

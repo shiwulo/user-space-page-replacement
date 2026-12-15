@@ -80,7 +80,7 @@ static void pair_sample(enum policy policy, unsigned gen)
 	_Static_assert(_IOC_NR(UP_PRE_REUSE_INFO) == 60, "reuse info");
 	unsigned last = r.offers - 1;
 	assert(r.windows == (policy >= BG_LONG ? 7U : 5U) && r.offers == r.windows + 6);
-	assert(r.max_budget == 2048 && r.size == (reuse_mode(policy) ? 9584U :
+	assert(r.max_budget == 2048 && r.size == (order_mode(policy) ? 16752U : reuse_mode(policy) ? 9584U :
 					  policy >= BG_LONG ? 9136U : 8992U));
 	assert(r.anon && r.file && !r.age && !r.age_anon);
 	unsigned ia_flags = UP_BATCH_DIRTY | (reuse_mode(policy) ? 0 : UP_BATCH_UNMAPPED_SWAP);
@@ -119,6 +119,19 @@ static void pair_sample(enum policy policy, unsigned gen)
 	}
 	for (unsigned b = 0; b <= 2048; b++)
 		assert(r.anon[b] == b && r.file[b] == b);
+	if (order_mode(policy)) {
+		struct up_batch_offer mixed[UP_LONG_ANON_WINDOWS] = {};
+
+		for (unsigned i = 0; i < UP_ORDER_SLOTS; i += 2)
+			mixed[i / 512].flags[i % 512] = UP_BATCH_UNMAPPED_SWAP;
+		order_anon(&buf.ordered, mixed, policy);
+		for (unsigned i = 0; i < UP_ORDER_SLOTS; i++) {
+			unsigned odd = (i < UP_ORDER_SLOTS / 2) == (policy == BG_ORDER_WRITE);
+
+			assert(buf.ordered.order[i] == (i * 2) % UP_ORDER_SLOTS + odd);
+		}
+		order_anon(&buf.ordered, q, policy);
+	}
 	if (policy == BG_REUSE_NEW || policy == BG_REUSE_AUDIT) {
 		struct up_batch_offer clean[UP_LONG_ANON_WINDOWS] = {};
 
@@ -134,8 +147,8 @@ static void pair_sample(enum policy policy, unsigned gen)
 	if (reuse_mode(policy))
 		for (unsigned i = 0; i < UP_LONG_ANON_WINDOWS; i++)
 			for (unsigned j = 0; j < UP_BATCH_WORDS; j++)
-				assert(buf.reuse.allow[i][j] == (policy != BG_REUSE_ZERO && i < 2 ? UINT64_MAX : 0));
-	const __u16 *padding = reuse_mode(policy) ? buf.reuse.base.reserved :
+				assert(reuse_wire(&buf, policy)->allow[i][j] == (policy != BG_REUSE_ZERO && i < 2 ? UINT64_MAX : 0));
+	const __u16 *padding = reuse_mode(policy) ? reuse_wire(&buf, policy)->base.reserved :
 			       policy >= BG_LONG ? buf.longer.reserved : buf.pair.reserved;
 	assert(!padding[0] && !padding[1]);
 	staged(gen, q, r, policy);
@@ -177,9 +190,11 @@ static void pair_sample(enum policy policy, unsigned gen)
 		stop.left[0] = z->anon.queued + reuse.retry.queued;
 		stop.left[1] = z->file.queued;
 	}
+	if (order_mode(policy))
+		report_order(gen, &buf.ordered);
 	assert(!report(gen, gen == 1 ? "timer" : gen == 4 ? "stop" : "pri", gen - 1,
 		       &ledger, 4, policy, proactive, policy >= BG_LOG ? more : NULL,
-		       reuse_mode(policy) ? &buf.reuse : NULL, reuse_mode(policy) ? &reuse : NULL));
+		       reuse_mode(policy) ? reuse_wire(&buf, policy) : NULL, reuse_mode(policy) ? &reuse : NULL));
 	print_bg_stop(gen, &stop);
 	if (policy == BG_REUSE_AUDIT) {
 		struct up_reuse_audit empty = {};

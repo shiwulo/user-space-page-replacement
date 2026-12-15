@@ -448,3 +448,43 @@ static void reuse_guards(int ctl, int cg)
 	check(!close(fd), "reuse close");
 	puts("MIX_REUSE rejected=5 alternating=1024 saved=0");
 }
+
+static void order_guards(int ctl, int cg)
+{
+	struct up_batch_offer offers[UP_LONG_WINDOWS];
+	struct up_bg_order_reply q = {};
+	struct up_bg_log_result result;
+	struct up_reuse_info info, empty = {};
+	int fd = ioctl(ctl, UP_PRE_BIND_BG_ORDER, &cg);
+
+	check(fd >= 0 && read(fd, offers, sizeof(offers)) == sizeof(offers), "order offers");
+	for (unsigned i = 0; i < UP_LONG_WINDOWS; i++) {
+		struct up_batch_reply *m = &q.base.base.masks[i];
+
+		m->seq = offers[i].seq;
+		if (i < UP_LONG_ANON_WINDOWS)
+			memset(m->mask, 0xff, sizeof(m->mask));
+	}
+	q.base.base.masks[UP_LONG_ANON_WINDOWS].mask[0] = 1;
+	q.base.base.anon[2048] = q.base.base.file[2048] = 2048;
+	for (unsigned i = 0; i < UP_ORDER_SLOTS; i++)
+		q.order[i] = UP_ORDER_SLOTS - 1 - i;
+	deep_rejected(fd, &q, sizeof(q.base), EMSGSIZE, "missing order");
+	q.order[0] = UP_ORDER_SLOTS;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "ordinal past end");
+	q.order[0] = 0;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "duplicate across windows");
+	q.order[0] = UP_ORDER_SLOTS - 1;
+	q.order[511] = q.order[512];
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "window boundary duplicate");
+	q.order[511] = UP_ORDER_SLOTS - 512;
+	check(write(fd, &q, sizeof(q)) == sizeof(q), "reverse commit");
+	deep_rejected(fd, &q, sizeof(q), ESTALE, "reverse repeat");
+	check(!ioctl(fd, UP_PRE_LOG_RETIRE, &result) && !result.base.quad.tri.base.count &&
+	      result.base.quad.tri.base.anon.queued == UP_ORDER_SLOTS &&
+	      result.base.quad.tri.base.file.queued == 1 &&
+	      !ioctl(fd, UP_PRE_REUSE_INFO, &info) && !memcmp(&info, &empty, sizeof(info)),
+	      "unused reversed ticket");
+	check(!close(fd), "reverse close");
+	puts("MIX_ORDER rejected=5 reverse=3584");
+}

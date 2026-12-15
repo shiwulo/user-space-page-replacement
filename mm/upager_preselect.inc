@@ -15,6 +15,8 @@ struct ub_chain {
 struct ub_reuse {
 	struct up_reuse_info info;
 	struct up_reuse_audit *audit;
+	const u16 *order;
+	bool ordered;
 	struct ub_capture cap;
 	struct folio *held[UP_REUSE_MAX];
 	swp_entry_t entries[UP_REUSE_MAX];
@@ -155,7 +157,7 @@ static void ub_ticket_put(struct kref *ref)
 		kvfree(t->quota->reuse);
 		kfree(t->quota->times);
 		kfree(t->quota->more);
-		kfree(t->quota->table);
+		kvfree(t->quota->table);
 		kfree(t->quota);
 	}
 	kfree(t->chain);
@@ -558,6 +560,20 @@ static ssize_t ub_ticket_read(struct file *file, char __user *buf, size_t n, lof
 	return simple_read_from_buffer(buf, n, off, t->offer, t->windows * sizeof(t->offer[0]));
 }
 
+static noinline bool ub_order_valid(const u16 *order)
+{
+	DECLARE_BITMAP(seen, UP_ORDER_SLOTS);
+	unsigned int i;
+
+	bitmap_zero(seen, UP_ORDER_SLOTS);
+	for (i = 0; i < UP_ORDER_SLOTS; i++) {
+		if (order[i] >= UP_ORDER_SLOTS || test_bit(order[i], seen))
+			return false;
+		__set_bit(order[i], seen);
+	}
+	return true;
+}
+
 static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t n,
 			       loff_t *off)
 {
@@ -571,6 +587,8 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 	unsigned int authorized = 0, first = 0;
 	bool empty_table = false, release = false;
 	bool paired = t->quota && t->quota->paired;
+	bool ordered = paired && t->quota->reuse && t->quota->reuse->ordered;
+	const u16 *order = NULL;
 	bool file_only = t->quota && t->quota->file_only;
 	bool span = file_only && t->windows == UP_SPAN_WINDOWS;
 	bool wide = t->quota && t->windows == UP_WIDE_WINDOWS;
@@ -584,7 +602,8 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 	unsigned int per_class = paired ? t->windows - UP_SPAN_WINDOWS : t->windows / (quad ? 4 : tri ? 3 : 2);
 	const u16 *anon = NULL, *file_budget = NULL, *age = NULL, *age_anon = NULL;
 
-	if (n != (paired && t->quota->reuse ? sizeof(struct up_bg_reuse_reply) :
+	if (n != (ordered ? sizeof(struct up_bg_order_reply) :
+		  paired && t->quota->reuse ? sizeof(struct up_bg_reuse_reply) :
 		  paired && t->windows == UP_LONG_WINDOWS ? sizeof(struct up_bg_long_reply) :
 		  paired ? sizeof(struct up_bg_pair_reply) :
 		  span ? sizeof(struct up_bg_span_reply) :
@@ -597,14 +616,14 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 		  wide ? sizeof(struct up_wide_reply) : t->quota ? sizeof(struct up_quota_reply) :
 		  sizeof(r[0]) * t->windows * (t->chain ? 2 : 1)))
 		return -EMSGSIZE;
-	r = memdup_user(buf, n);
+	r = ordered ? vmemdup_user(buf, n) : memdup_user(buf, n);
 	if (IS_ERR(r))
 		return PTR_ERR(r);
 	if (t->chain)
 		bitmap_zero(allowed, UP_BG_WINDOWS * 256);
 	picks = kvmalloc_array(t->capacity, sizeof(*picks), GFP_KERNEL);
 	if (!picks) {
-		kfree(r);
+		kvfree(r);
 		return -ENOMEM;
 	}
 	for (i = 0; i < t->windows; i++)
@@ -641,6 +660,11 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 					}
 				if (bits > UP_REUSE_MAX)
 					goto invalid;
+				if (ordered) {
+					order = ((struct up_bg_order_reply *)r)->order;
+					if (!ub_order_valid(order))
+						goto invalid;
+				}
 			}
 
 			if (memchr_inv(bg->reserved, 0, sizeof(bg->reserved)))
@@ -752,7 +776,8 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 	spin_unlock(&ub_ticket_lock);
 	for (i = 0; i < t->windows; i++) {
 		for (j = 0; j < t->offer[i].count; j++) {
-			struct folio *f = source[i * UP_BATCH_MAX + j];
+			unsigned int slot = i * UP_BATCH_MAX + j;
+			struct folio *f = source[order && slot < UP_ORDER_SLOTS ? order[slot] : slot];
 
 			if (r[i].mask[j / 64] & BIT_ULL(j % 64)) {
 				if (t->chain && (r[t->windows + i].mask[j / 64] & BIT_ULL(j % 64))) {
@@ -794,6 +819,8 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 		struct up_quota_result *result = &t->quota->result.quad.tri.base;
 
 		t->quota->table = r;
+		if (ordered)
+			t->quota->reuse->order = order;
 		t->quota->anon = anon;
 		t->quota->file = file_budget;
 		result->anon.selected = result->anon.queued = first;
@@ -827,7 +854,7 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 				folio_put(source[i * UP_BATCH_MAX + j]);
 	kvfree(source);
 	if (!t->quota)
-		kfree(r);
+		kvfree(r);
 	return n;
 
 invalid:
@@ -839,7 +866,7 @@ fail:
 	spin_unlock(&ub_ticket_lock);
 free:
 	kvfree(picks);
-	kfree(r);
+	kvfree(r);
 	return rc;
 }
 
@@ -1144,7 +1171,8 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 		      enum lru_list lru, bool chain, bool background, unsigned int joint_cmd)
 {
 	bool audit = joint_cmd == UP_PRE_BIND_BG_AUDIT;
-	bool reuse = audit || joint_cmd == UP_PRE_BIND_BG_REUSE;
+	bool ordered = joint_cmd == UP_PRE_BIND_BG_ORDER;
+	bool reuse = ordered || audit || joint_cmd == UP_PRE_BIND_BG_REUSE;
 	bool log = reuse || joint_cmd == UP_PRE_BIND_BG_LOG;
 	bool longer = log || joint_cmd == UP_PRE_BIND_BG_LONG;
 	bool paired = longer || joint_cmd == UP_PRE_BIND_BG_PAIR;
@@ -1204,6 +1232,7 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 				rc = -ENOMEM;
 				goto put_fd;
 			}
+			t->quota->reuse->ordered = ordered;
 			if (audit)
 				t->quota->reuse->audit = (void *)(t->quota->reuse + 1);
 		}
@@ -1282,7 +1311,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    cmd != UP_PRE_BIND_EARLY && cmd != UP_PRE_BIND_BUDGET &&
 	    cmd != UP_PRE_BIND_QUAD && cmd != UP_PRE_BIND_TAIL &&
 	    cmd != UP_PRE_BIND_BG_TAIL && cmd != UP_PRE_BIND_BG_WIDE &&
-	    cmd != UP_PRE_BIND_BG_AUDIT && cmd != UP_PRE_BIND_BG_REUSE &&
+	    cmd != UP_PRE_BIND_BG_ORDER && cmd != UP_PRE_BIND_BG_AUDIT && cmd != UP_PRE_BIND_BG_REUSE &&
 	    cmd != UP_PRE_BIND_BG_LOG && cmd != UP_PRE_BIND_BG_LONG && cmd != UP_PRE_BIND_BG_PAIR && cmd != UP_PRE_BIND_BG_SPAN &&
 	    cmd != UP_PRE_BIND_BG_FILE && cmd != UP_PRE_BIND_BG_COMPACT && cmd != UP_PRE_BIND_BG_TRIM &&
 	    cmd != UP_PRE_BIND_BG_ALT && cmd != UP_PRE_BIND_BG_DEEP && cmd != UP_PRE_BIND_PROACTIVE &&
@@ -1331,6 +1360,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	case UP_PRE_BIND_BG_FILE:
 		rc = ub_install(memcg, NULL, LRU_INACTIVE_FILE, false, true, cmd);
 		break;
+	case UP_PRE_BIND_BG_ORDER:
 	case UP_PRE_BIND_BG_AUDIT:
 	case UP_PRE_BIND_BG_REUSE:
 	case UP_PRE_BIND_BG_LOG:

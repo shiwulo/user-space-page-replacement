@@ -381,6 +381,16 @@ struct up_reuse_audit {
 };
 #define UP_PRE_REUSE_AUDIT _IOR(0xb7, 62, struct up_reuse_audit)
 
+/* A permutation of all original IA ordinals, in consumption order.
+ * Both allow[] and the retirement masks remain in original coordinates.
+ */
+#define UP_PRE_BIND_BG_ORDER _IOW(0xb7, 63, __s32)
+#define UP_ORDER_SLOTS (UP_LONG_ANON_WINDOWS * UP_BATCH_MAX)
+struct up_bg_order_reply {
+	struct up_bg_reuse_reply base;
+	__u16 order[UP_ORDER_SLOTS];
+};
+
 
 struct up_bg_compact_reply {
 	struct up_batch_reply masks[UP_COMPACT_WINDOWS];

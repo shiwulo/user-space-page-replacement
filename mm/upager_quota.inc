@@ -317,7 +317,7 @@ static enum up_bg_stop_reason ub_quota_take(struct ub_ticket *t, struct scan_con
 	return UP_BG_STOP_NONE;
 }
 
-/* Append in offer order even though isolation reverses each cluster. */
+/* Append in daemon order even though isolation reverses each cluster. */
 static void ub_reuse_record(struct ub_reuse *u, unsigned int offset, struct folio **pages)
 {
 	struct up_reuse_info *info = &u->info;
@@ -336,6 +336,8 @@ static void ub_reuse_record(struct ub_reuse *u, unsigned int offset, struct foli
 				ub_reuse_mark(info->reclaimed, slot);
 			continue;
 		}
+		if (u->order)
+			slot = u->order[slot];
 		if (c->sent & BIT(i))
 			ub_reuse_mark(info->sent, slot);
 		if (c->saved[i]) {
@@ -392,6 +394,8 @@ static noinline unsigned long ub_quota_cluster(struct ub_ticket *t, struct lruve
 		for (i = 0; i < n; i++) {
 			unsigned int slot = offset + i;
 
+			if (!retry && u->order)
+				slot = u->order[slot];
 			cap->original[i] = pages[i];
 			if (retry)
 				cap->entry[i] = u->entries[slot];

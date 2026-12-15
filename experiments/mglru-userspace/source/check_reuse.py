@@ -29,6 +29,20 @@ def read_audit(take, g):
     g["audit"] = {k: len(v) for k, v in bits.items()}
 
 
+def read_order(take, gen, policy, flags):
+    order = []
+    for i in range(0, 3584, 128):
+        prefix = f"QD_ORDER gen={gen} start={i} slots="
+        line = take(prefix)
+        slots = line[len(prefix):]
+        check(re.fullmatch("[0-9a-f]{512}", slots), line)
+        order.extend(int(slots[j:j+4], 16) for j in range(0, 512, 4))
+    first = policy == "bg-order-cache"
+    check(order == sorted(range(3584), key=lambda i: (flags[i] & 12 == 8) != first),
+          "daemon IA order")
+    return order
+
+
 def read_reuse(take, g, policy):
     gen = g["gen"]
     bits = read_masks(take, "QD_REUSE", gen, "allow sent saved consumed isolated reclaimed")
@@ -38,16 +52,17 @@ def read_reuse(take, g, policy):
     flags = g["anon_fifo"]
     first = min(a["taken"], 3584)
     check(len(flags) == 3584, "IA width")
+    order = g.get("order", range(3584))
     eligible = [i for i, f in enumerate(flags) if f & 12 != 8]
     expected = set(range(1024)) if policy == "bg-reuse" else set()
-    if policy in ("bg-reuse-new", "bg-reuse-audit"):
+    if "order" in g or policy in ("bg-reuse-new", "bg-reuse-audit"):
         expected = set(eligible[:1024])
     check(bits["allow"] == expected, "authorization")
-    check(bits["sent"] == {i for i in range(first) if flags[i] & 12 != 8}
+    check(bits["sent"] == {i for i in order[:first] if flags[i] & 12 != 8}
           and len(bits["sent"]) == g["pageout"], "first pass")
     check(bits["reclaimed"] <= bits["isolated"] <= bits["consumed"] <= bits["saved"]
           <= bits["sent"] & bits["allow"], "reuse ancestry")
-    saved = sorted(bits["saved"])
+    saved = [i for i in order if i in bits["saved"]]
     check(bits["consumed"] == set(saved[:t["taken"]]), "reuse FIFO")
     check(t["selected"] == len(saved) == a["selected"] - 3584 and
           t["taken"] == len(bits["consumed"]) == a["taken"] - first == t["kswapd"] and
@@ -57,11 +72,11 @@ def read_reuse(take, g, policy):
     pos = 0
     for row in g["rows"]:
         end = pos + row["taken_anon"]
-        new = bits["sent"].intersection(range(pos, min(3584, end)))
+        new = bits["sent"].intersection(order[pos:end])
         second = saved[max(0, pos - 3584):max(0, end - 3584)]
         initial = min(end, 3584) - min(pos, 3584)
         check(row["assigned_anon"] <= max(0, 3584-pos) +
-              sum(i < pos for i in saved) - max(0, pos-3584), row)
+              len(bits["saved"].intersection(order[:pos])) - max(0, pos-3584), row)
         check(row["pageout"] == len(new) and
               row["isolated_anon"] == initial + len(bits["isolated"].intersection(second)) and
               row["reclaimed_anon"] == initial - len(new) + len(bits["reclaimed"].intersection(second)), row)
@@ -70,4 +85,4 @@ def read_reuse(take, g, policy):
         g["expired_slots"] = bits["saved"] - bits["consumed"] if t["dropped"] else set()
     g["reuse"] = t
     # The guest's strict totals check also requires every retry to succeed.
-    flags.extend([8] * len(saved))
+    g["anon_fifo"] = [flags[i] for i in order] + [8] * len(saved)
