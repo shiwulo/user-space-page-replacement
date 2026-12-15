@@ -957,6 +957,31 @@ int upm_reject(struct upm_vec *v, uint64_t cookie, enum upm_reject_reason why)
 	return UPM_OK;
 }
 
+int upm_withdraw(struct upm_vec *v, uint64_t cookie)
+{
+	struct entry *e;
+	int32_t i;
+
+	if (!v)
+		return UPM_E_INVAL;
+	i = hmap_get(&v->map, cookie);
+	if (i < 0)
+		return fail(v, UPM_E_NOENT);
+	e = &v->e[i];
+	if (e->state != ST_SELECTED)
+		return fail(v, UPM_E_STATE);
+	/* Nomination preserved heat and position. The oldest generation may
+	 * have advanced while the entry was outside the scan.
+	 */
+	e->seq = e->seq > v->max_seq ? v->max_seq : eff_seq(v, e);
+	e->eligible = 0;
+	e->state = ST_RESIDENT;
+	v->nselected--;
+	v->st.rejected[UPM_REJ_KEEP]++;
+	v->st.rejected_pages += e->nr_pages;
+	return UPM_OK;
+}
+
 /* ---------------------------------------------------- introspection */
 
 uint64_t upm_max_seq(const struct upm_vec *v) { return v->max_seq; }

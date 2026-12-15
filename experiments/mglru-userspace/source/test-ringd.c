@@ -2586,8 +2586,86 @@ static void test_grid_init(void)
 	sim_free(&k);
 }
 
+static void test_renewal(void)
+{
+	int fd = open("/dev/null", O_RDONLY), err;
+	char num[16];
+	const char *argv[] = {
+		"upager-ringd", "--ring-fd", num, "--batch", "8", "--interval-ms", "100",
+		"--swappiness", "0", "--tie-seed", "71", "--renew-on-timeout", "1",
+		"--hold-ms", "100",
+	};
+	struct rd_cfg cfg, good;
+	struct sim_kernel k;
+	struct rd_ctx c;
+	FILE *out = tmpfile();
+
+	CHECK(fd >= 0 && out);
+	snprintf(num, sizeof(num), "%d", fd);
+	CHECK(!rd_parse_cli(15, argv, &good, out) && good.renew_on_timeout);
+	argv[14] = "99";
+	CHECK(rd_parse_cli(15, argv, &cfg, out) == 2);
+	argv[13] = "--mode";
+	argv[14] = "anon";
+	CHECK(rd_parse_cli(15, argv, &cfg, out) == 2);
+	argv[13] = "--renew-on-timeout";
+	argv[14] = "1";
+	CHECK(rd_parse_cli(15, argv, &cfg, out) == 2);
+	argv[12] = "0";
+	CHECK(rd_parse_cli(13, argv, &cfg, out) == 2);
+	close(fd);
+	cfg = good;
+	cfg.random_ties = false;
+	CHECK(!rd_grid_valid(&cfg));
+	cfg = good;
+	cfg.file_batches = 2;
+	CHECK(!rd_grid_valid(&cfg));
+	cfg = good;
+	cfg.feed_mode = "host-protect";
+	CHECK(!rd_grid_valid(&cfg));
+
+	/* Cancellation returns all cookies to the observation pool. A real
+	 * completion racing the deadline must not be treated as a withdrawal.
+	 */
+	for (unsigned charged = 0; charged <= 1; charged++) {
+		sim_init(&k, charged ? CHG_IMMEDIATE_OK : CHG_NONE_TIMEOUT);
+		struct up_ring_client *r = sim_client(&k);
+		struct itimerspec next;
+
+		CHECK(!rd_init(&c, &good, r, k.sig_pfd[0], &err));
+		for (unsigned i = 0; i < 3; i++)
+			CHECK(!rd_step_unarmed(&c, false, out));
+		CHECK(c.armed && c.npicks == 8 && upm_selected_count(c.v) == 8);
+		uint64_t cookie = c.picks[0].cookie;
+		c.arm_deadline_ns = 1;
+		CHECK(!rd_step_armed(&c, false, true, out));
+		CHECK(!c.armed && !upm_selected_count(c.v) && !c.confirm_errors);
+		CHECK(c.confirmed_total == 8 * charged && c.rejected_total == 8 * (1 - charged));
+		CHECK(c.canceled_total == 1 - charged && c.dones == 1);
+		CHECK(!timerfd_gettime(c.timer_fd, &next));
+		CHECK(next.it_interval.tv_nsec == 100000000L);
+		if (!charged) {
+			struct upm_page_info page;
+
+			CHECK(!upm_page_info(c.v, cookie, &page) && !page.eligible && !page.selected);
+			k.live_state[1][cookie - UP_MGLRU_PAGES] |= UP_MGLRU_YOUNG;
+			CHECK(!rd_step_unarmed(&c, false, out));
+			CHECK(c.armed && c.last_seq == 4 && c.draws == 2);
+			for (unsigned i = 0; i < c.npicks; i++)
+				CHECK(c.picks[i].cookie != cookie);
+			CHECK(!rd_disarm_for_shutdown(&c, out));
+			CHECK(c.canceled_total == 2 && !c.armed && !upm_selected_count(c.v));
+		}
+		rd_free(&c);
+		up_ring_close(r);
+		sim_free(&k);
+	}
+	fclose(out);
+}
+
 int main(void)
 {
+	test_renewal();
 	test_grid_cli();
 	test_grid_init();
 	test_grid_sample();

@@ -320,6 +320,117 @@ static void test_selected_vs_reclaimed_vs_rejected(void)
 	upm_destroy(v);
 }
 
+static void test_withdraw(void)
+{
+	struct upm_vec *v = mk(4, 4, 8);
+	const struct upm_stats *st = upm_get_stats(v);
+	struct upm_obs obs = { .type = UPM_FILE, .eligible = true };
+	struct upm_pick pick;
+	struct upm_page_info pi;
+	struct upm_select_info si;
+	uint32_t i;
+
+	CHECK(upm_withdraw(NULL, 11) == UPM_E_INVAL);
+	CHECK(upm_withdraw(v, 11) == UPM_E_NOENT);
+	for (i = 11; i <= 13; i++)
+		CHECK(add_old(v, i, UPM_FILE, 3, 0) == UPM_OK);
+	CHECK(upm_withdraw(v, 11) == UPM_E_STATE);
+	CHECK(sel(v, 0, &pick, 1, &si) == UPM_OK && pick.cookie == 11);
+	CHECK(upm_withdraw(v, 11) == UPM_OK);
+	CHECK(upm_withdraw(v, 11) == UPM_E_STATE);
+	CHECK(upm_confirm(v, 11) == UPM_E_STATE);
+	CHECK(upm_reject(v, 11, UPM_REJ_KEEP) == UPM_E_STATE);
+	CHECK(upm_page_info(v, 11, &pi) == UPM_OK && !pi.selected && !pi.eligible &&
+	      pi.type == UPM_FILE && pi.seq == 0 && pi.refs == 3 && pi.tier == 2);
+	CHECK(upm_tracked(v) == 3 && upm_selected_count(v) == 0);
+	CHECK(st->selected == 1 && st->rejected[UPM_REJ_KEEP] == 1 && st->rejected_pages == 1 &&
+	      !st->rejected[UPM_REJ_ACTIVATED] && !st->reclaimed && !st->refault_hits);
+	CHECK(!upm_hist_evicted(v, 0, UPM_FILE, 2) && !upm_hist_refaulted(v, 0, UPM_FILE, 2));
+	/* A fresh observation restores eligibility at the original scan position. */
+	for (obs.cookie = 11; obs.cookie <= 13; obs.cookie++)
+		CHECK(upm_observe(v, &obs) == UPM_OK);
+	CHECK(sel(v, 0, &pick, 1, &si) == UPM_OK && pick.cookie == 11);
+	CHECK(upm_withdraw(v, 11) == UPM_OK);
+	/* A premature scan cannot nominate the withdrawn page. */
+	CHECK(sel(v, 0, &pick, 1, &si) == UPM_OK && pick.cookie == 12 && si.ineligible_pages == 1);
+	CHECK(upm_confirm(v, 12) == UPM_OK && upm_withdraw(v, 12) == UPM_E_NOENT);
+	CHECK(upm_invalidate(v, 11) == UPM_OK);
+	CHECK(add_old(v, 11, UPM_FILE, 3, UPM_F_REFAULT) == UPM_OK && !st->refault_hits);
+	CHECK(upm_selfcheck(v) == 0);
+	upm_destroy(v);
+}
+
+static void test_withdraw_after_aging(void)
+{
+	struct upm_vec *v = mk(4, 4, 4);
+	const struct upm_stats *st = upm_get_stats(v);
+	struct upm_page page = {
+		.cookie = UINT64_MAX, .type = UPM_ANON, .refs = 3, .nr_pages = 4,
+		.flags = EL | UPM_F_SWAPCACHE | UPM_F_WORKINGSET,
+	};
+	struct upm_pick pick;
+	struct upm_select_info si;
+	struct upm_page_info before, after;
+	uint32_t i;
+
+	CHECK(upm_add(v, &page) == UPM_OK);
+	CHECK(upm_age(v, UPM_SWAPPINESS_ANON_ONLY) == UPM_OK);
+	CHECK(upm_page_info(v, page.cookie, &before) == UPM_OK && before.workingset);
+	CHECK(sel(v, UPM_SWAPPINESS_ANON_ONLY, &pick, 1, &si) == UPM_OK && si.picked == 1);
+	for (i = 0; i < 5; i++)
+		CHECK(upm_age(v, UPM_SWAPPINESS_ANON_ONLY) == UPM_OK);
+	CHECK(upm_min_seq(v, UPM_ANON) > before.seq);
+	CHECK(upm_withdraw(v, page.cookie) == UPM_OK);
+	CHECK(upm_page_info(v, page.cookie, &after) == UPM_OK);
+	CHECK(after.seq == upm_min_seq(v, UPM_ANON) && after.seq <= upm_max_seq(v));
+	CHECK(after.type == UPM_ANON && after.refs == before.refs && after.tier == before.tier &&
+	      after.workingset && !after.selected && !after.eligible && after.nr_pages == 4);
+	CHECK(upm_gen_pages(v, UPM_ANON, after.seq) == 4 && !upm_selected_count(v));
+	CHECK(st->selected_pages == 4 && st->rejected_pages == 4 && st->rejected[UPM_REJ_KEEP] == 1 &&
+	      !st->rejected[UPM_REJ_ACTIVATED] && !st->reclaimed_pages && !st->refault_hits);
+	CHECK(upm_selfcheck(v) == 0);
+	upm_destroy(v);
+}
+
+static void test_withdraw_tie_replay(void)
+{
+	struct upm_vec *v = mk(4, 128, 32);
+	struct upm_pick first[32] = { 0 }, again[32] = { 0 };
+	struct upm_select_info si;
+	struct upm_obs obs = { .type = UPM_FILE, .eligible = true };
+	uint32_t i;
+
+	for (i = 1; i <= 128; i++) {
+		CHECK(add_old(v, i, UPM_FILE, 2, 0) == UPM_OK);
+		CHECK(upm_set_cost(v, i, i <= 96 ? 1 : 2) == UPM_OK);
+	}
+	CHECK(upm_select_seeded(v, 0, 4096, first, 32, &si, 12345) == UPM_OK);
+	CHECK(si.picked == 32 && si.tie_size == 96 && si.tie_drawn == 32);
+	for (i = 32; i > 0; i--)
+		CHECK(upm_withdraw(v, first[i - 1].cookie) == UPM_OK);
+	CHECK(!upm_selected_count(v) && upm_gen_pages(v, UPM_FILE, 0) == 128);
+	/* Re-observe all entries. Losing the cost on withdrawal would split the tie. */
+	for (obs.cookie = 1; obs.cookie <= 128; obs.cookie++)
+		CHECK(upm_observe(v, &obs) == UPM_OK);
+	CHECK(upm_select_seeded(v, 0, 4096, again, 32, &si, 12345) == UPM_OK);
+	CHECK(si.picked == 32 && si.tie_size == 96 && si.tie_drawn == 32);
+	for (i = 0; i < 32; i++)
+		CHECK(again[i].cookie == first[i].cookie && again[i].tier == first[i].tier);
+	/* Newly hot pages must leave the draw even if the same seed is reused. */
+	for (i = 0; i < 32; i++)
+		CHECK(upm_withdraw(v, again[i].cookie) == UPM_OK);
+	for (obs.cookie = 1; obs.cookie <= 128; obs.cookie++) {
+		obs.young = obs.cookie <= 64;
+		CHECK(upm_observe(v, &obs) == UPM_OK);
+	}
+	CHECK(upm_select_seeded(v, 0, 4096, again, 32, &si, 12345) == UPM_OK);
+	CHECK(si.picked == 32 && !si.tie_drawn && upm_get_stats(v)->young_promoted == 64);
+	for (i = 0; i < 32; i++)
+		CHECK(again[i].cookie > 64 && again[i].cookie <= 96);
+	CHECK(upm_selfcheck(v) == 0);
+	upm_destroy(v);
+}
+
 static void test_errors_and_bounds(void)
 {
 	struct upm_cfg bad = { .window = 5, .capacity = 4 };
@@ -498,6 +609,9 @@ int main(void)
 	test_young_and_access_promotion();
 	test_tier_protection_and_refault();
 	test_selected_vs_reclaimed_vs_rejected();
+	test_withdraw();
+	test_withdraw_after_aging();
+	test_withdraw_tie_replay();
 	test_errors_and_bounds();
 	test_never_nominate_hot();
 	test_aging_need_and_order();

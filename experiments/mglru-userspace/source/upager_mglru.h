@@ -14,7 +14,8 @@
  * "selected" and "reclaimed" are different states: upm_select() only
  * isolates candidates (UPM_SELECTED); eviction feedback (evicted[] and the
  * shadow used for refaults) is recorded by upm_confirm() alone.  A
- * rejected candidate is put back with upm_reject().
+ * rejected candidate is put back with upm_reject(). A cancelled, unclaimed
+ * nomination is withdrawn with upm_withdraw().
  *
  * Not thread safe: the caller serialises calls on one upm_vec.
  *
@@ -69,7 +70,7 @@ enum upm_status {
 };
 
 enum upm_reject_reason {
-	UPM_REJ_KEEP = 0,	/* isolation / pageout failed, page unchanged */
+	UPM_REJ_KEEP = 0,	/* isolation / pageout failed or nomination withdrawn */
 	UPM_REJ_ACTIVATED = 1,	/* page was seen hot meanwhile (PG_active) */
 	UPM_REJ_BUSY = 2,	/* temporarily unusable (locked, writeback) */
 	UPM_REJ_REASONS = 3
@@ -175,7 +176,7 @@ int upm_age(struct upm_vec *v, uint32_t swappiness);
  * Isolate up to cap candidates (scan_folios() semantics, nr_to_scan pages
  * worth of folio visits).  Hot pages are never nominated: pages above the
  * tier cutoff or with a full ref count are promoted to a younger gen and
- * not returned.  Picks stay isolated until upm_confirm() or upm_reject().
+ * not returned.  Picks stay isolated until confirmed, rejected or withdrawn.
  */
 int upm_select(struct upm_vec *v, uint32_t swappiness, uint64_t nr_to_scan,
 	       struct upm_pick *picks, uint32_t cap, struct upm_select_info *info);
@@ -196,6 +197,14 @@ int upm_select_seeded(struct upm_vec *v, uint32_t swappiness, uint64_t nr_to_sca
 /* Feedback: the page was really evicted / was not. */
 int upm_confirm(struct upm_vec *v, uint64_t cookie);
 int upm_reject(struct upm_vec *v, uint64_t cookie, enum upm_reject_reason why);
+/*
+ * Only after the kernel has confirmed -ECANCELED for an unclaimed nomination.
+ * Restore the scan position and heat, clamping the generation to the live
+ * window. Eligibility is cleared. Supply a complete new observation before
+ * selecting again. Count the withdrawal in rejected[UPM_REJ_KEEP] and
+ * rejected_pages to keep the stats ABI, without activation or refault feedback.
+ */
+int upm_withdraw(struct upm_vec *v, uint64_t cookie);
 
 /* Introspection (read_ctrl_pos(), get_tier_idx(), get_type_to_scan()). */
 void upm_read_ctrl_pos(const struct upm_vec *v, uint32_t type, uint32_t tier,

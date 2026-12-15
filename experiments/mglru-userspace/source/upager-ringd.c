@@ -11,6 +11,8 @@
  * on fd 4. Success adds positive evidence only. In the resident file
  * experiment --offer-ms and --start-ns set the period and CLOCK_MONOTONIC
  * origin. The workload never supplies the hot half or a list of victims.
+ * --renew-on-timeout 1 is for a single seeded PTE file batch. It requests
+ * a new inventory right after a canceled hold, subject to stop limits.
  * No stdin prompt.  Attaches to an inherited ring_fd opened by the non-root
  * memcg owner after ENABLE.  Uses timerfd + select() to refresh delta state,
  * feeds anon & file observations into user-space MGLRU (window=4), pre-arms
@@ -79,6 +81,7 @@ struct rd_cfg {
 	bool drain_enabled;
 	uint32_t drain_ms;
 	bool random_ties;
+	bool renew_on_timeout;
 	uint32_t tie_seed;
 	uint32_t offer_ms;
 	uint64_t start_ns;
@@ -250,6 +253,17 @@ static int set_timer_ms(int tfd, uint64_t first_ns, uint32_t period_ms)
 
 static bool rd_grid_valid(const struct rd_cfg *cfg)
 {
+	if (cfg->renew_on_timeout) {
+		uint32_t hold = cfg->hold_ms ? cfg->hold_ms : RD_DEFAULT_HOLD_MS;
+
+		/* Reuse the full observation interval since the last PTE walk.
+		 * No hardware window, second outstanding batch or DRAIN here.
+		 */
+		return !cfg->offer_ms && !cfg->start_ns && cfg->random_ties &&
+		       cfg->mode == RD_MODE_FILE && cfg->file_batches <= 1 &&
+		       !cfg->feed_mode && !cfg->drain_enabled && cfg->interval_ms &&
+		       hold >= 5 && hold <= 9000 && hold >= cfg->interval_ms;
+	}
 	if (!cfg->offer_ms)
 		return !cfg->start_ns;
 	return cfg->start_ns && cfg->start_ns <= INT64_MAX - RD_TICK_NS &&
@@ -605,6 +619,18 @@ static void settle_done(struct rd_ctx *c, const struct up_mglru_result *res,
 		c->rejected_total += rejected;
 		if (!hold_drain)
 			c->drain_unreclaimed_total += pageout_unreclaimed;
+	} else if (done_code == -ECANCELED && c->cfg.renew_on_timeout) {
+		/* A withdrawn nomination was never isolated. Do not promote a
+		 * page merely because a deadline expired before any pressure.
+		 */
+		for (i = 0; i < total_picks; i++) {
+			if (upm_withdraw(c->v, c->picks[i].cookie) == UPM_OK)
+				rejected++;
+			else
+				c->confirm_errors++;
+		}
+		c->rejected_total += rejected;
+		c->canceled_total++;
 	} else {
 		rejected = reject_picks(c, total_picks);
 		if (done_code == -ECANCELED)
@@ -1288,7 +1314,7 @@ static int rd_step_drain(struct rd_ctx *c, FILE *out)
 	return rearm_periodic_timer(c) < 0 ? -1 : 0;
 }
 
-static int rd_after_armed_settled(struct rd_ctx *c, FILE *out)
+static int rd_after_armed_settled(struct rd_ctx *c, int code, FILE *out)
 {
 	if (c->drain_pending) {
 		if (c->revoke_pending || up_ring_is_revoked(c->ring)) {
@@ -1302,6 +1328,15 @@ static int rd_after_armed_settled(struct rd_ctx *c, FILE *out)
 	}
 	if (c->revoke_pending || up_ring_is_revoked(c->ring))
 		return 1;
+	if (c->cfg.renew_on_timeout && code == -ECANCELED && !c->priority_pending) {
+		if (c->confirm_errors || upm_selected_count(c->v))
+			return -1;
+		/* Re-enter select so signals and stop limits still take precedence.
+		 * The next tick takes a fresh inventory and rechecks identity.
+		 */
+		if (mono_ns() >= c->arm_deadline_ns)
+			return set_timer_ms(c->timer_fd, 1000ULL, c->cfg.interval_ms);
+	}
 	return rearm_periodic_timer(c) < 0 ? -1 : 0;
 }
 
@@ -1367,7 +1402,7 @@ static int rd_step_armed(struct rd_ctx *c, bool ring_ready, bool timer_ready, FI
 		}
 		settle_done(c, &res, code, rd_done_reason(c, code, false), out);
 		if (!c->armed)
-			return rd_after_armed_settled(c, out);
+			return rd_after_armed_settled(c, code, out);
 		progressed = true;
 	}
 }
@@ -1434,6 +1469,8 @@ static int rd_run_loop(struct rd_ctx *c, FILE *out)
 			c->cfg.swappiness, c->cfg.batch, RD_SLOTS);
 		if (rd_file_run(c))
 			fprintf(out, " file_batches=%u", c->cfg.file_batches);
+		if (c->cfg.renew_on_timeout)
+			fputs(" renew_on_timeout=1", out);
 		fputc('\n', out);
 	} else {
 		fprintf(out, "READY status=ok window=%u ring_fd=%d interval_ms=%u hold_ms=%u "
@@ -1621,7 +1658,7 @@ static int usage_err(FILE *out)
 	fprintf(out, "ERROR status=usage msg=upager-ringd --ring-fd N --interval-ms 1..60000 "
 		"--batch 1..32 --swappiness 0..201 [--hold-ms 5..9000] [--max-samples K] "
 		"[--max-dones K] [--mode file|anon|bg|bg-anon] [--drain-ms 0..9000] "
-		"[--file-batches 1..4] [--tie-seed 0..4294967295] "
+		"[--file-batches 1..4] [--tie-seed 0..4294967295] [--renew-on-timeout 1] "
 		"[--offer-ms 8000..60000 --start-ns N] "
 		"[--access-feed disabled|auto|all-loads|host-linux|host-shadow|host-protect]\n");
 	fflush(out);
@@ -1667,6 +1704,10 @@ static int rd_parse_cli(int argc, const char *const *argv, struct rd_cfg *cfg_ou
 			if (cfg.random_ties || parse_u32(argv[i + 1], 0, UINT32_MAX, &cfg.tie_seed))
 				return usage_err(out);
 			cfg.random_ties = true;
+		} else if (!strcmp(argv[i], "--renew-on-timeout")) {
+			if (cfg.renew_on_timeout || strcmp(argv[i + 1], "1"))
+				return usage_err(out);
+			cfg.renew_on_timeout = true;
 		} else if (!strcmp(argv[i], "--offer-ms")) {
 			if (cfg.offer_ms || parse_u32(argv[i + 1], 8000, 60000, &cfg.offer_ms) ||
 			    cfg.offer_ms % 1000)
