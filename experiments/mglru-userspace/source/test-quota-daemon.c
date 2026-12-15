@@ -7,18 +7,19 @@
 
 static void sample(enum policy p, unsigned gen)
 {
-	struct up_batch_offer q[8] = {};
+	struct up_batch_offer q[12] = {};
 	union wire_reply buf;
 	struct reply r = reply_for(&buf, p);
-	unsigned n = 2 * r.windows;
-	struct up_quota_result z = {};
+	unsigned n = r.offers;
+	struct up_tri_result result = {};
+	struct up_quota_result *z = &result.base;
 
-	assert(n == (p >= WIDE_ANON ? 8 : 2));
-	assert(r.size == (p >= WIDE_ANON ? sizeof(buf.wide) : sizeof(buf.quota)));
+	assert(n == (p >= TRI_FULL ? 12 : p >= WIDE_ANON ? 8 : 2));
+	assert(r.size == (p >= TRI_FULL ? sizeof(buf.tri) : p >= WIDE_ANON ? sizeof(buf.wide) : sizeof(buf.quota)));
 	for (unsigned k = 0; k < n; k++) {
 		unsigned file = k >= r.windows;
 
-		q[k].seq = (p >= WIDE_ANON ? 8 * (gen - 1) + 1 : 2 * gen) + k;
+		q[k].seq = (p >= WIDE_ANON ? n * (gen - 1) + 1 : 2 * gen) + k;
 		q[k].count = 512;
 		q[k].limit = 384;
 		for (unsigned i = 0; i < 512; i++) {
@@ -27,6 +28,8 @@ static void sample(enum policy p, unsigned gen)
 			q[k].flags[i] = file ? UP_BATCH_FILE | (i % 2) : bits[i % 8];
 			if (gen == 1)
 				q[k].flags[i] = file ? UP_BATCH_FILE : UP_BATCH_DIRTY;
+			if (k >= 2 * r.windows)
+				q[k].flags[i] |= UP_BATCH_ACTIVE;
 		}
 	}
 	assert(prepare(q, r, p, q[0].seq) == EPROTO);
@@ -50,6 +53,17 @@ static void sample(enum policy p, unsigned gen)
 	q[r.windows - 1].flags[511] |= UP_BATCH_FILE;
 	assert(prepare(q, r, p, 0) == EPROTO);
 	q[r.windows - 1].flags[511] &= ~UP_BATCH_FILE;
+	if (p >= TRI_FULL) {
+		q[8].flags[0] &= ~UP_BATCH_ACTIVE;
+		assert(prepare(q, r, p, 0) == EPROTO);
+		q[8].flags[0] |= UP_BATCH_ACTIVE;
+		q[11].flags[511] &= ~UP_BATCH_FILE;
+		assert(prepare(q, r, p, 0) == EPROTO);
+		q[11].flags[511] |= UP_BATCH_FILE;
+		q[7].flags[0] |= UP_BATCH_ACTIVE;
+		assert(prepare(q, r, p, 0) == EPROTO);
+		q[7].flags[0] &= ~UP_BATCH_ACTIVE;
+	}
 	assert(!prepare(q, r, p, 0));
 	for (unsigned k = 0; k < n; k++) {
 		unsigned count = 0;
@@ -59,7 +73,19 @@ static void sample(enum policy p, unsigned gen)
 			count += __builtin_popcountll(r.masks[k].mask[j]);
 		assert(count == 384);
 	}
-	if (p >= WIDE_ANON) {
+	if (p >= TRI_FULL) {
+		assert(buf.tri.masks[11].seq == q[11].seq);
+		for (unsigned b = 0; b <= 512; b++) {
+			assert(buf.tri.age[b] == (p == TRI_FULL ? b : (b + 1) / 2));
+			unsigned a = b < 2 ? 0 : b < 3 ? 1 : (b + 1) / 4;
+
+			assert(buf.tri.anon[b] == a && buf.tri.file[b] == b - a);
+		}
+		assert(!r.masks[8].mask[0]);
+		for (unsigned k = 8; gen != 1 && k < 12; k++)
+			for (unsigned j = k == 8; j < 8; j++)
+				assert((~r.masks[k].mask[j] & UINT64_C(0x5555555555555555)) == 0);
+	} else if (p >= WIDE_ANON) {
 		assert(buf.wide.masks[7].seq == q[7].seq);
 		assert(buf.wide.anon[512] == (p == WIDE_ANON ? 384 : p == WIDE_FILE ? 128 : 256));
 		assert(buf.wide.file[512] == 512 - buf.wide.anon[512]);
@@ -67,7 +93,7 @@ static void sample(enum policy p, unsigned gen)
 	assert(!r.anon[0] && !r.file[0]);
 	assert(r.anon[1] == (p == PLAN_ANON || p == PLAN_BALANCED ||
 			     p == WIDE_ANON || p == WIDE_BALANCED));
-	assert(r.file[1] == (p == PLAN_FILE || p == PLAN_ONLY || p == WIDE_FILE));
+	assert(r.file[1] == (p == PLAN_FILE || p == PLAN_ONLY || p == WIDE_FILE || p >= TRI_FULL));
 	for (unsigned b = 2; b <= 512; b++) {
 		if (p == PLAN_ONLY) {
 			assert(!r.anon[b] && r.file[b] == (b <= 384 ? b : 0));
@@ -79,7 +105,7 @@ static void sample(enum policy p, unsigned gen)
 	staged(gen, q, r, p);
 	if (gen == 2) {
 		for (unsigned i = 0; i < 2; i++) {
-			struct up_quota_round *row = &z.rows[i];
+			struct up_quota_round *row = &z->rows[i];
 			unsigned b = i ? 191 : p >= PLAN_ANON ? 1 : 6;
 
 			row->before_anon = b / 2;
@@ -94,16 +120,27 @@ static void sample(enum policy p, unsigned gen)
 			row->isolated_file = row->taken_file;
 			row->pageout = row->isolated_anon;
 			row->reclaimed_file = row->isolated_file - i;
-			z.anon.taken += row->taken_anon;
-			z.file.taken += row->taken_file;
-			z.anon.isolated += row->isolated_anon;
-			z.file.isolated += row->isolated_file;
-			z.file.reclaimed += row->reclaimed_file;
-			z.count++;
+			z->anon.taken += row->taken_anon;
+			z->file.taken += row->taken_file;
+			z->anon.isolated += row->isolated_anon;
+			z->file.isolated += row->isolated_file;
+			z->file.reclaimed += row->reclaimed_file;
+			if (r.age) {
+				struct up_age_row *a = &result.aging[i];
+
+				a->before = i ? 512 : 3;
+				a->assigned = r.age[a->before];
+				a->taken = a->assigned - i;
+				a->isolated = a->taken - i;
+				a->aged = a->isolated - i;
+				result.active.taken += a->taken;
+				result.active.isolated += a->isolated;
+			}
+			z->count++;
 		}
 	}
-	for (unsigned k = 0; k < 2; k++) {
-		struct up_pre_stats *s = k ? &z.file : &z.anon;
+	for (unsigned k = 0; k < (r.age ? 3u : 2u); k++) {
+		struct up_pre_stats *s = k == 2 ? &result.active : k ? &z->file : &z->anon;
 
 		s->direct = s->taken;
 		s->selected = 384 * r.windows;
@@ -112,7 +149,7 @@ static void sample(enum policy p, unsigned gen)
 		else
 			s->queued = s->selected - s->taken;
 	}
-	assert(!report(gen, gen == 1 ? "timer" : gen == 4 ? "stop" : "pri", gen - 1, &z));
+	assert(!report(gen, gen == 1 ? "timer" : gen == 4 ? "stop" : "pri", gen - 1, &result, !!r.age));
 }
 
 int main(int argc, char **argv)

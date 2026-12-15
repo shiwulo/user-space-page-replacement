@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 import unittest
 
-from check_quota_daemon import POLICIES, PLANS, WIDE, verify_text
+from check_quota_daemon import POLICIES, PLANS, WIDE, TRI, verify_text
 
 
 class TestQuotaDaemon(unittest.TestCase):
@@ -16,14 +16,14 @@ class TestQuotaDaemon(unittest.TestCase):
             subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                             "-I", str(root / "include"), "-idirafter", str(root / "../../../include/uapi"), str(root / "test-quota-daemon.c"),
                             "-o", str(exe)], check=True)
-            cls.logs = {p: subprocess.check_output([exe, p], text=True) for p in POLICIES + PLANS + WIDE}
+            cls.logs = {p: subprocess.check_output([exe, p], text=True) for p in POLICIES + PLANS + WIDE + TRI}
 
     def test_policies(self):
         for policy, log in self.logs.items():
             cases = verify_text(log, policy)
             self.assertEqual([e["count"] for e in cases], [0, 2, 0, 0])
-            self.assertEqual(cases[2]["anon"]["dropped"], 1536 if policy in WIDE else 384)
-            if policy in PLANS + WIDE:
+            self.assertEqual(cases[2]["anon"]["dropped"], 1536 if policy in WIDE + TRI else 384)
+            if policy in PLANS + WIDE + TRI:
                 row = cases[1]["rows"][0]
                 self.assertEqual((row["before_anon"], row["before_file"]), (0, 1))
                 self.assertEqual(row["assigned_anon"], int(policy[5:] in ("anon", "balanced")))
@@ -41,6 +41,16 @@ class TestQuotaDaemon(unittest.TestCase):
                                  ("selected=1536 ", "selected=384 ")):
             with self.subTest(old=old), self.assertRaises(ValueError):
                 verify_text(log.replace(old, replacement, 1), "wide-file")
+
+    def test_active_rows(self):
+        log = self.logs["tri-half"]
+        for old, new in (("seq_active=9 ", "seq_active=8 "), ("age_hash=", "age_hash=0"),
+                         ("before=3 assigned=2 ", "before=3 assigned=3 "),
+                         ("aged=253", "aged=256"), ("window=3 seq=12 ", "window=2 seq=12 "),
+                         ("name=active selected=1536", "name=active selected=0")):
+            self.assertIn(old, log)
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                verify_text(log.replace(old, new, 1), "tri-half")
 
     def test_corruption(self):
         log = self.logs["anon"]

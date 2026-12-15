@@ -1310,3 +1310,44 @@ UP_PRE_BIND_WIDE 每類給四個 512 槽候選窗，各窗按冷頁優先獨立�
 - qd-wide-guard 符合序列 `fa00037b9a0c0fe9a12bf6d106980c481c9994fd014bec0d18f5028fe84540e5`
 - quota-off 符合序列 `7727bee6db0db7553086623d700a4e7fdf353299f83b19b73c4dc84e329a6f2f`
 - small 符合序列 `18470dd74d663bfa48b8c98ccd7520b0bc21dd3ccd402c3a76edca64315d9bfb`
+
+### 三類聯合額度初測（112）
+
+- 112 映像 SHA-256 `5a412ae879a82d622652dee60599e57ba3f6aa6acdad29bb3c03fa2f38173f97`
+- qd-burst-tri-full 失敗序列 `c2d680efc9f47a6b7f6308df6fed433f870a74e5cafaa11cd582447603edaccc`
+- qd-burst-tri-half 失敗序列 `ddbb325fd9873ad85c32f919fa0b9238b36fd897e543fcaa254edc2ed85329e9`
+
+UP_PRE_BIND_TRI 在 WIDE 後加四個活躍檔案窗。三類各選 1536，總候選最多 6144，核心在同一輪保留三份清單。非活躍額度沿用偏檔案策略。只有核心允許降級時，使用者空間可對原活躍檔案額度 B 提交 ceil(B/2) 至 B 的整數，最高 512。核心在按 32 頁分段及比例縮減前套用一次，仍檢查 LRU 身分、引用及可回收性。降級只計入 refill、deactivate，未列為實收。
+
+112 初次全額與半額各在第一輪少隔離一頁，分別為 762/763 與 398/399。核心可在兩個非活躍額度為零時先走原生降級路徑。未證實失效的是同一頁。
+
+### 活躍檔案尾端保留（113–114）
+
+daemon 略過第一個活躍窗的前 64 槽，再從其餘 448 槽選 384。檢查器獨立核對 12 份遮罩和兩張表摘要。合成測試同步檢查保留區全零與其餘區域的冷頁優先，保持實取、隔離、降級三項相等的 guest 門檻。
+
+每種模式各三次開機、每次四次連降。全額 763 頁均降級，另有 4 頁其他降級，預選匿名送出 189、檔案實收 554。半額每輪向上取整，原始合計 790、指派與完成 398，另有 4 頁其他降級，匿名送出 171、檔案實收 535。兩組均無額外非活躍掃描或實收。額度改變會影響後續 LRU 長度，不應把兩組視為相同的逐輪輸入。
+
+兩次負對照各拒絕短回覆、末窗錯序和少選、三組降級額度錯誤與舊版退役 ioctl，並核對 4608 頁未用及重複退役結果相同。另在 daemon 提交後禁止 swap，三類均無取用，原生各收 191 個檔案頁。
+
+113–114 共 17 次開機 25 案符合。從六次聯合測試各製作 12 份變造副本，涉及時間、限額、降級、序號及遮罩輸入，72 份均拒絕。
+
+- 113 映像 SHA-256 `5a412ae879a82d622652dee60599e57ba3f6aa6acdad29bb3c03fa2f38173f97`
+- qd-burst-tri-full 符合序列 `04b2f7b0f70483d62de85b61b0be6187cab927cb15ee70a0b031c12f88ffb963`
+- qd-burst-tri-full 符合序列 `07d32a91e8465a3642b2ec0112480744079609b59537f7154fe92ce7d58a8ffd`
+- qd-burst-tri-half 符合序列 `27cc750e34d47a1814eab7938647adb783bc8bfe09580206864431e485b229c8`
+- qd-burst-tri-half 符合序列 `33f7bf463348aee8aa2d3a866f1a8c6e2a41bedee6fe2adf7e00ab3e274843da`
+
+- 114 映像 SHA-256 `5a412ae879a82d622652dee60599e57ba3f6aa6acdad29bb3c03fa2f38173f97`
+- hot-daemon 符合序列 `2cbaab12850a72705eec266c39c7c2a50ac597469b485bb2df1d22191ea274a4`
+- mix-file 符合序列 `6b390953c41739eb227c0c701fd7e358142614d95e6c16c449e214215bd9edd4`
+- qd-blocked 符合序列 `584402f2b6a128a0d8e63df454f8bd4292a40c8fc213cf41d17edfcddbd412a6`
+- qd-burst-tri-full 符合序列 `759709b4536c6a941e8982d5c80dba7bcb7da8a67b3f58b8ece339681265e3e4`
+- qd-burst-tri-half 符合序列 `ae616d68313db90d1d71d4d207ae107b4f10801b361d2168da2df118678a70ea`
+- qd-burst-wide-anon 符合序列 `a4289f3eb93945775115d0feda57548038d5249a9befd82ad91c7f3bdff9bca6`
+- qd-burst-wide-balanced 符合序列 `d541d774d334273e559936b61f8fe62227b4a2cb2f09bd2e6b0cb840210e3bc9`
+- qd-burst-wide-file 符合序列 `ec3727ac49ebd8f5232e5a2ad2b9abd342cbd1e84637fcd06ecd59ff141691ec`
+- qd-tri-guard 符合序列 `5b6e0adb5909f6062b1927436b503aaf3eaf2a4958a5fee63af01c6e60ca6f5d`
+- qd-tri-guard 符合序列 `86fb78e5c54c3ba04b92b16d9a3d006d0598105bec25b757ab98cf0d2ab30f2d`
+- qd-wide-guard 符合序列 `a5d27bc5150f0ca6e7abe7dd4022f172527c08239a4a78a754415cf5c1342841`
+- quota-off 符合序列 `00bd658237082a7ec33cacf6bfb3c0af4910adde24003b9979d2b89e89fb820c`
+- small 符合序列 `dff103f62ee2549dbb6f2f6a6ef481962a4faa378beb4d95be4a8774f29702bf`

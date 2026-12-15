@@ -208,9 +208,12 @@ int main(int argc, char **argv)
 				   !strcmp(argv[1], "qd-series-file") ||
 				   !strcmp(argv[1], "qd-series-anon") ||
 				   !strcmp(argv[1], "qd-series-balanced"));
+	int tri_guard = argc == 2 && !strcmp(argv[1], "qd-tri-guard");
 	int wide_guard = argc == 2 && !strcmp(argv[1], "qd-wide-guard");
 	int blocked = wide_guard || (argc == 2 && !strcmp(argv[1], "qd-blocked"));
-	int burst = argc == 2 && (!strcmp(argv[1], "qd-burst-wide-file") ||
+	int burst = argc == 2 && (!strcmp(argv[1], "qd-burst-tri-full") ||
+				  !strcmp(argv[1], "qd-burst-tri-half") ||
+				  !strcmp(argv[1], "qd-burst-wide-file") ||
 				  !strcmp(argv[1], "qd-burst-wide-anon") ||
 				  !strcmp(argv[1], "qd-burst-wide-balanced") ||
 				  !strcmp(argv[1], "qd-burst-plan-file") ||
@@ -219,7 +222,9 @@ int main(int argc, char **argv)
 				  !strcmp(argv[1], "qd-burst-plan-only"));
 	const char *policy = NULL;
 
-	if (blocked)
+	if (tri_guard)
+		policy = "tri-half";
+	else if (blocked)
 		policy = wide_guard ? "wide-file" : "plan-file";
 	else if (series || burst)
 		policy = argv[1] + (series ? 10 : 9);
@@ -232,7 +237,7 @@ int main(int argc, char **argv)
 	      !strcmp(argv[1], "mix-noswap")), "mode");
 	check(anon != MAP_FAILED && !pipe2(ready, O_CLOEXEC) && !pipe2(resume, O_CLOEXEC), "setup");
 	unsigned quota = !strcmp(argv[1], "mix-file") ? 24 : 8;
-	int noswap = !strcmp(argv[1], "mix-noswap");
+	int noswap = tri_guard || !strcmp(argv[1], "mix-noswap");
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	control("/proc/sys/vm/swappiness", blocked ? "200" : "100");
 	pid_t child = fork();
@@ -260,6 +265,8 @@ int main(int argc, char **argv)
 	check(a.present == COLD && !a.swapped && !a.swap && !a.cache && a.disk == PAGES &&
 	      !a.aa && a.ia == COLD_LEN && a.af == LEN - COLD_LEN && a.fi == COLD_LEN &&
 	      a.bytes > DROP, "baseline");
+	if (tri_guard)
+		tri_guards(ctl, cg);
 	if (wide_guard)
 		wide_guards(ctl, cg);
 	if (table == Q_OFF)

@@ -69,7 +69,7 @@ if [ -f /swap-policy ]; then cases=swap-policy; fi
 if [ -f /swap-drain ]; then cases=swap-drain; fi
 if [ -f /swap-recycle ]; then cases=swap-recycle; fi
 for hot in hot-expire hot-fault hot-paired hot-chain hot-half hot-zero hot-native hot-daemon hot-empty hot-policy hot-even hot-odd; do if [ -f "/$hot" ]; then cases=$hot; fi; done
-for mix in mix-file mix-anon mix-noswap quota-anon quota-file quota-off qd-file qd-anon qd-balanced qd-series-file qd-series-anon qd-series-balanced qd-series-plan-file qd-series-plan-anon qd-series-plan-balanced qd-series-plan-only qd-blocked qd-wide-guard qd-burst-wide-file qd-burst-wide-anon qd-burst-wide-balanced qd-burst-plan-file qd-burst-plan-anon qd-burst-plan-balanced qd-burst-plan-only; do if [ -f "/$mix" ]; then cases=$mix; fi; done
+for mix in mix-file mix-anon mix-noswap quota-anon quota-file quota-off qd-file qd-anon qd-balanced qd-series-file qd-series-anon qd-series-balanced qd-series-plan-file qd-series-plan-anon qd-series-plan-balanced qd-series-plan-only qd-blocked qd-wide-guard qd-tri-guard qd-burst-tri-full qd-burst-tri-half qd-burst-wide-file qd-burst-wide-anon qd-burst-wide-balanced qd-burst-plan-file qd-burst-plan-anon qd-burst-plan-balanced qd-burst-plan-only; do if [ -f "/$mix" ]; then cases=$mix; fi; done
 failed=0
 for mode in $cases; do
     $b mkdir /sys/fs/cgroup/pagerlab

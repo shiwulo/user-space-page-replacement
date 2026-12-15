@@ -28,10 +28,16 @@ def baseline(take):
     return a, v0
 
 
-def check_pressure(take, suite, a, v0, used, pageout, noswap):
+def check_pressure(take, suite, a, v0, used, pageout, noswap, aging=None):
     z = tagged(take, "MIX_STATE phase=after", STATE)
     v1 = tagged(take, "MIX_VM phase=after", VM)
     delta = pressure_delta(a, v0, z, v1, pageout, noswap)
+    if aging is not None:
+        refill = delta["refill"] - aging["taken"]
+        deact = delta["deact"] - aging["aged"]
+        check(0 <= deact <= refill and z["active_file"] + delta["deact"] * PAGE == a["active_file"],
+              (aging, delta, z))
+        print(f"{suite} active={aging} other_refill={refill} other_deact={deact}")
     check(take("MIX_READ ") == "MIX_READ data_ok=1 oom=0 killed=0", suite)
     total = suite.startswith("qd-")
     other = fields(take("MIX_TOTAL " if total else "MIX_OTHER "), "scan_anon scan_file steal_anon steal_file")

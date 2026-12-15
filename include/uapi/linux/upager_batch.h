@@ -140,4 +140,22 @@ struct up_quota_result {
 	struct up_quota_round rows[64];
 };
 #define UP_PRE_QUOTA_RETIRE _IOR(0xb7, 25, struct up_quota_result)
+/* Extend WIDE with four active-file offers. An enabled active-file
+ * budget b may be reduced to any integer in [ceil(b/2), b].
+ */
+#define UP_TRI_WINDOWS 12
+#define UP_PRE_BIND_TRI _IOW(0xb7, 28, __s32)
+struct up_tri_reply {
+	struct up_batch_reply masks[UP_TRI_WINDOWS];
+	__u16 anon[513], file[513], age[513];
+};
+struct up_age_row {
+	__u32 before, assigned, taken, isolated, aged;
+};
+struct up_tri_result {
+	struct up_quota_result base;
+	struct up_pre_stats active;
+	struct up_age_row aging[64];
+};
+#define UP_PRE_TRI_RETIRE _IOR(0xb7, 29, struct up_tri_result)
 #endif

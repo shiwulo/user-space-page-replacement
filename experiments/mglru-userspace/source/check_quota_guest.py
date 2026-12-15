@@ -5,14 +5,17 @@ from check_repeat import check, fields
 
 
 def verify_guest(take, suite):
+    tri_guard = suite == "qd-tri-guard"
     wide_guard = suite == "qd-wide-guard"
     blocked = wide_guard or suite == "qd-blocked"
     a, v0 = baseline(take)
+    if tri_guard:
+        check(take("MIX_TRI ") == "MIX_TRI guards=7 unused=4608", suite)
     if wide_guard:
         check(take("MIX_WIDE ") == "MIX_WIDE guards=26 unused=3072", suite)
     limit = fields(take("MIX_LIMIT "), "bytes noswap swappiness")
     check(limit == dict(bytes=(a["bytes"] // PAGE - 128) * PAGE,
-                        noswap=0, swappiness=200 if blocked else 100), limit)
+                        noswap=int(tri_guard), swappiness=200 if blocked else 100), limit)
     burst = suite.startswith("qd-burst-")
     if burst:
         last, end = a["bytes"], 0
@@ -39,6 +42,8 @@ def verify_guest(take, suite):
     policy = "wide-file" if wide_guard else "plan-file" if blocked else suite[10:] if series else suite[3:]
     if burst:
         policy = suite[9:]
+    if tri_guard:
+        policy = "tri-half"
     only = policy == "plan-only"
     gens = verify_daemon(take, policy)
     # The sleeping worker owns at most 3072 anonymous and 8192 file pages.
@@ -47,11 +52,18 @@ def verify_guest(take, suite):
             check(r["cap_anon"] <= (3072 >> r["priority"]) and
                   r["cap_file"] <= (8192 >> r["priority"]), r)
     check(len(gens) >= 2 and gens[0]["reason"] == "timer" and
-          not gens[0]["count"] and (blocked or gens[1]["count"] > 0), suite)
+          not gens[0]["count"] and (blocked or tri_guard or gens[1]["count"] > 0), suite)
     current = fields(take("MIX_EXIT "), "current")["current"]
     check(0 < current <= limit["bytes"], current)
     if burst:
         check(current == last, current)
+    if tri_guard:
+        check(gens[1]["reason"] == "pri" and all(not g["count"] for g in gens), suite)
+        check(all(not g[k]["dropped"] for g in gens for k in ("anon", "file", "active")), suite)
+        used = {k: dict(taken=0, reclaimed=0) for k in ("anon", "file")}
+        other = check_pressure(take, suite, a, v0, used, 0, True)
+        print(f"{suite} disabled_after_commit other={other}")
+        return
     if blocked:
         check(gens[1]["reason"] == "pri" and all(not g["count"] for g in gens), suite)
         check(all(not g[k]["dropped"] for g in gens for k in ("anon", "file")), suite)
@@ -85,7 +97,15 @@ def verify_guest(take, suite):
         tiny = [r for r in rows if r["before_anon"] + r["before_file"] == 1]
         rounded = [r for r in rows if not min(r["before_anon"], r["before_file"])]
         print(f"{suite} one_page={len(tiny)} rounded={len(rounded)}")
-    other = check_pressure(take, suite, a, v0, used, pageout, False)
+    aging = None
+    if policy.startswith("tri-"):
+        rows = [x for g in gens for x in g["aging"]]
+        aging = {k: sum(x[k] for x in rows) for k in ("before", "assigned", "taken", "isolated", "aged")}
+        check(all(not g["active"]["dropped"] for g in gens), suite)
+        check(aging["taken"] == aging["isolated"] == aging["aged"] > 0, aging)
+        if policy == "tri-half":
+            check(aging["assigned"] < aging["before"], aging)
+    other = check_pressure(take, suite, a, v0, used, pageout, False, aging)
     print(f"{suite} rounds={[g['count'] for g in gens]} used={used} other={other}")
 
 

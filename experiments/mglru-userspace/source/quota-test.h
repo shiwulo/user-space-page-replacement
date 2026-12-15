@@ -236,3 +236,46 @@ static void wide_guards(int ctl, int cg)
 	      "wide retire");
 	printf("MIX_WIDE guards=26 unused=3072\n");
 }
+
+static void tri_guards(int ctl, int cg)
+{
+	struct up_batch_offer offers[UP_TRI_WINDOWS];
+	struct up_tri_reply r = {};
+	struct up_tri_result result, again;
+	int fd = ioctl(ctl, UP_PRE_BIND_TRI, &cg);
+
+	check(fd >= 0 && read(fd, offers, sizeof(offers)) == sizeof(offers), "tri offers");
+	for (unsigned i = 0; i < UP_TRI_WINDOWS; i++) {
+		r.masks[i].seq = offers[i].seq;
+		for (unsigned j = 0; j < 6; j++)
+			r.masks[i].mask[j] = UINT64_MAX;
+	}
+	for (unsigned b = 1; b <= 512; b++)
+		r.age[b] = (b + 1) / 2;
+	r.file[1] = 1;
+	check(write(fd, &r, sizeof(struct up_wide_reply)) < 0 && errno == EMSGSIZE, "short tri");
+	r.masks[11].seq++;
+	check(write(fd, &r, sizeof(r)) < 0 && errno == ESTALE, "last sequence");
+	r.masks[11].seq--;
+	r.masks[11].mask[0]--;
+	check(write(fd, &r, sizeof(r)) < 0 && errno == EINVAL, "last mask");
+	r.masks[11].mask[0]++;
+	r.age[0] = 1;
+	check(write(fd, &r, sizeof(r)) < 0 && errno == EINVAL, "age zero");
+	r.age[0] = 0;
+	r.age[33] = 16;
+	check(write(fd, &r, sizeof(r)) < 0 && errno == EINVAL, "age floor");
+	r.age[33] = 17;
+	r.age[512] = 513;
+	check(write(fd, &r, sizeof(r)) < 0 && errno == EINVAL, "age ceiling");
+	r.age[512] = 512;
+	check(write(fd, &r, sizeof(r)) == sizeof(r), "tri commit");
+	check(ioctl(fd, UP_PRE_QUOTA_RETIRE, &result.base) < 0 && errno == EOPNOTSUPP,
+	      "wrong retire");
+	check(!ioctl(fd, UP_PRE_TRI_RETIRE, &result) && !result.base.count &&
+	      result.base.anon.queued == 1536 && result.base.file.queued == 1536 &&
+	      result.active.queued == 1536 && !result.active.taken &&
+	      !ioctl(fd, UP_PRE_TRI_RETIRE, &again) && !memcmp(&result, &again, sizeof(result)) &&
+	      !close(fd), "tri replay");
+	printf("MIX_TRI guards=7 unused=4608\n");
+}
