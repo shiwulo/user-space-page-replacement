@@ -31,6 +31,14 @@ static int next_attempts, retires, polls, writes, closes, sleeps;
 static short readiness;
 static int fake_poll(struct pollfd *pfd, nfds_t n, int timeout)
 {
+	if (pipeline) {
+		assert(timeout == 25 && pfd->fd == 3 && n == 1);
+		assert(pfd->events == (polls == 1 ? POLLIN | POLLPRI : POLLPRI));
+		pfd->revents = polls == 1 ? POLLIN : POLLPRI;
+		if (polls == 2)
+			stop(SIGTERM);
+		return 1;
+	}
 	if (chain) {
 		assert(!timeout && n == 1 && pfd->fd == 3 && pfd->events == POLLPRI);
 		if (polls == 1)
@@ -46,6 +54,41 @@ static int fake_poll(struct pollfd *pfd, nfds_t n, int timeout)
 
 static int fake_ioctl(int fd, unsigned long cmd, ...)
 {
+	if (pipeline) {
+		if (cmd == UP_PRE_BIND_CHAIN_ANON)
+			return 3;
+		if (cmd == UP_PRE_CACHE_NEXT) {
+			assert(fd == 3 && !retires);
+			if (!next_attempts++) {
+				errno = EBUSY;
+				return -1;
+			}
+			return 4;
+		}
+		va_list ap;
+		va_start(ap, cmd);
+		struct up_pre_stats stat = {
+			.selected = 1, .taken = 1, .isolated = 1, .direct = 1, .reclaimed = fd == 4
+		};
+		if (cmd == UP_PRE_STATS || cmd == UP_PRE_RETIRE) {
+			*va_arg(ap, struct up_pre_stats *) = stat;
+			if (cmd == UP_PRE_STATS)
+				polls++;
+			else
+				retires++;
+		} else if (cmd == UP_PRE_CHAIN) {
+			assert(fd == 3);
+			*va_arg(ap, struct up_pre_chain *) = (struct up_pre_chain){ .second = stat, .authorized = 1 };
+		} else if (cmd == UP_PRE_TRANSFER) {
+			assert(fd == 4);
+			*va_arg(ap, struct up_pre_transfer *) = (struct up_pre_transfer){ 1, 1 };
+		} else {
+			assert(cmd == UP_PRE_PAGEOUT || (fd == 3 && cmd == UP_PRE_AGED));
+			*va_arg(ap, unsigned *) = fd == 3;
+		}
+		va_end(ap);
+		return 0;
+	}
 	if (cmd == UP_PRE_NEXT) {
 		assert(scenario == BUSY && fd == 3);
 		next_attempts++;
@@ -118,13 +161,23 @@ static int fake_sleep(useconds_t us)
 
 static int fake_close(int fd)
 {
-	assert(fd == 3 && !closes++);
+	assert(fd == 3 + closes++ && (pipeline || fd == 3));
 	return 0;
 }
 
 static ssize_t fake_read(int fd, void *buf, size_t len)
 {
 	struct up_batch_offer *q = buf;
+	if (pipeline) {
+		unsigned windows = fd == 3 ? UP_BG_WINDOWS : UP_PRE_WINDOWS;
+		assert(len == windows * sizeof(*q));
+		memset(buf, 0, len);
+		for (unsigned i = 0; i < windows; i++)
+			q[i].seq = (fd == 3 ? 0 : UP_BG_WINDOWS) + i + 1;
+		q->count = q->limit = 1;
+		q->flags[0] = fd == 3 ? UP_BATCH_ACTIVE : UP_BATCH_UNMAPPED_SWAP;
+		return len;
+	}
 	assert(fd == 3 && len == UP_PRE_WINDOWS * sizeof(*q) && !stopping);
 	memset(buf, 0, len);
 	for (unsigned i = 0; i < UP_PRE_WINDOWS; i++)
@@ -138,6 +191,12 @@ static ssize_t fake_read(int fd, void *buf, size_t len)
 static ssize_t fake_write(int fd, const void *buf, size_t len)
 {
 	const struct up_batch_reply *r = buf;
+	if (pipeline) {
+		assert(fd == 3 + writes++ && r->mask[0] == 1 && !retires);
+		assert(len == (fd == 3 ? 2 * UP_BG_WINDOWS : UP_PRE_WINDOWS) * sizeof(*r));
+		assert(fd == 4 || r[UP_BG_WINDOWS].mask[0] == 1);
+		return len;
+	}
 	assert(fd == 3 && !writes++ && r->mask[0] == 1 && !stopping);
 	if (scenario == STALE) {
 		errno = ESTALE;
@@ -174,9 +233,15 @@ int main(void)
 	for (int fail = 0; fail <= 1; fail++) {
 		polls = sleeps = 0;
 		readiness = fail ? POLLHUP : POLLPRI;
-		assert(monitor(3, 1400, now_ms(), 1) == (fail ? EIO : 0));
+		assert(monitor(3, 1400, now_ms(), 1, 0) == (fail ? EIO : 0));
 		assert(polls == 2 && sleeps == 1);
 	}
-	puts("12 daemon scenarios passed");
+	pipeline = cascade = anonymous = aging = 1;
+	chain = 2;
+	stopping = closes = polls = writes = next_attempts = retires = busy_retries = 0;
+	assert(!run(1, 2, UP_POLICY_RANDOM, 1));
+	assert(next_attempts == 2 && busy_retries == 1 && polls == 2);
+	assert(writes == 2 && retires == 2 && closes == 2);
+	puts("13 daemon scenarios passed");
 	return 0;
 }

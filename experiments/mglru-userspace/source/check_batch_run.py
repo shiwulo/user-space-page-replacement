@@ -80,9 +80,28 @@ def verify_hot(take, mode):
     check(take("END ") == f"END {mode} 0", mode)
 
 
-def verify_cascade(take):
+def verify_cascade(take, pipeline):
     check(take("RESELECT ") == "RESELECT generation=1 drain=0 selected=1024 clean=0 events=0", "initial")
     check(take("STAGED ") == "STAGED generation=1 seq=16 selected=1024", "initial")
+    staged = {}
+    events, prev = 1, 16
+
+    def cache(line, retired):
+        nonlocal events, prev
+        gen = len(staged) + 2
+        m = re.fullmatch(rf"RESELECT generation={gen} drain=1 selected=(\d+) clean=(\d+) events=(\d+)", line)
+        check(m and 0 < int(m[1]) == int(m[2]) <= 1024 and events <= int(m[3]) <= retired + int(pipeline), line)
+        events = int(m[3])
+        selected = int(m[1])
+        line = take("STAGED ")
+        m = re.fullmatch(rf"STAGED generation={gen} seq=(\d+) selected={selected}", line)
+        check(m and int(m[1]) >= prev + 4, line)
+        prev = int(m[1])
+        staged[gen] = selected
+
+    if pipeline:
+        cache(take("RESELECT "), 0)
+        check(events == 1, events)
     check(take("PAGEOUT ") == "PAGEOUT generation=1 submitted=1024", "initial")
     check(take("DEACTIVATE ") == "DEACTIVATE generation=1 aged=1024", "initial")
     line = take("FOLLOW ")
@@ -91,36 +110,42 @@ def verify_cascade(take):
     line = take("RETIRED ")
     check(re.fullmatch(r"RETIRED generation=1 taken=1024 isolated=1024 reclaimed=0 "
                        r"unused=0 expired=0 fallback=\d+", line), line)
-    gen, prev, got = 1, 16, 0
+    gen, got = 1, 0
     while True:
-        line = take(("RESELECT ", "WAITS "))
+        line = take(("RESELECT ", "TRANSFER ", "PAGEOUT ", "WAITS "))
         if line.startswith("WAITS "):
             m = re.fullmatch(r"WAITS retire=(\d+) busy=(\d+)", line)
             check(m and int(m[1]) <= 5000 * gen and int(m[2]) <= 16 * gen, line)
             break
+        if line.startswith("RESELECT "):
+            cache(line, gen)
+            check(len(staged) + 1 <= gen + (2 if pipeline else 1), line)
+            continue
         gen += 1
-        m = re.fullmatch(rf"RESELECT generation={gen} drain=1 selected=(\d+) clean=(\d+) events=(\d+)", line)
-        check(m and 0 < int(m[1]) == int(m[2]) <= 1024 and 0 < int(m[3]) < gen, line)
-        selected = int(m[1])
-        line = take("STAGED ")
-        m = re.fullmatch(rf"STAGED generation={gen} seq=(\d+) selected={selected}", line)
-        check(m and int(m[1]) >= prev + 4, line)
-        prev = int(m[1])
-        check(take("PAGEOUT ") == f"PAGEOUT generation={gen} submitted=0", gen)
+        check(gen in staged, line)
+        selected = staged[gen]
+        if pipeline and gen == 2:
+            m = re.fullmatch(r"TRANSFER generation=2 queued=(\d+) automatic=([01])", line)
+            check(m and 0 < int(m[1]) <= 256, line)
+            print("queued_at_commit", m[1], "automatic", m[2])
+            line = take("PAGEOUT ")
+        check(line == f"PAGEOUT generation={gen} submitted=0", gen)
         line = take("RETIRED ")
         m = re.fullmatch(rf"RETIRED generation={gen} taken=(\d+) isolated=(\d+) reclaimed=(\d+) "
                          r"unused=(\d+) expired=0 fallback=\d+", line)
         check(m and int(m[1]) == int(m[2]) == int(m[3]) and int(m[1]) + int(m[4]) == selected, line)
+        if pipeline and gen == 2:
+            check(int(m[3]) > 0, line)
         got += int(m[3])
     check(take("STOP ") == f"STOP generations={gen} taken={2048+got} reclaimed={got} error=0", gen)
-    check(gen > 1 and got > 0, "missing same-window clean reclaim")
+    check(gen == len(staged) + 1 and gen > 1 and got > 0, "missing same-window clean reclaim")
     return got
 
 
 def verify_swap(take, mode):
     prior = seq = sent = pre = scans = 0
     recycle = mode == "swap-recycle"
-    hot = mode in ("swap-hot", "swap-warm", "swap-cascade")
+    hot = mode in ("swap-hot", "swap-warm", "swap-cascade", "swap-pipe")
     if hot:
         check(take("ANON_START ") == "ANON_START active=33554432 inactive=0", mode)
     observed = second = 0
@@ -128,8 +153,8 @@ def verify_swap(take, mode):
         check(take("SWAP_PHASE ") == f"SWAP_PHASE id={phase}", phase)
         staged = {}
         retired = got = taken = submitted = fallbacks = 0
-        if mode == "swap-cascade":
-            got = verify_cascade(take)
+        if mode in ("swap-cascade", "swap-pipe"):
+            got = verify_cascade(take, mode == "swap-pipe")
             submitted = 1024
             taken = submitted + got
         elif mode == "swap-hot":
@@ -222,7 +247,7 @@ def verify_swap(take, mode):
     present, swapped, cache, scan, total, direct, anon, written = map(int, m.groups())
     check(present + swapped == 8192 and swapped == steal + cached and cache == cached, line)
     check(steal == total == direct == anon and sent <= written == out and scan >= max(scans, steal), line)
-    if mode == "swap-cascade":
+    if mode in ("swap-cascade", "swap-pipe"):
         check(written == swapped == sent == 1024 and scan >= written + steal, line)
         print(f"other_scan={scan-scans} excess_scan={scan-written-steal}")
     elif hot:
@@ -380,7 +405,7 @@ def verify(path, suite):
         cases = ["random" if suite == "policyd-random" else "cold"]
     lines = path.read_text(errors="replace").splitlines()
     check(not any(re.search(r"BUG:|WARNING:|Kernel panic|Oops:", s) for s in lines), path)
-    records = iter(s for s in lines if s.startswith(("CROSS ", "BG_", "BUSY ", "CONTENTION ", "COLD ", "ANON_", "EXPIRED ", "FOLLOW ", "CHAIN ", "DEACTIVATE ", "HOT", "AGED ", "WAITS ", "RESELECT ", "SWAP", "ACCOUNT ", "PAGEOUT ", "POINT ", "PAUSED ", "DIRECT ", "HANDOFF", "WAVE ", "POLICY ", "STAGED ", "RETIRED ", "STOP ", "BATCH", "READY ", "SERVICE", "PRE ", "ZONE", "PRESS ", "START ", "END ", "DAEMON ")))
+    records = iter(s for s in lines if s.startswith(("CROSS ", "BG_", "TRANSFER ", "BUSY ", "CONTENTION ", "COLD ", "ANON_", "EXPIRED ", "FOLLOW ", "CHAIN ", "DEACTIVATE ", "HOT", "AGED ", "WAITS ", "RESELECT ", "SWAP", "ACCOUNT ", "PAGEOUT ", "POINT ", "PAUSED ", "DIRECT ", "HANDOFF", "WAVE ", "POLICY ", "STAGED ", "RETIRED ", "STOP ", "BATCH", "READY ", "SERVICE", "PRE ", "ZONE", "PRESS ", "START ", "END ", "DAEMON ")))
 
     def take(prefix):
         line = next(records, "")
@@ -632,6 +657,6 @@ def verify(path, suite):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk", "charge", "kswapd", "kswapd-native", "kswapd-empty", "kswapd-expire", "kswapd-wide", "kswapd-cross", "kswapd-limit", "kswapd-daemon", "kswapd-stall", "controls", "hot-expire", "hot-fault", "hot-paired", "hot-chain", "hot-half", "hot-zero", "hot-daemon", "hot-policy", "hot-native", "hot-empty", "hot-even", "hot-odd", "swap-cascade", "swap-hot", "swap-warm", "swap-recycle", "swap-native", "swap-policy", "swap-drain", "stream", "stream-stall", "hint", "busy", "handoff", "service", "policyd", "policyd-random"):
-        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd[-native|-empty|-expire|-daemon|-stall|-wide|-cross|-limit]|controls|hot-{expire,fault,paired,chain,half,zero,daemon,policy,native,empty,even,odd}|swap-{cascade,hot,warm,native,policy,drain,recycle}|stream[-stall]|hint|busy|handoff|service|policyd[-random] serial.raw")
+    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk", "charge", "kswapd", "kswapd-native", "kswapd-empty", "kswapd-expire", "kswapd-wide", "kswapd-cross", "kswapd-limit", "kswapd-daemon", "kswapd-stall", "controls", "hot-expire", "hot-fault", "hot-paired", "hot-chain", "hot-half", "hot-zero", "hot-daemon", "hot-policy", "hot-native", "hot-empty", "hot-even", "hot-odd", "swap-pipe", "swap-cascade", "swap-hot", "swap-warm", "swap-recycle", "swap-native", "swap-policy", "swap-drain", "stream", "stream-stall", "hint", "busy", "handoff", "service", "policyd", "policyd-random"):
+        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd[-native|-empty|-expire|-daemon|-stall|-wide|-cross|-limit]|controls|hot-{expire,fault,paired,chain,half,zero,daemon,policy,native,empty,even,odd}|swap-{pipe,cascade,hot,warm,native,policy,drain,recycle}|stream[-stall]|hint|busy|handoff|service|policyd[-random] serial.raw")
     verify(Path(sys.argv[2]), sys.argv[1])

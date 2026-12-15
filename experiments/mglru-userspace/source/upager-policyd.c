@@ -15,7 +15,7 @@
 #include "upager_select_batch.h"
 
 static volatile sig_atomic_t stopping;
-static int anonymous, drain, recycle, aging, chain, cascade, background;
+static int anonymous, drain, recycle, aging, chain, cascade, pipeline, background;
 static unsigned notifications, retire_waits, busy_retries;
 
 static void stop(int sig)
@@ -33,9 +33,10 @@ static int64_t now_ms(void)
 	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-static int stage(int fd, enum up_select_policy policy, uint64_t *seq, unsigned *count, unsigned *clean)
+static int stage(int fd, enum up_select_policy policy, uint64_t *seq, unsigned *count, unsigned *clean,
+		 int active, int follow, int cache)
 {
-	unsigned windows = (aging || background) ? UP_BG_WINDOWS : UP_PRE_WINDOWS;
+	unsigned windows = (active || background) ? UP_BG_WINDOWS : UP_PRE_WINDOWS;
 	struct up_batch_offer q[UP_BG_WINDOWS];
 	struct up_batch_reply r[2 * UP_BG_WINDOWS] = {};
 	uint64_t last = *seq;
@@ -52,11 +53,11 @@ static int stage(int fd, enum up_select_policy policy, uint64_t *seq, unsigned *
 		    q[w].limit > q[w].count || q[w].limit > 256)
 			return EPROTO;
 		for (unsigned i = 0; i < q[w].count; i++)
-			if (!!(q[w].flags[i] & UP_BATCH_ACTIVE) != aging ||
+			if (!!(q[w].flags[i] & UP_BATCH_ACTIVE) != active ||
 			    (anonymous ? (q[w].flags[i] & UP_BATCH_FILE) :
 			     (q[w].flags[i] & (UP_BATCH_FILE | UP_BATCH_DIRTY)) != UP_BATCH_FILE))
 				return EPROTO;
-		if (drain) {
+		if (cache) {
 			for (unsigned i = 0; i < q[w].count && selected < q[w].limit; i++)
 				if ((q[w].flags[i] & (UP_BATCH_UNMAPPED_SWAP | UP_BATCH_DIRTY)) ==
 				    UP_BATCH_UNMAPPED_SWAP) {
@@ -78,7 +79,7 @@ static int stage(int fd, enum up_select_policy policy, uint64_t *seq, unsigned *
 				(*clean)++;
 		last = r[w].seq = q[w].seq;
 		memcpy(r[w].mask, masks, sizeof(masks));
-		if (chain) {
+		if (follow) {
 			struct up_batch_reply *second = &r[windows + w];
 			unsigned ordinal = total;
 
@@ -88,7 +89,7 @@ static int stage(int fd, enum up_select_policy policy, uint64_t *seq, unsigned *
 
 				if (!(masks[i / 64] & bit))
 					continue;
-				if (chain == 2 || !(ordinal & 1))
+				if (follow == 2 || !(ordinal & 1))
 					second->mask[i / 64] |= bit;
 				ordinal++;
 			}
@@ -99,7 +100,7 @@ static int stage(int fd, enum up_select_policy policy, uint64_t *seq, unsigned *
 		return EAGAIN;
 	if (stopping)
 		return EINTR;
-	if (chain)
+	if (follow)
 		windows *= 2;
 	n = write(fd, r, windows * sizeof(*r));
 	if (n < 0 || (size_t)n != windows * sizeof(*r))
@@ -109,7 +110,7 @@ static int stage(int fd, enum up_select_policy policy, uint64_t *seq, unsigned *
 	return 0;
 }
 
-static int monitor(int fd, int interval, int64_t created, unsigned selected)
+static int monitor(int fd, int interval, int64_t created, unsigned selected, int watch)
 {
 	int64_t start = now_ms(), changed = start;
 	uint32_t prior = 0;
@@ -156,7 +157,12 @@ static int monitor(int fd, int interval, int64_t created, unsigned selected)
 		}
 		if (recycle || cascade) {
 			struct pollfd pfd = { .fd = fd, .events = POLLPRI };
+			if (watch)
+				pfd.events |= POLLIN;
 			int rc = poll(&pfd, 1, 25);
+
+			if (rc > 0 && watch && pfd.revents == POLLIN)
+				return -EINPROGRESS;
 
 			if (rc < 0 && errno != EINTR)
 				return errno;
@@ -208,7 +214,7 @@ static int retire(int fd, struct up_pre_stats *b)
 }
 
 struct selection {
-	int fd;
+	int fd, active, follow, from_chain;
 	unsigned count;
 	uint64_t gen;
 	int64_t created;
@@ -230,22 +236,29 @@ static int fill(struct selection *slot, int ctl, int cg, int parent,
 		cmd = UP_PRE_BIND_AGE_FILE;
 	else
 		cmd = anonymous ? UP_PRE_BIND_ANON : UP_PRE_BIND;
-	int fd = parent < 0 ? ioctl(ctl, cmd, &cg) : ioctl(parent, UP_PRE_NEXT);
+	int next_cache = pipeline && chain && parent >= 0;
+	int fd = parent < 0 ? ioctl(ctl, cmd, &cg) :
+		ioctl(parent, next_cache ? UP_PRE_CACHE_NEXT : UP_PRE_NEXT);
 	int rc;
 
 	if (fd < 0)
 		return errno;
 	unsigned clean = 0;
-	rc = stopping ? EINTR : stage(fd, policy, seq, &slot->count, &clean);
+	rc = stopping ? EINTR : stage(fd, policy, seq, &slot->count, &clean,
+					next_cache ? 0 : aging, next_cache ? 0 : chain,
+					next_cache || drain);
 	if (rc) {
 		close(fd);
 		return rc;
 	}
 	slot->fd = fd;
+	slot->from_chain = next_cache;
+	slot->active = next_cache ? 0 : aging;
+	slot->follow = next_cache ? 0 : chain;
 	slot->gen = ++*rounds;
 	if (recycle || cascade)
 		printf("RESELECT generation=%" PRIu64 " drain=%d selected=%u clean=%u events=%u\n",
-		       slot->gen, drain, slot->count, clean, notifications);
+		       slot->gen, next_cache || drain, slot->count, clean, notifications);
 	printf("STAGED generation=%" PRIu64 " seq=%" PRIu64 " selected=%u\n",
 	       slot->gen, *seq, slot->count);
 	return 0;
@@ -257,15 +270,15 @@ static int finish(struct selection slot, uint64_t *consumed, uint64_t *reclaimed
 	int rc = retire(slot.fd, &b);
 	unsigned extra = 0, pageout = 0;
 
-	if ((anonymous || aging) && !rc) {
-		while (ioctl(slot.fd, aging ? UP_PRE_AGED : UP_PRE_PAGEOUT, &extra)) {
+	if ((anonymous || slot.active) && !rc) {
+		while (ioctl(slot.fd, slot.active ? UP_PRE_AGED : UP_PRE_PAGEOUT, &extra)) {
 			if (errno == EINTR)
 				continue;
 			rc = errno;
 			break;
 		}
 	}
-	if (anonymous && aging && !rc) {
+	if (anonymous && slot.active && !rc) {
 		while (ioctl(slot.fd, UP_PRE_PAGEOUT, &pageout)) {
 			if (errno != EINTR) {
 				rc = errno;
@@ -277,8 +290,17 @@ static int finish(struct selection slot, uint64_t *consumed, uint64_t *reclaimed
 	}
 	struct up_pre_chain result = {};
 
-	if (chain && !rc)
+	if (slot.follow && !rc)
 		while (ioctl(slot.fd, UP_PRE_CHAIN, &result)) {
+			if (errno != EINTR) {
+				rc = errno;
+				break;
+			}
+		}
+	struct up_pre_transfer transfer = {};
+
+	if (slot.from_chain && !rc)
+		while (ioctl(slot.fd, UP_PRE_TRANSFER, &transfer)) {
 			if (errno != EINTR) {
 				rc = errno;
 				break;
@@ -288,7 +310,7 @@ static int finish(struct selection slot, uint64_t *consumed, uint64_t *reclaimed
 
 	if (rc)
 		return rc;
-	if ((aging && b.reclaimed) || extra > b.isolated || slot.count != b.selected || b.selected != b.taken + b.queued + b.dropped ||
+	if ((slot.active && b.reclaimed) || extra > b.isolated || slot.count != b.selected || b.selected != b.taken + b.queued + b.dropped ||
 	    (background ? (b.taken != b.kswapd || b.direct) : (b.taken != b.direct || b.kswapd)) ||
 	    b.reclaimed > b.isolated || b.isolated > b.taken)
 		return EPROTO;
@@ -297,14 +319,17 @@ static int finish(struct selection slot, uint64_t *consumed, uint64_t *reclaimed
 		       slot.gen, b.direct, b.kswapd);
 	if (recycle && extra)
 		drain = 1;
+	if (slot.from_chain)
+		printf("TRANSFER generation=%" PRIu64 " queued=%u automatic=%u\n",
+		       slot.gen, transfer.parent_queued, transfer.automatic);
 	if (anonymous)
 		printf("PAGEOUT generation=%" PRIu64 " submitted=%u\n", slot.gen, pageout);
-	if (aging)
+	if (slot.active)
 		printf("DEACTIVATE generation=%" PRIu64 " aged=%u\n", slot.gen, extra);
-	if (chain) {
+	if (slot.follow) {
 		struct up_pre_stats *q = &result.second;
 
-		if (result.authorized != (chain == 2 ? b.selected : (b.selected + 1) / 2) ||
+		if (result.authorized != (slot.follow == 2 ? b.selected : (b.selected + 1) / 2) ||
 		    result.authorized != result.cancelled + q->selected || q->selected > extra ||
 		    q->selected != q->taken + q->queued + q->dropped || q->taken != q->direct ||
 		    q->kswapd || pageout > q->isolated || q->reclaimed > q->isolated || q->isolated > q->taken)
@@ -318,7 +343,7 @@ static int finish(struct selection slot, uint64_t *consumed, uint64_t *reclaimed
 	}
 	/* Cascade is single-slot. Switch only after the retired ticket
 	 * and both sets of counters have been validated and closed. */
-	if (cascade && chain && pageout && !err) {
+	if (cascade && slot.follow && pageout && !err) {
 		drain = 1;
 		aging = chain = 0;
 	}
@@ -339,7 +364,7 @@ static int run(int ctl, int cg, enum up_select_policy policy, int depth)
 	while ((!stopping && !err) || n) {
 		unsigned retries = 0;
 
-		while (!stopping && !err && n < depth) {
+		while (!stopping && !err && n < (pipeline && drain ? 2 : depth)) {
 			int rc = fill(&slots[n], ctl, cg, n ? slots[0].fd : -1,
 				      policy, &seq, &rounds);
 
@@ -347,7 +372,7 @@ static int run(int ctl, int cg, enum up_select_policy policy, int depth)
 				n++;
 				continue;
 			}
-			if (cascade && drain && !stopping &&
+			if (cascade && drain && !n && !stopping &&
 			    (rc == EBUSY || rc == EAGAIN || rc == ESTALE)) {
 				if (retries++ < 16) {
 					busy_retries++;
@@ -363,8 +388,8 @@ static int run(int ctl, int cg, enum up_select_policy policy, int depth)
 				drain = 0;
 			if (n && rc == EBUSY && retries++ < 5 && !stopping) {
 				busy_retries++;
-				if (!recycle || retries > 3)
-					usleep(recycle ? 50 : 1000);
+				if (!(recycle || pipeline) || retries > 3)
+					usleep(recycle || pipeline ? 50 : 1000);
 				continue;
 			}
 			if (rc != EAGAIN && rc != EBUSY && rc != EINTR && rc != ESTALE &&
@@ -377,7 +402,32 @@ static int run(int ctl, int cg, enum up_select_policy policy, int depth)
 		if (!n)
 			continue;
 		if (!err && !stopping)
-			err = monitor(slots[0].fd, 1400 / depth, slots[0].created, slots[0].count);
+			err = monitor(slots[0].fd, 1400 / depth, slots[0].created, slots[0].count,
+				      pipeline && chain && n == 1);
+		/* POLLIN allows a clean standby. Keep the parent live until
+		 * POLLPRI or the original administrative deadline. */
+		if (err == -EINPROGRESS) {
+			notifications++;
+			err = EINTR;
+			for (unsigned tries = 0; tries < 4 && !stopping; tries++) {
+				int64_t now = now_ms();
+
+				if (now < 0 || now - slots[0].created >= 1400) {
+					err = now < 0 ? errno : EAGAIN;
+					break;
+				}
+				err = fill(&slots[1], ctl, cg, slots[0].fd, policy, &seq, &rounds);
+				if (err != EBUSY && err != EAGAIN && err != ESTALE)
+					break;
+				busy_retries++;
+			}
+			if (!err)
+				n++;
+			else if (err == EBUSY || err == EAGAIN || err == ESTALE || err == EINTR || err == ENOSPC)
+				err = 0;
+			if (!err && !stopping)
+				err = monitor(slots[0].fd, 1400, slots[0].created, slots[0].count, 0);
+		}
 		int rc = finish(slots[0], &consumed, &reclaimed);
 		if (rc)
 			err = rc;
@@ -416,14 +466,15 @@ int main(int argc, char **argv)
 			break;
 		argc--;
 	}
-	cascade = argc == 5 && !strcmp(argv[4], "cascade");
+	pipeline = argc == 5 && !strcmp(argv[4], "pipeline");
+	cascade = pipeline || (argc == 5 && !strcmp(argv[4], "cascade"));
 	if (argc != 5 || (background && (anonymous || aging || chain || depth != 1)) ||
 	    (cascade && (!anonymous || chain != 2)) || (chain && (!aging || depth != 1)) || (aging && anonymous && !chain) ||
 	    strcmp(argv[1], "--cgroup") || strcmp(argv[3], "--policy") ||
 	    (!cascade && strcmp(argv[4], "cold") && strcmp(argv[4], "random") &&
 	     (!anonymous || aging || (strcmp(argv[4], "drain") &&
 			     (depth != 2 || strcmp(argv[4], "recycle")))))) {
-		fprintf(stderr, "usage: upager-policyd --cgroup PATH --policy cold|random|drain|recycle|cascade [--background] [--prefetch] [--anon|--age-anon|--age-file [--follow-half|--follow-all]]\n");
+		fprintf(stderr, "usage: upager-policyd --cgroup PATH --policy cold|random|drain|recycle|cascade|pipeline [--background] [--prefetch] [--anon|--age-anon|--age-file [--follow-half|--follow-all]]\n");
 		return 2;
 	}
 	drain = !strcmp(argv[4], "drain");

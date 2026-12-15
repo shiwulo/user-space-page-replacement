@@ -60,6 +60,7 @@ if [ -f /stream-stall ]; then cases=stream-stall; fi
 if [ -f /hint ]; then cases=hint; fi
 if [ -f /busy ]; then cases=busy; fi
 if [ -f /handoff ]; then cases=handoff; fi
+if [ -f /swap-pipe ]; then cases=swap-pipe; fi
 if [ -f /swap-cascade ]; then cases=swap-cascade; fi
 if [ -f /swap-hot ]; then cases=swap-hot; fi
 if [ -f /swap-warm ]; then cases=swap-warm; fi
@@ -75,7 +76,7 @@ for mode in $cases; do
     rc=0
     if [ -f "/$mode" ] && [ "${mode#hot-}" != "$mode" ]; then
         /bin/age-pressure "$mode" || rc=$?
-    elif [ -f /swap-cascade ] || [ -f /swap-hot ] || [ -f /swap-warm ] || [ -f /swap-recycle ] || [ -f /swap-drain ] || [ -f /swap-native ] || [ -f /swap-policy ]; then
+    elif [ -f /swap-pipe ] || [ -f /swap-cascade ] || [ -f /swap-hot ] || [ -f /swap-warm ] || [ -f /swap-recycle ] || [ -f /swap-drain ] || [ -f /swap-native ] || [ -f /swap-policy ]; then
         /bin/swap-fixture "$mode" || rc=$?
     elif [ -f /hint ]; then
         /bin/handoff-fixture hint || rc=$?

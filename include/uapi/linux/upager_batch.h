@@ -59,6 +59,13 @@ struct up_pre_chain {
 };
 #define UP_PRE_CHAIN _IOR(0xb7, 14, struct up_pre_chain)
 #define UP_PRE_BIND_CHAIN_ANON _IOW(0xb7, 15, __s32)
+/* POLLIN on the active anon chain offers an inactive successor. */
+#define UP_PRE_CACHE_NEXT _IO(0xb7, 16)
+struct up_pre_transfer {
+	__u32 parent_queued;
+	__u32 automatic;
+};
+#define UP_PRE_TRANSFER _IOR(0xb7, 20, struct up_pre_transfer)
 /* Guest-wide failed ticket trylocks for memcg direct inactive file. */
 #define UP_PRE_FILE_BUSY _IOR(0xb7, 17, __u64)
 /* External single-ticket inactive file selection for global kswapd only. */
