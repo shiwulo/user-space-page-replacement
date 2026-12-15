@@ -24,7 +24,8 @@ PLANS = ("plan-file", "plan-anon", "plan-balanced", "plan-only")
 WIDE = ("wide-anon", "wide-file", "wide-balanced")
 BUDGET = ("tri-trim", "tri-slim")
 EARLY = ("tri-early", "tri-light") + BUDGET
-ALTERNATE = ("bg-alt", "bg-six")
+SIX = ("bg-six", "bg-six-split")
+ALTERNATE = ("bg-alt",) + SIX
 RESERVE = ("bg-reserve",) + ALTERNATE
 DEEP = ("bg-deep",) + RESERVE
 TAIL = ("bg-compact", "bg-trim", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "proactive-aa-full", "proactive-aa-75") + DEEP
@@ -146,14 +147,15 @@ def age_budget(policy, b):
     return b if policy in ("tri-full", "tri-early") else (b + 1) // 2
 
 
-def alternate(b, conserve=False):
-    return ((b+4)//5 if conserve else (2*b + 6)//7) if 4 <= b <= 512 else 0
+def alternate(b, conserve=False, policy="bg-alt"):
+    ceiling = 1024 if policy == "bg-six-split" else 512
+    return ((b+4)//5 if conserve else (2*b + 6)//7) if 4 <= b <= ceiling else 0
 
 
 def preferred(policy, b, caps, left, conserve=False):
     a, f = amounts(policy, b)
     if policy in ALTERNATE and f > left[1] and a <= min(caps[0], left[0]) and f <= caps[1]:
-        other = alternate(b, conserve)
+        other = alternate(b, conserve, policy)
         if other and other <= left[1] and b-other <= min(caps[0], left[0]):
             return b-other, other
     return a, f
@@ -162,7 +164,7 @@ def preferred(policy, b, caps, left, conserve=False):
 def age_hash(policy, alt=False, conserve=False):
     h = 0xcbf29ce484222325
     for b in range(max_budget(policy) + 1):
-        for byte in (alternate(b, conserve) if alt else age_budget(policy, b)).to_bytes(2, "little"):
+        for byte in (alternate(b, conserve, policy) if alt else age_budget(policy, b)).to_bytes(2, "little"):
             h = (h ^ byte) * 0x100000001b3 & U64
     return f"{h:016x}"
 
@@ -204,7 +206,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
         "quad-full": "tri-full", "tail-full": "tri-full",
         "bg-wide": "bg-wide", **dict.fromkeys(DEEP, "bg-deep"),
     }.get(policy, "tri-half")
-    width = 7 if policy in LONG else 6 if span or policy == "bg-six" else 5 if files else 2 if policy in ("bg-compact", "bg-trim") else 4 if policy in WIDE + TRI else 1
+    width = 7 if policy in LONG else 6 if span or policy in SIX else 5 if files else 2 if policy in ("bg-compact", "bg-trim") else 4 if policy in WIDE + TRI else 1
     maximum = max_budget(policy)
     limit = 448 if files or policy in DEEP else 384
     capacity = width * limit

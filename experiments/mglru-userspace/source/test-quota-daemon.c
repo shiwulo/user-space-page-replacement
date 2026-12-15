@@ -344,15 +344,15 @@ static void sample(enum policy p, unsigned gen)
 	union wire_reply buf;
 	struct reply r = reply_for(&buf, p);
 	unsigned n = r.offers;
-	const int deep = p == BG_DEEP || p == BG_RESERVE || p == BG_ALT || p == BG_SIX;
+	const int deep = p == BG_DEEP || p == BG_RESERVE || p == BG_ALT || six_mode(p);
 	unsigned limit = deep ? 448 : 384;
 	struct up_tail_result ledger = {};
 	struct up_quad_result *result = &ledger.quad;
 	struct up_quota_result *z = &result->tri.base;
 
-	assert(n == (p == BG_SIX ? 24 : (p == BG_COMPACT || p == BG_TRIM) ? 8 : p >= QUAD_FULL ? 16 : p >= TRI_FULL ? 12 : p >= WIDE_ANON ? 8 : 2));
+	assert(n == (six_mode(p) ? 24 : (p == BG_COMPACT || p == BG_TRIM) ? 8 : p >= QUAD_FULL ? 16 : p >= TRI_FULL ? 12 : p >= WIDE_ANON ? 8 : 2));
 	assert(r.max_budget == (deep ? 2048 : p == BG_WIDE ? 1024 : 512));
-	assert(r.size == (p == BG_SIX ? sizeof(buf.six) : (p == BG_COMPACT || p == BG_TRIM) ? sizeof(buf.compact) : p == BG_ALT ? sizeof(buf.alt) : deep ? sizeof(buf.deep) : p == BG_WIDE ? sizeof(buf.bg) : p >= QUAD_FULL ? sizeof(buf.quad) :
+	assert(r.size == (six_mode(p) ? sizeof(buf.six) : (p == BG_COMPACT || p == BG_TRIM) ? sizeof(buf.compact) : p == BG_ALT ? sizeof(buf.alt) : deep ? sizeof(buf.deep) : p == BG_WIDE ? sizeof(buf.bg) : p >= QUAD_FULL ? sizeof(buf.quad) :
 			  p >= TRI_FULL ? sizeof(buf.tri) : p >= WIDE_ANON ? sizeof(buf.wide) : sizeof(buf.quota)));
 	for (unsigned k = 0; k < n; k++) {
 		unsigned file = k >= r.windows && k < 3 * r.windows;
@@ -527,20 +527,20 @@ static void sample(enum policy p, unsigned gen)
 		struct reply old = reply_for(&ref, twin);
 
 		if (deep) {
-			assert(r.size == (p == BG_SIX ? 22224 : p == BG_ALT ? 21648 : 17544));
-			if (p == BG_SIX) {
+			assert(r.size == (six_mode(p) ? 22224 : p == BG_ALT ? 21648 : 17544));
+			if (six_mode(p)) {
 				assert(r.windows == 6 && r.alt_file == buf.six.alt_file);
 				for (unsigned j = 0; j < 3; j++)
 					assert(!buf.six.reserved[j]);
 			}
-			if (p == BG_ALT || p == BG_SIX)
+			if (p == BG_ALT || six_mode(p))
 				for (unsigned j = 0; j <= 2048; j++)
-					assert(r.alt_file[j] == (j < 4 || j > 512 ? 0 : (2*j-1)/7+1));
+					assert(r.alt_file[j] == (j < 4 || j > (p == BG_SIX_SPLIT ? 1024 : 512) ? 0 : (2*j-1)/7+1));
 			assert(prepare(q, old, twin, 0) == EPROTO);
 			for (unsigned k = 0; k < n; k++)
 				q[k].limit = 384;
 			assert(prepare(q, r, p, 0) == EPROTO);
-			if (p == BG_SIX) {
+			if (six_mode(p)) {
 				/* Rebuild the four-window reference by class. */
 				assert(prepare(q, old, twin, 0) == EPROTO);
 				for (unsigned k = 0; k < old.offers; k++) {

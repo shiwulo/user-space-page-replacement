@@ -899,7 +899,8 @@ int main(int argc, char **argv)
 	int endguard = offsetguard || (argc == 2 && !strcmp(argv[1], "kswapd-bg-endguard"));
 	int compact = pairguard || endguard || carry || (argc == 2 && !strcmp(argv[1], "kswapd-bg-compact"));
 	refresh_bg = argc == 2 && !strcmp(argv[1], "kswapd-bg-refresh");
-	int six = argc == 2 && !strcmp(argv[1], "kswapd-bg-six");
+	int split = argc == 2 && !strcmp(argv[1], "kswapd-bg-six-split");
+	int six = split || (argc == 2 && !strcmp(argv[1], "kswapd-bg-six"));
 	int alt = six || refresh_bg || compact || (argc == 2 && !strcmp(argv[1], "kswapd-bg-alt"));
 	int reserve = alt || (argc == 2 && !strcmp(argv[1], "kswapd-bg-reserve"));
 	int deep = reserve || stop || (argc == 2 && !strcmp(argv[1], "kswapd-bg-deep"));
@@ -959,7 +960,7 @@ int main(int argc, char **argv)
 	else if (reverse)
 		policy = "tail-half";
 	else if (deep)
-		policy = six ? "bg-six" : refresh_bg ? "bg-refresh" : alt ? "bg-alt" : reserve ? "bg-reserve" : stop ? "bg-stop" : "bg-deep";
+		policy = split ? "bg-six-split" : six ? "bg-six" : refresh_bg ? "bg-refresh" : alt ? "bg-alt" : reserve ? "bg-reserve" : stop ? "bg-stop" : "bg-deep";
 	else if (background || bg_guard)
 		policy = (bg_guard || bg_wide) ? "bg-wide" : "bg-half";
 	else if (restart || stall)

@@ -26,7 +26,7 @@ swap-recycle swap-warm
 register('single', 2, 1, False, """
 age bulk busy charge controls file follow handoff hint hot-chain hot-daemon hot-empty hot-even
 hot-expire hot-fault hot-half hot-native hot-odd hot-paired hot-policy hot-zero kswapd
-kswapd-bg-six kswapd-bg-alt kswapd-bg-compact kswapd-bg-continue kswapd-bg-deep kswapd-bg-endguard
+kswapd-bg-six-split kswapd-bg-six kswapd-bg-alt kswapd-bg-compact kswapd-bg-continue kswapd-bg-deep kswapd-bg-endguard
 kswapd-bg-file kswapd-bg-historyguard kswapd-bg-keep-high kswapd-bg-keep-high-one
 kswapd-bg-keep-low kswapd-bg-keep-low-one kswapd-bg-lfu kswapd-bg-lfu-flip kswapd-bg-lfu-live
 kswapd-bg-lfu-two kswapd-bg-lfu-two-auto kswapd-bg-lfu-two-mirror kswapd-bg-lfu-two-pair

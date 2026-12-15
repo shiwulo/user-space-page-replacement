@@ -90,14 +90,15 @@ def verify_bg(take, suite):
     check(not any(cg[0].values()), cg)
     carry = guard or trim or suite == "kswapd-bg-continue"
     compact = carry or suite in ("kswapd-bg-pairguard", "kswapd-bg-reuseguard", "kswapd-bg-orderguard", "kswapd-bg-mapguard", "kswapd-bg-compact", "kswapd-bg-endguard", "kswapd-bg-offsetguard")
-    six = suite == "kswapd-bg-six"
+    split = suite == "kswapd-bg-six-split"
+    six = split or suite == "kswapd-bg-six"
     alt = compact or six or suite == "kswapd-bg-alt"
     reserve = alt or suite == "kswapd-bg-reserve"
     stop = reserve or suite == "kswapd-bg-stop"
     deep = stop or suite == "kswapd-bg-deep"
     wide = suite == "kswapd-bg-wide"
     reverse = suite == "kswapd-direct-guard"
-    first_policy = ("tail-half" if reverse else "bg-six" if six else "bg-alt" if alt else
+    first_policy = ("tail-half" if reverse else suite.removeprefix("kswapd-") if six else "bg-alt" if alt else
                     "bg-reserve" if reserve else "bg-deep" if deep else "bg-wide" if wide else "bg-half")
     gens = verify_daemon(take, first_policy, stop)
     check(len(gens) == 2, suite)
@@ -306,6 +307,9 @@ def verify_bg(take, suite):
             # The larger ticket may never need the alternate table. Require
             # actual consumption beyond the old four-window capacity instead.
             check(max(used) > 4 * 448, used)
+            if split:
+                check(any(512 < r["before_anon"] + r["before_file"] <= 1024
+                          for r in g["rows"] if r["idx"] in changed), changed)
         else:
             check(changed, suite)
         print("alternate rows", changed)

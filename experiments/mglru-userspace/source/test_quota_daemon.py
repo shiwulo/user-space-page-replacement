@@ -231,7 +231,7 @@ class TestQuotaDaemon(unittest.TestCase):
                 continue
             cases = verify_text(log, policy)
             self.assertEqual([e["count"] for e in cases], [0, 2, 0, 0])
-            self.assertEqual(cases[2]["anon"]["dropped"], 2688 if policy == "bg-six" else 1792 if policy in ("bg-deep", "bg-reserve", "bg-alt") else 768 if policy in ("bg-compact", "bg-trim") else 1536 if policy in WIDE + TRI else 384)
+            self.assertEqual(cases[2]["anon"]["dropped"], 2688 if policy in ("bg-six", "bg-six-split") else 1792 if policy in ("bg-deep", "bg-reserve", "bg-alt") else 768 if policy in ("bg-compact", "bg-trim") else 1536 if policy in WIDE + TRI else 384)
             if policy in PLANS + WIDE + TRI:
                 row = cases[1]["rows"][0]
                 self.assertEqual((row["before_anon"], row["before_file"]), (0, 1))
@@ -241,6 +241,19 @@ class TestQuotaDaemon(unittest.TestCase):
                 continue
             self.assertEqual(cases[1]["rows"][0]["assigned_anon"],
                              {"anon": 5, "file": 1, "balanced": 3}[policy])
+
+    def test_six_split(self):
+        from check_quota_daemon import preferred, alternate
+        caps = [1255, 665]
+        left = [895, 464]
+        self.assertEqual(preferred("bg-six", 860, caps, left), (215, 645))
+        self.assertEqual(preferred("bg-six-split", 860, caps, left), (614, 246))
+        for available in ([613, 464], [895, 245]):
+            self.assertEqual(preferred("bg-six-split", 860, caps, available), (215, 645))
+        self.assertEqual(alternate(1024, policy="bg-six-split"), 293)
+        self.assertEqual(alternate(1025, policy="bg-six-split"), 0)
+        with self.assertRaises(ValueError):
+            verify_text(self.logs["bg-six"].replace("policy=bg-six ", "policy=bg-six-split "), "bg-six-split")
 
     def test_six_shape(self):
         log = self.logs["bg-six"]
