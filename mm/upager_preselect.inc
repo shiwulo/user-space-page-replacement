@@ -241,7 +241,7 @@ next_class:
 		goto out;
 	}
 	if (ub_live != parent || ub_next || ub_count != !!parent ||
-	    (parent && parent->chain &&
+	    (parent && (parent->chain || parent->background) &&
 	     (parent->retired || parent->expired || time_after_eq(jiffies, parent->deadline))) ||
 	    ub_serial > U64_MAX - windows) {
 		spin_unlock(&ub_ticket_lock);
@@ -282,7 +282,8 @@ static int ub_create(struct file *file, unsigned int windows, bool background,
 		return -EBUSY;
 	spin_lock(&ub_ticket_lock);
 	if (ub_live != parent || ub_next || ub_count != !!parent ||
-	    (parent && (!parent->committed || parent->retired ||
+	    (parent && (!parent->committed || parent->retired || parent->background != background ||
+	     (background && (parent->expired || time_after_eq(jiffies, parent->deadline))) ||
 	     (parent->chain && (lru != LRU_INACTIVE_ANON || !ub_cache_ready(parent)))))) {
 		spin_unlock(&ub_ticket_lock);
 		goto out;
@@ -530,7 +531,7 @@ free:
 	return rc;
 }
 
-static long ub_successor(struct file *file, bool cache);
+static long ub_successor(struct file *file, unsigned int cmd);
 
 static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
@@ -619,8 +620,8 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 		spin_unlock(&ub_ticket_lock);
 		return put_user(submitted, (u32 __user *)arg);
 	}
-	if (cmd == UP_PRE_NEXT || cmd == UP_PRE_CACHE_NEXT)
-		return ub_successor(file, cmd == UP_PRE_CACHE_NEXT);
+	if (cmd == UP_PRE_NEXT || cmd == UP_PRE_CACHE_NEXT || cmd == UP_PRE_BG_NEXT)
+		return ub_successor(file, cmd);
 	if (cmd == UP_PRE_INDICES && !is_file_lru(t->lru))
 		return -EOPNOTSUPP;
 	if (cmd == UP_PRE_INDICES)
@@ -751,7 +752,7 @@ put_fd:
 	return rc;
 }
 
-static long ub_successor(struct file *file, bool cache)
+static long ub_successor(struct file *file, unsigned int cmd)
 {
 	struct ub_ticket *t = file->private_data;
 
@@ -760,11 +761,12 @@ static long ub_successor(struct file *file, bool cache)
 	if (!current->mm || mm_match_cgroup(current->mm, t->memcg) ||
 	    css_is_dying(&t->memcg->css))
 		return -ENODEV;
-	if (t->background)
+	if (t->background != (cmd == UP_PRE_BG_NEXT))
 		return -EOPNOTSUPP;
-	if (cache && (!t->chain || t->lru != LRU_ACTIVE_ANON))
+	if (cmd == UP_PRE_CACHE_NEXT && (!t->chain || t->lru != LRU_ACTIVE_ANON))
 		return -EOPNOTSUPP;
-	return ub_install(t->memcg, t, cache ? LRU_INACTIVE_ANON : t->lru, false, false, false);
+	return ub_install(t->memcg, t, cmd == UP_PRE_CACHE_NEXT ? LRU_INACTIVE_ANON : t->lru,
+			  false, t->background, false);
 }
 
 /* Resolve an explicit controller, never the controller of an ancestor. */

@@ -16,6 +16,7 @@ static void set_control(const char *path, const char *value)
 }
 
 #include "pressure-zone.h"
+#include "bg-handoff.h"
 
 static int repeat_mode(const char *mode)
 {
@@ -42,7 +43,7 @@ static int workload(const char *mode, int ready, int resume)
 	const size_t allocation = 4 * 1024 * 1024;
 	unsigned char *extra = NULL;
 	int limit = !strcmp(mode, "kswapd-limit");
-	int external = limit || !strcmp(mode, "kswapd-cross") || !strcmp(mode, "kswapd-daemon") || !strcmp(mode, "kswapd-stall");
+	int external = !strcmp(mode, "kswapd-handoff") || limit || !strcmp(mode, "kswapd-cross") || !strcmp(mode, "kswapd-daemon") || !strcmp(mode, "kswapd-stall");
 	int off = external || !strcmp(mode, "native") || !strcmp(mode, "kswapd-native");
 	struct up_pre_stats stats = {};
 	unsigned int chosen[8192], selected = 0, matched = 0;
@@ -294,6 +295,12 @@ int main(int argc, char **argv)
 	close(ready[1]);
 	close(resume[0]);
 	await_fd(ready[0]);
+	if (!strcmp(argv[1], "kswapd-handoff")) {
+		int failed = bg_handoff(ready[0], resume[1]);
+
+		signal_fd(resume[1]);
+		return !join(pid) || failed;
+	}
 	if (!strncmp(argv[1], "kswapd", 6)) {
 		if (!strcmp(argv[1], "kswapd-limit") || !strcmp(argv[1], "kswapd-cross"))
 			cross_pressure(ready[0], resume[1], !strcmp(argv[1], "kswapd-limit"));

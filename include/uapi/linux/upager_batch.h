@@ -70,6 +70,8 @@ struct up_pre_transfer {
 #define UP_PRE_FILE_BUSY _IOR(0xb7, 17, __u64)
 /* External single-ticket inactive file selection for global kswapd only. */
 #define UP_PRE_BIND_BACKGROUND _IOW(0xb7, 18, __s32)
+/* Disjoint inactive file successor on a background selection only. */
+#define UP_PRE_BG_NEXT _IO(0xb7, 23)
 /* One advisory queue length, no accounting or retirement guarantee. */
 #define UP_PRE_REMAINING _IOR(0xb7, 19, __u32)
 

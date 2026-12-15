@@ -1010,3 +1010,29 @@ mix-file 和 mix-anon 的策略在目標 cgroup 外執行，與測試控制端�
 - mixed 符合序列 `285673e16206595b70a12010a5225d89ac8a3cf04ad87999602f5bf55820a6b6`
 - mixed 符合序列 `7e3fe0137cac9e7dcbd1714fbffe95e070661f14c90f788e52eb5342b6a93653`
 - small 符合序列 `2a93877cc44d030e8070c241e6121ab88d7696e2f80e31cafa59f6debb7b74b3`
+
+### P9 背景壓力的自動接替與逐頁核對
+
+UP_PRE_BG_NEXT 允許目標 cgroup 之外的控制端，為已提交且未過期的背景票預先建立一張同組後繼票。沿用 16 窗、不重疊候選、各自到期與最多兩票的限制。後繼票取得後獨立存續。原有直接與匿名後繼命令對背景票均拒絕。測試首票每窗只取 32 頁，次票各窗最多 256。兩票都在施壓前提交，第三票申請被拒。先讀兩票計數和 mincore，再退役與關閉，避免退役操作自行促成接替。
+
+六次 kswapd-handoff 開機都在退役前用完首票 512 頁並取用次票。四次實收 1864，一次 3446，一次 961。六次缺頁位置與兩份清單實際取用的前綴吻合，無直接回收。961 頁那次第二票只取 449，未達總額 1024，仍判失敗。通過 5/6。這項驗證由測試程式準備兩份清單，尚未證明常駐 daemon 連續補充。
+
+- 映像 SHA-256 `2aa1d0a7eb7a36db4fc22862d708717851bd91286576980dc36439ddec3ade4a`
+- handoff 符合序列 `6b013e0a8883f3d7126e3864e37a6422da7e958ba460c39069d9ce76e100d632`
+- kswapd-cross 符合序列 `9f45ec17d33938f6697583e35b68de1771e6af08666f16081a93811bdaea9dfd`
+- kswapd-daemon 符合序列 `7cbab12e922c1af4653424d84b441edb9e1bd3c1a03bc42b589eadeabe3f4a49`
+- kswapd-handoff 符合序列 `5ee907678d4c60dd2e6424133620566adf33466d05395c1d22775cfd8a11c50e`
+- kswapd-handoff 符合序列 `371c0e5c6a9f4476dce63d24e025b5bb86138fc8797e962a002d2d57e0b4a66a`
+- kswapd-handoff 符合序列 `a3905a98bf345b23db40885bdeb842e6f5e2ee9ba117ea51483795dd4a709537`
+- kswapd-handoff 符合序列 `c1c5caa416f81ce357bdfbc2010601d914372504e211697ae1af18be7ad1a1c2`
+- kswapd-handoff 失敗序列 `3936ce7f3db708c275866c3170cbb64e374db28762d1143b47c97bd2907bb0b0`
+- kswapd-handoff 符合序列 `26df350fc8379c1dcbbc1909a93824b2cef440bf7705e6e09d5729a0b8e8cdb6`
+- kswapd-limit 符合序列 `33e7048de3a603eb8986d4e2c439196bd7d32dcef1c71a5864f60d2f35b3f078`
+- kswapd-stall 符合序列 `958aca79a8f6ceb5636c3937784c84fdee3884499e84f7db66ba55ffce57d4b5`
+- kswapd-wide 符合序列 `e3ff1948f747754a1aaf04e2b82021eac7f5ba4955578f151a5d9b88e6cfd08e`
+- mix-anon 符合序列 `465ff0871aa1ca68f0295fa03835cafd7638fda68e13399624a7d8c3af0c098b`
+- mix-file 符合序列 `498e2914d452e157a1fa850e2fad08adb0848738963a377237ad74976880adea`
+- mix-noswap 符合序列 `1bf197f3cb4053c04de6d5f97ba6af8f32c035a2b40c0e61000f8a44090ef399`
+- small 符合序列 `9f68489dd2087564e9b4e97e432dc11e9371d51bf71456bd81515c27abc88354`
+- stream 符合序列 `e3a7072544c892366e6c25cca6073a0b2f1a30a999978f1481f1295c077548b7`
+- swap-pipe 符合序列 `4b3452ffe1b9d612dc3bd40bc87c98d2695d91371b06d9488c5037a66178d333`
