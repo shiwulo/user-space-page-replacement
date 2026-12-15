@@ -26,6 +26,10 @@ The [late access experiment](review/charge-renewal.md) changes which pages are
 hot after nomination. The daemon can withdraw an expired offer and refresh
 the PTE inventory before selecting again. The guest traces the actual retry
 decision at the allocating task and separates native from user-selected frees.
+The [in-place replacement experiment](review/charge-handoff.md) keeps the
+original file batch available while the daemon checks PTEs and prepares a
+new list. Both winners of the claim race are verified against one DONE,
+the kernel charge path and the actual file offsets that disappeared.
 In a separate [paired memory.max test](review/host-pebs-selection.md),
 the daemon uses corroborated host PEBS hits to protect hot file pages
 accessed through a second mapping. Optional [same-boot kernel stacks](review/host-pebs-selection.md#同一次開機的核心回傳與呼叫堆疊)
