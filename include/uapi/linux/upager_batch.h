@@ -271,6 +271,13 @@ struct up_bg_stop {
 #define UP_PRE_BIND_BG_COMPACT _IOW(0xb7, 45, __s32)
 /* Same wire layout. Only file rows in a kswapd cache-trim pass. */
 #define UP_PRE_BIND_BG_TRIM _IOW(0xb7, 46, __s32)
+/* Only inactive file candidates. Zero declines the pass. Use TAIL_RETIRE. */
+#define UP_PRE_BIND_BG_FILE _IOW(0xb7, 47, __s32)
+#define UP_FILE_WINDOWS 5
+struct up_bg_file_reply {
+	struct up_batch_reply masks[UP_FILE_WINDOWS];
+	__u16 file[2049], reserved[3];
+};
 struct up_bg_compact_reply {
 	struct up_batch_reply masks[UP_COMPACT_WINDOWS];
 	__u16 anon[513], file[513], age[513], age_anon[513];

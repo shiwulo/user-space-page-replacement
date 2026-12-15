@@ -223,3 +223,57 @@ static void trim_guards(int ctl, int cg)
 	unused_quota(fd, 768);
 	puts("MIX_TRIM mixed=0 partial=0 repeat=0 budget=512");
 }
+
+_Static_assert(sizeof(struct up_bg_file_reply) == 4464, "file reply size");
+_Static_assert(_IOC_NR(UP_PRE_BIND_BG_FILE) == 47, "file command");
+
+static void file_guards(int ctl, int cg)
+{
+	struct up_bg_file_reply q = {};
+	struct up_batch_offer offers[UP_FILE_WINDOWS];
+	struct up_tail_result a, b;
+	struct up_bg_stop stop, empty = {};
+	struct up_pre_stats zero = {}, file = { .selected = 2240, .queued = 2240 };
+	int fd = ioctl(ctl, UP_PRE_BIND_BG_FILE, &cg);
+
+	check(fd >= 0 && read(fd, offers, sizeof(offers)) == sizeof(offers), "file offers");
+	check(ioctl(ctl, UP_PRE_BIND_BG_TRIM, &cg) == -1 && errno == EBUSY, "file excludes trim");
+	for (unsigned i = 0; i < UP_FILE_WINDOWS; i++) {
+		check(offers[i].count == 512 && offers[i].limit == 448 &&
+		      offers[0].seq && offers[i].seq == offers[0].seq + i, "file shape");
+		for (unsigned j = 0; j < 512; j++)
+			check((offers[i].flags[j] & ~UP_BATCH_REFERENCED) == UP_BATCH_FILE,
+			      "inactive file only");
+		q.masks[i].seq = offers[i].seq;
+		for (unsigned j = 1; j < 8; j++)
+			q.masks[i].mask[j] = UINT64_MAX;
+	}
+	deep_rejected(fd, &q, sizeof(q) - 1, EMSGSIZE, "short file table");
+	q.reserved[2] = 1;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "file padding");
+	q.reserved[2] = 0;
+	q.masks[4].seq--;
+	deep_rejected(fd, &q, sizeof(q), ESTALE, "file sequence");
+	q.masks[4].seq++;
+	q.file[2048] = 2047;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "short file budget");
+	q.file[2048] = 2049;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "excess file budget");
+	q.file[2048] = 2048;
+	q.masks[4].mask[7]--;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "short final file mask");
+	q.masks[4].mask[7]++;
+	check(write(fd, &q, sizeof(q)) == sizeof(q), "file commit");
+	deep_rejected(fd, &q, sizeof(q), ESTALE, "duplicate file commit");
+	check(ioctl(fd, UP_PRE_BG_STOP, &stop) == -1 && errno == EAGAIN, "live file");
+	check(!ioctl(fd, UP_PRE_TAIL_RETIRE, &a) && !ioctl(fd, UP_PRE_TAIL_RETIRE, &b) &&
+	      !memcmp(&a, &b, sizeof(a)) && !ioctl(fd, UP_PRE_BG_STOP, &stop) &&
+	      !memcmp(&stop, &empty, sizeof(stop)), "idle file retirement");
+	check(!a.calls && !a.quad.tri.base.count && !a.quad.tri.base.overflow &&
+	      !memcmp(&a.quad.tri.base.file, &file, sizeof(file)) &&
+	      !memcmp(&a.quad.tri.base.anon, &zero, sizeof(zero)) &&
+	      !memcmp(&a.quad.tri.active, &zero, sizeof(zero)) &&
+	      !memcmp(&a.quad.active_anon, &zero, sizeof(zero)), "only file queue");
+	check(!close(fd), "file close");
+	puts("MIX_FILE_ONLY windows=5 limit=448 capacity=2240 budget=2048");
+}

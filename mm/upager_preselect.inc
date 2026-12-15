@@ -22,7 +22,7 @@ struct ub_quota {
 	bool proactive;
 	struct up_quota_round row;
 	struct up_bg_stop stop;
-	bool trim, alternate, deep, extended, tail, quad, flexible, early, plan, running, closing, releasing, released, late;
+	bool file_only, trim, alternate, deep, extended, tail, quad, flexible, early, plan, running, closing, releasing, released, late;
 };
 
 /* Bounded selection for the guest pressure experiment. */
@@ -245,7 +245,7 @@ static int ub_pre_snapshot(struct file *file, unsigned int windows, bool backgro
 			goto out;
 		}
 	}
-	if (target && (quad || windows == 2 || windows == UP_WIDE_WINDOWS || windows == UP_TRI_WINDOWS)) {
+	if (target && (quad || windows == UP_FILE_WINDOWS || windows == 2 || windows == UP_WIDE_WINDOWS || windows == UP_TRI_WINDOWS)) {
 		t->quota = kzalloc(sizeof(*t->quota), GFP_KERNEL);
 		if (!t->quota) {
 			rc = -ENOMEM;
@@ -254,6 +254,8 @@ static int ub_pre_snapshot(struct file *file, unsigned int windows, bool backgro
 	}
 	if (quad)
 		t->quota->quad = true;
+	if (t->quota && windows == UP_FILE_WINDOWS)
+		t->quota->file_only = true;
 	t->capacity = limit;
 	t->offer = kvcalloc(windows, sizeof(*t->offer), GFP_KERNEL);
 	t->pages = kvcalloc(limit, sizeof(*t->pages), GFP_KERNEL);
@@ -289,7 +291,7 @@ static int ub_pre_snapshot(struct file *file, unsigned int windows, bool backgro
 	lv = mem_cgroup_lruvec(t->memcg, NODE_DATA(nid));
 	lru_add_drain();
 	spin_lock_irq(&lv->lru_lock);
-	if (t->mixed || t->quota)
+	if (t->mixed || (t->quota && !t->quota->file_only))
 		limit /= quad ? 4 : windows == UP_TRI_WINDOWS ? 3 : 2;
 next_class:
 	/* Native anon rebalancing starts at the tail and runs after
@@ -456,18 +458,20 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 	DECLARE_BITMAP(allowed, UP_BG_WINDOWS * 256);
 	unsigned int authorized = 0, first = 0;
 	bool empty_table = false, release = false;
+	bool file_only = t->quota && t->quota->file_only;
 	bool wide = t->quota && t->windows == UP_WIDE_WINDOWS;
 	bool quad = t->quota && t->quota->quad;
 	bool compact = quad && t->windows == UP_COMPACT_WINDOWS;
 	bool deep = quad && t->quota->deep;
 	bool extended = quad && t->quota->extended;
-	unsigned int picks_per_window = deep ? 448 : 384;
-	unsigned int max_budget = deep ? 2048 : extended ? 1024 : 512;
+	unsigned int picks_per_window = deep || file_only ? 448 : 384;
+	unsigned int max_budget = deep || file_only ? 2048 : extended ? 1024 : 512;
 	bool tri = t->quota && t->windows == UP_TRI_WINDOWS;
 	unsigned int per_class = t->windows / (quad ? 4 : tri ? 3 : 2);
 	const u16 *anon = NULL, *file_budget = NULL, *age = NULL, *age_anon = NULL;
 
-	if (n != (compact ? sizeof(struct up_bg_compact_reply) :
+	if (n != (file_only ? sizeof(struct up_bg_file_reply) :
+		  compact ? sizeof(struct up_bg_compact_reply) :
 		  deep && t->quota->alternate ? sizeof(struct up_bg_alt_reply) :
 		  deep ? sizeof(struct up_bg_deep_reply) :
 		  extended ? sizeof(struct up_bg_wide_reply) :
@@ -504,7 +508,13 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 		}
 	}
 	if (t->quota) {
-		if (compact) {
+		if (file_only) {
+			struct up_bg_file_reply *bg = (void *)r;
+
+			if (memchr_inv(bg->reserved, 0, sizeof(bg->reserved)))
+				goto invalid;
+			file_budget = bg->file;
+		} else if (compact) {
 			struct up_bg_compact_reply *bg = (void *)r;
 
 			if (t->quota->trim && memchr_inv(bg->anon, 0, sizeof(bg->anon)))
@@ -569,9 +579,9 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 			    (deep && max(age[i], age_anon[i]) > per_class * picks_per_window) ||
 			    (age_anon && (age_anon[i] > i || age_anon[i] < DIV_ROUND_UP(i, 2))))
 				goto invalid;
-		if (!ub_quota_valid(anon, file_budget, t->quota, per_class * picks_per_window))
+		if (!ub_quota_valid(anon, file_budget, t->quota, (file_only ? t->windows : per_class) * picks_per_window))
 			goto invalid;
-		empty_table = !memchr_inv(anon, 0, (max_budget + 1) * sizeof(*anon)) &&
+		empty_table = (!anon || !memchr_inv(anon, 0, (max_budget + 1) * sizeof(*anon))) &&
 			      !memchr_inv(file_budget, 0, (max_budget + 1) * sizeof(*file_budget));
 	}
 	if (t->mixed && (hweight64(r->mask[0]) != 32 ||
@@ -598,7 +608,7 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 					authorized++;
 				}
 				picks[keep++] = f;
-				if (i < per_class)
+				if (!file_only && i < per_class)
 					first++;
 			}
 		}
@@ -606,7 +616,7 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 	spin_lock(&ub_ticket_lock);
 	t->writing = false;
 	/* Each mask has already been bounded by its individual limit. */
-	if (t->quota && (first != per_class * picks_per_window || keep != t->windows * picks_per_window)) {
+	if (t->quota && ((!file_only && first != per_class * picks_per_window) || keep != t->windows * picks_per_window)) {
 		rc = -EINVAL;
 		goto fail;
 	}
@@ -633,7 +643,7 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 		t->quota->anon = anon;
 		t->quota->file = file_budget;
 		result->anon.selected = result->anon.queued = first;
-		result->file.selected = result->file.queued = first;
+		result->file.selected = result->file.queued = file_only ? keep : first;
 		if (quad) {
 			struct up_pre_stats *aa = &t->quota->result.quad.active_anon;
 
@@ -958,6 +968,7 @@ static const struct file_operations ub_bound_ops = {
 static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *parent,
 		      enum lru_list lru, bool chain, bool background, unsigned int joint_cmd)
 {
+	bool file_only = joint_cmd == UP_PRE_BIND_BG_FILE;
 	bool trim = joint_cmd == UP_PRE_BIND_BG_TRIM;
 	bool compact = trim || joint_cmd == UP_PRE_BIND_BG_COMPACT;
 	bool alternate = joint_cmd == UP_PRE_BIND_BG_ALT;
@@ -980,7 +991,7 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 		rc = PTR_ERR(ticket);
 		goto put_fd;
 	}
-	rc = ub_create(ticket, compact ? UP_COMPACT_WINDOWS :
+	rc = ub_create(ticket, file_only ? UP_FILE_WINDOWS : compact ? UP_COMPACT_WINDOWS :
 		       quad ? UP_QUAD_WINDOWS : tri ? UP_TRI_WINDOWS :
 		       joint_cmd == UP_PRE_BIND_WIDE ? UP_WIDE_WINDOWS :
 		       joint_cmd ? (joint_cmd == UP_PRE_BIND_MIX ? 1 : 2) :
@@ -991,17 +1002,17 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 		goto put_fd;
 	}
 	/* Only the ioctl caller can commit, after fd_install. */
-	if (joint_cmd == UP_PRE_BIND_PLAN || joint_cmd == UP_PRE_BIND_WIDE || tri) {
+	if (file_only || joint_cmd == UP_PRE_BIND_PLAN || joint_cmd == UP_PRE_BIND_WIDE || tri) {
 		struct ub_ticket *t = ticket->private_data;
 
 		t->quota->plan = true;
-		t->quota->trim = trim;
+		t->quota->trim = trim || file_only;
 		t->quota->early = early;
-		t->quota->tail = tail;
+		t->quota->tail = tail || file_only;
 		t->quota->extended = extended;
 		t->quota->deep = deep;
 		t->quota->alternate = alternate;
-		if (deep) {
+		if (deep || file_only) {
 			unsigned int i;
 
 			for (i = 0; i < t->windows; i++)
@@ -1056,7 +1067,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    cmd != UP_PRE_BIND_EARLY && cmd != UP_PRE_BIND_BUDGET &&
 	    cmd != UP_PRE_BIND_QUAD && cmd != UP_PRE_BIND_TAIL &&
 	    cmd != UP_PRE_BIND_BG_TAIL && cmd != UP_PRE_BIND_BG_WIDE &&
-	    cmd != UP_PRE_BIND_BG_COMPACT && cmd != UP_PRE_BIND_BG_TRIM &&
+	    cmd != UP_PRE_BIND_BG_FILE && cmd != UP_PRE_BIND_BG_COMPACT && cmd != UP_PRE_BIND_BG_TRIM &&
 	    cmd != UP_PRE_BIND_BG_ALT && cmd != UP_PRE_BIND_BG_DEEP && cmd != UP_PRE_BIND_PROACTIVE &&
 	    cmd != UP_PRE_BIND_NODE && cmd != UP_PRE_BIND_SCOPE && cmd != UP_PRE_FILE_BUSY)
 		return -ENOTTY;
@@ -1094,6 +1105,9 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 		rc = ub_install_node(nid, memcg, NULL, LRU_INACTIVE_ANON, false, false,
 				     cmd == UP_PRE_BIND_SCOPE ? cmd : UP_PRE_BIND_PROACTIVE);
 		put_online_mems();
+		break;
+	case UP_PRE_BIND_BG_FILE:
+		rc = ub_install(memcg, NULL, LRU_INACTIVE_FILE, false, true, cmd);
 		break;
 	case UP_PRE_BIND_BG_TRIM:
 	case UP_PRE_BIND_BG_COMPACT:
@@ -1361,7 +1375,7 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 			 */
 			if (!ub_quota_detach(t))
 				goto skip;
-			if (!t->quota->late && (t->quota->deep ||
+			if (!t->quota->late && (t->quota->deep || t->quota->file_only ||
 			    (t->background && t->quota->quad && t->windows == UP_COMPACT_WINDOWS)))
 				ub_bg_record_stop(t->quota, reason, sc, nr, caps);
 			kref_get(&t->refs);

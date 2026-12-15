@@ -6,7 +6,8 @@ from check_repeat import check, fields
 
 def verify_bg(take, suite):
     from check_refresh import NAMES, account, read_wave
-    trim = suite == "kswapd-bg-trim"
+    files = suite == "kswapd-bg-file"
+    trim = files or suite == "kswapd-bg-trim"
     guard = suite == "kswapd-bg-trim-guard"
     if trim or guard:
         check(take("MIX_BOOST ") == "MIX_BOOST disabled=1", suite)
@@ -32,12 +33,13 @@ def verify_bg(take, suite):
         if carry:
             _, _, _, w2, c2, sys2, cg2 = read_wave(take, 2, previous=(z, v), refresh=False)
             check(sys2[0] == vm[1] and cg2[0] == cg[1], "inter-wave activity")
-        fresh = verify_daemon(take, "bg-trim" if trim else "bg-compact", stop=carry)
+        fresh = verify_daemon(take, "bg-file" if files else "bg-trim" if trim else "bg-compact", stop=carry)
         check(len(fresh) == 2 and [t["reason"] for t in fresh] == ["timer", "pri" if carry else "stop"] and
-              fresh[0]["seq_anon"] >= g["seq_anon"] + 16, suite)
+              fresh[0]["first_seq"] >= g["seq_anon"] + 16, suite)
+        expected = [0, 2240, 0, 0] if files else [768] * 4
         for t in fresh[:1] if carry else fresh:
             check(not t["count"] and not t["tail"]["calls"] and
-                  all(t[k]["queued"] == 768 for k in ("anon", "file", "active", "active_anon")), suite)
+                  [t[k]["queued"] for k in NAMES] == expected, suite)
         check(fields(take("MIX_EXIT "), "current")["current"] > 0, suite)
         final = tagged(take, "MIX_STATE phase=compact", STATE)
         vm2 = tagged(take, "MIX_VM phase=compact", VM)
@@ -50,6 +52,8 @@ def verify_bg(take, suite):
                 if guard:
                     check(not t["count"] and not taken[1] and t["stop"]["reason"] == 2, suite)
                 else:
+                    if files:
+                        check(any(r["before_file"] > 512 for r in t["rows"]), suite)
                     check(t["count"] > 1 and taken[1] == t["file"]["reclaimed"] > 0, taken)
                     check(all(r["before_file"] == r["taken_file"] for r in t["rows"]), suite)
                 print("compact stop", t["stop"])

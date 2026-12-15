@@ -5,6 +5,56 @@
 #undef main
 #include <assert.h>
 
+static void file_sample(unsigned gen)
+{
+	struct up_batch_offer q[UP_FILE_WINDOWS] = {};
+	union wire_reply buf;
+	struct reply r = reply_for(&buf, BG_FILE);
+	struct up_tail_result ledger = {};
+	struct up_quota_result *z = &ledger.quad.tri.base;
+	__u32 proactive[4] = {};
+
+	assert(!r.anon && !r.age && !r.age_anon && r.file == buf.files.file);
+	assert(r.size == 4464 && r.max_budget == 2048 && r.offers == 5 && r.windows == 5);
+	for (unsigned i = 0; i < r.offers; i++) {
+		q[i].seq = 5 * gen + i;
+		q[i].count = 512;
+		q[i].limit = 448;
+		for (unsigned j = 0; j < 512; j++)
+			q[i].flags[j] = UP_BATCH_FILE | (j % 4 ? 0 : UP_BATCH_REFERENCED);
+	}
+	q[4].flags[511] |= UP_BATCH_ACTIVE;
+	assert(prepare(q, r, BG_FILE, 0) == EPROTO);
+	q[4].flags[511] = UP_BATCH_FILE;
+	assert(prepare(q, r, BG_FILE, q[0].seq) == EPROTO);
+	assert(!prepare(q, r, BG_FILE, q[0].seq - 1));
+	for (unsigned b = 0; b <= 2048; b++)
+		assert(r.file[b] == b);
+	for (unsigned i = 0; i < 3; i++)
+		assert(!buf.files.reserved[i]);
+	staged(gen, q, r, BG_FILE);
+	z->file.selected = 2240;
+	if (gen == 2) {
+		for (unsigned i = 0; i < 2; i++) {
+			struct up_quota_round *row = &z->rows[i];
+			unsigned b = i ? 2048 : 1;
+
+			row->priority = i ? 1 : 11;
+			row->cap_anon = row->cap_file = row->before_file = row->assigned_file = b;
+			row->taken_file = row->isolated_file = row->reclaimed_file = b;
+			z->count++;
+			z->file.taken += b;
+		}
+		z->file.kswapd = z->file.reclaimed = z->file.isolated = z->file.taken;
+	}
+	if (gen == 3)
+		z->file.dropped = z->file.selected;
+	else
+		z->file.queued = z->file.selected - z->file.taken;
+	assert(!report(gen, gen == 1 ? "timer" : gen == 4 ? "stop" : "pri", gen - 1, &ledger,
+		       4, BG_FILE, proactive));
+}
+
 static void sample(enum policy p, unsigned gen)
 {
 	struct up_batch_offer q[16] = {};
@@ -269,7 +319,10 @@ int main(int argc, char **argv)
 		if (strcmp(argv[1], policies[p]))
 			continue;
 		for (unsigned i = 1; i <= 4; i++)
-			sample(p, i);
+			if (p == BG_FILE)
+				file_sample(i);
+			else
+				sample(p, i);
 		puts("QD_STOP staged=4 retired=4 retries=5");
 		return 0;
 	}

@@ -83,7 +83,7 @@ static long ub_bg_read_stop(struct ub_ticket *t, unsigned long arg)
 	struct up_bg_stop s;
 	unsigned int limit;
 
-	if (!q || (!q->deep && !(t->background && q->quad && t->windows == UP_COMPACT_WINDOWS)))
+	if (!q || (!q->file_only && !q->deep && !(t->background && q->quad && t->windows == UP_COMPACT_WINDOWS)))
 		return -EOPNOTSUPP;
 	spin_lock(&ub_ticket_lock);
 	if (!t->retired || !q->released) {
@@ -96,17 +96,17 @@ static long ub_bg_read_stop(struct ub_ticket *t, unsigned long arg)
 	/* The immutable reply lives until the last file/ticket reference.
 	 * Resolve requested amounts here, not in the reclaim path.
 	 */
-	limit = q->deep ? 2048 : 512;
+	limit = q->deep || q->file_only ? 2048 : 512;
 	if (s.reason) {
 		if (s.before[0] <= limit && s.before[1] <= limit - s.before[0]) {
 			unsigned int b = s.before[0] + s.before[1];
 
-			s.want[0] = q->anon[b];
+			s.want[0] = q->file_only ? 0 : q->anon[b];
 			s.want[1] = q->file[b];
 		}
-		if ((s.age_mask & 1) && s.before[2] <= limit)
+		if (q->age && (s.age_mask & 1) && s.before[2] <= limit)
 			s.want[2] = q->age[s.before[2]];
-		if ((s.age_mask & 2) && s.before[3] <= limit)
+		if (q->age_anon && (s.age_mask & 2) && s.before[3] <= limit)
 			s.want[3] = q->age_anon[s.before[3]];
 	}
 	return copy_to_user((void __user *)arg, &s, sizeof(s)) ? -EFAULT : 0;
@@ -150,8 +150,8 @@ static bool ub_quota_valid(const u16 *anon, const u16 *file,
 {
 	unsigned int b;
 
-	for (b = 0; b <= (q->deep ? 2048 : q->extended ? 1024 : 512); b++) {
-		unsigned int a = anon[b], f = file[b];
+	for (b = 0; b <= (q->deep || q->file_only ? 2048 : q->extended ? 1024 : 512); b++) {
+		unsigned int a = q->file_only ? 0 : anon[b], f = file[b];
 
 		if (!a && !f)
 			continue;
@@ -184,13 +184,13 @@ static enum up_bg_stop_reason ub_quota_take(struct ub_ticket *t, struct scan_con
 	struct ub_quota *q = t->quota;
 	struct up_quota_result *r = &q->result.quad.tri.base;
 	unsigned int b = nr[LRU_INACTIVE_ANON] + nr[LRU_INACTIVE_FILE];
-	unsigned int max_budget = q->deep ? 2048 : q->extended ? 1024 : 512;
+	unsigned int max_budget = q->deep || q->file_only ? 2048 : q->extended ? 1024 : 512;
 	unsigned int a, f;
 
 	lockdep_assert_held(&ub_ticket_lock);
 	if (b > max_budget)
 		return UP_BG_STOP_BUDGET;
-	a = q->anon[b];
+	a = q->file_only ? 0 : q->anon[b];
 	f = q->file[b];
 	if (!b && (!q->early || !q->age || !nr[LRU_ACTIVE_FILE] ||
 		   !(sc->may_deactivate & DEACTIVATE_FILE)))
@@ -363,7 +363,7 @@ static void ub_quota_finish(struct ub_ticket *t, bool tail)
 	q->running = false;
 	t->stats.queued = r->anon.queued + r->file.queued +
 			  q->result.quad.tri.active.queued + q->result.quad.active_anon.queued;
-	release = (q->closing || !r->anon.queued || !r->file.queued ||
+	release = (q->closing || (!q->file_only && !r->anon.queued) || !r->file.queued ||
 		   (q->age && !q->result.quad.tri.active.queued) ||
 		   (q->age_anon && !q->result.quad.active_anon.queued)) && ub_quota_detach(t);
 	spin_unlock(&ub_ticket_lock);

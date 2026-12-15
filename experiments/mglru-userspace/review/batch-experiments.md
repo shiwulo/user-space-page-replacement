@@ -1968,3 +1968,33 @@ bg-refresh 沿用命令 44。當上一次回收退役時 IF 剩餘少於 IA，da
 - 181 映像 SHA-256 `8449fbb33e9e29894e30a004f690599d1b069cbe786943d296e5b1e46b033582`
 - kswapd-bg-trim 符合序列 `182334ff27d53e18479cb9c4f1ad18d7a00fc0756ea45510b5e23cb0bb31f6ff`
 - kswapd-bg-trim 符合序列 `8cc15eea69054e26589edfea2920fa3d96a3cc5ac4a9158d06aa25bbfea91948`
+
+### P9 僅持有 inactive file 的第二波（182–185）
+
+命令 47 只提供五窗各 512 頁的 inactive file，daemon 每窗選 448 頁。每輪 1 至 2048 頁由表格核准全額或以零拒絕。核心限定原有 cache trim 路徑並禁用票上降級，匿名、active 兩類的候選、排隊與取用計數全部為零。沿用原工作集、相同水位設定與跨波交換帳務。
+
+182 首次判讀漏登名稱，修正後同份原始序列通過，另列。183–185 的六次開機有五次整窗符合，另一次填充時已發生回收，在第二波開始前中止。五次均接手 17 輪，逐輪實際取用等於檔案掃描量，累計 2151 頁均隔離且實收。下一輪需 92 頁，餘 89 頁，停止原因為 IF 不足。第二波整窗另有 1481 至 2326 頁實收。不同開機的額外實收有變動，沒有據此推算加速比。
+
+184 的 qd-file-guard 漏列 guest 啟動清單，實際跑成其他模式，判讀器拒收。185 修正後兩次通過。另查五窗身分及旗標、排他綁定、長度、保留欄、末窗遮罩、序號、預算上下界、重複提交、退役前讀取和退役後重讀。C11 合成測試與 Python 重算涵蓋 2048 頁上界及過期丟棄。另行回歸混合票、檔案小票、直接壓力與重建負載。
+
+- 182 映像 SHA-256 `b98616b4b1eca63ca24f0a4e7f43aaa79cd0235253e4cd333597d2abfc13a4ce`
+- kswapd-bg-file 初次判讀器缺策略名稱，補登後回放符合，序列 `d81b0161e31b2adf57332fd26295a24f1822043c0feab214ab8b26071b7ec711`
+
+- 183 映像 SHA-256 `b98616b4b1eca63ca24f0a4e7f43aaa79cd0235253e4cd333597d2abfc13a4ce`
+- kswapd-bg-file 失敗序列 `fb0209cc619889b209f1452dd8f88e3ede37de747a68fc2eb26dedbafe8fea81`
+- kswapd-bg-file 符合序列 `474b21bf8a856bb78f42f2e38f347cc78523b491c9554d309b93c66eb5ea03af`
+- kswapd-bg-file 符合序列 `9f373c4eb1e85c3fa95c3128baf437e699aff983bd8585520a2354e3cd25885d`
+- kswapd-bg-trim-guard 符合序列 `8d01676e9d4be542a6ac668a2ceb47f3cdd01fdd7bab8356194a5702c873c9a6`
+- kswapd-bg-trim 符合序列 `cfdb171520c46d8dc6ddda4ea60131153bbfb44116069099e571be308b83e080`
+
+- 184 映像 SHA-256 `b98616b4b1eca63ca24f0a4e7f43aaa79cd0235253e4cd333597d2abfc13a4ce`
+- kswapd-bg-file 符合序列 `0f52ee3ecb7380891adb28398a607b0821d8567cef1331e1a6bed36784b927d4`
+- kswapd-bg-file 符合序列 `f509ead1f51cc740ae0ded08649aac52123e5f88d4edc9cffe87187028627cab`
+- kswapd-bg-refresh 符合序列 `fc48eeded5055f4356addd0c9ac7bccbb726309540e3fb42b4b52d6cd0acc0b0`
+- qd-file-guard 失敗序列 `46a1ae4f162e896f993a96c7488a1b867f44ae387dcb7e9bc252f7ffdba25333`
+- qd-long-tail-half 符合序列 `fc919917b6d2377e2a9fa6023dcd9724310a13d6dfd4ebeeac37170789a9ade6`
+
+- 185 映像 SHA-256 `b98616b4b1eca63ca24f0a4e7f43aaa79cd0235253e4cd333597d2abfc13a4ce`
+- kswapd-bg-file 符合序列 `8e1f2ea1ca55790387c07604fad3208d2b3ee5dc2dff596d2ce85d1cb3154f50`
+- qd-file-guard 符合序列 `4c2dcf27caaf3bb004f00be706f02e77a67ae142cdd75615d761577f514654b8`
+- qd-file-guard 符合序列 `88e6d51f28ad7f4a533dcafccd6ccbbcb39a2ad63b80cc099dc50b1dd13ba13c`

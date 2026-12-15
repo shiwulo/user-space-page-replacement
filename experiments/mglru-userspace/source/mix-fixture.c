@@ -278,7 +278,8 @@ int main(int argc, char **argv)
 	int stall = expired || (argc == 2 && !strcmp(argv[1], "qd-stall"));
 	int stop = argc == 2 && !strcmp(argv[1], "kswapd-bg-stop");
 	int trim = argc == 2 && !strcmp(argv[1], "kswapd-bg-trim");
-	int fixed = trim || (argc == 2 && !strcmp(argv[1], "kswapd-bg-trim-guard"));
+	int file_only = argc == 2 && !strcmp(argv[1], "kswapd-bg-file");
+	int fixed = file_only || trim || (argc == 2 && !strcmp(argv[1], "kswapd-bg-trim-guard"));
 	int carry = fixed || (argc == 2 && !strcmp(argv[1], "kswapd-bg-continue"));
 	int compact = carry || (argc == 2 && !strcmp(argv[1], "kswapd-bg-compact"));
 	refresh_bg = argc == 2 && !strcmp(argv[1], "kswapd-bg-refresh");
@@ -293,7 +294,8 @@ int main(int argc, char **argv)
 		target_node = argv[1][strlen(argv[1]) - 1] - '0';
 	int proactive = target_node >= 0 || pro_guard || (argc == 2 && !strcmp(argv[1], "qd-proactive-half"));
 	int bg_guard = argc == 2 && !strcmp(argv[1], "qd-bg-guard");
-	int deep_guard = argc == 2 && !strcmp(argv[1], "qd-deep-guard");
+	int file_guard = argc == 2 && !strcmp(argv[1], "qd-file-guard");
+	int deep_guard = file_guard || (argc == 2 && !strcmp(argv[1], "qd-deep-guard"));
 	int quad = deep_guard || proactive || bg_guard || background || stall || restart || long_tail || (argc == 2 && (!strcmp(argv[1], "qd-burst-tail-full") ||
 				 !strcmp(argv[1], "qd-burst-tail-half") ||
 				 !strcmp(argv[1], "qd-burst-quad-full") ||
@@ -409,6 +411,8 @@ int main(int argc, char **argv)
 		deep_guards(ctl, cg);
 		alt_guards(ctl, cg);
 		trim_guards(ctl, cg);
+		if (file_guard)
+			file_guards(ctl, cg);
 		signal_fd(resume[1]);
 		check(join(child), "deep guard readback");
 		puts("MIX_DEEP_READ data_ok=1");
@@ -489,7 +493,7 @@ int main(int argc, char **argv)
 			check(ioctl(ctl, UP_PRE_BIND_BG_ALT, &cg) == -1 && errno == EAGAIN,
 			      "large ticket unexpectedly available");
 			check(!unlink("/quota.log"), "clear retired log");
-			pid_t follow = start_quota(trim ? "bg-trim" : carry ? "bg-compact-stop" : "bg-compact", 1);
+			pid_t follow = start_quota(file_only ? "bg-file" : trim ? "bg-trim" : carry ? "bg-compact-stop" : "bg-compact", 1);
 
 			printf("MIX_COMPACT large_errno=%d\n", EAGAIN);
 			if (carry) {

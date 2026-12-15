@@ -80,10 +80,27 @@ class TestQuotaDaemon(unittest.TestCase):
             subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                             "-I", str(root / "include"), "-idirafter", str(root / "../../../include/uapi"), str(root / "test-quota-daemon.c"),
                             "-o", str(exe)], check=True)
-            cls.logs = {p: subprocess.check_output([exe, p], text=True) for p in POLICIES + PLANS + WIDE + TRI}
+            cls.logs = {p: subprocess.check_output([exe, p], text=True) for p in POLICIES + PLANS + WIDE + TRI + ("bg-file",)}
+
+    def test_file_only(self):
+        policy = "bg-file"
+        log = self.logs[policy]
+        cases = verify_text(log, policy)
+        self.assertEqual([x["file"]["taken"] for x in cases], [0, 2049, 0, 0])
+        self.assertEqual(cases[2]["file"]["dropped"], 2240)
+        for key in ("anon", "active", "active_anon"):
+            self.assertTrue(all(x[key]["selected"] == 0 for x in cases))
+        for old, new in (("window=4", "window=3"), ("file=2240", "file=2241"),
+                         ("assigned_file=2048", "assigned_file=2047"),
+                         ("before_anon=0", "before_anon=1"), ("seq_anon=0", "seq_anon=1")):
+            self.assertIn(old, log)
+            with self.assertRaises(ValueError):
+                verify_text(log.replace(old, new, 1), policy)
 
     def test_policies(self):
         for policy, log in self.logs.items():
+            if policy == "bg-file":
+                continue
             cases = verify_text(log, policy)
             self.assertEqual([e["count"] for e in cases], [0, 2, 0, 0])
             self.assertEqual(cases[2]["anon"]["dropped"], 1792 if policy in ("bg-deep", "bg-reserve", "bg-alt") else 768 if policy in ("bg-compact", "bg-trim") else 1536 if policy in WIDE + TRI else 384)
