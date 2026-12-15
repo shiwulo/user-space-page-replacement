@@ -20,6 +20,15 @@ def read_masks(take, label, gen, keys):
     return bits
 
 
+def read_misses(take, g):
+    bits = read_masks(take, "QD_MISS", g["gen"], "busy mapped writeback dirty stale other")
+    skipped = g.pop("skipped")
+    check(set.union(*bits.values()) == skipped and
+          sum(map(len, bits.values())) == len(skipped) == g["reuse"]["taken"] - g["reuse"]["isolated"],
+          "isolation slot partition")
+    g["misses"] = {k: len(v) for k, v in bits.items()}
+
+
 def read_audit(take, g):
     bits = read_masks(take, "QD_AUDIT", g["gen"], "mapped ready busy other")
     expired = g.pop("expired_slots")
@@ -37,7 +46,7 @@ def read_order(take, gen, policy, flags):
         slots = line[len(prefix):]
         check(re.fullmatch("[0-9a-f]{512}", slots), line)
         order.extend(int(slots[j:j+4], 16) for j in range(0, 512, 4))
-    first = policy == "bg-order-cache"
+    first = policy.endswith("-cache")
     check(order == sorted(range(3584), key=lambda i: (flags[i] & 12 == 8) != first),
           "daemon IA order")
     return order
@@ -81,6 +90,8 @@ def read_reuse(take, g, policy):
               row["isolated_anon"] == initial + len(bits["isolated"].intersection(second)) and
               row["reclaimed_anon"] == initial - len(new) + len(bits["reclaimed"].intersection(second)), row)
         pos = end
+    if policy.startswith("bg-watch-"):
+        g["skipped"] = bits["consumed"] - bits["isolated"]
     if policy == "bg-reuse-audit":
         g["expired_slots"] = bits["saved"] - bits["consumed"] if t["dropped"] else set()
     g["reuse"] = t

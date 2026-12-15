@@ -7,7 +7,8 @@ from check_mix import CLASS
 from check_quota import ROW, NAMES, split
 from check_repeat import fields, check
 
-ORDER = ("bg-order-cache", "bg-order-write")
+WATCH = ("bg-watch-cache", "bg-watch-write")
+ORDER = ("bg-order-cache", "bg-order-write") + WATCH
 REUSE = ("bg-reuse", "bg-reuse-zero", "bg-reuse-new", "bg-reuse-audit") + ORDER
 LOG = ("bg-log",) + REUSE
 LONG = ("bg-long",) + LOG
@@ -350,6 +351,9 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False):
             entry["stop"] = read_stop(take, entry, policy, conserve)
             if refresh and entry["reason"] == "pri":
                 conserve = entry["stop"]["left_file"] < entry["stop"]["left_anon"]
+        if policy in WATCH:
+            from check_reuse import read_misses
+            read_misses(take, entry)
         if policy == "bg-reuse-audit":
             from check_reuse import read_audit
             read_audit(take, entry)

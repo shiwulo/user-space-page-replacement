@@ -15,6 +15,7 @@ struct ub_chain {
 struct ub_reuse {
 	struct up_reuse_info info;
 	struct up_reuse_audit *audit;
+	struct up_order_misses *misses;
 	const u16 *order;
 	bool ordered;
 	struct ub_capture cap;
@@ -958,17 +959,22 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 
 	if (cmd == UP_PRE_INDICES && t->quota && t->quota->file_only)
 		return ub_indices(t, (void __user *)arg);
-	if (cmd == UP_PRE_SCOPE_TIMES || cmd == UP_PRE_REUSE_INFO || cmd == UP_PRE_REUSE_AUDIT) {
+	if (cmd == UP_PRE_SCOPE_TIMES || cmd == UP_PRE_REUSE_INFO ||
+	    cmd == UP_PRE_REUSE_AUDIT || cmd == UP_PRE_ORDER_MISSES) {
 		struct ub_quota *q = t->quota;
 
 		if (!q || (cmd == UP_PRE_SCOPE_TIMES ? !q->times : !q->reuse) ||
-		    (cmd == UP_PRE_REUSE_AUDIT && !q->reuse->audit))
+		    (cmd == UP_PRE_REUSE_AUDIT && !q->reuse->audit) ||
+		    (cmd == UP_PRE_ORDER_MISSES && !q->reuse->misses))
 			return -EOPNOTSUPP;
 		spin_lock(&ub_ticket_lock);
 		complete = t->retired && q->released;
 		spin_unlock(&ub_ticket_lock);
 		if (!complete)
 			return -EAGAIN;
+		if (cmd == UP_PRE_ORDER_MISSES)
+			return copy_to_user((void __user *)arg, q->reuse->misses,
+					    sizeof(*q->reuse->misses)) ? -EFAULT : 0;
 		if (cmd == UP_PRE_REUSE_AUDIT)
 			return copy_to_user((void __user *)arg, q->reuse->audit,
 					    sizeof(*q->reuse->audit)) ? -EFAULT : 0;
@@ -1226,6 +1232,8 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 		if (reuse) {
 			size_t len = sizeof(struct ub_reuse) + (audit ? sizeof(struct up_reuse_audit) : 0);
 
+			if (ordered)
+				len += sizeof(struct up_order_misses);
 			t->quota->reuse = kvzalloc(len, GFP_KERNEL);
 			if (!t->quota->reuse) {
 				fput(ticket);
@@ -1233,6 +1241,8 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 				goto put_fd;
 			}
 			t->quota->reuse->ordered = ordered;
+			if (ordered)
+				t->quota->reuse->misses = (void *)(t->quota->reuse + 1);
 			if (audit)
 				t->quota->reuse->audit = (void *)(t->quota->reuse + 1);
 		}

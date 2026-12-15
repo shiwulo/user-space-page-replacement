@@ -144,6 +144,8 @@ def verify_bg(take, suite):
             print("kept offset", saved, "first", ids[0], "last", ids[-1], "removed", len(before-after))
         if carry:
             t = fresh[1]
+            if "misses" in t:
+                print("second pass not isolated", t["misses"])
             if expiry:
                 expired_reuse(t, c2, z, final)
                 if audit:

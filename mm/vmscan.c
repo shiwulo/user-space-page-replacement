@@ -1086,14 +1086,30 @@ struct ub_capture {
 	swp_entry_t entry[SWAP_CLUSTER_MAX];
 	unsigned int count;
 	unsigned long allow, sent, reclaimed;
+	unsigned long busy, mapped, writeback, dirty, stale;
 	bool retry;
 };
 
+enum ub_retry_state {
+	UB_RETRY_CLEAN, UB_RETRY_STALE, UB_RETRY_MAPPED, UB_RETRY_WRITEBACK, UB_RETRY_DIRTY
+};
+
+static enum ub_retry_state ub_retry_check(struct folio *f, swp_entry_t entry)
+{
+	if (folio_test_large(f) || !folio_test_anon(f))
+		return UB_RETRY_STALE;
+	if (folio_mapped(f))
+		return UB_RETRY_MAPPED;
+	if (folio_test_writeback(f))
+		return UB_RETRY_WRITEBACK;
+	if (folio_test_dirty(f))
+		return UB_RETRY_DIRTY;
+	return folio_matches_swap_entry(f, entry) ? UB_RETRY_CLEAN : UB_RETRY_STALE;
+}
+
 static bool ub_clean_retry(struct folio *f, swp_entry_t entry)
 {
-	return !folio_test_large(f) && folio_test_anon(f) && !folio_mapped(f) &&
-	       !folio_test_dirty(f) && !folio_test_writeback(f) &&
-	       folio_matches_swap_entry(f, entry);
+	return ub_retry_check(f, entry) == UB_RETRY_CLEAN;
 }
 
 /*
@@ -2112,14 +2128,26 @@ static unsigned long __shrink_inactive_list(unsigned long nr_to_scan,
 		nr_scanned = nr_to_scan;
 		for (slot = 0; slot < nr_to_scan; slot++) {
 			if (cap && cap->retry) {
-				bool valid;
+				struct folio *f = picked[slot];
+				enum ub_retry_state state;
 
-				if (!folio_trylock(picked[slot]))
+				if (!folio_trylock(f)) {
+					cap->busy |= BIT(slot);
 					continue;
-				valid = ub_clean_retry(picked[slot], cap->entry[slot]);
-				folio_unlock(picked[slot]);
-				if (!valid)
+				}
+				state = ub_retry_check(f, cap->entry[slot]);
+				folio_unlock(f);
+				if (state != UB_RETRY_CLEAN) {
+					if (state == UB_RETRY_MAPPED)
+						cap->mapped |= BIT(slot);
+					else if (state == UB_RETRY_WRITEBACK)
+						cap->writeback |= BIT(slot);
+					else if (state == UB_RETRY_DIRTY)
+						cap->dirty |= BIT(slot);
+					else
+						cap->stale |= BIT(slot);
 					continue;
+				}
 			}
 			if (up_classic_isolate(picked[slot], lruvec, sc, &folio_list, lru)) {
 				isolated_mask |= BIT_ULL(slot);

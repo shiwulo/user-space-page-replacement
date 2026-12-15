@@ -391,6 +391,17 @@ struct up_bg_order_reply {
 	__u16 order[UP_ORDER_SLOTS];
 };
 
+/* BG_ORDER only. First exclusion for a retry taken but not isolated. */
+struct up_order_misses {
+	__aligned_u64 busy[UP_LONG_ANON_WINDOWS][UP_BATCH_WORDS];
+	__aligned_u64 mapped[UP_LONG_ANON_WINDOWS][UP_BATCH_WORDS];
+	__aligned_u64 writeback[UP_LONG_ANON_WINDOWS][UP_BATCH_WORDS];
+	__aligned_u64 dirty[UP_LONG_ANON_WINDOWS][UP_BATCH_WORDS];
+	__aligned_u64 stale[UP_LONG_ANON_WINDOWS][UP_BATCH_WORDS];
+	__aligned_u64 other[UP_LONG_ANON_WINDOWS][UP_BATCH_WORDS];
+};
+#define UP_PRE_ORDER_MISSES _IOR(0xb7, 64, struct up_order_misses)
+
 
 struct up_bg_compact_reply {
 	struct up_batch_reply masks[UP_COMPACT_WINDOWS];

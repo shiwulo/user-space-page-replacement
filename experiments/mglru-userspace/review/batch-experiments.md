@@ -2298,3 +2298,17 @@ bg-refresh 沿用命令 44。當上一次回收退役時 IF 剩餘少於 IA，da
 - kswapd-bg-order-write 符合序列 `c1fb950cb354393a50fa34a8299d2081e1ad74409d3bd24e417ad263f457726b`
 - kswapd-bg-order-write 符合序列 `dedff280eb793fcade66cae0faa4e72afc79888135505ce38dad6a180c2ae127`
 - kswapd-bg-orderguard 符合序列 `7f8e9305b4a8a6fdefa3188e5de249c47642d1c4ee3ee886a6c8ab4abc3ecb3c`
+
+### P9 二取未隔離的逐槽原因（216）
+
+命令 64 讀取排序票的二取隔離前檢查結果。按非阻塞頁鎖、頁型、映射、寫回、髒頁、交換項目順序檢查，頁型或項目不符併入 stale。其他包括一般 LRU 過濾與未進入逐頁檢查。重播要求六種遮罩互斥，聯集恰為已取但未隔離，總數等於 taken 減 isolated。沒有把未隔離頁列為成功。78 項離線測試、47 種策略合成通過。重播 194–215 的 93 窗，原本通過的 74 窗皆仍通過，16 窗仍拒收，3 窗為先前已記錄的檢查器修正。
+
+六窗四窗符合，三窗實際二取並回收 901、128、923 頁，一窗未到二取。一次第一波後仍可取得大票。另一次先取乾淨頁，二取 840 中實收 580，未隔離的 260 槽全部仍在寫回，嚴格拒收。這個原因只適用該窗，不能回填 214–215 的缺額。下一步由使用者先排可二取的新寫出頁，接著直接釋放乾淨頁，再排其餘新寫出頁。
+
+- 216 映像 SHA-256 `414b1ef0af6b0f814b0b0be83b399a504d361f9ccf1ca1bbc8278754a8cf0d55`
+- kswapd-bg-watch-cache 符合序列 `7c197865269f9a38324f364cc35ec4be4683542141252c5ae65fff8ad5b33003`
+- kswapd-bg-watch-cache 失敗序列 `997660df32d30ce444be4b0f6eec1d0bb6b3cc89e73a49c1606559d1c49bcbc4`
+- kswapd-bg-watch-cache 符合序列 `1cc303b2fd44967862dff9d7f12c2f429c65da561f0e28c5791bbd6be8463260`
+- kswapd-bg-watch-write 符合序列 `896a0e53bdc33d94f5259f185d30cdfde063362176ba83558f82a00ba949a56f`
+- kswapd-bg-watch-write 失敗序列 `a0ab6fa2ef7a3ce513b8e91275442b1917a0def10058a7ea04c82429ead1bedf`
+- kswapd-bg-watch-write 符合序列 `3a3f12d504ff3d580eb287bc9ca59ede171df1b12691a644f1c72c8d5bd332b4`

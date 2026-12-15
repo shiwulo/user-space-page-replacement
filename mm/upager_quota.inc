@@ -332,6 +332,15 @@ static void ub_reuse_record(struct ub_reuse *u, unsigned int offset, struct foli
 			ub_reuse_mark(info->consumed, slot);
 			if (!pages[i])
 				ub_reuse_mark(info->isolated, slot);
+			else if (u->misses) {
+				struct up_order_misses *m = u->misses;
+
+				ub_reuse_mark(c->busy & BIT(i) ? m->busy :
+					      c->mapped & BIT(i) ? m->mapped :
+					      c->writeback & BIT(i) ? m->writeback :
+					      c->dirty & BIT(i) ? m->dirty :
+					      c->stale & BIT(i) ? m->stale : m->other, slot);
+			}
 			if (c->reclaimed & BIT(i))
 				ub_reuse_mark(info->reclaimed, slot);
 			continue;

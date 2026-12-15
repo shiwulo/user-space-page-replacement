@@ -126,7 +126,7 @@ static void pair_sample(enum policy policy, unsigned gen)
 			mixed[i / 512].flags[i % 512] = UP_BATCH_UNMAPPED_SWAP;
 		order_anon(&buf.ordered, mixed, policy);
 		for (unsigned i = 0; i < UP_ORDER_SLOTS; i++) {
-			unsigned odd = (i < UP_ORDER_SLOTS / 2) == (policy == BG_ORDER_WRITE);
+			unsigned odd = (i < UP_ORDER_SLOTS / 2) == (policy == BG_ORDER_WRITE || policy == BG_WATCH_WRITE);
 
 			assert(buf.ordered.order[i] == (i * 2) % UP_ORDER_SLOTS + odd);
 		}
@@ -196,6 +196,11 @@ static void pair_sample(enum policy policy, unsigned gen)
 		       &ledger, 4, policy, proactive, policy >= BG_LOG ? more : NULL,
 		       reuse_mode(policy) ? reuse_wire(&buf, policy) : NULL, reuse_mode(policy) ? &reuse : NULL));
 	print_bg_stop(gen, &stop);
+	if (watch_mode(policy)) {
+		struct up_order_misses empty = {};
+
+		report_misses(gen, &empty);
+	}
 	if (policy == BG_REUSE_AUDIT) {
 		struct up_reuse_audit empty = {};
 
