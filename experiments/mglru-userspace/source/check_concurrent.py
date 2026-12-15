@@ -6,7 +6,7 @@ from check_repeat import check, fields
 from check_scope import VM, snapshot
 
 
-def overlap(take, writers=None, direct=False, charge=0):
+def overlap(take, writers=None, direct=False, charge=0, fixed=False):
     gate = fields(take("MIX_PAR_GATE "), "ready release_ns")
     check(gate["ready"] == 2 and gate["release_ns"] > 0, gate)
     records = []
@@ -21,7 +21,11 @@ def overlap(take, writers=None, direct=False, charge=0):
         check(w["side"] == w["cpu"] == side and w["pid"] > 1 and w["cgroup"] > 0, w)
         check(0 < w["ready_ns"] <= gate["release_ns"] <= w["start_ns"] < w["end_ns"], w)
         if charge:
-            check(direct and w["limit"] - w["before"] == 256*PAGE and 0 < w["after"] <= w["limit"] and
+            if fixed:
+                check(16384*PAGE <= w["before"] < w["limit"] == 16640*PAGE, w)
+            else:
+                check(w["limit"] - w["before"] == 256*PAGE, w)
+            check(direct and 0 < w["after"] <= w["limit"] and
                   w["written"] == charge*PAGE and not w["errno"], w)
         elif direct:
             check(w["before"] - w["limit"] == REQUEST and 0 < w["after"] <= w["limit"] and
@@ -118,8 +122,12 @@ def read_busy(take, writer, retry=False):
 
 def verify_concurrent(take, suite):
     retry = suite in ("qd-proactive-retry0", "qd-proactive-retry1")
+    fixed = suite in ("qd-direct-fixed0", "qd-direct-fixed1")
+    direct_retry = fixed or suite in ("qd-direct-retry0", "qd-direct-retry1")
     touch = suite in ("qd-direct-touch0", "qd-direct-touch1")
-    charge = {"qd-direct-charge": 352, "qd-direct-mid": 512, "qd-direct-load": 896, "qd-direct-long": 896}.get(suite[:-1], 0)
+    charge = 896 if direct_retry else {
+        "qd-direct-charge": 352, "qd-direct-mid": 512, "qd-direct-load": 896, "qd-direct-long": 896
+    }.get(suite[:-1], 0)
     both = charge or suite in ("qd-direct-both0", "qd-direct-both1")
     bitmap = both or suite in ("qd-direct-bitmap0", "qd-direct-bitmap1")
     stride = bitmap or suite in ("qd-direct-stride0", "qd-direct-stride1")
@@ -145,10 +153,10 @@ def verify_concurrent(take, suite):
                 absent[side] = read_absent(take, side, bitmap)
     v0, before = snapshot(take, 0, direct=direct)
     writers, clusters = [], []
-    ns = overlap(take, writers, direct, charge)
+    ns = overlap(take, writers, direct, charge, fixed)
     requested = [[0] * 4 for _ in range(2)]
     if probe or direct_probe:
-        requested = [read_busy(take, w, retry) for w in writers]
+        requested = [read_busy(take, w, retry or direct_retry) for w in writers]
         print(f"{suite} skipped_requests={requested}")
     v1, after = snapshot(take, 1, direct=direct, charge=charge)
     for side in range(2):
@@ -164,7 +172,7 @@ def verify_concurrent(take, suite):
         policy = "proactive-aa-75" if side == high else "proactive-half"
         if direct:
             policy = "tail-full" if side == high else "tail-half"
-        gens = verify_daemon(take, policy, timed=timed, audit_file=audit, long_direct=suite[:-1] == "qd-direct-long",
+        gens = verify_daemon(take, policy, timed=timed, audit_file=audit, long_direct=direct_retry or suite[:-1] == "qd-direct-long",
                              stride=side if side in absent else None, bitmap="both" if both else bitmap)
         check(len(gens) == 2, suite)
         idle, live = gens

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Included by quota-scope.h after the common sampling helpers. */
 static unsigned allocation_pages = 352;
+static int fixed_limit;
 
 struct concurrent_write {
 	struct up_writer_retry record;
@@ -54,6 +55,12 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 				r->before = value(usage);
 				check(r->before > 512 * PAGE, "concurrent baseline");
 				r->limit = pair->charge ? r->before + 256 * PAGE : r->before - 512 * PAGE;
+				if (fixed_limit) {
+					/* The two original arrays each occupy PAGES pages. */
+					r->limit = (2 * PAGES + 256) * PAGE;
+					check(r->before >= 2 * PAGES * PAGE && r->before < r->limit,
+					      "fixed baseline");
+				}
 				snprintf(text, sizeof(text), "%lu", r->limit);
 				payload = text;
 			}
@@ -70,7 +77,8 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 				control(i ? SCOPE_B "cgroup.procs" : CG "cgroup.procs", "0");
 			}
 			if (ctl >= 0)
-				check(!ioctl(ctl, pair->direct ? UP_PRE_DIRECT_BUSY_BEGIN :
+				check(!ioctl(ctl, pair->direct && retry ? UP_PRE_DIRECT_RETRY_BEGIN :
+					     pair->direct ? UP_PRE_DIRECT_BUSY_BEGIN :
 					     retry ? UP_PRE_RETRY_BEGIN : UP_PRE_BUSY_BEGIN), "begin writer probe");
 			r->ready = stamp_ns();
 			signal_fd(ready[1]);
@@ -90,10 +98,15 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 
 			if (ctl >= 0) {
 				struct up_writer_retry empty;
-				unsigned long cmd = pair->direct ? UP_PRE_DIRECT_BUSY_END :
+				unsigned long cmd = pair->direct && retry ? UP_PRE_DIRECT_RETRY_END :
+						    pair->direct ? UP_PRE_DIRECT_BUSY_END :
 						    retry ? UP_PRE_RETRY_END : UP_PRE_BUSY_END;
 				unsigned long wrong = pair->direct || retry ? UP_PRE_BUSY_END : UP_PRE_RETRY_END;
 				r->retry = retry;
+				if (pair->direct && retry)
+					check(ioctl(ctl, UP_PRE_DIRECT_BUSY_END, &empty) == -1 &&
+					      errno == ESTALE && ioctl(ctl, UP_PRE_RETRY_END, &empty) == -1 &&
+					      errno == ESTALE, "direct retry identity");
 
 				check(ioctl(ctl, wrong, &empty) == -1 && errno == ESTALE &&
 				      !ioctl(ctl, cmd, &r->record) &&

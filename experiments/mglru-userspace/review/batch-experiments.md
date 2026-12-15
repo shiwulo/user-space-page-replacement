@@ -2809,3 +2809,21 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - qd-direct-charge1 符合序列 `9ae5dbed948f42f17b50052d3acb74b379035abb2ae7c14a772eb4e74f517fc7`
 - qd-direct-long0 失敗序列 `0d48c817ebc80b2d35e5c37a88a85f87b719e336ee34ca108f1ae071a3aa46c6`
 - qd-direct-long1 符合序列 `45f53b9d5568f11295f573339d262e9b5ca0315b1ea99bf64bcb043f394585a1`
+
+### 274–275 直接回收一次重試與固定上限
+
+命令 78/79 只為綁定單 CPU 的診斷 writer 啟用一次額外 trylock。沿用身分及時間驗證，初次失敗不保存票，重試仍失敗照常回退。274 兩個直接重試窗未遇競爭，方向 0 一側仍只收 637，方向 1 過。未重試長票對照漏一筆，主動重試對照過。
+
+275 在觸頁前將雙側上限同定為 16640 頁（原本兩個 8192 頁陣列再加 256），先確認初始用量落在 16384 至 16639。保持 896 頁配置和 640 頁最低檔案回收門檻。兩輪交換策略皆過，兩側各保住 192 個重讀頁。兩次掃描、兩次尾端重試取鎖成功，未記剩餘跳過。兩策略分別回收 726、701 個檔案頁，94、86 列。固定上限改變實際餘額，不能單獨歸因於重試，未證明競爭必能恢復。103 項離線測試過。
+
+- 274 映像 SHA-256 `238a1ee49498ab9673026a8c9df25254e0c56a2682209645c6cd1ad507301006`
+- qd-direct-long1 失敗序列 `1da3694f086256ababecfe742b259872a3101721be3e4597fc6c1e5558f45389`
+- qd-direct-retry0 失敗序列 `c14ed3efc8e40dc7e5e3ab5e13ca54cb279f3cd509270a8715c2f4d61b808800`
+- qd-direct-retry1 符合序列 `ede3992014bddb4841970d1c92786e21c64f717c1c4f12c197928c1af7416060`
+- qd-proactive-retry0 符合序列 `2d25b9776ba58dc6aead78523727f40eb1dc6aff89c340a1eaf0c6025e269fac`
+
+- 275 映像 SHA-256 `238a1ee49498ab9673026a8c9df25254e0c56a2682209645c6cd1ad507301006`
+- qd-direct-fixed0 符合序列 `c35752de41f0633437a02ac1056fb2439fb9a84c3be59ac6e23ddffd8fe7799e`
+- qd-direct-fixed0 符合序列 `b70cb2a8c241c3275e28bb882fc7e2c130293bbf8530f16858df27a3433ad956`
+- qd-direct-fixed1 符合序列 `ef9ed13ab6c876847c022d4987df020a8cba33e7abf0d780e85fd5116f9151a3`
+- qd-direct-fixed1 符合序列 `7dfaf1f499923fe6bb66e4557ed6642cd53c21723ffabcda1e8f3a3d7eb53864`

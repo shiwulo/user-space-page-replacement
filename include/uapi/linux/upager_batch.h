@@ -466,6 +466,8 @@ struct up_direct_result {
 	struct up_direct_extra extra;
 };
 #define UP_PRE_BIND_DIRECT_LONG _IOW(0xb7, 76, struct up_node_bind)
+#define UP_PRE_DIRECT_RETRY_BEGIN _IO(0xb7, 78)
+#define UP_PRE_DIRECT_RETRY_END _IOR(0xb7, 79, struct up_writer_retry)
 #define UP_PRE_DIRECT_RETIRE _IOR(0xb7, 77, struct up_direct_result)
 
 struct up_bg_compact_reply {

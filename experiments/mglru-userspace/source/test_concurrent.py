@@ -128,7 +128,7 @@ class DirectOverlap(unittest.TestCase):
 
 
 class ChargeOverlap(unittest.TestCase):
-    def replay(self, **edits):
+    def replay(self, fixed=False, **edits):
         lines = ["MIX_PAR_GATE ready=2 release_ns=10"]
         for side in range(2):
             alloc = dict(side=side, anon=8499*PAGE, cached=45*PAGE, bytes=352*PAGE, verified=1)
@@ -140,7 +140,14 @@ class ChargeOverlap(unittest.TestCase):
                 if side:
                     record.update({k: v for k, v in edits.items() if k in record})
                 lines.append("MIX_" + tag + " " + " ".join(f"{k}={v}" for k, v in record.items()))
-        return overlap(lambda _: lines.pop(0), direct=True, charge=352)
+        return overlap(lambda _: lines.pop(0), direct=True, charge=352, fixed=fixed)
+
+    def test_fixed(self):
+        self.assertEqual(self.replay(fixed=True, before=16436*PAGE), 1)
+        for opts in (dict(before=16383*PAGE), dict(before=16640*PAGE),
+                     dict(before=16436*PAGE, limit=16692*PAGE)):
+            with self.subTest(opts=opts), self.assertRaises(ValueError):
+                self.replay(fixed=True, **opts)
 
     def test_charge(self):
         self.assertEqual(self.replay(), 1)

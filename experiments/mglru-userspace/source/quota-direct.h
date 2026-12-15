@@ -71,7 +71,7 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 	for (unsigned i = 0; i < 2; i++) {
 		daemon[i] = launch_at(split && i == full ? "tail-full" : "tail-half", 1, 0,
 				      pair_logs[i], scope_group[i],
-				      mode == SCOPE_DIRECT_LONG ? "--direct-long" :
+				      mode >= SCOPE_DIRECT_LONG ? "--direct-long" :
 				      mode >= SCOPE_DIRECT_BITMAP && (both_readers || i == full) ? "--direct-bitmap" :
 				      mode == SCOPE_DIRECT_STRIDE && i == full ? "--direct-stride" :
 				      mode >= SCOPE_DIRECT_AUDIT ? "--direct-audit" : "--direct-scope");
@@ -104,7 +104,8 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 		close(w[full].touched);
 	}
 	if (mode >= SCOPE_DIRECT_PARALLEL) {
-		concurrent_run(&pair, cg, p, w, start, mode >= SCOPE_DIRECT_LOCK ? ctl : -1, 0);
+		concurrent_run(&pair, cg, p, w, start, mode >= SCOPE_DIRECT_LOCK ? ctl : -1,
+			       mode == SCOPE_DIRECT_RETRY);
 	} else {
 		scope_sample(&p[0], w);
 		for (unsigned i = 0; i < 2; i++) {
