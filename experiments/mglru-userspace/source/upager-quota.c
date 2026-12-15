@@ -1139,6 +1139,20 @@ static int anon_bank = -1, recent_bank, observe_bank, retain_bank;
 static unsigned char previous_anon[1024], older_anon[1024];
 static unsigned char exclusions[4096];
 
+/* Keep observations by mapping offset, independent of ticket order. */
+static void remember_window(void)
+{
+	memcpy(previous_file, exclusions, sizeof(previous_file));
+	memset(previous_anon, 0, sizeof(previous_anon));
+	for (unsigned k = 0; k < 8; k++)
+		for (unsigned j = 0; j < UP_BATCH_MAX; j++) {
+			unsigned page = region_ids[k][j];
+
+			if (young_masks[k][j/64] & (UINT64_C(1) << (j%64)))
+				previous_anon[page/8] |= 1U << (page%8);
+		}
+}
+
 static int select_anon(struct reply r)
 {
 	for (unsigned k = 0; k < 8; k++) {
@@ -1150,6 +1164,8 @@ static int select_anon(struct reply r)
 			unsigned page = region_ids[k][j];
 
 			if (sample_young) {
+				if (range_epoch == 2 && (previous_anon[page/8] & (1U << (page%8))))
+					continue;
 				if (young_masks[k][j/64] & (UINT64_C(1) << (j%64)))
 					continue;
 			} else if (!observe_bank && ((exclusions[2048 + 1024*anon_bank + page/8] |
@@ -1251,6 +1267,8 @@ static int select_stride(int fd, int disk, const struct up_batch_offer *q, struc
 		for (unsigned j = k == 4 ? 64 : 0; j < UP_BATCH_MAX && selected < q[w].limit; j++) {
 			uint64_t page = file_ids[k][j];
 
+			if (range_epoch == 2 && (previous_file[page/8] & (1U << (page%8))))
+				continue;
 			if ((sample_file || avoid_bitmap) ? (exclusions[page / 8] & (1U << (page % 8))) :
 			    !(page % avoid_every))
 				continue;
@@ -1514,6 +1532,10 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		if (region_fd >= 0)
 			log_region(gen);
 		/* Advance only after a successful commit. */
+		if (range_epoch == 2) {
+			remember_window();
+			printf("QD_WINDOW gen=%" PRIu64 " previous=%" PRIu64 "\n", gen, gen-1);
+		}
 		if (delta_file) {
 			printf("QD_DELTA gen=%" PRIu64 " previous=%" PRIu64 "\n", gen, gen-1);
 			memcpy(previous_file, exclusions, sizeof(previous_file));
@@ -1753,8 +1775,9 @@ int main(int argc, char **argv)
 		} else if (!strcmp(argv[i], "--lock-tries") && lock_tries < 0 &&
 			   (!strcmp(argv[i+1], "4") || !strcmp(argv[i+1], "0"))) {
 			lock_tries = argv[i+1][0] - '0';
-		} else if (!strcmp(argv[i], "--range-epoch") && !range_epoch && !strcmp(argv[i+1], "1")) {
-			range_epoch = 1;
+		} else if (!strcmp(argv[i], "--range-epoch") && !range_epoch &&
+			   (!strcmp(argv[i+1], "1") || !strcmp(argv[i+1], "2"))) {
+			range_epoch = argv[i+1][0] - '0';
 		} else if (!strcmp(argv[i], "--flush-epoch") && !flush_epoch && !strcmp(argv[i+1], "1")) {
 			flush_epoch = 1;
 		} else if (!strcmp(argv[i], "--epoch-fd") && epoch_fd < 0) {

@@ -84,14 +84,14 @@ def audit(raw):
     lines = raw.splitlines()
     starts = [line for line in lines if line.startswith("START ")]
     check(len(starts) == 1, "single trial required")
-    match = re.fullmatch(r"START qd-direct-(allpte|delta|miss|noextra|meter|lanes|single|epoch|renew|flush|rearm|readback)([01])", starts[0])
+    match = re.fullmatch(r"START qd-direct-(allpte|delta|miss|noextra|meter|lanes|single|epoch|renew|flush|rearm|readback|window)([01])", starts[0])
     check(match and lines.count("END " + starts[0][6:] + " 0") == 1 and
           lines.count("BATCH_COMPLETE failed=0") == 1, "incomplete guest")
-    delta, high = match[1] not in ("allpte", "epoch", "renew", "flush", "rearm", "readback"), int(match[2])
+    delta, high = match[1] not in ("allpte", "epoch", "renew", "flush", "rearm", "readback", "window"), int(match[2])
     logs = re.split(r"(?m)^MIX_SCOPE_LOG side=([01])$", raw)
     check(len(logs) == 5 and logs[1::2] == ["0", "1"], "scope order")
-    if match[1] in ("miss", "noextra", "meter", "lanes", "single", "epoch", "renew", "flush", "rearm", "readback"):
-        audit_busy(lines, logs[2::2], match[1] in ("meter", "lanes", "single", "epoch", "renew", "flush", "rearm", "readback"))
+    if match[1] in ("miss", "noextra", "meter", "lanes", "single", "epoch", "renew", "flush", "rearm", "readback", "window"):
+        audit_busy(lines, logs[2::2], match[1] in ("meter", "lanes", "single", "epoch", "renew", "flush", "rearm", "readback", "window"))
     for side, log in enumerate(logs[2::2]):
         picks = re.findall(r"(?m)^QD_PICK gen=4 name=(file|active) window=([0-3]) .* mask=([0-9a-f]{128})$", log)
         check([(name, int(w)) for name, w, _ in picks] ==
@@ -104,9 +104,15 @@ def audit(raw):
             check(line.startswith(prefix), prefix)
             return line
 
+        prior = set()
+        if match[1] == "window":
+            from check_stride import read_bitmap
+            rows = iter(line for line in log.splitlines() if line.startswith("QD_EXCLUDE gen=3 "))
+            prior, _ = read_bitmap(lambda _: next(rows, ""), 3, side, high=1-high,
+                                   mapped=True, sample_file=True)
         fifo, _, _ = read_stride(take, 4, side, [p[2] for p in picks], bitmap=True,
                                  high=high, mapped=True, sample_file=True,
-                                 delta_file=delta, previous_file=None)
+                                 delta_file=delta, previous_file=None, window=prior)
         check(next(records, None) is None, "extra file records")
         consumed = re.findall(r"(?m)^QD_CLASS gen=4 name=file selected=1536 taken=(\d+) ", log)
         check(len(consumed) == 1 and int(consumed[0]) <= len(fifo), "consumption")

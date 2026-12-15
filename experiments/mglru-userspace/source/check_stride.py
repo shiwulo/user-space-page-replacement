@@ -50,7 +50,7 @@ def read_bitmap(take, gen, side, both=False, high=None, mapped=False, protect=Fa
     return {v for v in marked if 0 <= v < 8192}
 
 
-def read_stride(take, gen, side, picks, bitmap=False, high=None, mapped=False, protect=False, sample_file=False, delta_file=False, previous_file=None):
+def read_stride(take, gen, side, picks, bitmap=False, high=None, mapped=False, protect=False, sample_file=False, delta_file=False, previous_file=None, window=None):
     check(len(picks) == (8 if mapped else 4), "file mask count")
     avoid = read_bitmap(take, gen, side, bitmap == "both", high, mapped, protect, sample_file, delta_file) if bitmap else set(range(0, 3072, 16))
     if sample_file:
@@ -68,7 +68,8 @@ def read_stride(take, gen, side, picks, bitmap=False, high=None, mapped=False, p
                 page = int(m[2][16*b:16*b+16], 16) - 8192*side
                 check((0 <= page < 3072 if w < 8 else 3072 <= page < 8192) and page not in seen, page)
                 seen.add(page)
-                if chosen < 384 and page not in avoid and (w != 8 or j+b >= 64):
+                if (chosen < 384 and page not in avoid and (window is None or page not in window)
+                        and (w != 8 or j+b >= 64)):
                     mask |= 1 << b
                     (fifo if w < 8 else active_fifo).append(page)
                     chosen += 1
@@ -79,6 +80,9 @@ def read_stride(take, gen, side, picks, bitmap=False, high=None, mapped=False, p
         check(chosen == 384, w)
     if sample_file:
         check(avoid == seen & expected_reads, (gen, len(avoid), len(seen & expected_reads), 'file accessed'))
+    if window is not None:
+        window.clear()
+        window.update(avoid)
     inactive = {i for i in seen & avoid if i < 3072}
     fresh = inactive
     if delta_file and previous_file is not None:
@@ -131,9 +135,10 @@ def read_absent(take, side, bitmap=False, count=192, delta_file=False):
     return missing
 
 
-def read_region(take, gen, masks, bank=None, recent=False, observe=False, sample=False, reset_refs=False):
+def read_region(take, gen, masks, bank=None, recent=False, observe=False, sample=False, reset_refs=False, window=None):
     """Resolve the two anonymous queues without exporting guest frame numbers."""
     seen = set()
+    current = set()
     queues = ([], [])
     for w in (*range(4), *range(12, 16)):
         active = int(w >= 12)
@@ -156,15 +161,21 @@ def read_region(take, gen, masks, bank=None, recent=False, observe=False, sample
                 page = int(m[1][4*k:4*k+4], 16)
                 check((3072 <= page < 8192 if active else page < 3072) and page not in seen, page)
                 if sample:
+                    if young >> k & 1:
+                        current.add(page)
                     check(bool(young >> k & 1) == (page in avoid), (gen, w, page, "young mismatch"))
                 seen.add(page)
                 marked = bool(mask >> k & 1)
                 if bank is not None:
-                    expected = picked < 384 and page not in avoid and (w != 12 or j+k >= 64)
+                    expected = (picked < 384 and page not in avoid and (window is None or page not in window)
+                                and (w != 12 or j+k >= 64))
                     check(marked == expected, "anonymous mask mismatch")
                 if marked:
                     queues[active].append(page)
                     picked += 1
         check(picked == 384, w)
     check(all(len(q) == 1536 for q in queues), "anonymous selection size")
+    if window is not None:
+        window.clear()
+        window.update(current)
     return queues

@@ -3234,3 +3234,19 @@ audit_file_prefix.py 另外列出配置差額，不會放寬完整檢查。六�
 - 335 映像 SHA-256 `dfb93aa043cb14ce096d94862fd31a795ab8a4a8179d8afe30de978f896c87df`
 - qd-direct-readback0 符合序列 `b246391632fc2b26e3bb91e6ed25651c0a2953d6a5a282b2e8441fb2b8ac8027`
 - qd-direct-readback1 符合序列 `34c8f0f2b9660d29aec71669458c73b551659d5a026dd33c3c649f73873977d2`
+
+### 336–337 · daemon 以兩輪存取紀錄選頁
+
+第 336 組兩輪保護雙向測試，第 337 組相同程式交替跑兩輪與單輪。初版檢查器把選項與迴圈索引同名，造成七項舊測試失敗。更名後重播第 336 組，回歸測試全部通過。檢查器由前一輪的候選及原始取樣位元重建保護集合，獨立重算每一窗的提交遮罩。
+
+單輪對照中，前一輪讀過的匿名頁每側有 24–40 頁被換出或降級，最後一輪較少讀檔的一側另失去 5 或 6 個前輪讀過的檔案頁。兩輪保護時這兩項皆為零。更早一輪的匿名頁仍有實際交換，保護會過期。完整讀回代價未下降，仍須分離特定頁的重用與刻意的完整讀回。
+
+- 336 映像 SHA-256 `dfb93aa043cb14ce096d94862fd31a795ab8a4a8179d8afe30de978f896c87df`
+- qd-direct-window0 符合序列 `20053511db79a9d72f21ac734f784e5482dcd728f4083a6e8a14808175d55d4c`
+- qd-direct-window1 符合序列 `8c89e3fbb1c0822c3fc1048422bbebb668b6b60a9d9b5458b7be16b8eddb6e51`
+
+- 337 映像 SHA-256 `dfb93aa043cb14ce096d94862fd31a795ab8a4a8179d8afe30de978f896c87df`
+- qd-direct-readback0 符合序列 `e01f4edfbcd41a8fb0de168f74c35c866132588281a6b2bf470a8495cfabebca`
+- qd-direct-readback1 符合序列 `abde3740b21cf6d8da9bd6e40088e3e89701197db5693399d7e48be7989c6fee`
+- qd-direct-window0 符合序列 `10966950736b930bb3f7dec0d4ff87b2c6e5c745049b70a8830af99830b1e908`
+- qd-direct-window1 符合序列 `9fd637232082eee7db7322552bf3d8d6239108720b45c8fffe5bfc3c5c70d35d`

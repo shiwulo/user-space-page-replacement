@@ -44,3 +44,7 @@ python3 -B "$s/mutate_lock_lanes.py" "$RUN/serial.raw"
 ## 分開讀回
 
 qd-direct-readback0 與 qd-direct-readback1 在壓力結束、上限解除且 daemon 退出後，依序讀回匿名區與檔案區。每一段逐位元組核對後暫停兩個工作程序，控制端重讀 pagemap、mincore 與各組 memory.stat。檢查器對這個固定負載要求匿名階段只有一般缺頁增加，檔案階段的重大缺頁和 workingset_refault_file 增量各自等於原缺頁數。若更換預讀、快取、頁面大小或負載，這些數量關係需要重新驗證。
+
+## 兩輪選頁
+
+qd-direct-window0 與 qd-direct-window1 將 --range-epoch 設為 2。daemon 以匿名登記區的相對頁號與檔案頁索引，分別保留 1024、2048 位元組的上輪取樣。當輪或前一輪在候選中觀察到存取的頁不送入回收或降級遮罩。前輪資料在新票提交和清除成功後替換。熱度、掃描量與四類預算依舊只採計當輪。每窗找不到足額候選時以 ENOSPC 結束。若映射替換，位置歷史不能證明頁面身分延續。

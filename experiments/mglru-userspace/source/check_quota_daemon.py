@@ -181,9 +181,10 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False, single_try=False, reset_refs=False, renew=False, flush_epoch=False, rearm=False):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False, single_try=False, reset_refs=False, renew=False, flush_epoch=False, rearm=False, keep_window=False):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
+    prior_file, prior_anon = (set(), set()) if keep_window else (None, None)
     previous_file = set()
     result = []
     span = policy in SPAN
@@ -358,14 +359,16 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                 check(take("QD_EPOCH ") == f"QD_EPOCH gen={gen} written=1", "worker epoch")
             if flush_epoch:
                 check(take("QD_FLUSH ") == f"QD_FLUSH gen={gen} ranges=2", "translation flush")
-            fifo = read_stride(take, gen, stride, stride_masks, bitmap, phase_high if high is not None else None, mapped, protect and not sample, sample_file, delta_file, previous_file)
+            fifo = read_stride(take, gen, stride, stride_masks, bitmap, phase_high if high is not None else None, mapped, protect and not sample, sample_file, delta_file, previous_file, prior_file)
             if mapped:
                 fifo, marked, active_fifo = fifo
             elif high is not None:
                 fifo, marked = fifo
         if region:
             from check_stride import read_region
-            anon_queues = read_region(take, gen, region_masks, stride if protect else None, recent, observe, sample, reset_refs)
+            anon_queues = read_region(take, gen, region_masks, stride if protect else None, recent, observe, sample, reset_refs, prior_anon)
+        if keep_window:
+            check(take("QD_WINDOW ") == f"QD_WINDOW gen={gen} previous={gen-1}", "window order")
         if delta_file:
             check(take("QD_DELTA ") == f"QD_DELTA gen={gen} previous={gen-1}", "previous generation")
         if long_direct:

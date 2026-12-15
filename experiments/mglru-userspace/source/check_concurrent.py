@@ -139,7 +139,8 @@ def verify_concurrent(take, suite):
     no_extra = suite in ("qd-direct-noextra0", "qd-direct-noextra1")
     miss_probe = no_extra or suite in ("qd-direct-miss0", "qd-direct-miss1")
     flush_epoch = suite in ("qd-direct-flush0", "qd-direct-flush1")
-    restore = suite in ("qd-direct-readback0", "qd-direct-readback1")
+    window = suite in ("qd-direct-window0", "qd-direct-window1")
+    restore = window or suite in ("qd-direct-readback0", "qd-direct-readback1")
     rearm = restore or suite in ("qd-direct-rearm0", "qd-direct-rearm1")
     renew = rearm or flush_epoch or suite in ("qd-direct-renew0", "qd-direct-renew1")
     reset_refs = renew or suite in ("qd-direct-epoch0", "qd-direct-epoch1")
@@ -230,7 +231,7 @@ def verify_concurrent(take, suite):
         if direct:
             policy = "tail-full" if not ratio and side == high else "tail-half"
         gens = verify_daemon(take, policy, timed=timed, audit_file=audit, long_direct=direct_retry or suite[:-1] == "qd-direct-long",
-                             high=high if adaptive else None, shift=shift, auto_volume=auto_scan, auto_age=auto_age, mapped=mapped, region=region, protect=protect, recent=2 if retain else int(recent), observe=observe, reserve=reserve and not no_extra, trace_try=trace_try and not no_extra, sample=sample, sample_file=sample_file, delta_file=delta_file, meter=meter, lanes=lanes, single_try=single_try, reset_refs=reset_refs, renew=renew and not rearm, flush_epoch=flush_epoch, rearm=rearm,
+                             high=high if adaptive else None, shift=shift, auto_volume=auto_scan, auto_age=auto_age, mapped=mapped, region=region, protect=protect, recent=2 if retain else int(recent), observe=observe, reserve=reserve and not no_extra, trace_try=trace_try and not no_extra, sample=sample, sample_file=sample_file, delta_file=delta_file, meter=meter, lanes=lanes, single_try=single_try, reset_refs=reset_refs, renew=renew and not rearm, flush_epoch=flush_epoch, rearm=rearm, keep_window=window,
                              percent=(25 if side == high or volume else 12) if ratio and not adaptive else 0,
                              volume=(100 if side == high else 75) if volume else 0,
                              stride=side if side in absent else None, bitmap="both" if both else bitmap)
@@ -262,7 +263,7 @@ def verify_concurrent(take, suite):
                     from check_stride import anon_history
                     if retain or (sample and not reset_refs):
                         check(anon_delta[side].isdisjoint(anon_history(side, len(gens)-2)), "older anonymous read")
-                    if recent and not reset_refs:
+                    if window or (recent and not reset_refs):
                         check(anon_delta[side].isdisjoint(anon_history(side, len(gens)-1)), "prior anonymous read")
                     check(anon_delta[side].isdisjoint(anon_history(side, len(gens))), "protected anonymous page")
                 ia, aa = live["anon_queues"]
@@ -277,6 +278,14 @@ def verify_concurrent(take, suite):
             check(len(demoted[side]) == n and demoted[side] == set(live["active_fifo"][:n]),
                   "actual file demotions")
             print(suite, "side", side, "exact demotions", n)
+        if restore:
+            from check_stride import history
+            prior_anon = len(anon_delta[side] & anon_history(side, len(gens)-1))
+            prior_file = len(absent[side] & history(side, 48 if side == high else 192))
+            if window:
+                check(not prior_file and not prior_anon, "prior reads affected")
+            print(suite, "side", side, "prior anonymous transitions", prior_anon,
+                  "prior file losses", prior_file)
         if side in absent:
             check(absent[side] == set(live["fifo"][:live["file"]["taken"]]), "actual file losses")
             print(suite, "side", side, "selected absent", len(absent[side]))
