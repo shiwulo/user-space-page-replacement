@@ -7,6 +7,7 @@ src=$(cd "$(dirname "$0")" && pwd)
 mode=${1:-}
 (( $# == 1 )) || exit 2
 case "$mode" in
+    swap-burst[01]|swap-paced[01]|swap-early[01]) check=check_swap_waves.py ;;
     swap-base[01]|swap-full[01]|swap-half[01]|swap-touch[01]|\
     swap-idlefile[01]|swap-rescue[01]|swap-dual[01]) check=check_swap_file.py ;;
     swap-single[01]|swap-idle[01]|swap-late[01]|swap-both[01]) check=check_swap_choice.py ;;

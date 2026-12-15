@@ -88,10 +88,16 @@ static int file_spare(const char *mode)
 	return !strcmp(mode, "idlefile") || !strcmp(mode, "rescue") || !strcmp(mode, "dual");
 }
 
+static int two_waves(const char *mode)
+{
+	return !strcmp(mode, "burst") || !strcmp(mode, "paced") || !strcmp(mode, "early");
+}
+
 static int file_pool(const char *mode)
 {
 	return !strcmp(mode, "base") || !strcmp(mode, "half") ||
-	       !strcmp(mode, "full") || !strcmp(mode, "touch") || file_spare(mode);
+	       !strcmp(mode, "full") || !strcmp(mode, "touch") || file_spare(mode) ||
+	       two_waves(mode);
 }
 
 static pid_t launch(int ring, const char *mode)
@@ -111,6 +117,14 @@ static pid_t launch(int ring, const char *mode)
 	CHECK(freopen("/dev/null", "r", stdin));
 	CHECK(freopen("/daemon.out", "w", stdout));
 	CHECK(freopen("/daemon.err", "w", stderr));
+	if (two_waves(mode)) {
+		execl("/bin/upager-ringd", "upager-ringd", "--ring-fd", "3", "--mode", "anon",
+		      "--drain-ms", !strcmp(mode, "early") ? "25" : "300",
+		      "--batch", "32", "--swappiness", "201", "--interval-ms", "250",
+		      "--hold-ms", "3000", "--tie-seed", "159", "--max-dones", "4",
+		      "--max-samples", "8", "--swap-file", "32", (char *)NULL);
+		_exit(127);
+	}
 	execl("/bin/upager-ringd", "upager-ringd", "--ring-fd", "3", "--mode", "anon",
 	      "--drain-ms", "300", "--batch", "32", "--swappiness", "201",
 	      "--interval-ms", "250", "--hold-ms", "3000", "--tie-seed", "159",
@@ -229,14 +243,35 @@ static unsigned long max_events(int events)
 	return strtoul(p + 5, NULL, 10);
 }
 
+static void warm_pair(unsigned char *anon, unsigned char *file, unsigned int base)
+{
+	for (unsigned int i = 128 - base; i < 256 - base; i++) {
+		(void)((volatile unsigned char *)anon)[i * PAGE];
+		(void)((volatile unsigned char *)file)[i * PAGE];
+	}
+}
+
+static void pressure_wave(int events, unsigned long before, unsigned char *pressure,
+			  unsigned int *written)
+{
+	CHECK(max_events(events) == before);
+	do {
+		CHECK(*written < CAP);
+		((volatile unsigned char *)pressure)[*written * PAGE] = 1 + *written % 251;
+		(*written)++;
+	} while (max_events(events) == before);
+	CHECK(max_events(events) == before + 1);
+}
+
 static int worker(int rx, int tx, const char *mode, unsigned cold)
 {
-	struct stage stages[4];
+	struct stage stages[6];
 	struct stat st;
 	char marker[128];
 	cpu_set_t cpus;
 	unsigned base = cold * 128;
 	int dual = !strcmp(mode, "dual");
+	int waves = two_waves(mode);
 	int touch = !strcmp(mode, "touch") || !strcmp(mode, "rescue") || dual;
 	unsigned resumed = !!strcmp(mode, "idle") + !strcmp(mode, "both") + touch + dual;
 	unsigned char *scratch = guarded(PAGE);
@@ -274,7 +309,7 @@ static int worker(int rx, int tx, const char *mode, unsigned cold)
 			late = now() - start;
 		}
 		/* Fixed offsets are independent of both ring memory and stdout. */
-		if (ms >= 1100 && ms < 1170) {
+		if (!waves && ms >= 1100 && ms < 1170) {
 			if (resumed)
 				(void)((volatile unsigned char *)anon)[(base + 101) * PAGE];
 			if (touch) {
@@ -294,15 +329,32 @@ static int worker(int rx, int tx, const char *mode, unsigned cold)
 	expect(rx, 'G');
 	uint64_t begin = now();
 	unsigned written = 0;
-	do {
-		CHECK(written < CAP);
-		((volatile unsigned char *)pressure)[written * PAGE] = 1 + written % 251;
-		written++;
-	} while (!max_events(events));
-	uint64_t elapsed = now() - begin;
+	pressure_wave(events, 0, pressure, &written);
+	uint64_t finish = now(), elapsed = finish - begin;
+	uint64_t second = 0, second_elapsed = 0;
+	unsigned int first = written;
 	capture(&stages[1], pm, anon, file);
 	tell(tx, 'C');
 	expect(rx, 'G');
+	if (waves) {
+		unsigned int gap = !strcmp(mode, "paced") ? 800 : 100;
+
+		for (unsigned int ms = 10; ms < gap; ms += 10) {
+			until(finish + ms * MS);
+			warm_pair(anon, file, base);
+		}
+		until(finish + gap * MS);
+		capture(&stages[4], pm, anon, file);
+		tell(tx, 'N');
+		expect(rx, 'G');
+		CHECK(!control("/dev/kmsg", "<6>UP_CHOICE wave=2"));
+		second = now();
+		pressure_wave(events, 1, pressure, &written);
+		second_elapsed = now() - second;
+		capture(&stages[5], pm, anon, file);
+		tell(tx, 'S');
+		expect(rx, 'G');
+	}
 	int rc = wait_child(daemon);
 	capture(&stages[2], pm, anon, file);
 	tell(tx, 'D');
@@ -318,8 +370,15 @@ static int worker(int rx, int tx, const char *mode, unsigned cold)
 	capture(&stages[3], pm, anon, file);
 	report(&stages[0], "before");
 	printf("SWAP_PRESSURE late_ns=%" PRIu64 " resumed=%u begin_ns=%" PRIu64
-	       " pressure_ns=%" PRIu64 " written=%u\n", late, resumed, begin - start, elapsed, written);
+	       " pressure_ns=%" PRIu64 " written=%u\n", late, waves ? 0 : resumed, begin - start,
+	       elapsed, first);
 	report(&stages[1], "charge");
+	if (waves) {
+		report(&stages[4], "next");
+		printf("SWAP_SECOND gap_ns=%" PRIu64 " pressure_ns=%" PRIu64 " written=%u\n",
+		       second - finish, second_elapsed, written - first);
+		report(&stages[5], "second");
+	}
 	report(&stages[2], "drain");
 	report(&stages[3], "readback");
 	printf("SWAP_READBACK data_ok=%d pressure_ok=%d daemon_rc=%d\n", data_ok, pressure_ok, rc);
@@ -347,18 +406,20 @@ static unsigned long metric(const char *path, const char *key)
 	return value;
 }
 
-static int supervise(int rx, int tx, pid_t owner)
+static int supervise(int rx, int tx, pid_t owner, int waves)
 {
-	static const char *const names[] = { "before", "charge", "drain", "settled" };
-	static const char *const keys[] = {
-		"current", "swap", "swapcached", "pswpout", "pswpin",
-		"pgscan_direct", "pgsteal_direct", "max", "oom", "oom_kill",
-	};
-	unsigned long values[4][10];
+	static const char *const names[] = { "before", "charge", "next",
+					    "second", "drain", "settled" };
+	static const char *const keys[] = { "current", "swap", "swapcached", "pswpout",
+					   "pswpin", "pgscan_direct", "pgsteal_direct",
+					   "max", "oom", "oom_kill" };
+	unsigned long values[6][10];
 
-	for (int i = 0; i < 4; i++) {
-		expect(rx, "BCDR"[i]);
-		if (i == 3)
+	for (int i = 0; i < 6; i++) {
+		if (!waves && (i == 2 || i == 3))
+			continue;
+		expect(rx, "BCNSDR"[i]);
+		if (i == 5)
 			until(now() + 500 * MS);
 		values[i][0] = metric(CG "memory.current", NULL);
 		values[i][1] = metric(CG "memory.swap.current", NULL);
@@ -370,13 +431,15 @@ static int supervise(int rx, int tx, pid_t owner)
 			snprintf(limit, sizeof(limit), "%lu", values[i][0] + HEADROOM * PAGE);
 			CHECK(!control(CG "memory.swap.max", "max"));
 			CHECK(!control(CG "memory.max", limit));
-		} else if (i == 2) {
+		} else if (i == 4) {
 			CHECK(!control(CG "memory.max", "max"));
 		}
 		tell(tx, 'G');
 	}
 	int rc = wait_child(owner);
-	for (int i = 0; i < 4; i++) {
+	for (int i = 0; i < 6; i++) {
+		if (!waves && (i == 2 || i == 3))
+			continue;
 		printf("SWAP_MEM stage=%s", names[i]);
 		for (int n = 0; n < 10; n++)
 			printf(" %s=%lu", keys[n], values[i][n]);
@@ -403,5 +466,5 @@ int main(int argc, char **argv)
 	}
 	close(request[1]);
 	close(reply[0]);
-	return supervise(request[0], reply[1], owner);
+	return supervise(request[0], reply[1], owner, two_waves(argv[1]));
 }

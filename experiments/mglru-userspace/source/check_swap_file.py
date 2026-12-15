@@ -187,9 +187,7 @@ def spare_detail(mode, cold, anon, files, snap):
             f"native_anon_hot_swapped_mask={swapped & anon_hot:064x}")
 
 
-def check(run):
-    from check_swap_trace import verify_pair_trace
-
+def read_swap_run(run, modes):
     common = ("bzImage", "root/init", "root/bin/busybox", "root/bin/swap-choice",
               "root/bin/upager-ringd", "data.raw")
     build = tuple(digest(run, name) for name in common)
@@ -202,7 +200,7 @@ def check(run):
             "wrong swap-file data image")
     case = re.fullmatch(r"swap-([a-z]+)([01]) 159\n",
                         (run / "root/run-case").read_text("ascii"))
-    require(case and case[1] in BUDGET, "wrong swap-file mode or seed")
+    require(case and case[1] in modes, "wrong swap-file mode or seed")
     mode, cold = case[1], int(case[2])
     name = f"swap-{mode}{cold}"
     serial = (run / "serial.raw").read_text("ascii").splitlines()
@@ -213,6 +211,14 @@ def check(run):
     records = ("SWAP_", "READY ", "SAMPLE ", "ARMED ", "SPARE ", "DONE ", "DRAIN ",
                "EXIT ", "START ", "END ")
     require(not any(row.startswith(records) for row in serial[:start]), "records before boot")
+    return mode, cold, build, boot, sha, lines, dump
+
+
+def check(run):
+    from check_swap_trace import verify_pair_trace
+
+    mode, cold, build, boot, sha, lines, dump = read_swap_run(run, BUDGET)
+    name = f"swap-{mode}{cold}"
     trace = verify_pair_trace(dump, mode, cold, setup(lines, mode, cold))
     anon, files, charge, drain, settled, elapsed = verify(lines, mode, cold, trace)
     detail = ""
