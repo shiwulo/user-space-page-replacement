@@ -4,6 +4,7 @@
 #include "upager_ring.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,7 +22,7 @@ struct pa_map {
 
 struct up_ring_client {
 	int fd;
-	bool owns_fd, owns_mmap, have_epoch, revoked, last_full;
+	bool owns_fd, owns_mmap, have_epoch, revoked, last_full, armed;
 	size_t page_sz, cq_map_len, sq_map_len;
 	const struct up_ring_cq *cq;
 	struct up_ring_sq *sq;
@@ -69,7 +70,6 @@ static int32_t pamap_get(const struct pa_map *m, uint64_t pa)
 	return -1;
 }
 
-/* Insert or replace pa -> slot; returns previous slot or -1. */
 static int32_t pamap_put(struct pa_map *m, uint64_t pa, int32_t slot)
 {
 	uint32_t i = (uint32_t)mix_pa(pa) & PAMAP_MASK;
@@ -145,6 +145,20 @@ static int call_enter(struct up_ring_client *r)
 	return ioctl(r->fd, UP_RING_ENTER, 0UL) < 0 ? neg_errno() : 0;
 }
 
+static int call_arm(struct up_ring_client *r)
+{
+	if (r->custom_ops && r->ops.arm)
+		return r->ops.arm(r->ops.priv);
+	return ioctl(r->fd, UP_RING_ARM, 0UL) < 0 ? neg_errno() : 0;
+}
+
+static int call_cancel(struct up_ring_client *r)
+{
+	if (r->custom_ops && r->ops.cancel)
+		return r->ops.cancel(r->ops.priv);
+	return ioctl(r->fd, UP_RING_CANCEL, 0UL) < 0 ? neg_errno() : 0;
+}
+
 static int call_poll_revents(struct up_ring_client *r, int *revents_out)
 {
 	struct pollfd pfd;
@@ -182,6 +196,23 @@ static int check_ring_bounds(struct up_ring_client *r, uint32_t *cq_tail_out,
 	if (sq_head_out)
 		*sq_head_out = sq_head;
 	return 0;
+}
+
+static int guard_not_armed(struct up_ring_client *r)
+{
+	if (r->armed) {
+		r->st.armed_busy_rejects++;
+		return -EBUSY;
+	}
+	return 0;
+}
+
+static void mark_revoked(struct up_ring_client *r)
+{
+	if (!r->revoked) {
+		r->revoked = true;
+		r->st.revokes++;
+	}
 }
 
 static void drop_slot_pa(struct up_ring_client *r, uint16_t slot)
@@ -343,6 +374,54 @@ static int consume_one_batch(struct up_ring_client *r, uint32_t cq_tail)
 	return 0;
 }
 
+static int consume_done_event(struct up_ring_client *r, struct up_mglru_result *res_out,
+			      int *done_status_out)
+{
+	struct up_ring_event ev = r->cq->event[r->cq_head & (UP_RING_CQ_SIZE - 1U)];
+	uint32_t valid_mask;
+
+	if (ev.op != UP_RING_DONE || ev.reserved != 0 ||
+	    ev.done.count > UP_MGLRU_BATCH) {
+		r->st.proto_errors++;
+		return -EPROTO;
+	}
+	valid_mask = ev.done.count == 32U ? 0xffffffffU :
+		     (ev.done.count ? ((1U << ev.done.count) - 1U) : 0U);
+	if (ev.done.status == 0) {
+		if (((ev.done.isolated | ev.done.pageout | ev.done.reclaimed |
+		      ev.done.recent) & ~valid_mask) != 0 ||
+		    (ev.done.reclaimed & ~ev.done.isolated) != 0 ||
+		    (ev.done.pageout & ~ev.done.isolated) != 0 ||
+		    (ev.done.recent & (ev.done.reclaimed | ev.done.pageout)) != 0) {
+			r->st.proto_errors++;
+			return -EPROTO;
+		}
+	} else if (ev.done.status > 0) {
+		r->st.proto_errors++;
+		return -EPROTO;
+	}
+
+	r->cq_head++;
+	store_rel_u32(&r->sq->cq_head, r->cq_head);
+	r->st.ev_done++;
+	if (ev.done.status == 0)
+		r->st.done_ok++;
+	else
+		r->st.done_err++;
+
+	memset(res_out, 0, sizeof(*res_out));
+	res_out->seq = ev.seq;
+	res_out->count = ev.done.count;
+	if (ev.done.status == 0) {
+		res_out->isolated = ev.done.isolated;
+		res_out->pageout = ev.done.pageout;
+		res_out->reclaimed = ev.done.reclaimed;
+		res_out->recent = ev.done.recent;
+	}
+	*done_status_out = ev.done.status;
+	return 0;
+}
+
 /* Drain all pending BEGIN..END units; stops if UP_RING_DONE is at the head
  * when stop_on_done is true. */
 static int drain_batches(struct up_ring_client *r, bool stop_on_done, bool *got_batch_out)
@@ -417,34 +496,34 @@ static struct up_ring_client *init_common(int fd, bool owns_fd, bool owns_mmap,
 	return r;
 }
 
-struct up_ring_client *up_ring_open(int region_fd, int *err_out)
+static struct up_ring_client *mmap_ring_fd(int fd, bool owns_fd, int *err_out)
 {
 	long sys_psz = sysconf(_SC_PAGESIZE);
 	size_t psz, cq_len, sq_len;
 	const struct up_ring_cq *cq;
 	struct up_ring_sq *sq;
 	struct up_ring_client *r;
-	int fd, err;
+	int err;
 
-	if (region_fd < 0 || sys_psz <= 0) {
+	if (fd < 0 || sys_psz <= 0) {
 		if (err_out)
 			*err_out = -EINVAL;
+		return NULL;
+	}
+	if (fcntl(fd, F_GETFD) < 0) {
+		if (err_out)
+			*err_out = neg_errno();
 		return NULL;
 	}
 	psz = (size_t)sys_psz;
 	cq_len = page_round(sizeof(*cq), psz);
 	sq_len = page_round(sizeof(*sq), psz);
 
-	fd = ioctl(region_fd, UP_PRE_MGLRU_RING, 0UL);
-	if (fd < 0) {
-		if (err_out)
-			*err_out = neg_errno();
-		return NULL;
-	}
 	cq = mmap(NULL, cq_len, PROT_READ, MAP_SHARED, fd, 0);
 	if (cq == MAP_FAILED) {
 		err = neg_errno();
-		close(fd);
+		if (owns_fd)
+			close(fd);
 		if (err_out)
 			*err_out = err;
 		return NULL;
@@ -454,21 +533,46 @@ struct up_ring_client *up_ring_open(int region_fd, int *err_out)
 	if (sq == MAP_FAILED) {
 		err = neg_errno();
 		munmap((void *)(uintptr_t)cq, cq_len);
-		close(fd);
+		if (owns_fd)
+			close(fd);
 		if (err_out)
 			*err_out = err;
 		return NULL;
 	}
-	r = init_common(fd, true, true, psz, cq_len, sq_len, cq, sq, NULL, &err);
+	r = init_common(fd, owns_fd, true, psz, cq_len, sq_len, cq, sq, NULL, &err);
 	if (!r) {
 		munmap(sq, sq_len);
 		munmap((void *)(uintptr_t)cq, cq_len);
-		close(fd);
+		if (owns_fd)
+			close(fd);
 		if (err_out)
 			*err_out = err;
 		return NULL;
 	}
 	return r;
+}
+
+struct up_ring_client *up_ring_open(int region_fd, int *err_out)
+{
+	int fd;
+
+	if (region_fd < 0) {
+		if (err_out)
+			*err_out = -EINVAL;
+		return NULL;
+	}
+	fd = ioctl(region_fd, UP_PRE_MGLRU_RING, 0UL);
+	if (fd < 0) {
+		if (err_out)
+			*err_out = neg_errno();
+		return NULL;
+	}
+	return mmap_ring_fd(fd, true, err_out);
+}
+
+struct up_ring_client *up_ring_attach(int ring_fd, int *err_out)
+{
+	return mmap_ring_fd(ring_fd, false, err_out);
 }
 
 struct up_ring_client *up_ring_open_custom(int poll_fd,
@@ -502,6 +606,21 @@ int up_ring_fd(const struct up_ring_client *r)
 	return r ? r->fd : -1;
 }
 
+bool up_ring_is_armed(const struct up_ring_client *r)
+{
+	return r ? r->armed : false;
+}
+
+bool up_ring_is_revoked(const struct up_ring_client *r)
+{
+	return r ? r->revoked : false;
+}
+
+bool up_ring_last_batch_full(const struct up_ring_client *r)
+{
+	return r ? r->last_full : false;
+}
+
 int up_ring_resync(struct up_ring_client *r, struct up_mglru_epoch *epoch_out)
 {
 	uint32_t cq_tail, sq_head;
@@ -510,6 +629,9 @@ int up_ring_resync(struct up_ring_client *r, struct up_mglru_epoch *epoch_out)
 
 	if (!r)
 		return -EINVAL;
+	rc = guard_not_armed(r);
+	if (rc)
+		return rc;
 	if (r->revoked)
 		return -ESTALE;
 	rc = check_ring_bounds(r, &cq_tail, &sq_head);
@@ -525,10 +647,8 @@ int up_ring_resync(struct up_ring_client *r, struct up_mglru_epoch *epoch_out)
 
 	rc = call_resync(r);
 	if (rc < 0) {
-		if (rc == -ESTALE) {
-			r->revoked = true;
-			r->st.revokes++;
-		}
+		if (rc == -ESTALE)
+			mark_revoked(r);
 		return rc;
 	}
 	r->st.resyncs++;
@@ -558,6 +678,9 @@ int up_ring_refresh(struct up_ring_client *r, struct up_mglru_epoch *epoch_out)
 
 	if (!r)
 		return -EINVAL;
+	rc = guard_not_armed(r);
+	if (rc)
+		return rc;
 	if (r->revoked)
 		return -ESTALE;
 	rc = check_ring_bounds(r, NULL, NULL);
@@ -577,10 +700,8 @@ int up_ring_refresh(struct up_ring_client *r, struct up_mglru_epoch *epoch_out)
 		return up_ring_resync(r, epoch_out);
 	}
 	if (rc < 0) {
-		if (rc == -ESTALE) {
-			r->revoked = true;
-			r->st.revokes++;
-		}
+		if (rc == -ESTALE)
+			mark_revoked(r);
 		return rc;
 	}
 	r->st.refreshes++;
@@ -608,6 +729,9 @@ int up_ring_on_readable(struct up_ring_client *r, struct up_mglru_epoch *epoch_o
 		*updated_out = false;
 	if (!r)
 		return -EINVAL;
+	rc = guard_not_armed(r);
+	if (rc)
+		return rc;
 	if (r->revoked)
 		return -ESTALE;
 	rc = check_ring_bounds(r, &cq_tail, NULL);
@@ -619,8 +743,7 @@ int up_ring_on_readable(struct up_ring_client *r, struct up_mglru_epoch *epoch_o
 	if (revents & POLLNVAL)
 		return -EBADF;
 	if (revents & POLLHUP) {
-		r->revoked = true;
-		r->st.revokes++;
+		mark_revoked(r);
 		return -ESTALE;
 	}
 	flags = load_acq_u32(&r->cq->flags);
@@ -632,8 +755,7 @@ int up_ring_on_readable(struct up_ring_client *r, struct up_mglru_epoch *epoch_o
 		return rc;
 	}
 	if (revents & POLLERR) {
-		r->revoked = true;
-		r->st.revokes++;
+		mark_revoked(r);
 		return -ESTALE;
 	}
 	if (cq_tail != r->cq_head) {
@@ -699,6 +821,9 @@ int up_ring_sq_enqueue(struct up_ring_client *r, const struct up_mglru_apply *re
 	if (!r || !req || req->reserved != 0 ||
 	    req->count < 1U || req->count > UP_MGLRU_BATCH)
 		return -EINVAL;
+	rc = guard_not_armed(r);
+	if (rc)
+		return rc;
 	if (r->revoked)
 		return -ESTALE;
 	for (i = 0; i < req->count; i++) {
@@ -733,12 +858,14 @@ int up_ring_sq_enqueue(struct up_ring_client *r, const struct up_mglru_apply *re
 int up_ring_enter(struct up_ring_client *r, struct up_mglru_result *res_out,
 		  int *done_status_out)
 {
-	uint32_t sq_head_before, cq_tail, sq_head_after, valid_mask;
-	struct up_ring_event ev;
+	uint32_t sq_head_before, cq_tail, sq_head_after;
 	int rc;
 
 	if (!r || !res_out || !done_status_out)
 		return -EINVAL;
+	rc = guard_not_armed(r);
+	if (rc)
+		return rc;
 	if (r->revoked)
 		return -ESTALE;
 	if (load_acq_u32(&r->cq->flags) & UP_RING_OVERFLOW) {
@@ -761,10 +888,8 @@ int up_ring_enter(struct up_ring_client *r, struct up_mglru_result *res_out,
 		return rrc < 0 ? rrc : -ENOSPC;
 	}
 	if (rc < 0) {
-		if (rc == -ESTALE) {
-			r->revoked = true;
-			r->st.revokes++;
-		}
+		if (rc == -ESTALE)
+			mark_revoked(r);
 		return rc;
 	}
 	r->st.enters++;
@@ -783,47 +908,7 @@ int up_ring_enter(struct up_ring_client *r, struct up_mglru_result *res_out,
 		r->st.proto_errors++;
 		return -EPROTO;
 	}
-
-	ev = r->cq->event[r->cq_head & (UP_RING_CQ_SIZE - 1U)];
-	if (ev.op != UP_RING_DONE || ev.reserved != 0 ||
-	    ev.done.count > UP_MGLRU_BATCH) {
-		r->st.proto_errors++;
-		return -EPROTO;
-	}
-	valid_mask = ev.done.count == 32U ? 0xffffffffU :
-		     (ev.done.count ? ((1U << ev.done.count) - 1U) : 0U);
-	if (ev.done.status == 0) {
-		if (((ev.done.isolated | ev.done.pageout | ev.done.reclaimed |
-		      ev.done.recent) & ~valid_mask) != 0 ||
-		    (ev.done.reclaimed & ~ev.done.isolated) != 0 ||
-		    (ev.done.pageout & ~ev.done.isolated) != 0) {
-			r->st.proto_errors++;
-			return -EPROTO;
-		}
-	} else if (ev.done.status > 0) {
-		r->st.proto_errors++;
-		return -EPROTO;
-	}
-
-	r->cq_head++;
-	store_rel_u32(&r->sq->cq_head, r->cq_head);
-	r->st.ev_done++;
-	if (ev.done.status == 0)
-		r->st.done_ok++;
-	else
-		r->st.done_err++;
-
-	memset(res_out, 0, sizeof(*res_out));
-	res_out->seq = ev.seq;
-	res_out->count = ev.done.count;
-	if (ev.done.status == 0) {
-		res_out->isolated = ev.done.isolated;
-		res_out->pageout = ev.done.pageout;
-		res_out->reclaimed = ev.done.reclaimed;
-		res_out->recent = ev.done.recent;
-	}
-	*done_status_out = ev.done.status;
-	return 0;
+	return consume_done_event(r, res_out, done_status_out);
 }
 
 int up_ring_apply(struct up_ring_client *r, const struct up_mglru_apply *req,
@@ -833,6 +918,9 @@ int up_ring_apply(struct up_ring_client *r, const struct up_mglru_apply *req,
 
 	if (!r || !req || !res_out || !done_status_out)
 		return -EINVAL;
+	rc = guard_not_armed(r);
+	if (rc)
+		return rc;
 	if (load_acq_u32(&r->cq->flags) & UP_RING_OVERFLOW) {
 		r->st.overflows++;
 		rc = up_ring_resync(r, NULL);
@@ -842,6 +930,162 @@ int up_ring_apply(struct up_ring_client *r, const struct up_mglru_apply *req,
 	if (rc)
 		return rc;
 	return up_ring_enter(r, res_out, done_status_out);
+}
+
+int up_ring_arm(struct up_ring_client *r, const struct up_mglru_apply *req)
+{
+	uint32_t sq_head_before, sq_head_after, i;
+	int rc;
+
+	if (!r || !req)
+		return -EINVAL;
+	rc = guard_not_armed(r);
+	if (rc)
+		return rc;
+	if (r->revoked)
+		return -ESTALE;
+	if (req->reserved != 0 || req->count < 1U || req->count > UP_MGLRU_BATCH)
+		return -EINVAL;
+	for (i = 0; i < req->count; i++) {
+		if (req->slot[i] < UP_MGLRU_PAGES || req->slot[i] >= UPR_SLOTS)
+			return -EOPNOTSUPP;
+	}
+	if (load_acq_u32(&r->cq->flags) & UP_RING_OVERFLOW) {
+		r->st.overflows++;
+		rc = up_ring_resync(r, NULL);
+		return rc < 0 ? rc : -ENOSPC;
+	}
+	rc = drain_batches(r, false, NULL);
+	if (rc)
+		return rc;
+	rc = check_ring_bounds(r, NULL, &sq_head_before);
+	if (rc)
+		return rc;
+	if (r->sq_tail != sq_head_before)
+		return -EBUSY;
+
+	rc = up_ring_sq_enqueue(r, req);
+	if (rc)
+		return rc;
+
+	rc = call_arm(r);
+	if (rc == 0) {
+		rc = check_ring_bounds(r, NULL, &sq_head_after);
+		if (rc)
+			return rc;
+		if (sq_head_after != sq_head_before + 1U) {
+			r->st.proto_errors++;
+			return -EPROTO;
+		}
+		r->armed = true;
+		r->st.arms++;
+		return 0;
+	}
+
+	/* On failed ARM the SQ is intact: discard unconsumed SQ via RESYNC. */
+	if (rc == -ENOSPC || (load_acq_u32(&r->cq->flags) & UP_RING_OVERFLOW))
+		r->st.overflows++;
+	(void)up_ring_resync(r, NULL);
+	return rc;
+}
+
+static int try_consume_armed_done(struct up_ring_client *r,
+				  struct up_mglru_result *res_out,
+				  int *done_status_out, bool *got_done_out)
+{
+	uint32_t cq_tail;
+	int rc;
+
+	*got_done_out = false;
+	rc = check_ring_bounds(r, &cq_tail, NULL);
+	if (rc)
+		return rc;
+	rc = drain_batches(r, true, NULL);
+	if (rc)
+		return rc;
+	if (r->cq_head == cq_tail)
+		return 0;
+	rc = consume_done_event(r, res_out, done_status_out);
+	if (rc)
+		return rc;
+	r->armed = false;
+	*got_done_out = true;
+	return 0;
+}
+
+int up_ring_poll_armed(struct up_ring_client *r, struct up_mglru_result *res_out,
+		       int *done_status_out, bool *got_done_out)
+{
+	int revents = 0, rc;
+	bool hup_or_err;
+
+	if (got_done_out)
+		*got_done_out = false;
+	if (!r || !res_out || !done_status_out || !got_done_out || !r->armed)
+		return -EINVAL;
+
+	/* Consume DONE first if already published, even after HUP/ERR revoke. */
+	rc = try_consume_armed_done(r, res_out, done_status_out, got_done_out);
+	if (rc || *got_done_out)
+		return rc;
+
+	rc = call_poll_revents(r, &revents);
+	if (rc)
+		return rc;
+	hup_or_err = (revents & POLLHUP) ||
+		     ((revents & POLLERR) &&
+		      !(load_acq_u32(&r->cq->flags) & UP_RING_OVERFLOW));
+	if (hup_or_err)
+		mark_revoked(r);
+
+	/* Re-check CQ in case DONE arrived concurrently with poll/revoke. */
+	rc = try_consume_armed_done(r, res_out, done_status_out, got_done_out);
+	if (rc || *got_done_out)
+		return rc;
+
+	if (revents & POLLNVAL)
+		return -EBADF;
+	if (hup_or_err || r->revoked)
+		return -ESTALE;
+	return 0;
+}
+
+int up_ring_cancel(struct up_ring_client *r, struct up_mglru_result *res_out,
+		   int *done_status_out)
+{
+	bool got = false;
+	int rc;
+
+	if (!r || !res_out || !done_status_out || !r->armed)
+		return -EINVAL;
+	/* A racing charge may have posted DONE right before CANCEL (even after revoke). */
+	rc = try_consume_armed_done(r, res_out, done_status_out, &got);
+	if (rc)
+		return rc;
+	if (got)
+		return 0;
+
+	rc = call_cancel(r);
+	if (rc == 0) {
+		r->st.cancels++;
+		rc = try_consume_armed_done(r, res_out, done_status_out, &got);
+		if (rc)
+			return rc;
+		if (!got) {
+			r->st.proto_errors++;
+			return -EPROTO;
+		}
+		return 0;
+	}
+	if (rc == -ENOENT) {
+		rc = try_consume_armed_done(r, res_out, done_status_out, &got);
+		if (rc)
+			return rc;
+		return got ? 0 : -ENOENT;
+	}
+	if (rc == -ESTALE)
+		mark_revoked(r);
+	return rc;	/* -EBUSY when charge is actively running in kernel; r->armed stays true */
 }
 
 const struct up_ring_stats *up_ring_get_stats(const struct up_ring_client *r)

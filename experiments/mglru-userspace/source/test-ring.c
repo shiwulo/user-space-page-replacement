@@ -39,6 +39,10 @@ struct fake_kernel {
 	bool has_last;
 	uint32_t next_isolated, next_pageout, next_reclaimed, next_recent;
 	int force_apply_rc;
+	/* ARM / CANCEL job model */
+	int job_phase;		/* 0 = IDLE, 1 = ARMED, 2 = RUNNING */
+	struct up_mglru_apply armed_req;
+	int force_arm_rc;
 };
 
 static void fk_wake(struct fake_kernel *k)
@@ -232,7 +236,7 @@ static int fk_poll_op(void *priv, int *revents_out)
 
 	fk_drain_pipe(k);
 	if (k->revoked) {
-		*revents_out = POLLHUP | POLLERR;
+		*revents_out = (used ? POLLIN : 0) | POLLHUP | POLLERR;
 		return 0;
 	}
 	if (used > UP_RING_CQ_SIZE || posted > UP_RING_SQ_SIZE) {
@@ -278,6 +282,78 @@ static void fk_free(struct fake_kernel *k)
 	free(k->sq);
 }
 
+static int fk_arm_op(void *priv)
+{
+	struct fake_kernel *k = priv;
+	uint32_t cq_head = __atomic_load_n(&k->sq->cq_head, __ATOMIC_ACQUIRE);
+	uint32_t sq_tail = __atomic_load_n(&k->sq->tail, __ATOMIC_ACQUIRE);
+	uint32_t used = k->cq->tail - cq_head;
+	uint32_t posted = sq_tail - k->cq->sq_head;
+	uint32_t head = k->cq->sq_head, i;
+	struct up_mglru_apply req;
+
+	if (k->revoked)
+		return -ESTALE;
+	if (k->job_phase != 0)
+		return -EBUSY;
+	if (used > UP_RING_CQ_SIZE || posted > UP_RING_SQ_SIZE)
+		return -EINVAL;
+	if (k->cq->flags & UP_RING_OVERFLOW)
+		return -ENOSPC;
+	if (!posted)
+		return -EAGAIN;
+	if (UP_RING_CQ_SIZE - used == 0)
+		return fk_overflow(k);
+	if (k->force_arm_rc)
+		return k->force_arm_rc;
+
+	req = k->sq->cmd[head & (UP_RING_SQ_SIZE - 1U)];
+	if (k->ring_gen != k->generation || !k->ready || req.seq != k->ready)
+		return -ESTALE;
+	for (i = 0; i < req.count; i++) {
+		if (req.slot[i] < UP_MGLRU_PAGES)
+			return -EOPNOTSUPP;
+	}
+	k->armed_req = req;
+	k->ready = 0;
+	k->job_phase = 1;
+	__atomic_store_n(&k->cq->sq_head, head + 1U, __ATOMIC_RELEASE);
+	return 0;
+}
+
+static void fk_complete_job(struct fake_kernel *k, int status)
+{
+	uint32_t tail = k->cq->tail;
+	struct up_ring_event *e = fk_ev(k, tail, k->armed_req.seq, UP_RING_DONE);
+	uint32_t valid = k->armed_req.count == 32U ? ~0U : ((1U << k->armed_req.count) - 1U);
+
+	e->done.status = status;
+	e->done.count = k->armed_req.count;
+	if (!status) {
+		e->done.isolated = k->next_isolated & valid;
+		e->done.pageout = k->next_pageout & e->done.isolated;
+		e->done.reclaimed = k->next_reclaimed & e->done.isolated;
+		e->done.recent = k->next_recent & valid & ~(e->done.reclaimed | e->done.pageout);
+	}
+	k->job_phase = 0;
+	__atomic_store_n(&k->cq->tail, tail + 1U, __ATOMIC_RELEASE);
+	fk_wake(k);
+}
+
+static int fk_cancel_op(void *priv)
+{
+	struct fake_kernel *k = priv;
+
+	/* Real kernel allows UP_RING_CANCEL on an accepted ARM even after revoke;
+	 * returns -EBUSY while actively running, or -ENOENT when idle. */
+	if (k->job_phase == 2)
+		return -EBUSY;
+	if (k->job_phase == 0)
+		return -ENOENT;
+	fk_complete_job(k, -ECANCELED);
+	return 0;
+}
+
 static struct up_ring_client *fk_client(struct fake_kernel *k)
 {
 	struct up_ring_ops ops = {
@@ -285,6 +361,8 @@ static struct up_ring_client *fk_client(struct fake_kernel *k)
 		.resync = fk_resync_op,
 		.enter = fk_enter_op,
 		.check_poll = fk_poll_op,
+		.arm = fk_arm_op,
+		.cancel = fk_cancel_op,
 		.priv = k,
 	};
 	int err = -1;
@@ -394,6 +472,7 @@ static void test_select_wakeup_empty_cq_and_revoke(void)
 
 	/* Kernel publishes a batch proactively; select() sees ring_fd readable. */
 	CHECK(fk_do_refresh(&k, UP_RING_CQ_SIZE, true) == 0);
+	CHECK(up_ring_fd(r) >= 0 && up_ring_fd(r) < FD_SETSIZE);
 	FD_ZERO(&rfds);
 	FD_SET(up_ring_fd(r), &rfds);
 	tv.tv_sec = 0;
@@ -410,6 +489,7 @@ static void test_select_wakeup_empty_cq_and_revoke(void)
 	k.live_pa[UP_MGLRU_PAGES + 1] = synth_pa(2);
 	fk_wake(&k);
 
+	CHECK(up_ring_fd(r) >= 0 && up_ring_fd(r) < FD_SETSIZE);
 	FD_ZERO(&rfds);
 	FD_SET(up_ring_fd(r), &rfds);
 	tv.tv_sec = 0;
@@ -424,6 +504,7 @@ static void test_select_wakeup_empty_cq_and_revoke(void)
 	k.revoked = true;
 	close(k.pfd[1]);
 	k.pfd[1] = -1;
+	CHECK(up_ring_fd(r) >= 0 && up_ring_fd(r) < FD_SETSIZE);
 	FD_ZERO(&rfds);
 	FD_SET(up_ring_fd(r), &rfds);
 	tv.tv_sec = 0;
@@ -681,6 +762,7 @@ static void test_timer_loop_and_pa_stress(void)
 			k.live_state[kind][idx] = st;
 		}
 
+		CHECK(up_ring_fd(r) >= 0 && up_ring_fd(r) < FD_SETSIZE);
 		FD_ZERO(&rfds);
 		FD_SET(up_ring_fd(r), &rfds);
 		n = select(up_ring_fd(r) + 1, &rfds, NULL, NULL, &tv);
@@ -716,6 +798,226 @@ static void test_timer_loop_and_pa_stress(void)
 	free(ep);
 }
 
+static void test_arm_cancel_and_attach(void)
+{
+	struct fake_kernel k;
+	struct up_ring_client *r;
+	struct up_mglru_epoch *ep = calloc(1, sizeof(*ep));
+	struct up_mglru_apply req;
+	struct up_mglru_result res;
+	bool got_done = false;
+	int status = 0, err = 0, devnull;
+
+	/* Negative attach checks on invalid / non-ring fds. */
+	CHECK(up_ring_attach(-1, &err) == NULL && err == -EINVAL);
+	devnull = open("/dev/null", O_RDONLY);
+	if (devnull >= 0) {
+		CHECK(up_ring_attach(devnull, &err) == NULL && err < 0);
+		/* attach must not close caller's fd on failure */
+		CHECK(fcntl(devnull, F_GETFD) >= 0);
+		close(devnull);
+	}
+
+	fk_init(&k);
+	k.live_state[1][0] = UP_MGLRU_PRESENT | UP_MGLRU_ELIGIBLE;
+	k.live_pa[UP_MGLRU_PAGES] = synth_pa(10);
+	k.live_state[1][1] = UP_MGLRU_PRESENT | UP_MGLRU_ELIGIBLE;
+	k.live_pa[UP_MGLRU_PAGES + 1] = synth_pa(11);
+	r = fk_client(&k);
+	CHECK(up_ring_refresh(r, ep) == 0);
+	CHECK(up_ring_last_batch_full(r));
+
+	/* Anon slot rejected by ARM with -EOPNOTSUPP. */
+	memset(&req, 0, sizeof(req));
+	req.seq = ep->seq;
+	req.count = 1;
+	req.slot[0] = 0;
+	CHECK(up_ring_arm(r, &req) == -EOPNOTSUPP && !up_ring_is_armed(r));
+
+	/* Failed ARM (-EBUSY from kernel) keeps SQ clean via automatic RESYNC. */
+	req.slot[0] = UP_MGLRU_PAGES;
+	k.force_arm_rc = -EBUSY;
+	CHECK(up_ring_arm(r, &req) == -EBUSY && !up_ring_is_armed(r));
+	CHECK(k.cq->sq_head == k.sq->tail);
+	k.force_arm_rc = 0;
+	CHECK(up_ring_get_epoch(r, ep) == 0);
+
+	/* Successful ARM consumes 1 SQ immediately, emits no DONE yet, and blocks
+	 * duplicate ARM / REFRESH / RESYNC / APPLY with -EBUSY. */
+	req.seq = ep->seq;
+	req.count = 2;
+	req.slot[0] = UP_MGLRU_PAGES;
+	req.slot[1] = UP_MGLRU_PAGES + 1;
+	CHECK(up_ring_arm(r, &req) == 0 && up_ring_is_armed(r));
+	CHECK(k.cq->sq_head == k.sq->tail);
+	CHECK(up_ring_refresh(r, ep) == -EBUSY);
+	CHECK(up_ring_resync(r, ep) == -EBUSY);
+	CHECK(up_ring_arm(r, &req) == -EBUSY);
+	CHECK(up_ring_apply(r, &req, &res, &status) == -EBUSY);
+	CHECK(up_ring_on_readable(r, ep, NULL) == -EBUSY);
+	CHECK(up_ring_poll_armed(r, &res, &status, &got_done) == 0 && !got_done);
+
+	/* Simulated memory.max charge completes the armed batch. */
+	k.next_isolated = 0x3U;
+	k.next_reclaimed = 0x1U;
+	k.next_recent = 0x2U;
+	fk_complete_job(&k, 0);
+	CHECK(up_ring_poll_armed(r, &res, &status, &got_done) == 0 && got_done);
+	CHECK(!up_ring_is_armed(r) && status == 0 && res.reclaimed == 0x1U && res.recent == 0x2U);
+
+	/* ARM again, test -EBUSY when RUNNING, then active CANCEL (-ECANCELED). */
+	CHECK(up_ring_refresh(r, ep) == 0 && !up_ring_last_batch_full(r));
+	req.seq = ep->seq;
+	CHECK(up_ring_arm(r, &req) == 0 && up_ring_is_armed(r));
+	k.job_phase = 2;	/* RUNNING */
+	CHECK(up_ring_cancel(r, &res, &status) == -EBUSY && up_ring_is_armed(r));
+	k.job_phase = 1;	/* back to ARMED */
+	CHECK(up_ring_cancel(r, &res, &status) == 0 && !up_ring_is_armed(r));
+	CHECK(status == -ECANCELED && res.reclaimed == 0);
+
+	up_ring_close(r);
+	fk_free(&k);
+	free(ep);
+}
+
+static void test_armed_revoke_cancel_and_running_ebusy(void)
+{
+	struct up_mglru_epoch *ep = calloc(1, sizeof(*ep));
+	struct up_mglru_apply req;
+	struct up_mglru_result res;
+	bool got_done = false;
+	int status = 0;
+
+	/* 1. Revoke while ARMED and unconsumed: HUP/ERR must preserve armed state
+	 *    and UP_RING_CANCEL must still succeed with real -ECANCELED DONE. */
+	{
+		struct fake_kernel k;
+		struct up_ring_client *r;
+
+		fk_init(&k);
+		k.live_state[1][0] = UP_MGLRU_PRESENT | UP_MGLRU_ELIGIBLE;
+		k.live_pa[UP_MGLRU_PAGES] = synth_pa(20);
+		k.live_state[1][1] = UP_MGLRU_PRESENT | UP_MGLRU_ELIGIBLE;
+		k.live_pa[UP_MGLRU_PAGES + 1] = synth_pa(21);
+		r = fk_client(&k);
+		CHECK(up_ring_refresh(r, ep) == 0);
+
+		memset(&req, 0, sizeof(req));
+		req.seq = ep->seq;
+		req.count = 2;
+		req.slot[0] = UP_MGLRU_PAGES;
+		req.slot[1] = UP_MGLRU_PAGES + 1;
+		CHECK(up_ring_arm(r, &req) == 0 && up_ring_is_armed(r));
+		CHECK(!up_ring_is_revoked(r));
+
+		k.revoked = true;
+		close(k.pfd[1]);
+		k.pfd[1] = -1;
+
+		CHECK(up_ring_poll_armed(r, &res, &status, &got_done) == -ESTALE && !got_done);
+		CHECK(up_ring_is_revoked(r) && up_ring_is_armed(r));
+		CHECK(up_ring_refresh(r, ep) == -EBUSY);
+		CHECK(up_ring_resync(r, ep) == -EBUSY);
+
+		status = 0;
+		CHECK(up_ring_cancel(r, &res, &status) == 0);
+		CHECK(!up_ring_is_armed(r) && up_ring_is_revoked(r));
+		CHECK(status == -ECANCELED && res.count == 2 && res.reclaimed == 0);
+		CHECK(up_ring_get_stats(r)->revokes == 1 && up_ring_get_stats(r)->cancels == 1);
+		CHECK(up_ring_refresh(r, ep) == -ESTALE);
+		CHECK(up_ring_arm(r, &req) == -ESTALE);
+
+		up_ring_close(r);
+		fk_free(&k);
+	}
+
+	/* 2. Revoke while ARMED job is actively RUNNING (-EBUSY): client preserves
+	 *    armed state across -EBUSY retries and harvests the real CQ DONE once
+	 *    the running job completes. */
+	{
+		struct fake_kernel k;
+		struct up_ring_client *r;
+
+		fk_init(&k);
+		k.live_state[1][0] = UP_MGLRU_PRESENT | UP_MGLRU_ELIGIBLE;
+		k.live_pa[UP_MGLRU_PAGES] = synth_pa(30);
+		k.live_state[1][1] = UP_MGLRU_PRESENT | UP_MGLRU_ELIGIBLE;
+		k.live_pa[UP_MGLRU_PAGES + 1] = synth_pa(31);
+		r = fk_client(&k);
+		CHECK(up_ring_refresh(r, ep) == 0);
+
+		memset(&req, 0, sizeof(req));
+		req.seq = ep->seq;
+		req.count = 2;
+		req.slot[0] = UP_MGLRU_PAGES;
+		req.slot[1] = UP_MGLRU_PAGES + 1;
+		CHECK(up_ring_arm(r, &req) == 0 && up_ring_is_armed(r));
+
+		k.job_phase = 2;	/* RUNNING */
+		k.revoked = true;
+		close(k.pfd[1]);
+		k.pfd[1] = -1;
+
+		CHECK(up_ring_poll_armed(r, &res, &status, &got_done) == -ESTALE && !got_done);
+		CHECK(up_ring_is_armed(r) && up_ring_is_revoked(r));
+		CHECK(up_ring_cancel(r, &res, &status) == -EBUSY && up_ring_is_armed(r));
+		CHECK(up_ring_poll_armed(r, &res, &status, &got_done) == -ESTALE && !got_done);
+		CHECK(up_ring_cancel(r, &res, &status) == -EBUSY && up_ring_is_armed(r));
+		CHECK(up_ring_get_stats(r)->revokes == 1);
+
+		/* Running kernel job finishes and publishes real DONE into CQ. */
+		k.next_isolated = 0x3U;
+		k.next_reclaimed = 0x1U;
+		k.next_recent = 0x2U;
+		status = -999;
+		fk_complete_job(&k, 0);
+		CHECK(up_ring_poll_armed(r, &res, &status, &got_done) == 0 && got_done);
+		CHECK(!up_ring_is_armed(r) && up_ring_is_revoked(r));
+		CHECK(status == 0 && res.count == 2 && res.isolated == 0x3U &&
+		      res.reclaimed == 0x1U && res.recent == 0x2U);
+		CHECK(up_ring_refresh(r, ep) == -ESTALE);
+
+		up_ring_close(r);
+		fk_free(&k);
+	}
+
+	/* 3. Racing charge completion right before CANCEL after revoke. */
+	{
+		struct fake_kernel k;
+		struct up_ring_client *r;
+
+		fk_init(&k);
+		k.live_state[1][0] = UP_MGLRU_PRESENT | UP_MGLRU_ELIGIBLE;
+		k.live_pa[UP_MGLRU_PAGES] = synth_pa(40);
+		r = fk_client(&k);
+		CHECK(up_ring_refresh(r, ep) == 0);
+
+		memset(&req, 0, sizeof(req));
+		req.seq = ep->seq;
+		req.count = 1;
+		req.slot[0] = UP_MGLRU_PAGES;
+		CHECK(up_ring_arm(r, &req) == 0);
+		k.job_phase = 2;
+		k.revoked = true;
+		close(k.pfd[1]);
+		k.pfd[1] = -1;
+		CHECK(up_ring_cancel(r, &res, &status) == -EBUSY && up_ring_is_armed(r));
+
+		k.next_isolated = 0x1U;
+		k.next_reclaimed = 0x1U;
+		k.next_recent = 0;
+		fk_complete_job(&k, 0);
+		status = -999;
+		CHECK(up_ring_cancel(r, &res, &status) == 0);
+		CHECK(!up_ring_is_armed(r) && status == 0 && res.reclaimed == 0x1U);
+
+		up_ring_close(r);
+		fk_free(&k);
+	}
+
+	free(ep);
+}
+
 int main(void)
 {
 	test_initial_full_and_delta_epoch();
@@ -724,6 +1026,8 @@ int main(void)
 	test_overflow_discards_cq_sq_and_resyncs();
 	test_wraparound_and_protocol_bounds();
 	test_timer_loop_and_pa_stress();
+	test_arm_cancel_and_attach();
+	test_armed_revoke_cancel_and_running_ebusy();
 	printf("test-ring: %d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }

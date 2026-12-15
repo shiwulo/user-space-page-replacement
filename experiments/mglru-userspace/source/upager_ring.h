@@ -3,6 +3,8 @@
  * Reusable userspace client for the MGLRU shared-memory CQ/SQ ring ABI.
  *
  * Pure C11, single producer / single consumer per ring.
+ * - Opens a ring from region_fd (up_ring_open) or attaches directly to an
+ *   inherited ring_fd across exec (up_ring_attach).
  * - Maps CQ shared read-only at offset 0 and SQ shared read/write at page
  *   offset UP_RING_SQ_PGOFF.
  * - Uses acquire loads of kernel indices/flags and release stores of user
@@ -10,9 +12,8 @@
  * - Reconstructs struct up_mglru_epoch across full and delta REFRESH batches,
  *   and maintains an O(1) page-aligned physical-address -> relative slot table
  *   solely for currently ELIGIBLE slots (never logs or prints PA/PFN/VA).
- * - Handles select()/poll() readable wakeups (including state-change wakeups
- *   with an empty CQ and REVOKE POLLHUP|POLLERR) and UP_RING_OVERFLOW/-ENOSPC
- *   recovery via UP_RING_RESYNC.
+ * - Supports both synchronous UP_RING_ENTER and asynchronous one-shot
+ *   UP_RING_ARM / UP_RING_CANCEL for owner memory.max charge reclaim.
  */
 #ifndef UPAGER_RING_H
 #define UPAGER_RING_H
@@ -35,6 +36,8 @@ struct up_ring_ops {
 	int (*resync)(void *priv);
 	int (*enter)(void *priv);
 	int (*check_poll)(void *priv, int *revents_out);
+	int (*arm)(void *priv);
+	int (*cancel)(void *priv);
 	void *priv;
 };
 
@@ -44,6 +47,7 @@ struct up_ring_stats {
 	uint64_t sq_queued, sq_discarded, cq_discarded;
 	uint64_t enters, done_ok, done_err;
 	uint64_t empty_wakeups, overflows, revokes, proto_errors;
+	uint64_t arms, cancels, armed_busy_rejects;
 };
 
 struct up_ring_client;
@@ -51,6 +55,10 @@ struct up_ring_client;
 /* Open a ring from an ENABLEd region_fd via UP_PRE_MGLRU_RING and mmap CQ/SQ.
  * On failure returns NULL and sets *err_out (if non-NULL) to negative -errno. */
 struct up_ring_client *up_ring_open(int region_fd, int *err_out);
+
+/* Attach directly to an already-opened ring_fd (e.g. inherited across exec)
+ * and mmap CQ/SQ.  Does not close ring_fd on up_ring_close(). */
+struct up_ring_client *up_ring_attach(int ring_fd, int *err_out);
 
 /* Construct a client over caller-supplied poll_fd, CQ/SQ memory and ops
  * (used by offline unit tests with pipe/socketpair + select()). */
@@ -65,22 +73,31 @@ void up_ring_close(struct up_ring_client *r);
 /* Pollable file descriptor for select() / poll(). */
 int up_ring_fd(const struct up_ring_client *r);
 
+/* True while an UP_RING_ARM batch is outstanding (REFRESH/ARM forbidden). */
+bool up_ring_is_armed(const struct up_ring_client *r);
+
+/* True once permanent scope revocation (POLLHUP/POLLERR or -ESTALE) is seen. */
+bool up_ring_is_revoked(const struct up_ring_client *r);
+
+/* True if the most recently consumed BEGIN..END batch was a full inventory. */
+bool up_ring_last_batch_full(const struct up_ring_client *r);
+
 /* Issue UP_RING_REFRESH(0) (automatically falling back to UP_RING_RESYNC(0) on
  * -ENOSPC or UP_RING_OVERFLOW), consume BEGIN..END, update reconstructed
  * up_mglru_epoch and eligible PA->slot map, and copy epoch to *epoch_out if
- * non-NULL.  Returns 0 on success or negative -errno. */
+ * non-NULL.  Returns -EBUSY while armed. */
 int up_ring_refresh(struct up_ring_client *r, struct up_mglru_epoch *epoch_out);
 
 /* Discard unread CQ events and unsent SQ commands, issue UP_RING_RESYNC(0),
- * and consume the new full BEGIN(full=1)..END inventory. */
+ * and consume the new full BEGIN(full=1)..END inventory.  -EBUSY while armed. */
 int up_ring_resync(struct up_ring_client *r, struct up_mglru_epoch *epoch_out);
 
-/* Handle a select() readable notification on up_ring_fd(r):
+/* Handle a select() readable notification on up_ring_fd(r) when NOT armed:
+ * - Returns -EBUSY if currently armed (use up_ring_poll_armed() instead).
  * - Returns -ESTALE if REVOKE / stale scope caused POLLHUP|POLLERR.
  * - Runs up_ring_resync() if UP_RING_OVERFLOW is set.
  * - Consumes pending CQ BEGIN..END batches, or triggers up_ring_refresh() when
- *   woken due to a kernel generation/state change with no CQ events queued.
- * Sets *updated_out (if non-NULL) to true if the epoch snapshot was updated. */
+ *   woken due to a kernel generation/state change with no CQ events queued. */
 int up_ring_on_readable(struct up_ring_client *r, struct up_mglru_epoch *epoch_out,
 			bool *updated_out);
 
@@ -96,7 +113,7 @@ int up_ring_lookup_pa(const struct up_ring_client *r, uint64_t phys_addr,
 		      uint16_t *slot_out);
 
 /* Stage one up_mglru_apply into SQ without calling UP_RING_ENTER yet.
- * Refuses with -ENOSPC when UP_RING_OVERFLOW is set or SQ is full. */
+ * Refuses with -EBUSY while armed, or -ENOSPC when UP_RING_OVERFLOW is set. */
 int up_ring_sq_enqueue(struct up_ring_client *r, const struct up_mglru_apply *req);
 
 /* Consume one staged SQ command via UP_RING_ENTER(0) and read its UP_RING_DONE.
@@ -109,6 +126,31 @@ int up_ring_enter(struct up_ring_client *r, struct up_mglru_result *res_out,
  * Never substitutes replacement pages when *done_status_out is negative. */
 int up_ring_apply(struct up_ring_client *r, const struct up_mglru_apply *req,
 		  struct up_mglru_result *res_out, int *done_status_out);
+
+/* Stage one file-only up_mglru_apply into SQ and issue UP_RING_ARM(0).
+ * Success advances sq_head by 1 without emitting DONE yet and marks the client
+ * armed (only poll_armed / cancel are allowed until DONE is consumed).
+ * On failure, cleans up the unconsumed SQ entry via RESYNC and returns -errno. */
+int up_ring_arm(struct up_ring_client *r, const struct up_mglru_apply *req);
+
+/* Non-blocking check for UP_RING_DONE while armed (never calls REFRESH).
+ * - If DONE is in CQ: consumes it, clears armed state, sets *got_done_out=true,
+ *   populates *res_out and *done_status_out, and returns 0.
+ * - If CQ is empty and poll reports POLLHUP/POLLERR: latches revoked while
+ *   keeping armed=true (*got_done_out=false) and returns -ESTALE so the caller
+ *   can still issue UP_RING_CANCEL or wait boundedly for an in-flight DONE.
+ * - If CQ is empty and still waiting: sets *got_done_out=false and returns 0. */
+int up_ring_poll_armed(struct up_ring_client *r, struct up_mglru_result *res_out,
+		       int *done_status_out, bool *got_done_out);
+
+/* Cancel an armed batch via UP_RING_CANCEL(0) and consume its UP_RING_DONE
+ * (typically *done_status_out == -ECANCELED, or a racing charge result if the
+ * charge completed right before CANCEL).  Remains usable after revoke while an
+ * accepted ARM is still outstanding.  Returns -EBUSY (keeping armed=true) if
+ * the charge is actively running in kernel (caller should wait briefly and
+ * poll_armed / retry boundedly). */
+int up_ring_cancel(struct up_ring_client *r, struct up_mglru_result *res_out,
+		   int *done_status_out);
 
 const struct up_ring_stats *up_ring_get_stats(const struct up_ring_client *r);
 
