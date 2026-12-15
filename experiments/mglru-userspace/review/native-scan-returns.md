@@ -27,7 +27,7 @@
 | `evict_folios()` | 取 `up_choose()` 或 `isolate_folios()` 回傳的 raw 加上 advanced，若 forced 則歸零。零進度停止，非零進度累加，達到預算即退出 | 203 次 advanced 與 forced 皆為 0，未遇到 no_progress。實收另取 `sc->nr_reclaimed` 差值 |
 | `should_abort_scan()` | 只在仍有預算且已有進展時判斷要不要繼續 | 兩次實際回 false。其餘內圈在更早分支已決定退出。沒有測試 root 或 kswapd 的 true 分支 |
 | `try_to_shrink_lruvec()` | 回傳 true 時，`lru_gen_shrink_lruvec()` 將 memcg 輪轉至年輕組。另一路 `shrink_one()` 還會考慮 online、大小及所在區段 | 三組均由前者呼叫，共 224 次外層回傳皆為 false，未覆蓋 true |
-| `try_to_free_mem_cgroup_pages()` | 主動回收寫入會累計回傳量，決定下次請求與重試。charge 還會看餘額及 stock | 本次核對寫入結果和總帳，未逐次擷取這個函式的回傳 |
+| `try_to_free_mem_cgroup_pages()` | 主動回收寫入會累計回傳量，決定下次請求與重試。charge 還會看餘額及 stock | 原生主動回收僅核對寫入結果和總帳。另在[使用者選頁的 memory.max 測試](host-pebs-selection.md#同一次開機的核心回傳與呼叫堆疊)實測 12 次，各回傳 32 頁 |
 | `UP_RING_CHECK_SCOPE`、`up_ring_refresh()`、`upm_select_seeded()` | daemon 在使用正命中及提交前，必須即時核對登記、清單和候選 | [獨立的身分與配對測試](host-pebs-selection.md)驗了失效、同頁號的世代變更及選頁結果 |
 | `ub_ring_take()`、`ub_charge_isolate()`、`ub_try_to_unmap()`、`ub_ring_reclaim()` | 立即決定可否領批、跳過哪幾頁、是否保留及原生回收要補多少 | 配對測試驗最終遮罩與實收。這份原生掃描日誌不涵蓋這些函式內部的全部分支 |
 

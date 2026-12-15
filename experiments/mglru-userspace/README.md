@@ -11,7 +11,9 @@ identified hot pages in TCG. The [three-minute test](review/qemu-pebs-minute.md)
 checks page identity and byte offsets as the guest switches hot pages every minute.
 In a separate [paired memory.max test](review/host-pebs-selection.md),
 the daemon uses corroborated host PEBS hits to protect hot file pages
-accessed through a second mapping. The [native MGLRU kernel log](review/native-scan-returns.md)
+accessed through a second mapping. Optional [same-boot kernel stacks](review/host-pebs-selection.md#同一次開機的核心回傳與呼叫堆疊)
+link the first file reclaim wave to a fault and check both charge returns.
+The [native MGLRU kernel log](review/native-scan-returns.md)
 shows which calls returned immediately and which branches skipped eviction.
 No guest images, runtime binaries, raw host logs or credentials are included. Lab runners require the original runtime layout.
 
