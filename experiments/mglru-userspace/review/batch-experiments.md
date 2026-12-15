@@ -2440,3 +2440,19 @@ upager-policyd 的 skip-hot 搭配 --mapping PATH --bitmap PATH，可另加 --pr
 - policyd-dual-odd 符合序列 `3a115aec8a07be59b3c22bc5944dafe751e134675f540cad7cb0a47d1c91a4ad`
 - policyd-random 符合序列 `433f90d7918a23c34c8bb05e300928db2e85558637817b2dc40595dc5b222dde`
 - policyd 符合序列 `337c9ee0bb9930bc1fb0808d6aea6c4016036739dde324a6da715bea45358f43`
+
+### P9 三輪熱門集合輪替（230–231）
+
+新增 --live-bitmap PATH。應用程式以完整的 1 KiB 一般檔案替換舊路徑，daemon 每次取票前重新開檔讀取。每張成功提交的票記下實際使用的位圖，既有票仍按原選擇消費。程式不支援原地改寫。兩種位圖參數都檢查一般檔案類型與精確長度。
+
+客體負載的額外讀取在兩組互斥的 2048 頁之間來回切換。每次更新後多等三張票，涵蓋可能已開檔但尚未提交的選擇及雙槽更新。重播核對每張票略過當時的熱門頁，並要求實際受壓的一對票均持有本輪完整位圖。每輪都要觀察到另一組有缺頁，後兩輪因此能確認先前熱門的頁面重新成為回收目標。此測試不保證更新當下就停止使用舊票。
+兩個方向交錯共四次開機，十二輪全部通過。每次各輪回收 976 頁，最後一輪由兩槽分取 943 與 33 頁。另一次固定位圖回歸實收 976、687、688，均符合實際缺頁集合。離線測試拒絕短檔、長檔、目錄、遺失檔案及序號、位圖竄改。
+
+- 230 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
+- policyd-live-even 符合序列 `daaa77b08a0136ed6b77d4677e82a8b8c1230943f888f765e2ef17cedf9ca04e`
+- policyd-live-odd 符合序列 `864a6c9d6bc90cfcfb673934406ba65bfeac2ca1f2e5541969dbfe4e7a6e70fa`
+
+- 231 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
+- policyd-dual-even 符合序列 `88114c23ac4d47ed307d352d984c8f5edcd457fa46a35c7a191e009d3ea954af`
+- policyd-live-even 符合序列 `6bafd3410509c1c90c94f3e58ec3334a3221fa5fd63b2d36473e7bdafd91b2df`
+- policyd-live-odd 符合序列 `a4825d98c8808447e344d7c28f73379c6585866092d6777007d809bbf653bcee`

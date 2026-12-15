@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include "upager_select_batch.h"
@@ -18,6 +19,30 @@
 static int mapping = -1;
 static unsigned char hot[1024];
 static uint64_t chosen[UP_PRE_WINDOWS * 256];
+static const char *live_bitmap;
+
+/* The producer publishes a complete regular file by rename. Open once
+ * per offer, before binding. An existing ticket keeps its own selection.
+ */
+static int load_bitmap(const char *path)
+{
+	unsigned char image[sizeof(hot)];
+	struct stat st;
+	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+	int rc = 0;
+
+	if (fd < 0)
+		return errno;
+	if (fstat(fd, &st))
+		rc = errno;
+	else if (!S_ISREG(st.st_mode) || st.st_size != sizeof(image) ||
+		 read(fd, image, sizeof(image)) != sizeof(image))
+		rc = EINVAL;
+	close(fd);
+	if (!rc)
+		memcpy(hot, image, sizeof(hot));
+	return rc;
+}
 
 static int skip_hot(int fd, unsigned w, const struct up_batch_offer *q,
 		    uint64_t *masks, unsigned total, unsigned *selected)
@@ -142,6 +167,12 @@ static int stage(int fd, enum up_select_policy policy, uint64_t *seq, unsigned *
 	n = write(fd, r, windows * sizeof(*r));
 	if (n < 0 || (size_t)n != windows * sizeof(*r))
 		return n < 0 ? errno : EPROTO;
+	if (live_bitmap) {
+		printf("COLD seq=%" PRIu64 " bitmap=", last);
+		for (unsigned i = 0; i < sizeof(hot); i++)
+			printf("%02x", hot[i]);
+		putchar('\n');
+	}
 	if (mapping >= 0)
 		for (unsigned i = 0; i < total; i += 32) {
 			printf("COLD seq=%" PRIu64 " start=%u ids=", last, i);
@@ -267,6 +298,12 @@ struct selection {
 static int fill(struct selection *slot, int ctl, int cg, int parent,
 		enum up_select_policy policy, uint64_t *seq, uint64_t *rounds)
 {
+	if (live_bitmap) {
+		int rc = load_bitmap(live_bitmap);
+
+		if (rc)
+			return rc;
+	}
 	slot->created = now_ms();
 	if (slot->created < 0)
 		return errno;
@@ -494,14 +531,12 @@ int main(int argc, char **argv)
 
 	if ((argc == 9 || (argc == 10 && !strcmp(argv[9], "--prefetch"))) &&
 	    !strcmp(argv[4], "skip-hot") &&
-	    !strcmp(argv[5], "--mapping") && !strcmp(argv[7], "--bitmap")) {
-		int bits = open(argv[8], O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-		unsigned char more;
-
-		if (bits < 0 || read(bits, hot, sizeof(hot)) != sizeof(hot) ||
-		    read(bits, &more, 1) != 0)
+	    !strcmp(argv[5], "--mapping") &&
+	    (!strcmp(argv[7], "--bitmap") || !strcmp(argv[7], "--live-bitmap"))) {
+		if (!strcmp(argv[7], "--live-bitmap"))
+			live_bitmap = argv[8];
+		if (load_bitmap(argv[8]))
 			return 2;
-		close(bits);
 		mapping = open(argv[6], O_RDONLY | O_CLOEXEC);
 		if (mapping < 0)
 			return 2;
@@ -535,7 +570,7 @@ int main(int argc, char **argv)
 	    (mapping < 0 && !cascade && strcmp(argv[4], "cold") && strcmp(argv[4], "random") &&
 	     (!anonymous || aging || (strcmp(argv[4], "drain") &&
 			     (depth != 2 || strcmp(argv[4], "recycle")))))) {
-		fprintf(stderr, "usage: upager-policyd --cgroup PATH --policy skip-hot --mapping PATH --bitmap PATH [--prefetch] | cold|random|drain|recycle|cascade|pipeline [--background] [--prefetch] [--anon|--age-anon|--age-file [--follow-half|--follow-all]]\n");
+		fprintf(stderr, "usage: upager-policyd --cgroup PATH --policy skip-hot --mapping PATH (--bitmap PATH | --live-bitmap PATH) [--prefetch] | cold|random|drain|recycle|cascade|pipeline [--background] [--prefetch] [--anon|--age-anon|--age-file [--follow-half|--follow-all]]\n");
 		return 2;
 	}
 	drain = !strcmp(argv[4], "drain");

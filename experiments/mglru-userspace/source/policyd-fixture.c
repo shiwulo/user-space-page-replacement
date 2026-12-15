@@ -13,6 +13,14 @@ static void read_hot(int fd, int stripe)
 		check(bits[i] == (0x11 << stripe), "read set");
 }
 
+static void publish_hot(void)
+{
+	int out = open("/next-history", O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+
+	check(out >= 0 && write(out, bits, sizeof(bits)) == sizeof(bits) && !close(out) &&
+	      !rename("/next-history", "/history"), "publish bitmap");
+}
+
 static void absent_ids(unsigned char *p, unsigned phase)
 {
 	unsigned char vec[PAGES];
@@ -46,7 +54,8 @@ int main(int argc, char **argv)
 	__u64 start = 0, end;
 
 	check(argc == 2 && !pipe2(ready, O_CLOEXEC) && !pipe2(resume, O_CLOEXEC), "pipes");
-	int dual = !strncmp(argv[1], "dual-", 5);
+	int rotate = !strncmp(argv[1], "live-", 5);
+	int dual = rotate || !strncmp(argv[1], "dual-", 5);
 	const char *kind = argv[1] + (dual ? 5 : 0);
 	int stripe = !strcmp(kind, "even") ? 0 : !strcmp(kind, "odd") ? 1 : -1;
 	int stall = !strcmp(argv[1], "stream-stall");
@@ -56,7 +65,7 @@ int main(int argc, char **argv)
 	if (!load) {
 		close(ready[0]);
 		close(resume[1]);
-		_exit(traced_workload(ready[1], resume[0], stripe));
+		_exit(traced_workload(ready[1], resume[0], stripe, rotate));
 	}
 	close(ready[1]);
 	close(resume[0]);
@@ -73,9 +82,7 @@ int main(int argc, char **argv)
 	}
 	if (stripe >= 0) {
 		read_hot(ready[0], stripe);
-		int out = open("/history", O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
-
-		check(out >= 0 && write(out, bits, sizeof(bits)) == sizeof(bits) && !close(out), "bitmap");
+		publish_hot();
 	}
 	pid_t daemon = fork();
 	check(daemon >= 0, "policy");
@@ -83,7 +90,8 @@ int main(int argc, char **argv)
 		check(dup2(log, 1) == 1, "stdout");
 		if (stripe >= 0) {
 			execl("/bin/upager-policyd", "upager-policyd", "--cgroup", CG, "--policy",
-			      "skip-hot", "--mapping", "/dev/vdb", "--bitmap", "/history", dual ? "--prefetch" : NULL, NULL);
+			      "skip-hot", "--mapping", "/dev/vdb", rotate ? "--live-bitmap" : "--bitmap",
+			      "/history", dual ? "--prefetch" : NULL, NULL);
 			_exit(127);
 		}
 		execl("/bin/upager-policyd", "upager-policyd", "--cgroup", CG,
@@ -92,14 +100,17 @@ int main(int argc, char **argv)
 	}
 	close(log);
 	for (int i = 0; i < PHASES; i++) {
-		if (i && stripe >= 0)
-			read_hot(ready[0], stripe);
+		if (i && stripe >= 0) {
+			read_hot(ready[0], rotate ? (stripe + i) % 2 : stripe);
+			if (rotate)
+				publish_hot();
+		}
 		if (i || !stream)
 			await_fd(ready[0]);
 		for (int j = 0; j < 60 && counter(CG "memory.stat", "file") != LEN; j++)
 			usleep(50000);
 		check(counter(CG "memory.stat", "file") == LEN, "charge");
-		unsigned goal = !i ? 2 : (stream ? 0 : stages() + (dual ? 2 : 1));
+		unsigned goal = !i ? 2 : (stream ? 0 : stages() + (rotate ? 3 : dual ? 2 : 1));
 		for (int j = 0; goal && j < 400 && stages() < goal; j++)
 			usleep(10000);
 		unsigned gen = stream && i ? 0 : stages();

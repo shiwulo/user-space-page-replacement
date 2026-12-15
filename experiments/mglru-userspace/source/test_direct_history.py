@@ -6,19 +6,27 @@ import unittest
 from check_direct_history import verify_direct
 
 
-def sample():
+def sample(live=False):
     # 320 from the first ticket and the first 192 of the next.
-    ids = [i for i in range(8192) if i % 4][:640]
-    absent = set(ids[:512])
+    choices = []
     for phase in range(3):
+        stripe = phase % 2 if live else 0
+        ids = [i for i in range(8192) if i % 4 != stripe][:640]
+        choices.append(ids)
+        absent = set(ids[:512])
         for start in range(0, 8192, 512):
             bits = "".join(str(int(i in absent)) for i in range(start, start + 512))
             yield f"COLD phase={phase} start={start} absent={bits}"
         yield f"WAVE phase={phase} generation={2*phase+2} absent=512"
     for gen in (1, 3, 5):
+        phase = gen // 2
+        ids = choices[phase]
         for k in range(2):
             ticket = ids[k*320:k*320+320]
             seq = (gen+k)*4
+            if live:
+                bits = ("22" if phase == 1 else "11") * 1024
+                yield f"COLD seq={seq} bitmap={bits}"
             for start in range(0, 320, 32):
                 chunk = ",".join(map(str, ticket[start:start+32]))
                 yield f"COLD seq={seq} start={start} ids={chunk}"
@@ -28,11 +36,11 @@ def sample():
                    f"unused={320-n} expired=0 fallback=0")
     yield "STOP generations=6 taken=1536 reclaimed=1536 error=0"
     yield "POLICY scan=1536 steal=1536 bg=0 data_ok=1 oom=0"
-    yield "END dual-even 0"
+    yield "END live-even 0" if live else "END dual-even 0"
 
 
 class TestDirectHistory(unittest.TestCase):
-    def replay(self, text):
+    def replay(self, text, mode="dual-even"):
         lines = iter(text.splitlines())
 
         def take(prefix):
@@ -42,11 +50,23 @@ class TestDirectHistory(unittest.TestCase):
             return line
 
         with redirect_stdout(io.StringIO()):
-            verify_direct(take, "dual-even")
+            verify_direct(take, mode)
         self.assertIsNone(next(lines, None))
 
     def test_pair(self):
         self.replay("\n".join(sample()))
+
+    def test_rotating_bitmap(self):
+        text = "\n".join(sample(True))
+        self.replay(text, "live-even")
+        for original, bad in (("bitmap=" + "22"*1024, "bitmap=" + "11"*1024),
+                              ("seq=16 bitmap=", "seq=12 bitmap="),
+                              ("bitmap=22", "bitmap=11"),
+                              ("bitmap=11", "bitmap=1")):
+            with self.subTest(original=original[:12]):
+                self.assertIn(original, text)
+                with self.assertRaises(ValueError):
+                    self.replay(text.replace(original, bad, 1), "live-even")
 
     def test_corruption(self):
         text = "\n".join(sample())

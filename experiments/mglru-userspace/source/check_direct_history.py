@@ -7,7 +7,10 @@ from check_repeat import check
 def verify_direct(take, mode):
     waves = {}
     missing = {}
-    dual = mode.startswith("dual-")
+    rotate = mode.startswith("live-")
+    dual = rotate or mode.startswith("dual-")
+    expected = {}
+    observed = {}
     traced = dual or mode in ("even", "odd")
     stripe = int(mode.endswith("odd"))
     for i in range(3):
@@ -25,7 +28,8 @@ def verify_direct(take, mode):
         check(gen >= max(waves, default=0 if dual else 1) + (2 if dual else 1) and 512 <= absent <= 1024, line)
         waves[gen] = absent
         if traced:
-            check(len(lost) == absent and all(index % 4 != stripe for index in lost), line)
+            expected[gen] = (stripe + i) % 2 if rotate else stripe
+            check(len(lost) == absent and all(index % 4 != expected[gen] for index in lost), line)
             missing[gen] = lost
     seq = total = 0
     gen = 0
@@ -53,6 +57,14 @@ def verify_direct(take, mode):
             continue
         ids = []
         ticket = None
+        active = stripe
+        if rotate:
+            match = re.fullmatch(r"COLD seq=(\d+) bitmap=([0-9a-f]{2048})", line)
+            check(match and match[2] in ("11"*1024, "22"*1024), line)
+            ticket = int(match[1])
+            active = int(match[2].startswith("22"))
+            observed[gen+1] = active
+            line = take("COLD ")
         while line.startswith("COLD "):
             match = re.fullmatch(rf"COLD seq=(\d+) start={len(ids)} ids=([0-9]+(?:,[0-9]+){{0,31}})", line)
             check(match and len(ids) < 1024 and len(ids) % 32 == 0, line)
@@ -70,7 +82,7 @@ def verify_direct(take, mode):
         check(dual or not n or selected == 1024, line)
         if traced:
             check(ticket == nxt and len(ids) == len(set(ids)) == selected, line)
-            check(all(index < 8192 and index % 4 != stripe for index in ids), line)
+            check(all(index < 8192 and index % 4 != active for index in ids), line)
             if dual:
                 check(len(pending) < 2 and all(set(ids).isdisjoint(prev) for prev in pending.values()), line)
                 if pending:
@@ -87,6 +99,9 @@ def verify_direct(take, mode):
         check(not pending and missing.keys() <= pairs, "missing pair or unretired tickets")
         for end, lost in missing.items():
             first, second = consumed[end-1], consumed[end]
+            if rotate:
+                check(observed[end-1] == observed[end] == expected[end], end)
+                check(any(index % 4 == 1 - expected[end] for index in lost), end)
             check(len(first) + len(second) == len(lost) and set(first + second) == lost, end)
             check(first and (not second or len(first) == capacity[end-1]), end)
             print("direct", end, len(first), len(second))

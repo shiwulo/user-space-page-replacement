@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <sys/ioctl.h>
 #include <assert.h>
+#include <stdlib.h>
 #include <stdarg.h>
 static int sample_ioctl(int fd, unsigned long cmd, ...);
 #define ioctl sample_ioctl
@@ -38,10 +39,33 @@ static int sample_ioctl(int fd, unsigned long cmd, ...)
 	return 0;
 }
 
+static void check_images(void)
+{
+	char path[] = "/tmp/upager-bitmap-XXXXXX";
+	unsigned char image[sizeof(hot) + 1];
+
+	memset(image, 0x5a, sizeof(image));
+	memset(hot, 0xa5, sizeof(hot));
+	int fd = mkstemp(path);
+
+	assert(fd >= 0);
+	assert(write(fd, image, sizeof(image)) == sizeof(image));
+	assert(load_bitmap(path) == EINVAL && hot[0] == 0xa5);
+	assert(!ftruncate(fd, sizeof(hot) - 1));
+	assert(load_bitmap(path) == EINVAL && hot[0] == 0xa5);
+	assert(pwrite(fd, image, sizeof(hot), 0) == sizeof(hot));
+	assert(!close(fd) && !load_bitmap(path));
+	assert(!memcmp(hot, image, sizeof(hot)));
+	assert(!unlink(path));
+	assert(load_bitmap(path) == ENOENT && !memcmp(hot, image, sizeof(hot)));
+	assert(load_bitmap("/tmp") == EINVAL);
+}
+
 int main(void)
 {
 	struct up_batch_offer q = { .seq = 123 };
 
+	check_images();
 	mapping = 7;
 	for (size = 1; size <= 512; size++) {
 		q.count = size;
