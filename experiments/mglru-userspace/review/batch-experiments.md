@@ -1811,3 +1811,17 @@ CPU 0 發出一次 2 MiB memory.reclaim，各節點同屬一個 cgroup，依序�
 - qd-proactive-scope1 符合序列 `28bbcf1cbfcf83b5515be7bf3000541841dd3f0d487b62b83e3ff636eb4fc5e9`
 - qd-proactive-scope1 符合序列 `01ea364304c4c57bdc66468fa6faa743d46003a32dd4bca37f2bddb29770cba6`
 - qd-proactive-split1 符合序列 `ecddf0d160a5c9a550790c4fdee28558c00dcfd61e5fdd883fa803ad3216b47c`
+
+### 同層 cgroup 逐頁端點
+
+160、161 各方向共三次。每次寫入前後逐一比較兩側各 8192 個匿名頁的 pagemap 項與 8192 個檔案頁的 mincore 位置。未受壓側的兩組序列在十二個寫入窗內分別保持一致。高比例側有 169 個匿名頁從 present 變為 swapped、512 個檔案頁失去駐留，半額側分別為 180、532。禁止匿名頁改映其他駐留頁框。頁框及交換項原值只留在 guest 記憶體，序列只記變動數。無法由檔案駐留判斷頁框身分，亦不能排除取樣之間短暫改變後復原。
+
+- 160 映像 SHA-256 `0bf04ec73898c46991afa2391c8073694bf93d9f65ba89722a0d3e2955656ebe`
+- qd-proactive-scope0 符合序列 `09686aed99fc384b940e9cd5c770db93ea042bd9a1d6511b6230ec79224cbed3`
+- qd-proactive-scope1 符合序列 `9e5265b6d39f3b98d6ae63a7034f89c1507e53711689749ca7e9bd2d63c81035`
+
+- 161 映像 SHA-256 `0bf04ec73898c46991afa2391c8073694bf93d9f65ba89722a0d3e2955656ebe`
+- qd-proactive-scope0 符合序列 `45c0db7dc4f874a1a035ff3b2df71a49b56d678c9c258c2b7b98ed82019f1d8d`
+- qd-proactive-scope0 符合序列 `994da13bb857ea8829d4c5707915cf8fb2da1521506ed76269040986f2fb12f4`
+- qd-proactive-scope1 符合序列 `5f227a10f7d5521f0e94b085a0754494a64c76b414101d1e2dd410d9720fffb7`
+- qd-proactive-scope1 符合序列 `74d99959eb87936bed1b01c09b5388aeb8c347292dd06ba5a57d6cd1e6d8f4f7`

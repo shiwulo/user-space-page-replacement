@@ -23,6 +23,8 @@ static const char *const scope_group[] = {CG, SCOPE_B};
 struct scope_side {
 	unsigned long events[SCOPE_N(scope_event_keys)], stat[SCOPE_N(scope_stat_keys)], swap;
 	unsigned present, swapped, resident;
+	uint64_t pte[PAGES];
+	unsigned char file[PAGES];
 };
 
 struct scope_point {
@@ -54,11 +56,21 @@ static void scope_sample(struct scope_point *point, struct dual_worker w[2])
 	zone_keys("/proc/vmstat", scope_vm_keys, SCOPE_N(scope_vm_keys), point->vm);
 	for (unsigned i = 0; i < 2; i++) {
 		struct scope_side *s = &point->side[i];
-		struct state m = mapping_state(w[i].pm, w[i].anon, w[i].file);
+		off_t off = (off_t)((uintptr_t)w[i].anon / PAGE) * sizeof(uint64_t);
 
-		s->present = m.present;
-		s->swapped = m.swapped;
-		s->resident = m.disk;
+		check(pread(w[i].pm, s->pte, sizeof(s->pte), off) == sizeof(s->pte) &&
+		      !mincore(w[i].file, LEN, s->file), "scope page snapshot");
+		for (unsigned j = 0; j < PAGES; j++) {
+			unsigned type = s->pte[j] >> 62;
+
+			check(type == 1 || type == 2, "scope anonymous PTE");
+			if (type == 2)
+				check(s->pte[j] & ((UINT64_C(1) << 55) - 1), "scope hidden PFN");
+			s->present += type == 2;
+			s->swapped += type == 1;
+			s->file[j] &= 1;
+			s->resident += s->file[j];
+		}
 		s->swap = value(i ? SCOPE_B "memory.swap.current" : CG "memory.swap.current");
 		zone_keys(i ? SCOPE_B "memory.events" : CG "memory.events",
 			  scope_event_keys, SCOPE_N(scope_event_keys), s->events);
@@ -87,6 +99,31 @@ static void scope_report(unsigned point, const struct scope_point *p)
 		for (unsigned k = 7; k < SCOPE_N(scope_stat_keys); k++)
 			printf(" %s=%lu", scope_stat_keys[k], s->stat[k]);
 		putchar('\n');
+	}
+}
+
+/* Keep PFNs and swap entries in the guest. Report only transition counts.
+ * For file pages mincore distinguishes residency, not frame identity.
+ */
+static void scope_changes(const struct scope_point *a, const struct scope_point *b, unsigned writer)
+{
+	for (unsigned i = 0; i < 2; i++) {
+		const struct scope_side *x = &a->side[i], *y = &b->side[i];
+		unsigned swapped = 0, absent = 0;
+
+		for (unsigned j = 0; j < PAGES; j++) {
+			if (x->pte[j] != y->pte[j]) {
+				check(i == writer && (x->pte[j] >> 62) == 2 &&
+				      (y->pte[j] >> 62) == 1, "unexpected PTE change");
+				swapped++;
+			}
+			if (x->file[j] != y->file[j]) {
+				check(i == writer && !y->file[j], "unexpected residency change");
+				absent++;
+			}
+		}
+		printf("MIX_SCOPE_DELTA writer=%u side=%u pages=%u swapped=%u absent=%u\n",
+		       writer, i, PAGES, swapped, absent);
 	}
 }
 
@@ -146,7 +183,7 @@ static struct scope_write scope_send(unsigned side)
 static int scope_wave(int disk, unsigned high)
 {
 	struct dual_worker w[2] = {};
-	struct scope_point p[3] = {};
+	static struct scope_point p[3];
 	struct scope_write writes[2];
 	unsigned long long size;
 	int readonly, cg[2], ctl;
@@ -212,6 +249,8 @@ static int scope_wave(int disk, unsigned high)
 	printf("MIX_SCOPE_GUARDS high=%u nid=0 same=1 unrelated=1 mixed=2 busy=2\n", high);
 	for (unsigned i = 0; i < 3; i++) {
 		scope_report(i, &p[i]);
+		if (i)
+			scope_changes(&p[i - 1], &p[i], i - 1);
 		if (i < 2)
 			printf("MIX_SCOPE_WRITE side=%u bytes=2097152 swappiness=100 written=%zd "
 			       "errno=%d elapsed_ns=%llu\n", i, writes[i].n, writes[i].error,

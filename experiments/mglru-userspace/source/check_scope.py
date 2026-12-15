@@ -51,6 +51,17 @@ def verify_side(before, after, side, ticket, suite):
     return aa
 
 
+def changes(take, writer, points):
+    for side in range(2):
+        r = fields(take("MIX_SCOPE_DELTA "), "writer side pages swapped absent")
+        a, b = (points[i][1][side][0] for i in (writer, writer + 1))
+        check(r["writer"] == writer and r["side"] == side and r["pages"] == 8192 and
+              r["swapped"] == b["swapped"] - a["swapped"] and
+              r["absent"] == a["resident"] - b["resident"], r)
+        if side != writer:
+            check(r["swapped"] == r["absent"] == 0, r)
+
+
 def verify_scope(take, suite):
     high = int(suite[-1])
     check(take("MIX_SCOPE_GUARDS ") ==
@@ -62,6 +73,7 @@ def verify_scope(take, suite):
               w["written"] == len(f"{REQUEST} swappiness=100") and not w["errno"] and
               w["elapsed_ns"] > 0, w)
         points.append(snapshot(take, side + 1))
+        changes(take, side, points)
     seq, aged = [], []
     for side in range(2):
         check(take("MIX_SCOPE_LOG ") == f"MIX_SCOPE_LOG side={side}", suite)
