@@ -2949,3 +2949,16 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - qd-direct-autoage0 符合序列 `4b007091a569206060e4bd18bf0380f31a4cb3261475c76f5d3099c9c740834a`
 - qd-direct-mapped0 符合序列 `94e2113800cf98c6f1f314a1fb0b64efe26321f82bf3576939c23981c7c10f01`
 - qd-direct-mapped1 符合序列 `5829c293da15aa735b80b0520e9e539fce356d5073e11296db6068a8a1ead5c2`
+
+### 294–295 活躍檔案降級逐頁核對
+
+客體觀察者對每側原本活躍的 5120 個檔案映射位置，在放行前與兩個配置程序結束後查工作程序的 pagemap 和 kpageflags。要求兩端為同頁框、檔案 LRU 且可回收，起始皆活躍。僅輸出相對位置位圖。驗證末端轉非活躍集合等於 daemon 提名序列的實際取用前綴，並與 160 個重讀位置不相交。兩輪雙向四窗均精確符合 627、670 頁，舊對照與 107 項離線檢查過。快照逐頁讀取，無法排除兩端之間的短暫變化或相同頁框重用。
+
+- 294 映像 SHA-256 `ff897c204ba79eb508980cdb199fc3637d9c2b8661af85d2936f3b4376e27034`
+- qd-direct-flags0 符合序列 `fd2d45c4568e76c64a78f8d1d8a2fe2f187765109cd6bac9a0053dbadf739d93`
+- qd-direct-flags1 符合序列 `11e1f4f3fe515796a75d6efd0cf86d2eef8bc35626a7526fb51ab82693b8613c`
+
+- 295 映像 SHA-256 `ff897c204ba79eb508980cdb199fc3637d9c2b8661af85d2936f3b4376e27034`
+- qd-direct-flags0 符合序列 `d5f2a220e106eeb963880ee520408eae42ad50c5cf13c30a49b9285917e2d56a`
+- qd-direct-flags1 符合序列 `fe3993950090ceefea87a2008b7738912b5c5d948d7bce03431ec4e691e9bf85`
+- qd-direct-mapped0 符合序列 `ed938d647d5eb40ec8bea901c39aad0582cbc6a09cdcfef4b76b3e36cd38dbdc`

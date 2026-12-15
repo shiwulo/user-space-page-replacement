@@ -65,3 +65,22 @@ class Stride(unittest.TestCase):
                                    (2, image, 1-side), (2, image[:-1], side)):
                 with self.assertRaises(ValueError):
                     parse(gen, data, who)
+
+
+class Demotions(unittest.TestCase):
+    def test_active_flags(self):
+        from check_stride import read_demotions
+
+        def replay(pages):
+            def take(prefix):
+                start = int(prefix.split("start=")[1].split()[0])
+                return prefix + "".join(
+                    f"{sum(1 << (i-j) for i in pages if j <= i < j+64):016x}"
+                    for j in range(start, start+512, 64))
+            return read_demotions(take, 0)
+
+        expected = {3072, 3135, 3136, 3583, 3584, 8191}
+        self.assertEqual(replay(expected), expected)
+        for hot in (3085, 8173):
+            with self.assertRaises(ValueError):
+                replay(expected | {hot})

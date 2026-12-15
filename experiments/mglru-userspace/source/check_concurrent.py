@@ -135,7 +135,8 @@ def complete_assignment(ticket):
 
 def verify_concurrent(take, suite):
     retry = suite in ("qd-proactive-retry0", "qd-proactive-retry1")
-    mapped = suite in ("qd-direct-mapped0", "qd-direct-mapped1")
+    page_flags = suite in ("qd-direct-flags0", "qd-direct-flags1")
+    mapped = page_flags or suite in ("qd-direct-mapped0", "qd-direct-mapped1")
     auto_age = mapped or suite in ("qd-direct-autoage0", "qd-direct-autoage1")
     auto_scan = auto_age or suite in ("qd-direct-autoscan0", "qd-direct-autoscan1")
     burst = auto_scan or suite in ("qd-direct-burst0", "qd-direct-burst1")
@@ -164,14 +165,16 @@ def verify_concurrent(take, suite):
     else:
         check(take("MIX_SCOPE_GUARDS ") ==
               f"MIX_SCOPE_GUARDS high={high} nid=0 same=1 unrelated=1 mixed=2 busy=2", suite)
-    absent = {}
+    absent, demoted = {}, {}
     if touch or stride:
         for side in range(2) if both else (high,):
             reads = 48 if adaptive and side != high else 192
             check(take("MIX_TOUCH ") ==
                   f"MIX_TOUCH side={side} stride={0 if bitmap else 16} reads={reads} lost=0", suite)
             if stride:
-                from check_stride import read_absent
+                from check_stride import read_absent, read_demotions
+                if page_flags:
+                    demoted[side] = read_demotions(take, side)
                 absent[side] = read_absent(take, side, bitmap, reads)
     v0, before = snapshot(take, 0, direct=direct)
     writers, clusters = [], []
@@ -216,6 +219,11 @@ def verify_concurrent(take, suite):
             assigned = sum(r["assigned_anon"] + r["assigned_file"] for r in live["rows"])
             check(0 < assigned <= before_total and (assigned == before_total) == ((side == high) != auto_scan), live["count"])
             print(suite, "side", side, "budget", before_total, "assigned", assigned)
+        if page_flags:
+            n = live["active"]["taken"]
+            check(len(demoted[side]) == n and demoted[side] == set(live["active_fifo"][:n]),
+                  "actual file demotions")
+            print(suite, "side", side, "exact demotions", n)
         if side in absent:
             check(absent[side] == set(live["fifo"][:live["file"]["taken"]]), "actual file losses")
             print(suite, "side", side, "selected absent", len(absent[side]))

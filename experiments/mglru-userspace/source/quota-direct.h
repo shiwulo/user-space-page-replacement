@@ -84,6 +84,8 @@ static void direct_presence(const struct scope_point *point, unsigned side, enum
 		printf("MIX_TOUCH side=%u stride=%u reads=%u lost=%u\n", side,
 		       application_bits ? 0U : 16U, reads, lost);
 	}
+	if (page_flags)
+		report_demotions(side);
 	if (mode >= SCOPE_DIRECT_STRIDE) {
 		for (unsigned j = 0; j < PAGES; j += 512) {
 			printf("MIX_ABSENT side=%u start=%u mask=", side, j);

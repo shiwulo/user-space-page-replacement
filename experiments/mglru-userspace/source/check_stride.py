@@ -33,7 +33,7 @@ def read_bitmap(take, gen, side, both=False, high=None, mapped=False):
 def read_stride(take, gen, side, picks, bitmap=False, high=None, mapped=False):
     check(len(picks) == (8 if mapped else 4), "file mask count")
     avoid = read_bitmap(take, gen, side, bitmap == "both", high, mapped) if bitmap else set(range(0, 3072, 16))
-    seen, fifo = set(), []
+    seen, fifo, active_fifo = set(), [], []
     for w in range(4, 12 if mapped else 8):
         chosen = bits = 0
         for j in range(0, 512, 32):
@@ -48,8 +48,7 @@ def read_stride(take, gen, side, picks, bitmap=False, high=None, mapped=False):
                 seen.add(page)
                 if chosen < 384 and page not in avoid and (w != 8 or j+b >= 64):
                     mask |= 1 << b
-                    if w < 8:
-                        fifo.append(page)
+                    (fifo if w < 8 else active_fifo).append(page)
                     chosen += 1
             check(mask == int(m[1], 16), line)
             bits |= mask << j
@@ -61,7 +60,23 @@ def read_stride(take, gen, side, picks, bitmap=False, high=None, mapped=False):
         active = (seen & avoid) - inactive
         check(bool(active) == (gen > 1), "active intersection")
         print(f"side={side} gen={gen} active excluded={len(active)}")
+    if mapped:
+        return fifo, len(inactive), active_fifo
     return fifo if high is None else (fifo, len(inactive))
+
+
+def read_demotions(take, side):
+    pages = set()
+    for start in range(3072, 8192, 512):
+        prefix = f"MIX_DEMOTED side={side} start={start} mask="
+        line = take(prefix)
+        m = re.fullmatch(prefix+r"([0-9a-f]{128})", line)
+        check(m, "file demotions")
+        for k in range(8):
+            bits = int(m[1][16*k:16*k+16], 16)
+            pages.update(start+64*k+j for j in range(64) if bits >> j & 1)
+    check(pages.isdisjoint(range(3072+13, 8192, 32)), "marked active file demoted")
+    return pages
 
 
 def read_absent(take, side, bitmap=False, count=192):

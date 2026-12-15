@@ -1,5 +1,55 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Included by quota-scope.h after the common sampling helpers. */
+/* Disposable guest only. Compare the worker's existing PTEs in place.
+ * Keep frame numbers private to the observer. Emit mapping-relative bits.
+ */
+#include <linux/kernel-page-flags.h>
+
+static uint64_t file_frames[2][PAGES-COLD], demoted[2][(PAGES-COLD)/64];
+
+static void sample_active_files(struct dual_worker w[2], int final)
+{
+	int fd = open("/proc/kpageflags", O_RDONLY | O_CLOEXEC);
+
+	check(fd >= 0, "open page flags");
+	for (unsigned i = 0; i < 2; i++) {
+		uint64_t entries[PAGES-COLD];
+		off_t off = (off_t)((uintptr_t)w[i].file / PAGE + COLD) * sizeof(uint64_t);
+
+		check(pread(w[i].pm, entries, sizeof(entries), off) == sizeof(entries),
+		      "active file PTEs");
+		for (unsigned j = 0; j < PAGES-COLD; j++) {
+			uint64_t frame = entries[j] & ((UINT64_C(1) << 55) - 1), flags;
+			int active;
+
+			check(entries[j] >> 61 == 5 && frame, "present file PTE");
+			if (final)
+				check(frame == file_frames[i][j], "active file frame changed");
+			else
+				file_frames[i][j] = frame;
+			check(pread(fd, &flags, sizeof(flags), frame * sizeof(flags)) == sizeof(flags) &&
+			      (flags & (UINT64_C(1) << KPF_LRU)) &&
+			      !(flags & ((UINT64_C(1) << KPF_ANON) | (UINT64_C(1) << KPF_UNEVICTABLE))),
+			      "file LRU flags");
+			active = !!(flags & (UINT64_C(1) << KPF_ACTIVE));
+			check(final || active, "expected active file baseline");
+			if (final && !active)
+				demoted[i][j/64] |= UINT64_C(1) << (j%64);
+		}
+	}
+	check(!close(fd), "close page flags");
+}
+
+static void report_demotions(unsigned side)
+{
+	for (unsigned j = 0; j < PAGES-COLD; j += 512) {
+		printf("MIX_DEMOTED side=%u start=%u mask=", side, COLD+j);
+		for (unsigned k = 0; k < 8; k++)
+			printf("%016llx", (unsigned long long)demoted[side][j/64+k]);
+		putchar('\n');
+	}
+}
+
 static unsigned allocation_pages = 352;
 static int fixed_limit;
 
@@ -145,6 +195,8 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 	close(ready[0]);
 	check(pair->inode[0] != pair->inode[1], "distinct scope");
 	scope_sample(&points[0], w);
+	if (page_flags)
+		sample_active_files(w, 0);
 	for (unsigned i = 0; i < 2; i++)
 		check(ticket_staged(i, 1) == 2U + shift_heat &&
 		      stamp_ns() - start < UINT64_C(2500000000) + shift_heat * UINT64_C(1400000000),
@@ -160,6 +212,8 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 	}
 	wait_idle();
 	scope_sample(&points[1], w);
+	if (page_flags)
+		sample_active_files(w, 1);
 }
 
 static void concurrent_report(const struct concurrent_pair *pair)

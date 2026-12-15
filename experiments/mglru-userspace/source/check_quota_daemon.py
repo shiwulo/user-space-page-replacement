@@ -345,7 +345,9 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
         if stride is not None:
             from check_stride import read_stride
             fifo = read_stride(take, gen, stride, stride_masks, bitmap, phase_high if high is not None else None, mapped)
-            if high is not None:
+            if mapped:
+                fifo, marked, active_fifo = fifo
+            elif high is not None:
                 fifo, marked = fifo
         if long_direct:
             check(policy in ("tail-full", "tail-half") and audit_file and bitmap, policy)
@@ -482,6 +484,8 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             entry["clusters"] = clusters
         if stride is not None:
             entry["fifo"] = fifo
+            if mapped:
+                entry["active_fifo"] = active_fifo
         if audit_file:
             entry["paths"] = file_paths(path_line, gen, entry["file"])
             print("file paths", entry["paths"])
