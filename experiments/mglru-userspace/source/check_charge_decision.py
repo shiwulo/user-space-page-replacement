@@ -20,7 +20,7 @@ FRAME = re.compile(r"(\w+)(?:\.[\w.]+)?\+0x[0-9a-f]+/0x[0-9a-f]+")
 REGISTERS = ("RIP:", "Code:", "RSP:", "RAX:", "RDX:", "RBP:", "R10:", "R13:")
 
 
-def _stack(lines, frames=(), tid=0):
+def _stack(lines, frames=(), tid=0, *, worker="regular-live"):
     """Match reliable frames and the complete x86 guest stack at this site only."""
     tokens = []
     for line in lines:
@@ -36,7 +36,7 @@ def _stack(lines, frames=(), tid=0):
     if not frames:
         require(not tokens, "unexpected kernel stack")
         return
-    comm = "upager-ringd" if frames == ARM else "regular-live"
+    comm = "upager-ringd" if frames == ARM else re.escape(worker)
     require(tokens and re.fullmatch(rf"CPU: \d+ UID: 0 PID: {tid} Comm: {comm} Not tainted .+",
                                     tokens[0]), "wrong stack owner")
     names = [x.split()[0] if x.startswith(REGISTERS) else x for x in tokens[1:]]
