@@ -1033,7 +1033,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		if (start < 0)
 			return errno;
 		struct up_node_bind node = { .cgfd = cg, .nid = nid };
-		int fd = nid >= 0 ? ioctl(ctl, scope == 2 ? UP_PRE_BIND_TIMED : scope ? UP_PRE_BIND_SCOPE : UP_PRE_BIND_NODE, &node) :
+		int fd = nid >= 0 ? ioctl(ctl, scope == 3 ? UP_PRE_BIND_DIRECT_SCOPE :
+				       scope == 2 ? UP_PRE_BIND_TIMED : scope ? UP_PRE_BIND_SCOPE : UP_PRE_BIND_NODE, &node) :
 			 ioctl(ctl, proactive_mode(p) ? UP_PRE_BIND_PROACTIVE :
 			       mirror_retry ? UP_PRE_BIND_BG_MAP :
 			       pair_retry ? UP_PRE_BIND_BG_PARTNER :
@@ -1291,8 +1292,10 @@ int main(int argc, char **argv)
 			mapping = argv[i + 1];
 		else if (!strcmp(argv[i], "--policy") && !name)
 			name = argv[i + 1];
-		else if ((!strcmp(argv[i], "--node") || !strcmp(argv[i], "--scope") || !strcmp(argv[i], "--timed-scope")) && nid < 0) {
-			scope = !strcmp(argv[i], "--timed-scope") ? 2 : !strcmp(argv[i], "--scope");
+		else if ((!strcmp(argv[i], "--node") || !strcmp(argv[i], "--scope") || !strcmp(argv[i], "--timed-scope") ||
+			  !strcmp(argv[i], "--direct-scope")) && nid < 0) {
+			scope = !strcmp(argv[i], "--direct-scope") ? 3 :
+				!strcmp(argv[i], "--timed-scope") ? 2 : !strcmp(argv[i], "--scope");
 			nid = parse_node(argv[i + 1]);
 			if (nid < 0)
 				break;
@@ -1315,9 +1318,9 @@ int main(int argc, char **argv)
 	if ((retry_clock && !watch_mode(p)) || (warm_best && !two_mode(p)) || (history_fd >= 0) != live_mode(p) || !!events != history_mode(p) || (events && parse_history(events)) ||
 	    !!mapping != (joint_mode(p) || p == BG_SPAN_FIRST || p == BG_SPAN_LAST) ||
 	    (refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||
-	    (nid >= 0 && !proactive_mode(p))) {
+	    (scope == 3 ? (p != TAIL_HALF && p != TAIL_FULL) : nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only)] [--mapping PATH (file retention)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)] [--retry-clock | --retry-pair | --retry-mirror]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only) | --direct-scope N (tail policies only)] [--mapping PATH (file retention)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)] [--retry-clock | --retry-pair | --retry-mirror]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

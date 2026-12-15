@@ -9,7 +9,7 @@ STATE = ("offset present swapped resident swap cached out in "
          "inactive_anon inactive_file active_file active_anon")
 
 
-def snapshot(take, point, empty=None, third=None):
+def snapshot(take, point, empty=None, third=None, direct=False):
     vm = tagged(take, f"MIX_SCOPE_VM point={point}", VM)
     sides = []
     for side in range(2):
@@ -26,8 +26,8 @@ def snapshot(take, point, empty=None, third=None):
               s["swap"] == s["cached"] == s["swapped"] * PAGE and s["out"] == s["swapped"] and
               not s["in"] and s["active_file"] + s["inactive_file"] == s["resident"] * PAGE and
               s["active_anon"] + s["inactive_anon"] == 8192 * PAGE, s)
-        check(all(c[k] == 0 for k in ("oom", "oom_kill", "max", "pgscan_direct",
-              "pgsteal_direct", "pgscan_kswapd", "pgsteal_kswapd")), c)
+        excluded = ("pgscan_proactive", "pgsteal_proactive") if direct else ("pgscan_direct", "pgsteal_direct")
+        check(all(c[k] == 0 for k in ("oom", "oom_kill", "max", "pgscan_kswapd", "pgsteal_kswapd") + excluded), c)
         if point == 0:
             check(s["active_anon"] == s["active_file"] == 5120 * PAGE and
                   s["inactive_anon"] == s["inactive_file"] == 3072 * PAGE and
@@ -239,6 +239,56 @@ def verify_rolling(take, suite):
     check(all(a+16 <= b for a, b in zip(seq, seq[1:])) and
           seq[-1]+16 <= new["seq_anon"] and high > low, suite)
     check(take("MIX_ORIGINAL ") == "MIX_ORIGINAL data_ok=1", suite)
+    for side in range(2):
+        check(take("MIX_SCOPE_READ ") == f"MIX_SCOPE_READ side={side} data_ok=1", suite)
+    check(take("END ") == f"END {suite} 0", suite)
+
+
+def verify_direct(take, suite):
+    split = "split" in suite
+    full = int(suite[-1])
+    first = 0 if split else full
+    aged = []
+    check(take("MIX_DIRECT ") == f"MIX_DIRECT first={first} rejected=5 nid=0", suite)
+    points = [snapshot(take, 0, direct=True)]
+    for i in range(2):
+        side = first ^ i
+        r = fields(take("MIX_DIRECT_MAX "), "side before limit after")
+        check(r["side"] == side and r["before"] - r["limit"] == REQUEST and
+              0 < r["after"] <= r["limit"], r)
+        points.append(snapshot(take, i+1, direct=True))
+        changes(take, side, {side: points[i], side+1: points[i+1]})
+    seq = []
+    for side in range(2):
+        check(take("MIX_SCOPE_LOG ") == f"MIX_SCOPE_LOG side={side}", suite)
+        check(take("QD_SCOPE ") == "QD_SCOPE nid=0", suite)
+        idle, g = verify_daemon(take, "tail-full" if split and side == full else "tail-half")
+        check(idle["reason"] == "timer" and not idle["count"] and not idle["tail"]["calls"]
+              and all(idle[k]["queued"] == 1536 for k in NAMES), suite)
+        check(idle["seq_anon"]+16 <= g["seq_anon"], suite)
+        seq.extend((idle["seq_anon"], g["seq_anon"]))
+        i = first ^ side
+        vm0, a = points[i]
+        vm1, b = points[i+1]
+        check(a[1-side] == b[1-side], suite)
+        z, c1 = b[side]
+        c = {k: c1[k]-a[side][1][k] for k in c1}
+        used = [g[k]["taken"] for k in NAMES]
+        validate_active(g, used, suite)
+        local_result(z, used)
+        ia, fi, af, aa = used
+        check(c["pgscan"] == c["pgscan_direct"] == ia+fi and
+              c["pgsteal"] == c["pgsteal_direct"] == fi >= REQUEST // PAGE and
+              c["pgrefill"] == c["pgdeactivate"] == af+aa, c)
+        delta = [vm1[k]-vm0[k] for k in VM.split()]
+        check(delta == [ia, fi, 0, fi, 0, 0], delta)
+        aged.append(aa)
+        print(suite, "side", side, "direct", used)
+        check(fields(take("MIX_EXIT "), "current")["current"] > 0, suite)
+    if split:
+        check(aged[full] > aged[1-full], aged)
+    seq.sort()
+    check(all(a+16 <= b for a, b in zip(seq, seq[1:])), seq)
     for side in range(2):
         check(take("MIX_SCOPE_READ ") == f"MIX_SCOPE_READ side={side} data_ok=1", suite)
     check(take("END ") == f"END {suite} 0", suite)

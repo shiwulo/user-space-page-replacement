@@ -431,6 +431,10 @@ struct up_bg_map_reply {
 	__u16 partner[UP_REUSE_MAX / 2];
 };
 #define UP_PRE_BIND_BG_MAP _IOW(0xb7, 70, __s32)
+/* Direct memcg pressure only. TAIL offers, reply and retirement. Two
+ * different siblings may bind on the same node. No proactive pairing.
+ */
+#define UP_PRE_BIND_DIRECT_SCOPE _IOW(0xb7, 71, struct up_node_bind)
 
 
 struct up_bg_compact_reply {

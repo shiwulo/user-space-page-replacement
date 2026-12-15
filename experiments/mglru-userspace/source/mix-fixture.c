@@ -398,6 +398,10 @@ int main(int argc, char **argv)
 		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', SCOPE_SURVIVE);
 	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-offline0") || !strcmp(argv[1], "qd-proactive-offline1")))
 		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', SCOPE_OFFLINE);
+	if (argc == 2 && (!strcmp(argv[1], "qd-direct-split0") || !strcmp(argv[1], "qd-direct-split1")))
+		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', SCOPE_DIRECT_SPLIT);
+	if (argc == 2 && (!strcmp(argv[1], "qd-direct-scope0") || !strcmp(argv[1], "qd-direct-scope1")))
+		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', SCOPE_DIRECT);
 	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-scope0") || !strcmp(argv[1], "qd-proactive-scope1")))
 		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', SCOPE_SERIAL);
 	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-retry0") ||

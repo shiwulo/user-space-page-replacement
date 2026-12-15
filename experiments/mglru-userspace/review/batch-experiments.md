@@ -2680,3 +2680,19 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - 257 映像 SHA-256 `79bd05b2fb7891b9b0d80c33c0780e9f13d97e704a7945425287278e8cea23de`
 - qd-proactive-rolling0 符合序列 `67b592182f64aa06fba53cb959bf6ec35153eb12a658b4cf0372443d44a1626a`
 - qd-proactive-rolling1 符合序列 `7b66af3ef76390de12cde751df4cadbd849a0d25420807d8e88b48b4bc2c6155`
+
+### 258–259　同節點雙組直接回收
+
+新增 71 與 `upager-quota --direct-scope 0`，只接受 tail-half 或 tail-full。重用 TAIL 的四類候選、提名表與結算格式。兩票限同節點、同層不同 memcg，與主動票分開。原保留鎖、重驗、原生備援與兩票上限不變。拒收同組重複、主動與直接混用、指定節點票混用、兩張已在位時再綁定。每組獨立 daemon，第二代提交後才開始，逐次將 memory.max 調低 2 MiB，取樣後恢復。
+
+258 兩個施壓順序均通過，四次各送出匿名 192、實收檔案 572、降級活躍檔案 412 及活躍匿名 365 頁。259 固定寫入順序，讓活躍匿名降級全額策略在兩組交換。全額側各為 195、583、412、709 頁，半額側與 258 相同。逐組直接掃描、實收、逐頁轉換與全域分類差額相符，非目標組不變。既有主動循序及單側換代對照各一窗亦符合。96 項離線檢查通過。這裡的直接回收由降低上限觸發，尚未驗證同時寫入或兩組配置觸頂。
+
+- 258 映像 SHA-256 `e65a646ca03b7c2363692cf6da717762c2d4ad9c0ddfd3bcb020bbf6c52b804e`
+- qd-direct-scope0 符合序列 `8a8c1fc66cc8eee3799a0e7555da31e69a1151585b78df79d54e9d48a44ab29c`
+- qd-direct-scope1 符合序列 `ce915069031bee8b93f2cf0cddcce402f8ec62ab703ec573fdfb225835cecac1`
+
+- 259 映像 SHA-256 `e65a646ca03b7c2363692cf6da717762c2d4ad9c0ddfd3bcb020bbf6c52b804e`
+- qd-direct-split0 符合序列 `c4aa244cd4846aac9bced30ff65bacf52d4e418287b5f854ce9a0b883a8081fe`
+- qd-direct-split1 符合序列 `99c9ab1c1043f1d9a690370a72bb0838aeefe4c70a0df65f2854a61c94378935`
+- qd-proactive-rolling1 符合序列 `20cda49f96dfc3f8feaa8c8c7e213ae10ee92f6195ce7ff5e7dbfafcc0727e04`
+- qd-proactive-scope0 符合序列 `6d342382aa3690b0bc6c72501be9446e9cbf34e1ecda4cd28af02ad1ddceefa1`

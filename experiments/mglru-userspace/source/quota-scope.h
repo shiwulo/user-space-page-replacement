@@ -189,10 +189,11 @@ static struct scope_write scope_send(unsigned side)
 
 enum scope_mode {
 	SCOPE_ROLLING = -6, SCOPE_REBIND, SCOPE_REPLACE, SCOPE_RECREATE, SCOPE_SURVIVE, SCOPE_OFFLINE,
-	SCOPE_SERIAL, SCOPE_PARALLEL, SCOPE_TIMED, SCOPE_LOCK, SCOPE_RETRY
+	SCOPE_SERIAL, SCOPE_PARALLEL, SCOPE_TIMED, SCOPE_LOCK, SCOPE_RETRY, SCOPE_DIRECT, SCOPE_DIRECT_SPLIT
 };
 
 #include "quota-offline.h"
+#include "quota-direct.h"
 
 static int scope_wave(int disk, unsigned high, enum scope_mode concurrent)
 {
@@ -232,6 +233,8 @@ static int scope_wave(int disk, unsigned high, enum scope_mode concurrent)
 	if (concurrent == SCOPE_OFFLINE)
 		return scope_offline(ctl, cg, w, high);
 	scope_guards(ctl, cg);
+	if (concurrent == SCOPE_DIRECT || concurrent == SCOPE_DIRECT_SPLIT)
+		return direct_wave(ctl, cg, w, high, p, concurrent == SCOPE_DIRECT_SPLIT);
 	uint64_t start = stamp_ns();
 
 	for (unsigned i = 0; i < 2; i++) {

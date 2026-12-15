@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: GPL-2.0
+/* Independent direct-pressure tickets for siblings on node zero. */
+static void direct_guards(int ctl, const int cg[2])
+{
+	int fd = scope_bind(ctl, cg[0], UP_PRE_BIND_DIRECT_SCOPE);
+
+	check(fd >= 0 && scope_bind(ctl, cg[0], UP_PRE_BIND_DIRECT_SCOPE) < 0 &&
+	      errno == EBUSY, "direct duplicate");
+	check(scope_bind(ctl, cg[1], UP_PRE_BIND_SCOPE) < 0 && errno == EBUSY &&
+	      scope_bind(ctl, cg[1], UP_PRE_BIND_NODE) < 0 && errno == EBUSY &&
+	      !close(fd), "direct excludes proactive");
+	fd = scope_bind(ctl, cg[1], UP_PRE_BIND_SCOPE);
+	check(fd >= 0 && scope_bind(ctl, cg[0], UP_PRE_BIND_DIRECT_SCOPE) < 0 &&
+	      errno == EBUSY && !close(fd), "proactive excludes direct");
+}
+
+static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned first,
+		       struct scope_point p[3], int split)
+{
+	pid_t daemon[2];
+	unsigned full = first;
+
+	if (split)
+		first = 0;
+	unsigned long before[2], after[2], limit[2];
+	uint64_t start;
+
+	direct_guards(ctl, cg);
+	start = stamp_ns();
+	for (unsigned i = 0; i < 2; i++) {
+		daemon[i] = launch_at(split && i == full ? "tail-full" : "tail-half", 1, 0,
+				      pair_logs[i], scope_group[i], "--direct-scope");
+		while (!ticket_staged(i, 1)) {
+			check(stamp_ns() - start < UINT64_C(500000000), "direct bind");
+			usleep(2000);
+		}
+	}
+	while (ticket_staged(0, 1) != 2 || ticket_staged(1, 1) != 2) {
+		check(stamp_ns() - start < UINT64_C(2200000000), "direct refresh");
+		usleep(5000);
+	}
+	check(scope_bind(ctl, cg[first], UP_PRE_BIND_DIRECT_SCOPE) < 0 &&
+	      errno == EBUSY, "direct both occupied");
+	scope_sample(&p[0], w);
+	for (unsigned i = 0; i < 2; i++) {
+		unsigned side = first ^ i;
+		const char *max = side ? SCOPE_B "memory.max" : CG "memory.max";
+		const char *current = side ? SCOPE_B "memory.current" : CG "memory.current";
+		char text[32];
+
+		check(ticket_staged(side, 1) == 2, "direct staged");
+		before[i] = value(current);
+		check(before[i] > 2 * LEN / 3, "direct baseline");
+		limit[i] = before[i] - 512 * PAGE;
+		snprintf(text, sizeof(text), "%lu", limit[i]);
+		control(max, text);
+		after[i] = value(current);
+		control(max, "max");
+		wait_idle();
+		scope_sample(&p[i+1], w);
+		scope_unchanged(&p[i].side[1-side], &p[i+1].side[1-side]);
+	}
+	for (unsigned i = 0; i < 2; i++)
+		check(!kill(daemon[i], SIGTERM), "direct stop");
+	printf("MIX_DIRECT first=%u rejected=5 nid=0\n", first);
+	scope_report(0, &p[0]);
+	for (unsigned i = 0; i < 2; i++) {
+		printf("MIX_DIRECT_MAX side=%u before=%lu limit=%lu after=%lu\n",
+		       first ^ i, before[i], limit[i], after[i]);
+		scope_report(i+1, &p[i+1]);
+		scope_changes(&p[i], &p[i+1], first ^ i);
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		printf("MIX_SCOPE_LOG side=%u\n", i);
+		report_quota(daemon[i], value(i ? SCOPE_B "memory.current" : CG "memory.current"), pair_logs[i]);
+		check(!close(cg[i]), "direct close cgroup");
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		signal_fd(w[i].resume);
+		check(join(w[i].pid), "direct data");
+		printf("MIX_SCOPE_READ side=%u data_ok=1\n", i);
+	}
+	check(!close(ctl) && !rmdir(SCOPE_B), "direct cleanup");
+	return 0;
+}
