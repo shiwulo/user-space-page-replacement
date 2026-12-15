@@ -1,0 +1,850 @@
+// SPDX-License-Identifier: GPL-2.0
+/* Reusable userspace client for the MGLRU shared-memory CQ/SQ ring ABI. */
+#define _POSIX_C_SOURCE 200809L
+#include "upager_ring.h"
+
+#include <errno.h>
+#include <poll.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#define PAMAP_SIZE 32768U
+#define PAMAP_MASK (PAMAP_SIZE - 1U)
+
+struct pa_map {
+	uint64_t key[PAMAP_SIZE];
+	int32_t slot[PAMAP_SIZE];	/* -1 = empty */
+};
+
+struct up_ring_client {
+	int fd;
+	bool owns_fd, owns_mmap, have_epoch, revoked, last_full;
+	size_t page_sz, cq_map_len, sq_map_len;
+	const struct up_ring_cq *cq;
+	struct up_ring_sq *sq;
+	struct up_ring_ops ops;
+	bool custom_ops;
+	uint32_t cq_head, sq_tail;
+	struct up_mglru_epoch epoch;
+	uint64_t slot_pa[UPR_SLOTS];
+	struct pa_map pamap;
+	struct up_ring_stats st;
+};
+
+static uint32_t load_acq_u32(const __u32 *p)
+{
+	return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
+
+static void store_rel_u32(__u32 *p, uint32_t v)
+{
+	__atomic_store_n(p, v, __ATOMIC_RELEASE);
+}
+
+static uint64_t mix_pa(uint64_t x)
+{
+	x += 0x9e3779b97f4a7c15ULL;
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+	x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+	return x ^ (x >> 31);
+}
+
+static void pamap_clear(struct pa_map *m)
+{
+	memset(m->slot, 0xff, sizeof(m->slot));
+}
+
+static int32_t pamap_get(const struct pa_map *m, uint64_t pa)
+{
+	uint32_t i = (uint32_t)mix_pa(pa) & PAMAP_MASK;
+
+	while (m->slot[i] >= 0) {
+		if (m->key[i] == pa)
+			return m->slot[i];
+		i = (i + 1U) & PAMAP_MASK;
+	}
+	return -1;
+}
+
+/* Insert or replace pa -> slot; returns previous slot or -1. */
+static int32_t pamap_put(struct pa_map *m, uint64_t pa, int32_t slot)
+{
+	uint32_t i = (uint32_t)mix_pa(pa) & PAMAP_MASK;
+
+	while (m->slot[i] >= 0) {
+		if (m->key[i] == pa) {
+			int32_t prev = m->slot[i];
+
+			m->slot[i] = slot;
+			return prev;
+		}
+		i = (i + 1U) & PAMAP_MASK;
+	}
+	m->key[i] = pa;
+	m->slot[i] = slot;
+	return -1;
+}
+
+static void pamap_del(struct pa_map *m, uint64_t pa)
+{
+	uint32_t i = (uint32_t)mix_pa(pa) & PAMAP_MASK, j;
+
+	while (m->slot[i] >= 0 && m->key[i] != pa)
+		i = (i + 1U) & PAMAP_MASK;
+	if (m->slot[i] < 0)
+		return;
+	m->slot[i] = -1;
+	j = i;
+	for (;;) {
+		uint32_t k;
+
+		j = (j + 1U) & PAMAP_MASK;
+		if (m->slot[j] < 0)
+			return;
+		k = (uint32_t)mix_pa(m->key[j]) & PAMAP_MASK;
+		if ((i <= j) ? (i < k && k <= j) : (i < k || k <= j))
+			continue;
+		m->key[i] = m->key[j];
+		m->slot[i] = m->slot[j];
+		m->slot[j] = -1;
+		i = j;
+	}
+}
+
+static size_t page_round(size_t n, size_t psz)
+{
+	return (n + psz - 1U) & ~(psz - 1U);
+}
+
+static int neg_errno(void)
+{
+	return errno > 0 ? -errno : -EIO;
+}
+
+static int call_refresh(struct up_ring_client *r)
+{
+	if (r->custom_ops && r->ops.refresh)
+		return r->ops.refresh(r->ops.priv);
+	return ioctl(r->fd, UP_RING_REFRESH, 0UL) < 0 ? neg_errno() : 0;
+}
+
+static int call_resync(struct up_ring_client *r)
+{
+	if (r->custom_ops && r->ops.resync)
+		return r->ops.resync(r->ops.priv);
+	return ioctl(r->fd, UP_RING_RESYNC, 0UL) < 0 ? neg_errno() : 0;
+}
+
+static int call_enter(struct up_ring_client *r)
+{
+	if (r->custom_ops && r->ops.enter)
+		return r->ops.enter(r->ops.priv);
+	return ioctl(r->fd, UP_RING_ENTER, 0UL) < 0 ? neg_errno() : 0;
+}
+
+static int call_poll_revents(struct up_ring_client *r, int *revents_out)
+{
+	struct pollfd pfd;
+	int rc;
+
+	if (r->custom_ops && r->ops.check_poll)
+		return r->ops.check_poll(r->ops.priv, revents_out);
+	if (r->fd < 0) {
+		*revents_out = 0;
+		return 0;
+	}
+	pfd.fd = r->fd;
+	pfd.events = POLLIN | POLLOUT;
+	pfd.revents = 0;
+	rc = poll(&pfd, 1, 0);
+	if (rc < 0)
+		return neg_errno();
+	*revents_out = pfd.revents;
+	return 0;
+}
+
+static int check_ring_bounds(struct up_ring_client *r, uint32_t *cq_tail_out,
+			     uint32_t *sq_head_out)
+{
+	uint32_t cq_tail = load_acq_u32(&r->cq->tail);
+	uint32_t sq_head = load_acq_u32(&r->cq->sq_head);
+
+	if ((cq_tail - r->cq_head) > UP_RING_CQ_SIZE ||
+	    (r->sq_tail - sq_head) > UP_RING_SQ_SIZE) {
+		r->st.proto_errors++;
+		return -EPROTO;
+	}
+	if (cq_tail_out)
+		*cq_tail_out = cq_tail;
+	if (sq_head_out)
+		*sq_head_out = sq_head;
+	return 0;
+}
+
+static void drop_slot_pa(struct up_ring_client *r, uint16_t slot)
+{
+	uint64_t old_pa = r->slot_pa[slot];
+
+	if (old_pa) {
+		pamap_del(&r->pamap, old_pa);
+		r->slot_pa[slot] = 0;
+	}
+}
+
+static void set_slot_pa(struct up_ring_client *r, uint16_t slot, uint64_t pa)
+{
+	int32_t prev;
+
+	drop_slot_pa(r, slot);
+	if (!pa)
+		return;
+	prev = pamap_put(&r->pamap, pa, (int32_t)slot);
+	if (prev >= 0 && (uint16_t)prev != slot)
+		r->slot_pa[prev] = 0;
+	r->slot_pa[slot] = pa;
+}
+
+/* Consume one atomic BEGIN .. END unit starting at r->cq_head. */
+static int consume_one_batch(struct up_ring_client *r, uint32_t cq_tail)
+{
+	uint32_t pos = r->cq_head;
+	struct up_ring_event beg = r->cq->event[pos & (UP_RING_CQ_SIZE - 1U)];
+	uint64_t seq = beg.seq;
+	uint32_t pages[2], changes = 0, t, i;
+	bool full = beg.begin.full != 0;
+
+	if (beg.op != UP_RING_BEGIN || beg.reserved != 0 ||
+	    beg.begin.pages[0] > UP_MGLRU_PAGES ||
+	    beg.begin.pages[1] > UP_MGLRU_PAGES) {
+		r->st.proto_errors++;
+		return -EPROTO;
+	}
+	if (!full && (!r->have_epoch || seq <= r->epoch.seq)) {
+		r->st.proto_errors++;
+		return -EPROTO;
+	}
+	pages[0] = beg.begin.pages[0];
+	pages[1] = beg.begin.pages[1];
+
+	/* Pre-scan the whole BEGIN..END unit before mutating state so a
+	 * malformed or truncated batch never leaves a half-applied epoch. */
+	{
+		uint32_t scan = pos + 1U;
+		bool saw_end = false;
+
+		while (scan != cq_tail) {
+			struct up_ring_event ev = r->cq->event[scan & (UP_RING_CQ_SIZE - 1U)];
+
+			if (ev.seq != seq || ev.reserved != 0) {
+				r->st.proto_errors++;
+				return -EPROTO;
+			}
+			if (ev.op == UP_RING_END) {
+				if (ev.slot != 0 || ev.state != 0 || ev.end.changes != changes) {
+					r->st.proto_errors++;
+					return -EPROTO;
+				}
+				saw_end = true;
+				break;
+			}
+			if (ev.op != UP_RING_ADD && ev.op != UP_RING_MOD && ev.op != UP_RING_DEL) {
+				r->st.proto_errors++;
+				return -EPROTO;
+			}
+			if (ev.slot >= UPR_SLOTS ||
+			    (ev.slot % UP_MGLRU_PAGES) >= pages[ev.slot / UP_MGLRU_PAGES]) {
+				r->st.proto_errors++;
+				return -EPROTO;
+			}
+			if (ev.op == UP_RING_DEL) {
+				if (full || ev.state != 0 || ev.page.phys_addr != 0) {
+					r->st.proto_errors++;
+					return -EPROTO;
+				}
+			} else {
+				uint64_t pa = ev.page.phys_addr;
+
+				if (ev.state == 0 || (ev.op == UP_RING_MOD && full)) {
+					r->st.proto_errors++;
+					return -EPROTO;
+				}
+				if (ev.state & UP_MGLRU_ELIGIBLE) {
+					if ((pa & ((uint64_t)r->page_sz - 1ULL)) != 0) {
+						r->st.proto_errors++;
+						return -EPROTO;
+					}
+				} else if (pa != 0) {
+					r->st.proto_errors++;
+					return -EPROTO;
+				}
+			}
+			changes++;
+			scan++;
+		}
+		if (!saw_end) {
+			r->st.proto_errors++;
+			return -EPROTO;
+		}
+	}
+
+	if (full) {
+		memset(&r->epoch, 0, sizeof(r->epoch));
+		memset(r->slot_pa, 0, sizeof(r->slot_pa));
+		pamap_clear(&r->pamap);
+		r->st.full_syncs++;
+	} else {
+		for (t = 0; t < 2U; t++) {
+			for (i = pages[t]; i < r->epoch.pages[t]; i++) {
+				r->epoch.state[t][i] = 0;
+				drop_slot_pa(r, (uint16_t)(t * UP_MGLRU_PAGES + i));
+			}
+		}
+	}
+
+	r->epoch.seq = seq;
+	r->epoch.nid = r->cq->nid;
+	r->epoch.pages[0] = pages[0];
+	r->epoch.pages[1] = pages[1];
+	r->epoch.reserved = 0;
+
+	pos++;
+	for (;;) {
+		struct up_ring_event ev = r->cq->event[pos & (UP_RING_CQ_SIZE - 1U)];
+		uint32_t kind, idx;
+
+		pos++;
+		if (ev.op == UP_RING_END)
+			break;
+		kind = ev.slot / UP_MGLRU_PAGES;
+		idx = ev.slot % UP_MGLRU_PAGES;
+		if (ev.op == UP_RING_DEL) {
+			r->epoch.state[kind][idx] = 0;
+			drop_slot_pa(r, ev.slot);
+			r->st.ev_del++;
+		} else {
+			uint64_t pa = (ev.state & UP_MGLRU_ELIGIBLE) ? ev.page.phys_addr : 0;
+
+			r->epoch.state[kind][idx] = ev.state;
+			set_slot_pa(r, ev.slot, pa);
+			if (ev.op == UP_RING_ADD)
+				r->st.ev_add++;
+			else
+				r->st.ev_mod++;
+		}
+	}
+
+	r->cq_head = pos;
+	store_rel_u32(&r->sq->cq_head, r->cq_head);
+	r->have_epoch = true;
+	r->last_full = full;
+	return 0;
+}
+
+/* Drain all pending BEGIN..END units; stops if UP_RING_DONE is at the head
+ * when stop_on_done is true. */
+static int drain_batches(struct up_ring_client *r, bool stop_on_done, bool *got_batch_out)
+{
+	uint32_t cq_tail;
+	bool got = false;
+	int rc;
+
+	if (got_batch_out)
+		*got_batch_out = false;
+	rc = check_ring_bounds(r, &cq_tail, NULL);
+	if (rc)
+		return rc;
+	while (r->cq_head != cq_tail) {
+		uint16_t op = r->cq->event[r->cq_head & (UP_RING_CQ_SIZE - 1U)].op;
+
+		if (stop_on_done && op == UP_RING_DONE)
+			break;
+		rc = consume_one_batch(r, cq_tail);
+		if (rc)
+			return rc;
+		got = true;
+	}
+	if (got_batch_out)
+		*got_batch_out = got;
+	return 0;
+}
+
+static struct up_ring_client *init_common(int fd, bool owns_fd, bool owns_mmap,
+					  size_t page_sz, size_t cq_len, size_t sq_len,
+					  const struct up_ring_cq *cq,
+					  struct up_ring_sq *sq,
+					  const struct up_ring_ops *ops,
+					  int *err_out)
+{
+	struct up_ring_client *r;
+
+	if (!cq || !sq || cq->version != UP_RING_VERSION || cq->reserved != 0) {
+		if (err_out)
+			*err_out = -EPROTO;
+		return NULL;
+	}
+	r = calloc(1, sizeof(*r));
+	if (!r) {
+		if (err_out)
+			*err_out = -ENOMEM;
+		return NULL;
+	}
+	r->fd = fd;
+	r->owns_fd = owns_fd;
+	r->owns_mmap = owns_mmap;
+	r->page_sz = page_sz;
+	r->cq_map_len = cq_len;
+	r->sq_map_len = sq_len;
+	r->cq = cq;
+	r->sq = sq;
+	if (ops) {
+		r->ops = *ops;
+		r->custom_ops = true;
+	}
+	r->cq_head = sq->cq_head;
+	r->sq_tail = sq->tail;
+	pamap_clear(&r->pamap);
+	if (check_ring_bounds(r, NULL, NULL) != 0) {
+		free(r);
+		if (err_out)
+			*err_out = -EPROTO;
+		return NULL;
+	}
+	if (err_out)
+		*err_out = 0;
+	return r;
+}
+
+struct up_ring_client *up_ring_open(int region_fd, int *err_out)
+{
+	long sys_psz = sysconf(_SC_PAGESIZE);
+	size_t psz, cq_len, sq_len;
+	const struct up_ring_cq *cq;
+	struct up_ring_sq *sq;
+	struct up_ring_client *r;
+	int fd, err;
+
+	if (region_fd < 0 || sys_psz <= 0) {
+		if (err_out)
+			*err_out = -EINVAL;
+		return NULL;
+	}
+	psz = (size_t)sys_psz;
+	cq_len = page_round(sizeof(*cq), psz);
+	sq_len = page_round(sizeof(*sq), psz);
+
+	fd = ioctl(region_fd, UP_PRE_MGLRU_RING, 0UL);
+	if (fd < 0) {
+		if (err_out)
+			*err_out = neg_errno();
+		return NULL;
+	}
+	cq = mmap(NULL, cq_len, PROT_READ, MAP_SHARED, fd, 0);
+	if (cq == MAP_FAILED) {
+		err = neg_errno();
+		close(fd);
+		if (err_out)
+			*err_out = err;
+		return NULL;
+	}
+	sq = mmap(NULL, sq_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+		  (off_t)UP_RING_SQ_PGOFF * (off_t)psz);
+	if (sq == MAP_FAILED) {
+		err = neg_errno();
+		munmap((void *)(uintptr_t)cq, cq_len);
+		close(fd);
+		if (err_out)
+			*err_out = err;
+		return NULL;
+	}
+	r = init_common(fd, true, true, psz, cq_len, sq_len, cq, sq, NULL, &err);
+	if (!r) {
+		munmap(sq, sq_len);
+		munmap((void *)(uintptr_t)cq, cq_len);
+		close(fd);
+		if (err_out)
+			*err_out = err;
+		return NULL;
+	}
+	return r;
+}
+
+struct up_ring_client *up_ring_open_custom(int poll_fd,
+					   const struct up_ring_cq *cq,
+					   struct up_ring_sq *sq,
+					   const struct up_ring_ops *ops,
+					   int *err_out)
+{
+	long sys_psz = sysconf(_SC_PAGESIZE);
+	size_t psz = sys_psz > 0 ? (size_t)sys_psz : 4096U;
+
+	return init_common(poll_fd, false, false, psz, sizeof(*cq), sizeof(*sq),
+			   cq, sq, ops, err_out);
+}
+
+void up_ring_close(struct up_ring_client *r)
+{
+	if (!r)
+		return;
+	if (r->owns_mmap) {
+		munmap(r->sq, r->sq_map_len);
+		munmap((void *)(uintptr_t)r->cq, r->cq_map_len);
+	}
+	if (r->owns_fd && r->fd >= 0)
+		close(r->fd);
+	free(r);
+}
+
+int up_ring_fd(const struct up_ring_client *r)
+{
+	return r ? r->fd : -1;
+}
+
+int up_ring_resync(struct up_ring_client *r, struct up_mglru_epoch *epoch_out)
+{
+	uint32_t cq_tail, sq_head;
+	bool got = false;
+	int rc;
+
+	if (!r)
+		return -EINVAL;
+	if (r->revoked)
+		return -ESTALE;
+	rc = check_ring_bounds(r, &cq_tail, &sq_head);
+	if (rc)
+		return rc;
+
+	/* Discard unread CQ events before UP_RING_RESYNC (kernel requires used == 0)
+	 * and record any unsent SQ commands that UP_RING_RESYNC will drop. */
+	r->st.cq_discarded += cq_tail - r->cq_head;
+	r->st.sq_discarded += r->sq_tail - sq_head;
+	r->cq_head = cq_tail;
+	store_rel_u32(&r->sq->cq_head, r->cq_head);
+
+	rc = call_resync(r);
+	if (rc < 0) {
+		if (rc == -ESTALE) {
+			r->revoked = true;
+			r->st.revokes++;
+		}
+		return rc;
+	}
+	r->st.resyncs++;
+
+	if ((load_acq_u32(&r->cq->flags) & UP_RING_OVERFLOW) ||
+	    load_acq_u32(&r->cq->sq_head) != r->sq_tail) {
+		r->st.proto_errors++;
+		return -EPROTO;
+	}
+	r->last_full = false;
+	rc = drain_batches(r, false, &got);
+	if (rc)
+		return rc;
+	if (!got || !r->last_full) {
+		r->st.proto_errors++;
+		return -EPROTO;
+	}
+	if (epoch_out)
+		*epoch_out = r->epoch;
+	return 0;
+}
+
+int up_ring_refresh(struct up_ring_client *r, struct up_mglru_epoch *epoch_out)
+{
+	bool got = false;
+	int rc;
+
+	if (!r)
+		return -EINVAL;
+	if (r->revoked)
+		return -ESTALE;
+	rc = check_ring_bounds(r, NULL, NULL);
+	if (rc)
+		return rc;
+	if (load_acq_u32(&r->cq->flags) & UP_RING_OVERFLOW) {
+		r->st.overflows++;
+		return up_ring_resync(r, epoch_out);
+	}
+	rc = drain_batches(r, false, NULL);
+	if (rc)
+		return rc;
+
+	rc = call_refresh(r);
+	if (rc == -ENOSPC || (load_acq_u32(&r->cq->flags) & UP_RING_OVERFLOW)) {
+		r->st.overflows++;
+		return up_ring_resync(r, epoch_out);
+	}
+	if (rc < 0) {
+		if (rc == -ESTALE) {
+			r->revoked = true;
+			r->st.revokes++;
+		}
+		return rc;
+	}
+	r->st.refreshes++;
+
+	rc = drain_batches(r, false, &got);
+	if (rc)
+		return rc;
+	if (!got) {
+		r->st.proto_errors++;
+		return -EPROTO;
+	}
+	if (epoch_out)
+		*epoch_out = r->epoch;
+	return 0;
+}
+
+int up_ring_on_readable(struct up_ring_client *r, struct up_mglru_epoch *epoch_out,
+			bool *updated_out)
+{
+	uint32_t cq_tail, flags;
+	int revents = 0, rc;
+	bool got = false;
+
+	if (updated_out)
+		*updated_out = false;
+	if (!r)
+		return -EINVAL;
+	if (r->revoked)
+		return -ESTALE;
+	rc = check_ring_bounds(r, &cq_tail, NULL);
+	if (rc)
+		return rc;
+	rc = call_poll_revents(r, &revents);
+	if (rc)
+		return rc;
+	if (revents & POLLNVAL)
+		return -EBADF;
+	if (revents & POLLHUP) {
+		r->revoked = true;
+		r->st.revokes++;
+		return -ESTALE;
+	}
+	flags = load_acq_u32(&r->cq->flags);
+	if (flags & UP_RING_OVERFLOW) {
+		r->st.overflows++;
+		rc = up_ring_resync(r, epoch_out);
+		if (!rc && updated_out)
+			*updated_out = true;
+		return rc;
+	}
+	if (revents & POLLERR) {
+		r->revoked = true;
+		r->st.revokes++;
+		return -ESTALE;
+	}
+	if (cq_tail != r->cq_head) {
+		rc = drain_batches(r, false, &got);
+		if (rc)
+			return rc;
+		if (got) {
+			if (epoch_out)
+				*epoch_out = r->epoch;
+			if (updated_out)
+				*updated_out = true;
+		}
+		return 0;
+	}
+
+	/* Readable wakeup with no CQ events indicates a kernel state/generation
+	 * change requiring an immediate REFRESH. */
+	r->st.empty_wakeups++;
+	rc = up_ring_refresh(r, epoch_out);
+	if (!rc && updated_out)
+		*updated_out = true;
+	return rc;
+}
+
+int up_ring_get_epoch(const struct up_ring_client *r, struct up_mglru_epoch *epoch_out)
+{
+	if (!r || !epoch_out)
+		return -EINVAL;
+	if (r->revoked)
+		return -ESTALE;
+	if (!r->have_epoch)
+		return -EAGAIN;
+	*epoch_out = r->epoch;
+	return 0;
+}
+
+int up_ring_lookup_pa(const struct up_ring_client *r, uint64_t phys_addr,
+		      uint16_t *slot_out)
+{
+	uint64_t aligned;
+	int32_t slot;
+
+	if (!r || !slot_out)
+		return -EINVAL;
+	if (r->revoked)
+		return -ESTALE;
+	aligned = phys_addr & ~((uint64_t)r->page_sz - 1ULL);
+	if (!aligned)
+		return -ENOENT;
+	slot = pamap_get(&r->pamap, aligned);
+	if (slot < 0)
+		return -ENOENT;
+	*slot_out = (uint16_t)slot;
+	return 0;
+}
+
+int up_ring_sq_enqueue(struct up_ring_client *r, const struct up_mglru_apply *req)
+{
+	struct up_mglru_apply clean;
+	uint32_t sq_head, i;
+	int rc;
+
+	if (!r || !req || req->reserved != 0 ||
+	    req->count < 1U || req->count > UP_MGLRU_BATCH)
+		return -EINVAL;
+	if (r->revoked)
+		return -ESTALE;
+	for (i = 0; i < req->count; i++) {
+		if (req->slot[i] >= UPR_SLOTS)
+			return -EINVAL;
+	}
+	for (; i < UP_MGLRU_BATCH; i++) {
+		if (req->slot[i] != 0)
+			return -EINVAL;
+	}
+	if (load_acq_u32(&r->cq->flags) & UP_RING_OVERFLOW)
+		return -ENOSPC;
+	rc = check_ring_bounds(r, NULL, &sq_head);
+	if (rc)
+		return rc;
+	if ((r->sq_tail - sq_head) >= UP_RING_SQ_SIZE)
+		return -EAGAIN;
+
+	memset(&clean, 0, sizeof(clean));
+	clean.seq = req->seq;
+	clean.count = req->count;
+	for (i = 0; i < req->count; i++)
+		clean.slot[i] = req->slot[i];
+
+	r->sq->cmd[r->sq_tail & (UP_RING_SQ_SIZE - 1U)] = clean;
+	r->sq_tail++;
+	store_rel_u32(&r->sq->tail, r->sq_tail);
+	r->st.sq_queued++;
+	return 0;
+}
+
+int up_ring_enter(struct up_ring_client *r, struct up_mglru_result *res_out,
+		  int *done_status_out)
+{
+	uint32_t sq_head_before, cq_tail, sq_head_after, valid_mask;
+	struct up_ring_event ev;
+	int rc;
+
+	if (!r || !res_out || !done_status_out)
+		return -EINVAL;
+	if (r->revoked)
+		return -ESTALE;
+	if (load_acq_u32(&r->cq->flags) & UP_RING_OVERFLOW) {
+		r->st.overflows++;
+		rc = up_ring_resync(r, NULL);
+		return rc < 0 ? rc : -ENOSPC;
+	}
+	rc = check_ring_bounds(r, NULL, &sq_head_before);
+	if (rc)
+		return rc;
+	if (r->sq_tail == sq_head_before)
+		return -EAGAIN;
+
+	rc = call_enter(r);
+	if (rc == -ENOSPC || (load_acq_u32(&r->cq->flags) & UP_RING_OVERFLOW)) {
+		int rrc;
+
+		r->st.overflows++;
+		rrc = up_ring_resync(r, NULL);
+		return rrc < 0 ? rrc : -ENOSPC;
+	}
+	if (rc < 0) {
+		if (rc == -ESTALE) {
+			r->revoked = true;
+			r->st.revokes++;
+		}
+		return rc;
+	}
+	r->st.enters++;
+
+	rc = check_ring_bounds(r, &cq_tail, &sq_head_after);
+	if (rc)
+		return rc;
+	if (sq_head_after != sq_head_before + 1U) {
+		r->st.proto_errors++;
+		return -EPROTO;
+	}
+	rc = drain_batches(r, true, NULL);
+	if (rc)
+		return rc;
+	if (r->cq_head == cq_tail) {
+		r->st.proto_errors++;
+		return -EPROTO;
+	}
+
+	ev = r->cq->event[r->cq_head & (UP_RING_CQ_SIZE - 1U)];
+	if (ev.op != UP_RING_DONE || ev.reserved != 0 ||
+	    ev.done.count > UP_MGLRU_BATCH) {
+		r->st.proto_errors++;
+		return -EPROTO;
+	}
+	valid_mask = ev.done.count == 32U ? 0xffffffffU :
+		     (ev.done.count ? ((1U << ev.done.count) - 1U) : 0U);
+	if (ev.done.status == 0) {
+		if (((ev.done.isolated | ev.done.pageout | ev.done.reclaimed |
+		      ev.done.recent) & ~valid_mask) != 0 ||
+		    (ev.done.reclaimed & ~ev.done.isolated) != 0 ||
+		    (ev.done.pageout & ~ev.done.isolated) != 0) {
+			r->st.proto_errors++;
+			return -EPROTO;
+		}
+	} else if (ev.done.status > 0) {
+		r->st.proto_errors++;
+		return -EPROTO;
+	}
+
+	r->cq_head++;
+	store_rel_u32(&r->sq->cq_head, r->cq_head);
+	r->st.ev_done++;
+	if (ev.done.status == 0)
+		r->st.done_ok++;
+	else
+		r->st.done_err++;
+
+	memset(res_out, 0, sizeof(*res_out));
+	res_out->seq = ev.seq;
+	res_out->count = ev.done.count;
+	if (ev.done.status == 0) {
+		res_out->isolated = ev.done.isolated;
+		res_out->pageout = ev.done.pageout;
+		res_out->reclaimed = ev.done.reclaimed;
+		res_out->recent = ev.done.recent;
+	}
+	*done_status_out = ev.done.status;
+	return 0;
+}
+
+int up_ring_apply(struct up_ring_client *r, const struct up_mglru_apply *req,
+		  struct up_mglru_result *res_out, int *done_status_out)
+{
+	int rc;
+
+	if (!r || !req || !res_out || !done_status_out)
+		return -EINVAL;
+	if (load_acq_u32(&r->cq->flags) & UP_RING_OVERFLOW) {
+		r->st.overflows++;
+		rc = up_ring_resync(r, NULL);
+		return rc < 0 ? rc : -ENOSPC;
+	}
+	rc = up_ring_sq_enqueue(r, req);
+	if (rc)
+		return rc;
+	return up_ring_enter(r, res_out, done_status_out);
+}
+
+const struct up_ring_stats *up_ring_get_stats(const struct up_ring_client *r)
+{
+	return r ? &r->st : NULL;
+}
