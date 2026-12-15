@@ -50,3 +50,16 @@ python3 -B check_inline.py "$candidate" > inline.json
 - workingset_eviction 和 workingset_refault 各有兩處對 upager_native 的直接呼叫。物件與最終核心的相對偏移、目標、附近 ID 7 或 8 和動作立即數吻合。shrink_node 與 balance_pgdat 的特化版本只保留 ID 線索，參數位置可能已變。
 - lru_gen_seq_write 可核對至 try_to_inc_max_seq 及 evict_folios 的直接呼叫。它們提供同一路徑上的其他位置，未還原缺少的中間函式。
 - NUMA 與 JUMP_LABEL 均未啟用。標頭依賴、條件宣告與 lru_gen_caps 資料引用都不足以判斷執行時的分支選擇。
+
+## 同物件編譯紀錄補查
+
+在 G78 的既有編譯參數下加開 GCC 內聯、最佳化及最終 RTL 紀錄。兩個目錄各自重編 vmscan、page_alloc、workingset，三個物件均逐位元組吻合。內聯提示與原始樹輸出一致。RTL 內含編譯器宣告物件的執行期位址，僅將這些位址正規化後，兩次輸出一致。
+
+以下分類只解釋先前缺獨立符號的 21 組假設。計數優先歸到目標內聯，避免雙端內聯重算。
+
+- 11 組目標內聯，涵蓋 kswapd_shrink_node、shrink_zones、shrink_node_memcgs、lru_gen_shrink_node、lru_gen_age_node、run_cmd、run_aging、run_eviction、up_classic_scope 與 workingset 的兩個 MGLRU helper。三組兩端都被內聯。
+- 6 組呼叫端內聯，仍能在最終 RTL 找到對下游的呼叫。vmscan.c 第 7007、6398 行抵達 shrink_node，第 6118 行抵達 shrink_lruvec，第 5559、5581 行分別抵達 try_to_inc_max_seq、evict_folios。page_alloc.c 第 4483 行由 __perform_reclaim 呼叫 try_to_free_pages。
+- 1 組原始直呼假設須撤回。__alloc_pages_direct_reclaim 在 page_alloc.c 第 4510 行經 __perform_reclaim 才抵達 try_to_free_pages。編譯後兩層都併入配置慢路徑。
+- 3 組受 NUMA 關閉影響。配置路徑的節點回收條件為假且只剩替代函式，兩個節點回收替代函式互不相呼，reclaim_store 路徑被條件編譯排除。
+
+這些編譯證據不能證明某個負載實際走過分支，亦不能把內聯位置算成新增的獨立探針或正式 A1P 覆蓋。
