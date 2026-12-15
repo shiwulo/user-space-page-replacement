@@ -56,10 +56,77 @@ def fixture(mode="paced", cold=0, *, progress=(0, 0, 3, 18), scan=71, returned=4
         rows += [PATH + "ub_ring_enter sample=2 route=drain seq=5 count=32 rc=0 "
                  "isolated=ffffffff freed=ffffffff",
                  RING + "9 tid=78 cgid=80 op=122 seq=5 rc=0"]
+    if mode in ("four", "steady"):
+        # Use the second wave as a template. Each trace site has a distinct
+        # sample counter: two claims, three ring operations, one of each other.
+        second = rows[rows.index(rearm[-3]):]
+        for wave, seq, claims, ring in ((3, 6, (5, 6), (10, 11, 12)),
+                                        (4, 7, (7, 8), (13, 14, 15))):
+            numbers = dict(zip((2, 3, 4, 7, 8, 9), (wave, *claims, *ring)))
+            for row in second:
+                if row == "UP_CHOICE wave=2":
+                    rows.append(f"UP_CHOICE wave={wave}")
+                else:
+                    head, value = row.split("sample=")
+                    old, tail = value.split(" ", 1)
+                    rows.append(f"{head}sample={numbers[int(old)]} " + tail.replace("seq=5", f"seq={seq}"))
     return rows, mode, cold, 80
 
 
 class WaveTraceTest(TestCase):
+    def test_four_charges(self):
+        for cold in (0, 1):
+            for mode in ("four", "steady"):
+                args = fixture(mode, cold, margin=7, result="stock")
+                self.assertEqual(verify_wave_trace(*args), ((0, 0, 32),)*4)
+                self.assertEqual(sum(s.startswith(RING) for s in args[0]), 15)
+                short, *_ = fixture("paced", cold)
+                with self.assertRaises(ValueError):
+                    verify_wave_trace([s.replace("mode=paced", "mode="+mode) for s in short], *args[1:])
+
+    def test_later_ownership_and_settlement(self):
+        rows, *args = fixture("steady", 1)
+        for key, old, new in (
+                ("wave=3", "wave=3", "wave=2"), ("wave=4", "wave=4", "wave=3"),
+                ("sample=10 tid=", "tid=78", "tid=80"),
+                ("sample=13 tid=", "cgid=80", "cgid=79"),
+                ("sample=14 tid=", "op=136", "op=119"),
+                ("sample=15 tid=", "seq=7", "seq=6"),
+                ("sample=5 route=claim", "sent=ffffffff", "sent=00000000"),
+                ("sample=6 route=claim", "freed=ffffffff", "freed=fffffffe"),
+                ("sample=4 route=arm", "posted=2", "posted=1"),
+                ("sample=7 route=claim", "scanned=32", "scanned=31"),
+                ("sample=4 route=pair", "prefix=32", "prefix=31"),
+                ("sample=8 route=claim", "seq=7", "seq=6"),
+                ("sample=4 route=direct", "prior=0", "prior=32"),
+                ("sample=4 route=charge", "returned=32", "returned=64"),
+                ("inactive sample=4", "scan=0", "scan=1"),
+                ("branch sample=3", "tid=72", "tid=78"),
+                ("end sample=4", "result=charged", "result=failed"),
+                ("sample=4 route=drain", "freed=ffffffff", "freed=00000000")):
+            i = next(i for i, s in enumerate(rows) if key in s)
+            bad = rows.copy()
+            bad[i] = bad[i].replace(old, new)
+            self.assertNotEqual(bad, rows)
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                verify_wave_trace(bad, *args)
+
+    def test_four_op_limits_and_order(self):
+        rows, *args = fixture("four")
+        extra = RING + "16 tid=78 cgid=80 op=115 seq=8 rc=0"
+        for bad in (rows + [extra], rows[:-1] + [extra], rows + stack(CLAIM)):
+            with self.assertRaises(ValueError):
+                verify_wave_trace(bad, *args)
+        start = next(i for i, row in enumerate(rows) if row.startswith(RING + "10 "))
+        for i in range(start, len(rows)):
+            for bad in (rows[:i]+rows[i+1:], rows[:i+1]+rows[i:]):
+                with self.subTest(line=i), self.assertRaises(ValueError):
+                    verify_wave_trace(bad, *args)
+            bad = rows.copy()
+            bad[i-1], bad[i] = bad[i], bad[i-1]
+            with self.subTest(swap=i), self.assertRaises(ValueError):
+                verify_wave_trace(bad, *args)
+
     def test_charges(self):
         pair = (0, 0, 32)
         for cold in (0, 1):

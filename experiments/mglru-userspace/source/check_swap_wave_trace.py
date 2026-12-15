@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0
-"""Verify two direct charges and their deferred swap completions after dump_boot()."""
+"""Verify two or four direct charges and deferred swap completions after dump_boot()."""
 import re
 
 from check_access import MASK, require
@@ -9,8 +9,10 @@ from check_charge_decision import ARM, BRANCH, CHARGE, CLAIM, DIRECT, LIMIT, _st
 
 def verify_wave_trace(dump, mode, cold, cgid):
     """Return (native scans, native steals, direct return) for each fault."""
-    require(mode in ("paced", "early", "burst") and type(cold) is int and cold in (0, 1)
+    require(mode in ("paced", "early", "burst", "four", "steady")
+            and type(cold) is int and cold in (0, 1)
             and type(cgid) is int and 1 < cgid <= MASK, "invalid wave inputs")
+    waves = 4 if mode in ("four", "steady") else 2
     commands = [i for i, row in enumerate(dump) if row.startswith("Kernel command line:")]
     events = [i for i, row in enumerate(dump) if re.search(r"UP_[A-Z]", row)
               and not row.startswith("UP_PATH_BOOT ") and row != "UP_ACCESS_END"]
@@ -35,22 +37,28 @@ def verify_wave_trace(dump, mode, cold, cgid):
     take(PREFIX + f"enabled=1 limit={LIMIT}")
     ring = "vmscan: UP_CHARGE ring sample="
     daemon = take(ring + rf"1 tid=([1-9]\d*) cgid={cgid} op=115 seq=1 rc=0")[1]
+    operations = 1
 
-    def ioctl(sample, op, seq):
-        take(ring + f"{sample} tid={daemon} cgid={cgid} op={op} seq={seq} rc=0")
+    def ioctl(op, seq):
+        nonlocal operations
+        operations += 1
+        # Four waves consume 15 of the 16 printk slots. At saturation
+        # an unobserved operation could follow the last visible record.
+        require(operations < LIMIT, "saturated ring trace")
+        take(ring + f"{operations} tid={daemon} cgid={cgid} op={op} seq={seq} rc=0")
 
     def arm(n):
         take(PREFIX + f"fn=ub_ring_ioctl sample={n} route=arm op=136 posted=2 rc=0",
              ARM if n == 1 else (), daemon)
-        ioctl(5 if n == 1 else 8, 136, n+3)
+        ioctl(136, n+3)
 
     def drain(n):
         take(PREFIX + f"fn=ub_ring_enter sample={n} route=drain seq={n+3} count=32 rc=0 "
              "isolated=ffffffff freed=ffffffff", ARM if n == 1 else (), daemon)
-        ioctl(6 if n == 1 else 9, 122, n+3)
+        ioctl(122, n+3)
 
     for seq in range(2, 5):
-        ioctl(seq, 115, seq)
+        ioctl(115, seq)
     arm(1)
     worker = take(rf"UP_CHOICE mode={mode} cold={cold} cgid={cgid} tid=([1-9]\d*)")[1]
     require(worker != daemon and max(int(worker), int(daemon)) < 1 << 31, "invalid wave threads")
@@ -105,21 +113,21 @@ def verify_wave_trace(dump, mode, cold, cgid):
         take(f"UP_CHARGE end sample={n} {owner} result=(stock|charged)")
         return scan, stolen, returned
 
-    claim(1)
-    first = charge(1, True)
-    if mode == "burst":
-        take("UP_CHOICE wave=2")
-        second = charge(2, False, misses())
-    drain(1)
-    ioctl(7, 115, 5)
-    arm(2)
-    if mode == "burst":
-        # The offer arrived after the second charge and was canceled unused.
-        ioctl(9, 119, 5)
-    else:
-        take("UP_CHOICE wave=2")
-        claim(2)
-        second = charge(2, True)
-        drain(2)
-    require(pos + 1 == len(events), "extra wave trace events")
-    return first, second
+    results = []
+    for n in range(1, waves+1):
+        if n > 1:
+            ioctl(115, n+3)
+            arm(n)
+            if mode == "burst":
+                # The second offer arrived after the fault and was canceled unused.
+                ioctl(119, n+3)
+                break
+            take(f"UP_CHOICE wave={n}")
+        claim(n)
+        results.append(charge(n, True))
+        if mode == "burst":
+            take("UP_CHOICE wave=2")
+            results.append(charge(2, False, misses()))
+        drain(n)
+    require(operations == 3 + 3*waves and pos + 1 == len(events), "unexpected wave trace length")
+    return tuple(results)

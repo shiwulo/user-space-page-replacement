@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0
-"""Replay both anonymous/file offers and their ordered receipts in one daemon."""
+"""Replay consecutive anonymous/file offers and ordered receipts in one daemon."""
 import re
 
 from check_access import MASK, SLOT, csv, draw, require
+
+# Paired offers and DRAIN delay in milliseconds.
+CASES = {"burst": (2, 300), "early": (2, 25), "paced": (2, 300),
+         "four": (4, 25), "steady": (4, 300)}
 
 
 def _receipts(epoch, anon, files, canceled):
@@ -34,11 +38,12 @@ def _receipts(epoch, anon, files, canceled):
 def verify_wave_daemon(lines, mode, cold, native_file_mask):
     """Check stderr followed by stdout. Return offered masks, including canceled ones.
 
-    The caller establishes native file losses separately from the two snapshots.
-    All four return masks use page numbers within their respective 256-page mapping.
+    The caller establishes native file losses separately from the snapshots.
+    Each offer returns anonymous then file masks relative to the 256-page mappings.
     """
-    require(mode in ("burst", "early", "paced") and type(cold) is int and cold in (0, 1),
+    require(isinstance(mode, str) and mode in CASES and type(cold) is int and cold in (0, 1),
             "invalid wave case")
+    waves, delay = CASES[mode]
     burst = mode == "burst"
     require(type(native_file_mask) is int and 0 <= native_file_mask < 1 << 256
             and bool(native_file_mask) == burst, "unexpected native file losses")
@@ -49,55 +54,72 @@ def verify_wave_daemon(lines, mode, cold, native_file_mask):
     lost_hot = lost - len(native_cold)
     stderr = []
     stdout = ["READY status=ok window=4 ring_fd=3 interval_ms=250 hold_ms=3000 swappiness=201 "
-              f"batch=32 slots=16384 mode=anon drain=1 drain_ms={25 if mode == 'early' else 300} "
-              "swap_file=32"]
+              f"batch=32 slots=16384 mode=anon drain=1 drain_ms={delay} swap_file=32"]
     masks = []
     anon_pool, file_pool = pool.copy(), pool.copy()
-    for epoch, status in enumerate(("warmup", "warmup", "need_aging", "ok", "ok"), 1):
-        first, last = epoch == 1, epoch == 5
-        young = 512 if first else 256 - (lost_hot if last else 0)
-        unknown = 64 + lost if last else 0
+    states = ("warmup", "warmup", "need_aging") + ("ok",)*waves
+    for epoch, status in enumerate(states, 1):
+        first = epoch == 1
+        removed = 128 - len(anon_pool)
+        invalidated = lost if epoch == 5 else 0
+        young = 512 if first else 256 - (lost_hot if epoch == 5 else 0)
+        unknown = 2*removed + invalidated
         # ACCESS_SAMPLE.available counts only the anonymous target type.
         stderr.append(f"ACCESS_SAMPLE source=pte epoch={epoch} young={young} unknown={unknown} "
                       f"fresh={512 if first else 0} available={0 if first else len(anon_pool)} "
                       "missed=0 gap=0 overflows=0 refaults=0")
-        generation = max(0, epoch-3)
-        minimum = 2 if epoch >= 3 else 0
+        # Only epochs 4 and 5 age the window. The last full selection
+        # advances both minima past the exhausted generations after nomination.
+        aged = int(epoch in (4, 5))
+        max_seq = min(5, max(3, epoch))
+        min_anon = 2 if epoch >= 3 else 0
+        min_file = max_seq-3
         picks = "-"
-        if generation:
+        if status == "ok":
             ordered = []
             for kind, candidates in enumerate((anon_pool, file_pool)):
                 seed = 159 + 2*(epoch-4) + kind
                 n = len(candidates)
-                chosen = draw(candidates, seed, 32)
+                if epoch == 7:
+                    # order_candidates sorts by score then cookie. With no
+                    # split at the cutoff, rd_log_tie still records its seed.
+                    require(n == 32, "incomplete final cold group")
+                    chosen = sorted(candidates)
+                    tie = drawn = 0
+                else:
+                    chosen = draw(candidates, seed, 32)
+                    tie, drawn = n, 32
                 stderr.append(f"ACCESS_TIE source=pte epoch={epoch} seed={seed} type={kind} "
-                              f"generation={generation if kind else 2} scanned={n} tie={n} "
-                              "drawn=32 nominated=32 budget=32")
+                              f"generation={min_file if kind else min_anon} scanned={n} tie={tie} "
+                              f"drawn={drawn} nominated=32 budget=32")
                 masks.append(sum(1 << i for i in chosen))
                 ordered.append(csv(kind*SLOT + i for i in chosen))
                 candidates.difference_update(chosen)
-            if not last:
+            if epoch == 4:
                 require(native_cold <= file_pool, "native losses overlap first file DONE")
                 file_pool.difference_update(native_cold)
+            if epoch == 7:
+                min_anon = min_file = max_seq-1
             picks = ",".join(ordered)
         stdout.append(f"SAMPLE status=ok errno=0 sample={epoch} epoch={epoch} nid=0 full={int(first)} "
-                      f"anon_pages=256 file_pages=256 anon_present={224 if last else 256} "
-                      f"file_present={224-lost if last else 256} young={young} "
-                      f"invalidated={lost if last else 0} tracked={512-unknown} gap=0 "
-                      f"aged={int(bool(generation))} max_seq={3+generation} min_anon={minimum} "
-                      f"min_file={generation} nr_gens={4+generation-minimum} "
-                      f"picks={64 if generation else 0} slots={picks} upm={status}")
-        if generation:
-            stdout.extend(_receipts(epoch, *ordered, canceled=last and burst))
+                      f"anon_pages=256 file_pages=256 anon_present={256-removed} "
+                      f"file_present={256-removed-invalidated} young={young} "
+                      f"invalidated={invalidated} tracked={512-unknown} gap=0 "
+                      f"aged={aged} max_seq={max_seq} min_anon={min_anon} "
+                      f"min_file={min_file} nr_gens={max_seq-min_anon+1} "
+                      f"picks={64 if status == 'ok' else 0} slots={picks} upm={status}")
+        if status == "ok":
+            stdout.extend(_receipts(epoch, *ordered, canceled=epoch == 5 and burst))
 
     expected = stderr + stdout
     require(len(lines) == len(expected) + 1, "missing or extra wave daemon record")
     for i, row in enumerate(expected):
         require(lines[i] == row, f"incorrect {row.split()[0]} at wave daemon line {i+1}")
-    runs = 1 if burst else 2
+    runs = waves - int(burst)
     # Empty polling wakeups are scheduling-dependent. All settlement counts are exact.
-    end = re.fullmatch(r"EXIT status=ok reason=max_dones samples=5 armed=4 dones=4 "
-                       rf"canceled={4-2*runs} confirmed={64*runs} rejected={128-64*runs} "
+    end = re.fullmatch(rf"EXIT status=ok reason=max_dones samples={len(states)} "
+                       rf"armed={2*waves} dones={2*waves} canceled={2*int(burst)} "
+                       rf"confirmed={64*runs} rejected={64*int(burst)} "
                        r"resets=0 resyncs=0 empty_wakeups=(0|[1-9][0-9]{0,19}) "
                        rf"charge_confirmed={32*runs} drain_runs={runs} drain_confirmed={32*runs} "
                        r"drain_unreclaimed=0", lines[-1])

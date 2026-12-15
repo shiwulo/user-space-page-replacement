@@ -88,16 +88,20 @@ static int file_spare(const char *mode)
 	return !strcmp(mode, "idlefile") || !strcmp(mode, "rescue") || !strcmp(mode, "dual");
 }
 
-static int two_waves(const char *mode)
+static unsigned int wave_count(const char *mode)
 {
-	return !strcmp(mode, "burst") || !strcmp(mode, "paced") || !strcmp(mode, "early");
+	if (!strcmp(mode, "four") || !strcmp(mode, "steady"))
+		return 4;
+	if (!strcmp(mode, "burst") || !strcmp(mode, "paced") || !strcmp(mode, "early"))
+		return 2;
+	return 1;
 }
 
 static int file_pool(const char *mode)
 {
 	return !strcmp(mode, "base") || !strcmp(mode, "half") ||
 	       !strcmp(mode, "full") || !strcmp(mode, "touch") || file_spare(mode) ||
-	       two_waves(mode);
+	       wave_count(mode) > 1;
 }
 
 static pid_t launch(int ring, const char *mode)
@@ -117,11 +121,14 @@ static pid_t launch(int ring, const char *mode)
 	CHECK(freopen("/dev/null", "r", stdin));
 	CHECK(freopen("/daemon.out", "w", stdout));
 	CHECK(freopen("/daemon.err", "w", stderr));
-	if (two_waves(mode)) {
+	if (wave_count(mode) > 1) {
+		int early = !strcmp(mode, "early") || !strcmp(mode, "four");
+
 		execl("/bin/upager-ringd", "upager-ringd", "--ring-fd", "3", "--mode", "anon",
-		      "--drain-ms", !strcmp(mode, "early") ? "25" : "300",
+		      "--drain-ms", early ? "25" : "300",
 		      "--batch", "32", "--swappiness", "201", "--interval-ms", "250",
-		      "--hold-ms", "3000", "--tie-seed", "159", "--max-dones", "4",
+		      "--hold-ms", "3000", "--tie-seed", "159",
+		      "--max-dones", wave_count(mode) == 4 ? "8" : "4",
 		      "--max-samples", "8", "--swap-file", "32", (char *)NULL);
 		_exit(127);
 	}
@@ -263,15 +270,30 @@ static void pressure_wave(int events, unsigned long before, unsigned char *press
 	CHECK(max_events(events) == before + 1);
 }
 
+/* Each charge has a before/after pair. Keep the last two positions for
+ * the final DRAIN and readback regardless of the number of charges.
+ */
+enum { MAX_WAVES = 4, MAX_STAGES = 2 * MAX_WAVES + 2 };
+static const char *const labels[] = {
+	"before", "charge", "next", "second", "next3", "third", "next4", "fourth",
+};
+
+struct wave {
+	uint64_t gap, duration;
+	unsigned int written;
+};
+
 static int worker(int rx, int tx, const char *mode, unsigned cold)
 {
-	struct stage stages[6];
+	struct stage stages[MAX_STAGES];
+	struct wave times[MAX_WAVES] = { 0 };
 	struct stat st;
 	char marker[128];
 	cpu_set_t cpus;
 	unsigned base = cold * 128;
 	int dual = !strcmp(mode, "dual");
-	int waves = two_waves(mode);
+	unsigned int waves = wave_count(mode);
+	unsigned int gap = (!strcmp(mode, "paced") || !strcmp(mode, "steady")) ? 800 : 100;
 	int touch = !strcmp(mode, "touch") || !strcmp(mode, "rescue") || dual;
 	unsigned resumed = !!strcmp(mode, "idle") + !strcmp(mode, "both") + touch + dual;
 	unsigned char *scratch = guarded(PAGE);
@@ -309,7 +331,7 @@ static int worker(int rx, int tx, const char *mode, unsigned cold)
 			late = now() - start;
 		}
 		/* Fixed offsets are independent of both ring memory and stdout. */
-		if (!waves && ms >= 1100 && ms < 1170) {
+		if (waves == 1 && ms >= 1100 && ms < 1170) {
 			if (resumed)
 				(void)((volatile unsigned char *)anon)[(base + 101) * PAGE];
 			if (touch) {
@@ -327,36 +349,37 @@ static int worker(int rx, int tx, const char *mode, unsigned cold)
 	CHECK(!max_events(events));
 	tell(tx, 'B');
 	expect(rx, 'G');
-	uint64_t begin = now();
-	unsigned written = 0;
-	pressure_wave(events, 0, pressure, &written);
-	uint64_t finish = now(), elapsed = finish - begin;
-	uint64_t second = 0, second_elapsed = 0;
-	unsigned int first = written;
-	capture(&stages[1], pm, anon, file);
-	tell(tx, 'C');
-	expect(rx, 'G');
-	if (waves) {
-		unsigned int gap = !strcmp(mode, "paced") ? 800 : 100;
+	uint64_t finish = start;
+	unsigned int written = 0;
 
-		for (unsigned int ms = 10; ms < gap; ms += 10) {
-			until(finish + ms * MS);
-			warm_pair(anon, file, base);
+	for (unsigned int i = 0; i < waves; i++) {
+		unsigned int prior = written;
+		uint64_t begin;
+
+		if (i) {
+			for (unsigned int ms = 10; ms < gap; ms += 10) {
+				until(finish + ms * MS);
+				warm_pair(anon, file, base);
+			}
+			until(finish + gap * MS);
+			capture(&stages[2 * i], pm, anon, file);
+			tell(tx, 'N');
+			expect(rx, 'G');
+			snprintf(marker, sizeof(marker), "<6>UP_CHOICE wave=%u", i + 1);
+			CHECK(!control("/dev/kmsg", marker));
 		}
-		until(finish + gap * MS);
-		capture(&stages[4], pm, anon, file);
-		tell(tx, 'N');
-		expect(rx, 'G');
-		CHECK(!control("/dev/kmsg", "<6>UP_CHOICE wave=2"));
-		second = now();
-		pressure_wave(events, 1, pressure, &written);
-		second_elapsed = now() - second;
-		capture(&stages[5], pm, anon, file);
-		tell(tx, 'S');
+		begin = now();
+		times[i].gap = begin - finish;
+		pressure_wave(events, i, pressure, &written);
+		finish = now();
+		times[i].duration = finish - begin;
+		times[i].written = written - prior;
+		capture(&stages[2 * i + 1], pm, anon, file);
+		tell(tx, 'C');
 		expect(rx, 'G');
 	}
 	int rc = wait_child(daemon);
-	capture(&stages[2], pm, anon, file);
+	capture(&stages[2 * waves], pm, anon, file);
 	tell(tx, 'D');
 	expect(rx, 'G');
 
@@ -367,20 +390,22 @@ static int worker(int rx, int tx, const char *mode, unsigned cold)
 	}
 	for (unsigned i = 0; i < written; i++)
 		pressure_ok &= ((volatile unsigned char *)pressure)[i * PAGE] == 1 + i % 251;
-	capture(&stages[3], pm, anon, file);
+	capture(&stages[2 * waves + 1], pm, anon, file);
 	report(&stages[0], "before");
 	printf("SWAP_PRESSURE late_ns=%" PRIu64 " resumed=%u begin_ns=%" PRIu64
-	       " pressure_ns=%" PRIu64 " written=%u\n", late, waves ? 0 : resumed, begin - start,
-	       elapsed, first);
+	       " pressure_ns=%" PRIu64 " written=%u\n", late, waves > 1 ? 0 : resumed,
+	       times[0].gap, times[0].duration, times[0].written);
 	report(&stages[1], "charge");
-	if (waves) {
-		report(&stages[4], "next");
-		printf("SWAP_SECOND gap_ns=%" PRIu64 " pressure_ns=%" PRIu64 " written=%u\n",
-		       second - finish, second_elapsed, written - first);
-		report(&stages[5], "second");
+	for (unsigned int i = 1; i < waves; i++) {
+		static const char *const names[] = { NULL, "SECOND", "THIRD", "FOURTH" };
+
+		report(&stages[2 * i], labels[2 * i]);
+		printf("SWAP_%s gap_ns=%" PRIu64 " pressure_ns=%" PRIu64 " written=%u\n",
+		       names[i], times[i].gap, times[i].duration, times[i].written);
+		report(&stages[2 * i + 1], labels[2 * i + 1]);
 	}
-	report(&stages[2], "drain");
-	report(&stages[3], "readback");
+	report(&stages[2 * waves], "drain");
+	report(&stages[2 * waves + 1], "readback");
 	printf("SWAP_READBACK data_ok=%d pressure_ok=%d daemon_rc=%d\n", data_ok, pressure_ok, rc);
 	fflush(stdout);
 	tell(tx, 'R');
@@ -406,20 +431,23 @@ static unsigned long metric(const char *path, const char *key)
 	return value;
 }
 
-static int supervise(int rx, int tx, pid_t owner, int waves)
+static int supervise(int rx, int tx, pid_t owner, unsigned int waves)
 {
-	static const char *const names[] = { "before", "charge", "next",
-					    "second", "drain", "settled" };
 	static const char *const keys[] = { "current", "swap", "swapcached", "pswpout",
 					   "pswpin", "pgscan_direct", "pgsteal_direct",
 					   "max", "oom", "oom_kill" };
-	unsigned long values[6][10];
+	unsigned long values[MAX_STAGES][10];
+	unsigned int drain = 2 * waves;
 
-	for (int i = 0; i < 6; i++) {
-		if (!waves && (i == 2 || i == 3))
-			continue;
-		expect(rx, "BCNSDR"[i]);
-		if (i == 5)
+	for (unsigned int i = 0; i < drain + 2; i++) {
+		/* The first baseline precedes the limit. Later ones sample the
+		 * same cgroup and limit just before the next fault sequence.
+		 */
+		if (i >= drain)
+			expect(rx, "DR"[i - drain]);
+		else
+			expect(rx, !i ? 'B' : "NC"[i % 2]);
+		if (i > drain)
 			until(now() + 500 * MS);
 		values[i][0] = metric(CG "memory.current", NULL);
 		values[i][1] = metric(CG "memory.swap.current", NULL);
@@ -431,16 +459,16 @@ static int supervise(int rx, int tx, pid_t owner, int waves)
 			snprintf(limit, sizeof(limit), "%lu", values[i][0] + HEADROOM * PAGE);
 			CHECK(!control(CG "memory.swap.max", "max"));
 			CHECK(!control(CG "memory.max", limit));
-		} else if (i == 4) {
+		} else if (i == drain) {
 			CHECK(!control(CG "memory.max", "max"));
 		}
 		tell(tx, 'G');
 	}
 	int rc = wait_child(owner);
-	for (int i = 0; i < 6; i++) {
-		if (!waves && (i == 2 || i == 3))
-			continue;
-		printf("SWAP_MEM stage=%s", names[i]);
+	for (unsigned int i = 0; i < drain + 2; i++) {
+		const char *name = i < drain ? labels[i] : i == drain ? "drain" : "settled";
+
+		printf("SWAP_MEM stage=%s", name);
 		for (int n = 0; n < 10; n++)
 			printf(" %s=%lu", keys[n], values[i][n]);
 		putchar('\n');
@@ -466,5 +494,5 @@ int main(int argc, char **argv)
 	}
 	close(request[1]);
 	close(reply[0]);
-	return supervise(request[0], reply[1], owner, two_waves(argv[1]));
+	return supervise(request[0], reply[1], owner, wave_count(argv[1]));
 }

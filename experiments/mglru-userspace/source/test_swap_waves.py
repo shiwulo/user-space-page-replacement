@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0
-"""Two charges, independently sampled caches, lagging cgroup counters and final readback."""
+"""Repeated charges, independent cache samples, lagging counters and final readback."""
 from unittest import TestCase, main
 
-from check_swap_waves import MODES, matrix, verify
+from check_swap_waves import FOUR, MODES, matrix, verify
 from check_wave_daemon import verify_wave_daemon
 from test_swap_choice import arrays
 from test_wave_daemon import fixture
@@ -37,6 +37,44 @@ def records(mode="early", cold=1):
     lines.extend(daemon)
     lines.append(f"END swap-{mode}{cold} 0")
     return lines, mode, cold, trace
+
+
+def complete_records(mode="four", cold=0):
+    """Four successful pairs, with the previous swapcache drained before each fault."""
+    if mode in MODES:
+        return records(mode, cold)
+    daemon, _, _, native = fixture(mode, cold)
+    masks = verify_wave_daemon(daemon, mode, cold, native)
+    names = ("before", "charge", "next", "second", "next3", "third", "next4", "fourth")
+    lines = [f"SWAP_SETUP mode={mode} cold={cold} seed=159 cgid=14 pages=256"]
+    gap = 800 if mode == "steady" else 100
+    anon = files = 0
+    for i in range(4):
+        lines.append(arrays(names[2*i], anon, anon, files))
+        if i:
+            lines.append(f"SWAP_{names[2*i+1].upper()} gap_ns={gap+i}000000 "
+                         "pressure_ns=4000000 written=64")
+        else:
+            lines.append("SWAP_PRESSURE late_ns=1100000000 resumed=0 begin_ns=1200500000 "
+                         "pressure_ns=4000000 written=45")
+        # The latest 32 swap PTEs still have cache until their own DRAIN.
+        pending = masks[2*i]
+        files |= masks[2*i+1]
+        lines.append(arrays(names[2*i+1], anon | pending, anon, files))
+        anon |= pending
+    lines.extend((arrays("drain", anon, anon, files), arrays("readback"),
+                  "SWAP_READBACK data_ok=1 pressure_ok=1 daemon_rc=0"))
+    for i, name in enumerate(names + ("drain", "settled")):
+        charges = min(4, (i+1)//2)
+        n = 32*charges
+        # rstat can still report the last cached batch after mincore shows it gone.
+        cached = 32 if 0 < i < 9 else 0
+        lines.append(f"SWAP_MEM stage={name} current=2351104 swap={4096*n if i < 9 else 0} "
+                     f"swapcached={4096*cached} pswpout={n} pswpin={128 if i == 9 else 0} "
+                     f"pgscan_direct={2*n} pgsteal_direct={n} max={charges} oom=0 oom_kill=0")
+    lines.extend(daemon)
+    lines.append(f"END swap-{mode}{cold} 0")
+    return lines, mode, cold, ((0, 0, 32),)*4
 
 
 class TwoWaves(TestCase):
@@ -95,6 +133,86 @@ class TwoWaves(TestCase):
             lines[i] = lines[i].replace(f"{before:064x}", f"{after:064x}")
         with self.assertRaisesRegex(ValueError, "per-page"):
             verify(lines, mode, cold, trace)
+
+
+class FourWaves(TestCase):
+    def test_reversal_and_repeat(self):
+        runs = []
+        for cold in (0, 1, 0, 1):
+            for mode in FOUR:
+                gaps, native, picks = verify(*complete_records(mode, cold))
+                base = 800 if mode == "steady" else 100
+                self.assertEqual(gaps, [(base+i)*1000000 for i in (1, 2, 3)])
+                self.assertEqual(native, 0)
+                self.assertEqual(len(picks), 8)
+                for kind in (0, 1):
+                    self.assertEqual(sum(picks[kind::2]), ((1 << 128)-1) << (128*cold))
+                runs.append((mode, cold, "build", len(runs), picks))
+        matrix(runs[:4])
+        matrix(runs)
+        mode, cold, _, boot, picks = runs[-1]
+        for last in ((mode, cold, "other", boot, picks), (mode, cold, "build", 3, picks),
+                     (mode, cold, "build", boot, runs[1][-1]),
+                     (mode, cold, "build", boot, picks[:-2]),
+                     (mode, cold, "build", boot, picks[:4]+picks[6:]+picks[4:6])):
+            with self.assertRaises(ValueError):
+                matrix(runs[:-1]+[last])
+        with self.assertRaises(ValueError):
+            matrix(runs[:2]+runs[2:4][::-1])
+
+    def test_late_charges_and_ledger(self):
+        for mode in FOUR:
+            lines, *args = complete_records(mode, 1)
+            gap = 800 if mode == "steady" else 100
+            for index, old, new in (
+                (8, f"gap_ns={gap+2}000000", f"gap_ns={gap+50}000000"),
+                (11, f"gap_ns={gap+3}000000", f"gap_ns={gap*1000000-1}"),
+                (8, "written=64", "written=0"), (11, "written=64", "written=384"),
+                (8, "pressure_ns=4000000", "pressure_ns=0"),
+                (11, "pressure_ns=4000000", "pressure_ns=18446744073709551615"),
+                (15, "daemon_rc=0", "daemon_rc=1"), (20, "max=2", "max=3"),
+                (21, "max=3", "max=2"), (22, "pgscan_direct=192", "pgscan_direct=193"),
+                (22, "pgsteal_direct=96", "pgsteal_direct=97"), (23, "max=4", "max=3"),
+                (23, "swap=524288", "swap=393216"), (24, "pswpin=0", "pswpin=1"),
+                (25, "pswpin=128", "pswpin=127"), (25, "pswpout=128", "pswpout=129"),
+                (25, "pgscan_direct=256", "pgscan_direct=257"),
+                (25, "pgsteal_direct=128", "pgsteal_direct=256"),
+            ):
+                changed = lines.copy()
+                self.assertIn(old, lines[index])
+                changed[index] = lines[index].replace(old, new, 1)
+                with self.subTest(mode=mode, index=index, field=old), self.assertRaises(ValueError):
+                    verify(changed, *args)
+
+    def test_wave_order_and_direct_returns(self):
+        lines, mode, cold, trace = complete_records()
+        for a, b in ((7, 10), (8, 11), (9, 12), (21, 23)):
+            bad = lines.copy()
+            bad[a], bad[b] = bad[b], bad[a]
+            with self.assertRaises(ValueError):
+                verify(bad, mode, cold, trace)
+        for wrong in (trace[:3], trace+trace[:1], trace[:2]+((0, 0, 31), (0, 0, 33)),
+                      trace[:3]+((1, 1, 32),), trace[:3]+((0, 0, 64),)):
+            with self.assertRaises(ValueError):
+                verify(lines, mode, cold, wrong)
+
+    def test_late_cache_identity(self):
+        for cold in (0, 1):
+            lines, *args = complete_records("steady", cold)
+            _, _, (a, f, b, g, c, h, d, j) = verify(lines, *args)
+            # Keep the swap PTEs, total cache residency and final union unchanged.
+            # Exchange which wave is still cached, or when the file pages left.
+            for index, row in (
+                (9, arrays("third", a | b | c, a | c, f | g | h)),
+                (9, arrays("third", a | b | c, a | b, f | g | j)),
+                (10, arrays("next4", a | b | c, a | b, f | g | h)),
+                (12, arrays("fourth", a | b | c | d, a | b | d, f | g | h | j)),
+                (13, arrays("drain", a | b | c | d, a | b | c, f | g | h | j)),
+            ):
+                bad = lines.copy()
+                bad[index] = row
+                with self.subTest(cold=cold, index=index), self.assertRaisesRegex(ValueError, "per-page"):
+                    verify(bad, *args)
 
 
 if __name__ == "__main__":
