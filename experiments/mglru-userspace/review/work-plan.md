@@ -56,7 +56,7 @@ D1–D4 是後續 /dev/upager 提案，不追加至 M1 門檻。各批次依證�
 
 ## 獨立 userspace 策略原型
 
-在 [userspace-policy 的 P1–P10 工作計畫](https://github.com/shiwulo/user-space-page-replacement/blob/aebb01f950879c606d5d8eff7572d165676a54c5/experiments/mglru-userspace/review/work-plan.md) 分別追蹤批次排序、active 降級、相鄰兩輪身分對應、匿名與檔案比例及壓力前預選。每次 guest 測量的適用範圍、失敗窗與摘要指紋收錄於[批次實驗紀錄](https://github.com/shiwulo/user-space-page-replacement/blob/aebb01f950879c606d5d8eff7572d165676a54c5/experiments/mglru-userspace/review/batch-experiments.md)。
+在 [userspace-policy 的 P1–P10 工作計畫](https://github.com/shiwulo/user-space-page-replacement/blob/053c3c8ea36a571c06bd8bd3e87ad3ec0090a11e/experiments/mglru-userspace/review/work-plan.md) 分別追蹤批次排序、active 降級、相鄰兩輪身分對應、匿名與檔案比例及壓力前預選。每次 guest 測量的適用範圍、失敗窗與摘要指紋收錄於[批次實驗紀錄](https://github.com/shiwulo/user-space-page-replacement/blob/053c3c8ea36a571c06bd8bd3e87ad3ec0090a11e/experiments/mglru-userspace/review/batch-experiments.md)。
 
 截至該版本，非 root cgroup 的指定 writer 可讓 daemon 選匿名與乾淨檔案基頁。單節點、MGLRU 關閉的獨立 guest 另外測了降低 memory.max、配置觸頂及 kswapd 的乾淨檔案頁預選，逐頁對照偏移與駐留。清單用完時仍由核心維持進展。一般系統壓力、長時間運作、多節點、髒頁與大頁的替換政策仍待驗證。
 
@@ -78,6 +78,9 @@ D1–D4 是後續 /dev/upager 提案，不追加至 M1 門檻。各批次依證�
 
 另用四類清單同時測活躍及非活躍的匿名與檔案頁。初版仍有 1024 頁匿名降級差額。接手迴圈外老化時機的選頁後，全額與半額各三次四連降均記錄 32 次迴圈外操作，分別處理 1024 與 512 頁，整段計數無額外差額。相同核心保留舊模式時仍有 1024 頁差額。核心保有觸發、上限及原生備援。固定間隔 24 次連降另經三類及四類各三次開機，分別跨四代實取 104 及 102 輪，整段仍無額外差額。另已驗最後一個 fd 關閉後舊回覆拒收及重綁。暫停 daemon 時有效票仍可消費，逾期後原生回收有進展。交接時序仍未窮盡。
 
-背景回收另測到優先級 1。2048 頁表三次都接手 14 輪，但整窗仍各有 1731 至 3313 頁額外實收。直接與背景票交叉負對照均有原生進展。另用單次 2 MiB memory.reclaim 驗證專用票，在兩節點核心分別只放一個節點的負載，兩方向各三次通過。後續在同一 cgroup 同時載入兩個節點。單票仍有原生實收，雙票兩方向各三次整窗無額外計數。兩個節點採不同匿名降級比例時，六次全額側與半額側各降級 1221 與 624 頁。同一節點兩個 sibling cgroup 另以 75% 與 50% 交替降級，六次開機十二個寫入窗皆驗證未受壓側的匿名頁表項與檔案駐留向量不變。全額側在先前測試曾耗盡票上可用名額。背景票另以第二份分配表延至 18 輪，仍有 2918 至 3161 頁原生實收，待驗補票及在途干擾。
+背景回收另測到優先級 1。2048 頁表三次都接手 14 輪，但整窗仍各有 1731 至 3313 頁額外實收。直接與背景票交叉負對照均有原生進展。另用單次 2 MiB memory.reclaim 驗證專用票，在兩節點核心分別只放一個節點的負載，兩方向各三次通過。後續在同一 cgroup 同時載入兩個節點。單票仍有原生實收，雙票兩方向各三次整窗無額外計數。兩個節點採不同匿名降級比例時，六次全額側與半額側各降級 1221 與 624 頁。同一節點兩個 sibling cgroup 另以 75% 與 50% 交替降級，六次開機十二個寫入窗皆驗證未受壓側的匿名頁表項與檔案駐留向量不變。全額側在先前測試曾耗盡票上可用名額。背景票另以第二份分配表延至 18 輪，仍有 2918 至 3161 頁原生實收，補票實驗分為兩條路徑。
+
+- 原工作集在第一波後只有 1757 頁 active file，原清單重綁三次失敗。改為每類 1024 頁後可連續兩代閒置退役，另測實際消費。
+- 同一 daemon 在兩波之間讀回並重建負載，依剩餘候選調整備用表。第 175 組三次均由第 2、5 代分別接手 18、17 輪。重新綁定有 16 至 17 次 EAGAIN，第二波仍有 3151 至 3152 頁額外實收。先前重建與觸發前回收失敗已保留。仍待持續施壓與在途干擾驗證。
 
 這些結果不修改 M0–M4 門檻。正式 B 仍未驗收，不把獨立映像結果拼入正式測量。
