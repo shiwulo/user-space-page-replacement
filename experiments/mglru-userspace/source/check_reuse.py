@@ -24,7 +24,11 @@ def read_reuse(take, g, policy):
     flags = g["anon_fifo"]
     first = min(a["taken"], 3584)
     check(len(flags) == 3584, "IA width")
-    check(bits["allow"] == set(range(1024 if policy == "bg-reuse" else 0)), "authorization")
+    eligible = [i for i, f in enumerate(flags) if f & 12 != 8]
+    expected = set(range(1024)) if policy == "bg-reuse" else set()
+    if policy == "bg-reuse-new":
+        expected = set(eligible[:1024])
+    check(bits["allow"] == expected, "authorization")
     check(bits["sent"] == {i for i in range(first) if flags[i] & 12 != 8}
           and len(bits["sent"]) == g["pageout"], "first pass")
     check(bits["reclaimed"] <= bits["isolated"] <= bits["consumed"] <= bits["saved"]

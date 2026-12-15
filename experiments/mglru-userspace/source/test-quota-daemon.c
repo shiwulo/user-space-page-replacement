@@ -16,7 +16,7 @@ static void reuse_sample(struct up_reuse_info *info, struct up_quota_result *z,
 	if (gen == 3) {
 		const unsigned file[] = {2048, 1}, anon[] = {2048, 1386, 686};
 
-		z->count = policy == BG_REUSE ? 5 : 4;
+		z->count = policy != BG_REUSE_ZERO ? 5 : 4;
 		for (unsigned i = 0; i < z->count; i++) {
 			struct up_quota_round *row = &z->rows[i];
 
@@ -44,7 +44,7 @@ static void reuse_sample(struct up_reuse_info *info, struct up_quota_result *z,
 		uint64_t bit = UINT64_C(1) << (i % 64);
 
 		info->sent[w][j] |= bit;
-		if (policy == BG_REUSE && i < 1024) {
+		if (policy != BG_REUSE_ZERO && i < 1024) {
 			info->saved[w][j] |= bit;
 			s->selected++;
 		}
@@ -56,8 +56,8 @@ static void reuse_sample(struct up_reuse_info *info, struct up_quota_result *z,
 	}
 	s->isolated = s->reclaimed = s->kswapd = s->taken;
 	s->queued = s->selected - s->taken;
-	assert(s->selected == (policy == BG_REUSE && z->count ? 1024U : 0));
-	assert(s->taken == (policy == BG_REUSE && gen == 3 ? 536U : 0));
+	assert(s->selected == (policy != BG_REUSE_ZERO && z->count ? 1024U : 0));
+	assert(s->taken == (policy != BG_REUSE_ZERO && gen == 3 ? 536U : 0));
 }
 
 static void pair_sample(enum policy policy, unsigned gen)
@@ -119,10 +119,22 @@ static void pair_sample(enum policy policy, unsigned gen)
 	}
 	for (unsigned b = 0; b <= 2048; b++)
 		assert(r.anon[b] == b && r.file[b] == b);
+	if (policy == BG_REUSE_NEW) {
+		struct up_batch_offer clean[UP_LONG_ANON_WINDOWS] = {};
+
+		for (unsigned i = 0; i < UP_LONG_ANON_WINDOWS; i++)
+			memset(clean[i].flags, UP_BATCH_UNMAPPED_SWAP, sizeof(clean[i].flags));
+		clean[6].flags[511] |= UP_BATCH_DIRTY;
+		allow_new(&buf.reuse, clean);
+		for (unsigned i = 0; i < UP_LONG_ANON_WINDOWS; i++)
+			for (unsigned j = 0; j < UP_BATCH_WORDS; j++)
+				assert(buf.reuse.allow[i][j] == (i == 6 && j == 7 ? UINT64_C(1) << 63 : 0));
+		allow_new(&buf.reuse, q);
+	}
 	if (reuse_mode(policy))
 		for (unsigned i = 0; i < UP_LONG_ANON_WINDOWS; i++)
 			for (unsigned j = 0; j < UP_BATCH_WORDS; j++)
-				assert(buf.reuse.allow[i][j] == (policy == BG_REUSE && i < 2 ? UINT64_MAX : 0));
+				assert(buf.reuse.allow[i][j] == (policy != BG_REUSE_ZERO && i < 2 ? UINT64_MAX : 0));
 	const __u16 *padding = reuse_mode(policy) ? buf.reuse.base.reserved :
 			       policy >= BG_LONG ? buf.longer.reserved : buf.pair.reserved;
 	assert(!padding[0] && !padding[1]);

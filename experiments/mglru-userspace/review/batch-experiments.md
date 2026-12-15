@@ -2228,3 +2228,16 @@ bg-refresh 沿用命令 44。當上一次回收退役時 IF 剩餘少於 IA，da
 - kswapd-bg-pairguard 符合序列 `df6d9c86a4881ad9c524c9b5aeb8c94e5bb68bda9732a668709a1aaf6cd601b2`
 - kswapd-bg-reuse 符合序列 `95f5929c37dcb017488b669abb7945d0d269af8c351e9f018418cf792d5ba4cf`
 - kswapd-bg-reuseguard 符合序列 `db942e81131938ddd3ee3726cdc482304b042c997d8d2b1c18c743c8fcf6d6fc`
+
+### P9 使用者依旗標授權（209）
+
+保持 206–208 核心和 1,024 次上限。bg-reuse-new 跳過乾淨、無映射且已有交換項目的頁，依原始順序授權前 1,024 個其餘槽。重播器獨立由旗標重建逐槽授權，42 策略的 ASan/UBSan 合成測試與 70 項離線測試通過。
+
+五次開機均可重播。三次新策略各保留 1,024 頁，實收 605、821、821 頁。第一次票外無差額，另兩次剩 203，下一輪需要 275，轉由原生路徑掃描並回收 275 頁。前綴對照保留 648、實收 536、無票外差額，零授權對照票外 686 頁。新策略確實避開 376 個可直接回收的槽，仍不能保證涵蓋整波。接著檢查尚有餘額時 daemon 停頓至過期的記帳。
+
+- 209 映像 SHA-256 `2ba04e4e9feb979f23841b4c3df4ac28d8a6da95742038c3d26d7208f3df66ce`
+- kswapd-bg-reuse-new 符合序列 `89b13a8fc013ab5944b6d2a36f7afda8a54242daa5215b4b8c2d8fc58ce7ff5c`
+- kswapd-bg-reuse-new 符合序列 `af54f3549afc4e35004e137c7aa70288804b288be9f7c2257532b729e362966d`
+- kswapd-bg-reuse-new 符合序列 `c6381ac0492132336e0ca9ef599cba739bf8191b6cdefa15c8020eb34e80b5d1`
+- kswapd-bg-reuse-zero 符合序列 `40b33e01913d4c9173a659258c2d09d0be12a00cda693ee7bb371313a8a8bf9d`
+- kswapd-bg-reuse 符合序列 `727b4cffd9e9ec8db9384955e6a141b09e428214ff1ac91100fd95fb59f52ac6`
