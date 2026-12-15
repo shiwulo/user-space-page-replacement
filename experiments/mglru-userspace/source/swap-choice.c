@@ -90,6 +90,8 @@ static int file_spare(const char *mode)
 
 static unsigned int wave_count(const char *mode)
 {
+	if (!strcmp(mode, "empty") || !strcmp(mode, "cool"))
+		return 5;
 	if (!strcmp(mode, "four") || !strcmp(mode, "steady"))
 		return 4;
 	if (!strcmp(mode, "burst") || !strcmp(mode, "paced") || !strcmp(mode, "early"))
@@ -122,14 +124,15 @@ static pid_t launch(int ring, const char *mode)
 	CHECK(freopen("/daemon.out", "w", stdout));
 	CHECK(freopen("/daemon.err", "w", stderr));
 	if (wave_count(mode) > 1) {
-		int early = !strcmp(mode, "early") || !strcmp(mode, "four");
+		unsigned int waves = wave_count(mode);
+		int early = !strcmp(mode, "early") || !strcmp(mode, "four") || waves == 5;
 
 		execl("/bin/upager-ringd", "upager-ringd", "--ring-fd", "3", "--mode", "anon",
 		      "--drain-ms", early ? "25" : "300",
 		      "--batch", "32", "--swappiness", "201", "--interval-ms", "250",
 		      "--hold-ms", "3000", "--tie-seed", "159",
-		      "--max-dones", wave_count(mode) == 4 ? "8" : "4",
-		      "--max-samples", "8", "--swap-file", "32", (char *)NULL);
+		      "--max-dones", waves == 5 ? "10" : waves == 4 ? "8" : "4",
+		      "--max-samples", waves == 5 ? "10" : "8", "--swap-file", "32", (char *)NULL);
 		_exit(127);
 	}
 	execl("/bin/upager-ringd", "upager-ringd", "--ring-fd", "3", "--mode", "anon",
@@ -273,9 +276,10 @@ static void pressure_wave(int events, unsigned long before, unsigned char *press
 /* Each charge has a before/after pair. Keep the last two positions for
  * the final DRAIN and readback regardless of the number of charges.
  */
-enum { MAX_WAVES = 4, MAX_STAGES = 2 * MAX_WAVES + 2 };
+enum { MAX_WAVES = 5, MAX_STAGES = 2 * MAX_WAVES + 2 };
 static const char *const labels[] = {
 	"before", "charge", "next", "second", "next3", "third", "next4", "fourth",
+	"next5", "fifth",
 };
 
 struct wave {
@@ -357,14 +361,20 @@ static int worker(int rx, int tx, const char *mode, unsigned cold)
 		uint64_t begin;
 
 		if (i) {
-			for (unsigned int ms = 10; ms < gap; ms += 10) {
-				until(finish + ms * MS);
-				warm_pair(anon, file, base);
+			if (i == 4)
+				gap = 450;
+			if (i != 4 || strcmp(mode, "cool")) {
+				for (unsigned int ms = 10; ms < gap; ms += 10) {
+					until(finish + ms * MS);
+					warm_pair(anon, file, base);
+				}
 			}
 			until(finish + gap * MS);
 			capture(&stages[2 * i], pm, anon, file);
 			tell(tx, 'N');
 			expect(rx, 'G');
+			if (i == 4)
+				CHECK(waitpid(daemon, NULL, WNOHANG) == 0);
 			snprintf(marker, sizeof(marker), "<6>UP_CHOICE wave=%u", i + 1);
 			CHECK(!control("/dev/kmsg", marker));
 		}
@@ -397,7 +407,7 @@ static int worker(int rx, int tx, const char *mode, unsigned cold)
 	       times[0].gap, times[0].duration, times[0].written);
 	report(&stages[1], "charge");
 	for (unsigned int i = 1; i < waves; i++) {
-		static const char *const names[] = { NULL, "SECOND", "THIRD", "FOURTH" };
+		static const char *const names[] = { NULL, "SECOND", "THIRD", "FOURTH", "FIFTH" };
 
 		report(&stages[2 * i], labels[2 * i]);
 		printf("SWAP_%s gap_ns=%" PRIu64 " pressure_ns=%" PRIu64 " written=%u\n",

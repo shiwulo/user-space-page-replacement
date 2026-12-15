@@ -22,16 +22,24 @@ FOURTH_ANON = (1, 6, 13, 16, 21, 27, 29, 32, 34, 37, 39, 41, 42, 46, 48, 49,
                58, 73, 80, 84, 86, 90, 91, 97, 99, 109, 110, 111, 119, 120, 124, 126)
 FOURTH_FILE = (15, 16, 23, 24, 30, 35, 36, 39, 42, 45, 46, 49, 50, 53, 55, 72,
                74, 75, 83, 89, 95, 96, 101, 105, 109, 113, 114, 118, 120, 122, 123, 124)
+FIFTH_ANON = (121, 24, 78, 49, 26, 119, 114, 106, 8, 6, 85, 17, 27, 110, 20, 67,
+              105, 45, 18, 117, 22, 15, 112, 96, 101, 79, 33, 90, 12, 69, 30, 56)
+FIFTH_FILE = (109, 92, 17, 100, 91, 71, 116, 51, 87, 74, 118, 79, 16, 59, 107, 27,
+              96, 93, 19, 124, 65, 29, 52, 4, 73, 101, 72, 95, 90, 46, 58, 89)
 
 
 def fixture(mode="paced", cold=0):
     burst = mode == "burst"
-    four = mode in ("four", "steady")
+    empty, cool = mode == "empty", mode == "cool"
+    four = mode in ("four", "steady") or empty or cool
     # The two burst controls lose 48 extra pages, all cold or all hot.
     native = (0x15ee6fdbdf7bfd5ce, 0xffffffffffff)[cold] if burst else 0
     avail = 48 if burst and not cold else 96
     young = 208 if burst and cold else 256
     base = 128*cold
+    if empty:
+        native = ((1 << 51)-1) << (128-base)
+        present = 77 if cold else 86
     pairs = [(PRIMARY, FIRST_FILE), (SECOND_ANON, BURST_FILE if avail == 48 else SECOND_FILE)]
     if four:
         pairs += [(THIRD_ANON, THIRD_FILE), (FOURTH_ANON, FOURTH_FILE)]
@@ -54,7 +62,24 @@ def fixture(mode="paced", cold=0):
                 lines.append(f"ACCESS_TIE source=pte epoch={epoch} seed={seed+kind} type={kind} "
                              f"generation=2 scanned={left} tie={64 if drawn else 0} drawn={drawn} "
                              "nominated=32 budget=32")
-    delay = 25 if mode in ("early", "four") else 300
+    if empty or cool:
+        lines.append("ACCESS_SAMPLE source=pte epoch=8 young=256 unknown=256 fresh=0 available=0 "
+                     "missed=0 gap=0 overflows=0 refaults=0")
+    if empty:
+        lines.extend([
+            "ACCESS_SAMPLE source=pte epoch=9 young=256 unknown=256 fresh=0 available=0 "
+            "missed=0 gap=0 overflows=0 refaults=0",
+            f"ACCESS_SAMPLE source=pte epoch=10 young={128+present} unknown=307 fresh=0 available=0 "
+            "missed=0 gap=0 overflows=0 refaults=0"])
+    if cool:
+        lines.extend([
+            "ACCESS_SAMPLE source=pte epoch=9 young=0 unknown=256 fresh=0 available=128 "
+            "missed=0 gap=0 overflows=0 refaults=0",
+            "ACCESS_TIE source=pte epoch=9 seed=167 type=0 generation=5 scanned=128 tie=128 "
+            "drawn=32 nominated=32 budget=32",
+            "ACCESS_TIE source=pte epoch=9 seed=168 type=1 generation=5 scanned=128 tie=128 "
+            "drawn=32 nominated=32 budget=32"])
+    delay = 25 if mode in ("early", "four", "empty", "cool") else 300
     lines.append("READY status=ok window=4 ring_fd=3 interval_ms=250 hold_ms=3000 swappiness=201 "
                  f"batch=32 slots=16384 mode=anon drain=1 drain_ms={delay} swap_file=32")
     lines.extend(s for s in initial if s.startswith("SAMPLE ") and "picks=0 " in s)
@@ -63,7 +88,7 @@ def fixture(mode="paced", cold=0):
     freed = "isolated=0xffffffff pageout=0x00000000 reclaimed=0xffffffff recent=0x00000000"
     canceled = ("isolated=0x00000000 pageout=0x00000000 reclaimed=0x00000000 recent=0x00000000 "
                 "confirmed=0 rejected=32 reason=timeout_cancel")
-    samples = (
+    samples = [
         "anon_present=256 file_present=256 young=256 invalidated=0 tracked=512 gap=0 "
         "aged=1 max_seq=4 min_anon=2 min_file=1 nr_gens=3",
         f"anon_present=224 file_present={176 if burst else 224} young={young} "
@@ -72,13 +97,32 @@ def fixture(mode="paced", cold=0):
         "anon_present=192 file_present=192 young=256 invalidated=0 tracked=384 gap=0 "
         "aged=0 max_seq=5 min_anon=2 min_file=2 nr_gens=4",
         "anon_present=160 file_present=160 young=256 invalidated=0 tracked=320 gap=0 "
-        "aged=0 max_seq=5 min_anon=4 min_file=4 nr_gens=2")
-    for epoch, (anon_slots, file_slots) in enumerate(pairs, 4):
-        anon = csv(base+i for i in anon_slots)
-        files = csv(base+SLOT+i for i in file_slots)
-        lines.append(f"SAMPLE status=ok errno=0 sample={epoch} epoch={epoch} nid=0 full=0 "
-                     f"anon_pages=256 file_pages=256 {samples[epoch-4]} "
-                     f"picks=64 slots={anon},{files} upm=ok")
+        "aged=0 max_seq=5 min_anon=4 min_file=4 nr_gens=2"][:len(pairs)]
+    offers = dict(enumerate(pairs, 4))
+    if empty or cool:
+        samples.append("anon_present=128 file_present=128 young=256 invalidated=0 tracked=256 gap=0 "
+                       "aged=1 max_seq=6 min_anon=5 min_file=4 nr_gens=2")
+    if empty:
+        samples.extend([
+            "anon_present=128 file_present=128 young=256 invalidated=0 tracked=256 gap=0 "
+            "aged=1 max_seq=7 min_anon=6 min_file=4 nr_gens=2",
+            f"anon_present=128 file_present={present} young={128+present} invalidated=51 tracked=205 "
+            "gap=0 aged=1 max_seq=8 min_anon=7 min_file=5 nr_gens=2"])
+    if cool:
+        samples.append("anon_present=128 file_present=128 young=0 invalidated=0 tracked=256 gap=0 "
+                       "aged=1 max_seq=7 min_anon=5 min_file=5 nr_gens=3")
+        offers[9] = FIFTH_ANON, FIFTH_FILE
+    for epoch, sample in enumerate(samples, 4):
+        prefix = (f"SAMPLE status=ok errno=0 sample={epoch} epoch={epoch} nid=0 full=0 "
+                  f"anon_pages=256 file_pages=256 {sample} ")
+        if epoch not in offers:
+            lines.append(prefix + "picks=0 slots=- upm=need_aging")
+            continue
+        anon_slots, file_slots = offers[epoch]
+        origin = 128-base if epoch == 9 else base
+        anon = csv(origin+i for i in anon_slots)
+        files = csv(origin+SLOT+i for i in file_slots)
+        lines.append(prefix + f"picks=64 slots={anon},{files} upm=ok")
         arm = f"ARMED status=ok errno=0 epoch={epoch} count=32 slots="
         lines.extend([arm + anon + " hold_ms=3000 run_index=0 run_count=2",
                       arm + files + " hold_ms=3000 run_index=1 run_count=2"])
@@ -98,6 +142,14 @@ def fixture(mode="paced", cold=0):
     if burst:
         lines.append(head + "canceled=2 confirmed=64 rejected=64 resets=0 resyncs=0 empty_wakeups=1 "
                      "charge_confirmed=32 drain_runs=1 drain_confirmed=32 drain_unreclaimed=0")
+    elif empty:
+        lines.append("EXIT status=ok reason=max_samples samples=10 armed=8 dones=8 canceled=0 "
+                     "confirmed=256 rejected=0 resets=0 resyncs=0 empty_wakeups=5 "
+                     "charge_confirmed=128 drain_runs=4 drain_confirmed=128 drain_unreclaimed=0")
+    elif cool:
+        lines.append("EXIT status=ok reason=max_dones samples=9 armed=10 dones=10 canceled=0 "
+                     "confirmed=320 rejected=0 resets=0 resyncs=0 empty_wakeups=4 "
+                     "charge_confirmed=160 drain_runs=5 drain_confirmed=160 drain_unreclaimed=0")
     elif four:
         lines.append("EXIT status=ok reason=max_dones samples=7 armed=8 dones=8 canceled=0 "
                      "confirmed=256 rejected=0 resets=0 resyncs=0 empty_wakeups=3 "
@@ -133,8 +185,45 @@ class WaveDaemonTest(TestCase):
                         seen |= mask
                     self.assertEqual(seen, ((1 << 128)-1) << (128*cold))
 
+    def test_fifth_charge_after_exhaustion(self):
+        for cold in (0, 1):
+            previous = verify_wave_daemon(*fixture("four", cold))
+            self.assertEqual(verify_wave_daemon(*fixture("empty", cold)), previous)
+            extra = tuple(sum(1 << (128*(1-cold)+i) for i in group)
+                          for group in (FIFTH_ANON, FIFTH_FILE))
+            self.assertEqual(verify_wave_daemon(*fixture("cool", cold)), previous + extra)
+            rows, *args = fixture("cool", cold)
+            for offset, order in ((0, FIFTH_ANON), (SLOT, FIFTH_FILE)):
+                expected = csv(offset+128*(1-cold)+i for i in order)
+                reused = csv(offset+128*cold+i for i in order)
+                bad = [s.replace(expected, reused) for s in rows]
+                self.assertNotEqual(rows, bad)
+                with self.assertRaises(ValueError):
+                    verify_wave_daemon(bad, *args)
+
+    def test_last_inventory_during_native_scan(self):
+        lines, *args = fixture("empty")
+
+        def inventory(present, invalidated):
+            # Present but no longer eligible pages still have a young PTE.
+            return [s.replace("young=214", f"young={128+present}")
+                    .replace("file_present=86 ", f"file_present={present} ")
+                    .replace("invalidated=51 ", f"invalidated={invalidated} ")
+                    .replace("tracked=205 ", f"tracked={256-invalidated} ")
+                    .replace("unknown=307 ", f"unknown={256+invalidated} ") for s in lines]
+
+        expected = verify_wave_daemon(lines, *args)
+        for visible, invalidated in ((128, 0), (128, 51), (120, 13), (77, 51)):
+            self.assertEqual(verify_wave_daemon(inventory(visible, invalidated), *args), expected)
+        for visible, invalidated in ((129, 0), (86, 41), (76, 51), (76, 52), (128, 52)):
+            with self.assertRaises(ValueError):
+                verify_wave_daemon(inventory(visible, invalidated), *args)
+        for lost in (0, ((1 << 50)-1) << 128, ((1 << 50)-1) << 128 | 1):
+            with self.assertRaises(ValueError):
+                verify_wave_daemon(lines, "empty", 0, lost)
+
     def test_no_skipped_extra_or_reordered_rows(self):
-        for mode in ("burst", "paced", "four"):
+        for mode in ("burst", "paced", "four", "empty", "cool"):
             lines, *args = fixture(mode)
             for i in range(len(lines)):
                 for replacement in ([], [lines[i]]*2, [lines[i]+" unknown=0"]):
@@ -174,6 +263,21 @@ class WaveDaemonTest(TestCase):
                 ("steady", "charge_confirmed=128", "charge_confirmed=256"),
                 ("steady", "DRAIN status=ok code=0 epoch=7", "DRAIN status=ok code=0 epoch=6"),
                 ("four", "drain_runs=4", "drain_runs=3"),
+                ("empty", "reason=max_samples", "reason=max_dones"),
+                ("empty", "samples=10 armed=8", "samples=9 armed=8"),
+                ("empty", "file_present=86 ", "file_present=85 "),
+                ("empty", "invalidated=51", "invalidated=50"),
+                ("empty", "tracked=205", "tracked=214"),
+                ("empty", "unknown=307", "unknown=298"),
+                ("empty", "young=214", "young=213"),
+                ("empty", "min_anon=7 min_file=5", "min_anon=6 min_file=4"),
+                ("cool", "epoch=8 young=256", "epoch=8 young=0"),
+                ("cool", "epoch=9 young=0", "epoch=9 young=256"),
+                ("cool", "seed=167", "seed=169"), ("cool", "seed=168", "seed=166"),
+                ("cool", "generation=5 scanned=128", "generation=2 scanned=128"),
+                ("cool", "armed=10 dones=10", "armed=8 dones=8"),
+                ("cool", "charge_confirmed=160", "charge_confirmed=128"),
+                ("cool", "drain_confirmed=160", "drain_confirmed=128"),
                 ("early", "empty_wakeups=1", "empty_wakeups=18446744073709551616")):
             with self.subTest(mode=mode, old=old):
                 lines, *args = fixture(mode)
@@ -191,12 +295,14 @@ class WaveDaemonTest(TestCase):
                                     ("four", SLOT, FOURTH_FILE),
                                     ("steady", 0, FOURTH_ANON),
                                     ("steady", SLOT, THIRD_FILE),
+                                    ("cool", 128, FIFTH_ANON),
+                                    ("cool", SLOT+128, FIFTH_FILE),
                                     ("burst", SLOT, BURST_FILE)):
             lines, *args = fixture(mode)
             old = csv(offset+i for i in order)
             new = csv(offset+i for i in reversed(order))
             bad = [s.replace(old, new) for s in lines]
-            self.assertEqual(sum(s != t for s, t in zip(lines, bad)), 3 if offset else 4)
+            self.assertEqual(sum(s != t for s, t in zip(lines, bad)), 3 if offset >= SLOT else 4)
             with self.assertRaises(ValueError):
                 verify_wave_daemon(bad, *args)
 

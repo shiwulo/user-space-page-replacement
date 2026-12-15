@@ -6,7 +6,22 @@ from check_access import MASK, SLOT, csv, draw, require
 
 # Paired offers and DRAIN delay in milliseconds.
 CASES = {"burst": (2, 300), "early": (2, 25), "paced": (2, 300),
-         "four": (4, 25), "steady": (4, 300)}
+         "four": (4, 25), "steady": (4, 300), "empty": (4, 25), "cool": (5, 25)}
+
+
+def _empty_observation(lines, lost):
+    """Bound the last inventory by the final file losses observed by the owner."""
+    # A concurrent native scan can remove an eligible identity before unmapping
+    # its PTE. Such a page still contributes to present and young in rd_update,
+    # but has no slot_since and no longer contributes to tracked. The full row
+    # and the corresponding ACCESS_SAMPLE are compared below.
+    require(len(lines) >= 2, "missing last empty inventory")
+    match = re.search(r" file_present=(0|[1-9][0-9]{0,2}) young=[0-9]{1,3} "
+                      r"invalidated=(0|[1-9][0-9]{0,2}) ", lines[-2])
+    require(match, "malformed last empty inventory")
+    present, invalidated = map(int, match.groups())
+    require(0 <= 128-present <= invalidated <= lost, "inconsistent native file observation")
+    return present, invalidated
 
 
 def _receipts(epoch, anon, files, canceled):
@@ -44,12 +59,13 @@ def verify_wave_daemon(lines, mode, cold, native_file_mask):
     require(isinstance(mode, str) and mode in CASES and type(cold) is int and cold in (0, 1),
             "invalid wave case")
     waves, delay = CASES[mode]
-    burst = mode == "burst"
+    burst, empty, cool = mode == "burst", mode == "empty", mode == "cool"
     require(type(native_file_mask) is int and 0 <= native_file_mask < 1 << 256
-            and bool(native_file_mask) == burst, "unexpected native file losses")
+            and bool(native_file_mask) == (burst or empty), "unexpected native file losses")
     base = 128 * cold
     pool = set(range(base, base+128))
     native_cold = {i for i in pool if native_file_mask & (1 << i)}
+    require(not (empty and native_cold), "native losses overlap exhausted cold half")
     lost = native_file_mask.bit_count()
     lost_hot = lost - len(native_cold)
     stderr = []
@@ -57,28 +73,47 @@ def verify_wave_daemon(lines, mode, cold, native_file_mask):
               f"batch=32 slots=16384 mode=anon drain=1 drain_ms={delay} swap_file=32"]
     masks = []
     anon_pool, file_pool = pool.copy(), pool.copy()
-    states = ("warmup", "warmup", "need_aging") + ("ok",)*waves
+    states = ("warmup", "warmup", "need_aging") + ("ok",)*min(4, waves)
+    if empty:
+        states += ("need_aging",)*3
+    elif cool:
+        states += ("need_aging", "ok")
     for epoch, status in enumerate(states, 1):
         first = epoch == 1
         removed = 128 - len(anon_pool)
-        invalidated = lost if epoch == 5 else 0
-        young = 512 if first else 256 - (lost_hot if epoch == 5 else 0)
+        invalidated = lost if burst and epoch == 5 else 0
+        file_present = 256 - removed - invalidated
+        young = 512 if first else 256 - (lost_hot if burst and epoch == 5 else 0)
+        if empty and epoch == 10:
+            file_present, invalidated = _empty_observation(lines, lost)
+            young = 128 + file_present
+        if cool and epoch == 9:
+            # The formerly hot half has survived epoch 8 and one idle interval.
+            # Its presence is unchanged. Only its eligibility has changed.
+            anon_pool = set(range(128-base, 256-base))
+            file_pool = anon_pool.copy()
+            young = 0
         unknown = 2*removed + invalidated
         # ACCESS_SAMPLE.available counts only the anonymous target type.
         stderr.append(f"ACCESS_SAMPLE source=pte epoch={epoch} young={young} unknown={unknown} "
                       f"fresh={512 if first else 0} available={0 if first else len(anon_pool)} "
                       "missed=0 gap=0 overflows=0 refaults=0")
-        # Only epochs 4 and 5 age the window. The last full selection
-        # advances both minima past the exhausted generations after nomination.
-        aged = int(epoch in (4, 5))
+        # Aging resumes once the fourth selection exhausts both cold groups.
+        aged = int(epoch in (4, 5) or epoch >= 8)
         max_seq = min(5, max(3, epoch))
         min_anon = 2 if epoch >= 3 else 0
         min_file = max_seq-3
+        if epoch >= 8:
+            max_seq = epoch-2
+            min_anon = max_seq-1
+            min_file = max(4, max_seq-3)
+            if cool and epoch == 9:
+                min_anon = min_file = 5
         picks = "-"
         if status == "ok":
             ordered = []
             for kind, candidates in enumerate((anon_pool, file_pool)):
-                seed = 159 + 2*(epoch-4) + kind
+                seed = 159 + len(masks)
                 n = len(candidates)
                 if epoch == 7:
                     # order_candidates sorts by score then cookie. With no
@@ -95,7 +130,7 @@ def verify_wave_daemon(lines, mode, cold, native_file_mask):
                 masks.append(sum(1 << i for i in chosen))
                 ordered.append(csv(kind*SLOT + i for i in chosen))
                 candidates.difference_update(chosen)
-            if epoch == 4:
+            if epoch == 4 and burst:
                 require(native_cold <= file_pool, "native losses overlap first file DONE")
                 file_pool.difference_update(native_cold)
             if epoch == 7:
@@ -103,7 +138,7 @@ def verify_wave_daemon(lines, mode, cold, native_file_mask):
             picks = ",".join(ordered)
         stdout.append(f"SAMPLE status=ok errno=0 sample={epoch} epoch={epoch} nid=0 full={int(first)} "
                       f"anon_pages=256 file_pages=256 anon_present={256-removed} "
-                      f"file_present={256-removed-invalidated} young={young} "
+                      f"file_present={file_present} young={young} "
                       f"invalidated={invalidated} tracked={512-unknown} gap=0 "
                       f"aged={aged} max_seq={max_seq} min_anon={min_anon} "
                       f"min_file={min_file} nr_gens={max_seq-min_anon+1} "
@@ -116,8 +151,9 @@ def verify_wave_daemon(lines, mode, cold, native_file_mask):
     for i, row in enumerate(expected):
         require(lines[i] == row, f"incorrect {row.split()[0]} at wave daemon line {i+1}")
     runs = waves - int(burst)
+    reason = "max_samples" if empty else "max_dones"
     # Empty polling wakeups are scheduling-dependent. All settlement counts are exact.
-    end = re.fullmatch(rf"EXIT status=ok reason=max_dones samples={len(states)} "
+    end = re.fullmatch(rf"EXIT status=ok reason={reason} samples={len(states)} "
                        rf"armed={2*waves} dones={2*waves} canceled={2*int(burst)} "
                        rf"confirmed={64*runs} rejected={64*int(burst)} "
                        r"resets=0 resyncs=0 empty_wakeups=(0|[1-9][0-9]{0,19}) "

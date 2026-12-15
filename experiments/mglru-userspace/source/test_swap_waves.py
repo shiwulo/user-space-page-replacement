@@ -2,7 +2,7 @@
 """Repeated charges, independent cache samples, lagging counters and final readback."""
 from unittest import TestCase, main
 
-from check_swap_waves import FOUR, MODES, matrix, verify
+from check_swap_waves import FIVE, FOUR, MODES, matrix, verify
 from check_wave_daemon import verify_wave_daemon
 from test_swap_choice import arrays
 from test_wave_daemon import fixture
@@ -40,17 +40,22 @@ def records(mode="early", cold=1):
 
 
 def complete_records(mode="four", cold=0):
-    """Four successful pairs, with the previous swapcache drained before each fault."""
+    """Four pairs, optionally followed by one more fault after pool exhaustion."""
     if mode in MODES:
         return records(mode, cold)
     daemon, _, _, native = fixture(mode, cold)
     masks = verify_wave_daemon(daemon, mode, cold, native)
     names = ("before", "charge", "next", "second", "next3", "third", "next4", "fourth")
+    if mode in FIVE:
+        names += ("next5", "fifth")
+    waves = len(names)//2
     lines = [f"SWAP_SETUP mode={mode} cold={cold} seed=159 cgid=14 pages=256"]
     gap = 800 if mode == "steady" else 100
     anon = files = 0
-    for i in range(4):
+    for i in range(waves):
         lines.append(arrays(names[2*i], anon, anon, files))
+        if i == 4:
+            gap = 450
         if i:
             lines.append(f"SWAP_{names[2*i+1].upper()} gap_ns={gap+i}000000 "
                          "pressure_ns=4000000 written=64")
@@ -58,23 +63,72 @@ def complete_records(mode="four", cold=0):
             lines.append("SWAP_PRESSURE late_ns=1100000000 resumed=0 begin_ns=1200500000 "
                          "pressure_ns=4000000 written=45")
         # The latest 32 swap PTEs still have cache until their own DRAIN.
-        pending = masks[2*i]
-        files |= masks[2*i+1]
+        empty = mode == "empty" and i == 4
+        pending = 0 if empty else masks[2*i]
+        files |= native if empty else masks[2*i+1]
         lines.append(arrays(names[2*i+1], anon | pending, anon, files))
         anon |= pending
     lines.extend((arrays("drain", anon, anon, files), arrays("readback"),
                   "SWAP_READBACK data_ok=1 pressure_ok=1 daemon_rc=0"))
     for i, name in enumerate(names + ("drain", "settled")):
-        charges = min(4, (i+1)//2)
-        n = 32*charges
+        charges = min(waves, (i+1)//2)
+        n = 32*min(len(masks)//2, charges)
+        extra = native.bit_count() if charges == 5 else 0
         # rstat can still report the last cached batch after mincore shows it gone.
-        cached = 32 if 0 < i < 9 else 0
-        lines.append(f"SWAP_MEM stage={name} current=2351104 swap={4096*n if i < 9 else 0} "
-                     f"swapcached={4096*cached} pswpout={n} pswpin={128 if i == 9 else 0} "
-                     f"pgscan_direct={2*n} pgsteal_direct={n} max={charges} oom=0 oom_kill=0")
+        cached = 32 if i and name != "settled" else 0
+        lines.append(f"SWAP_MEM stage={name} current=2351104 swap={4096*n if cached else 0} "
+                     f"swapcached={4096*cached} pswpout={n} pswpin={n if name == 'settled' else 0} "
+                     f"pgscan_direct={2*n+extra} pgsteal_direct={n+extra} max={charges} oom=0 oom_kill=0")
     lines.extend(daemon)
     lines.append(f"END swap-{mode}{cold} 0")
-    return lines, mode, cold, ((0, 0, 32),)*4
+    trace = ((0, 0, 32),)*(len(masks)//2)
+    if native:
+        trace += ((native.bit_count(),)*3,)
+    return lines, mode, cold, trace
+
+
+class EmptyPool(TestCase):
+    def test_same_pressure_different_activity(self):
+        reports = []
+        for c in (0, 1, 0, 1):
+            for mode in FIVE:
+                gaps, native, picks = verify(*complete_records(mode, c))
+                self.assertEqual(gaps[-1], 454000000)
+                self.assertEqual(len(picks), 8 if mode == "empty" else 10)
+                prior_hot = ((1 << 128)-1) << (128*(1-c))
+                self.assertEqual(native & prior_hot, native)
+                self.assertEqual(native.bit_count(), 51 if mode == "empty" else 0)
+                for last in picks[8:]:
+                    self.assertEqual(last & prior_hot, last)
+                reports.append((mode, c, "build", len(reports), picks))
+        matrix(reports[:4])
+        matrix(reports)
+        m, c, b, i, picks = reports[-1]
+        with self.assertRaises(ValueError):
+            matrix(reports[:-1]+[(m, c, b, i, picks[:8]+reports[1][-1][8:])])
+
+    def test_last_fault_controls(self):
+        for mode in FIVE:
+            lines, _, cold, trace = complete_records(mode, 0)
+            for index, old, new in (
+                    (14, "gap_ns=454", "gap_ns=104"),
+                    (27, "max=4", "max=5"), (28, "max=5", "max=4"),
+                    (29, "pgsteal_direct=", "pgsteal_direct=4"),
+                    (30, "pswpin=", "pswpin=9")):
+                bad = lines.copy()
+                bad[index] = lines[index].replace(old, new)
+                self.assertNotEqual(bad, lines)
+                with self.assertRaises(ValueError):
+                    verify(bad, mode, cold, trace)
+            bad = lines.copy()
+            bad[15] = bad[13].replace("stage=next5", "stage=fifth")
+            with self.assertRaises(ValueError):
+                verify(bad, mode, cold, trace)
+            other = complete_records("cool" if mode == "empty" else "empty", cold)
+            with self.assertRaises(ValueError):
+                verify(lines, mode, cold, other[-1])
+            with self.assertRaises(ValueError):
+                verify(lines[:31]+other[0][31:-1]+lines[-1:], mode, cold, trace)
 
 
 class TwoWaves(TestCase):

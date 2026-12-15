@@ -21,19 +21,33 @@ def fixture(mode="paced", cold=0, *, progress=(0, 0, 3, 18), scan=71, returned=4
         PATH + "ub_ring_ioctl sample=2 route=arm op=136 posted=2 rc=0",
         RING + "8 tid=78 cgid=80 op=136 seq=5 rc=0",
     ]
-    if mode != "burst":
-        rows.extend(rearm)
-    rows.append("UP_CHOICE wave=2")
-    if mode == "burst":
-        stolen = returned
+
+    def account(wave, scanned, stolen, total):
+        rows.extend([
+            PATH + f"try_to_free_mem_cgroup_pages sample={wave} route=charge request=1 goal=32 returned={total}",
+            f"vmscan: UP_CHARGE inactive sample={wave} tid=72 cgid=80 scan={scanned} steal={stolen} "
+            f"reclaimed={total} returned={total}",
+            f"UP_CHARGE branch sample={wave} prev=0 tid=72 cgid=80 pages=1 returned={total} "
+            f"margin={margin} action=margin",
+            f"UP_CHARGE end sample={wave} tid=72 cgid=80 result={result}",
+        ])
+
+    def native(wave):
         for n, prior in enumerate(progress, 1):
             rows.append(PATH + f"ub_ring_reclaim sample={n} route=miss gate=empty take=0")
             if n == 1:
                 rows.extend(s.replace("regular-live", "swap-choice") for s in stack(CLAIM))
-            rows.append(PATH + f"shrink_lruvec sample={n+1} route=direct prior={prior} "
+            rows.append(PATH + f"shrink_lruvec sample={n+wave-1} route=direct prior={prior} "
                         "goal=32 freed=0 satisfied=0")
+        account(wave, scan, returned, returned)
+
+    if mode != "burst":
+        rows.extend(rearm)
+    rows.append("UP_CHOICE wave=2")
+    if mode == "burst":
+        native(2)
+        rows += rearm + [RING + "9 tid=78 cgid=80 op=119 seq=5 rc=0"]
     else:
-        scan, stolen, returned = 0, 0, 32
         rows.extend([
             PATH + "ub_ring_reclaim sample=3 route=claim bg=0 anon=1 seq=5 index=0 run=0 count=32 "
             "rc=0 scanned=32 isolated=ffffffff recent=00000000 sent=ffffffff freed=00000000 budget=0",
@@ -42,26 +56,26 @@ def fixture(mode="paced", cold=0, *, progress=(0, 0, 3, 18), scan=71, returned=4
             "rc=0 scanned=32 isolated=ffffffff recent=00000000 sent=00000000 freed=ffffffff budget=0",
             PATH + "shrink_lruvec sample=2 route=direct prior=0 goal=32 freed=32 satisfied=1",
         ])
-    rows.extend([
-        PATH + f"try_to_free_mem_cgroup_pages sample=2 route=charge request=1 goal=32 returned={returned}",
-        f"vmscan: UP_CHARGE inactive sample=2 tid=72 cgid=80 scan={scan} steal={stolen} "
-        f"reclaimed={returned} returned={returned}",
-        f"UP_CHARGE branch sample=2 prev=0 tid=72 cgid=80 pages=1 returned={returned} "
-        f"margin={margin} action=margin",
-        f"UP_CHARGE end sample=2 tid=72 cgid=80 result={result}",
-    ])
-    if mode == "burst":
-        rows += rearm + [RING + "9 tid=78 cgid=80 op=119 seq=5 rc=0"]
-    else:
+        account(2, 0, 0, 32)
         rows += [PATH + "ub_ring_enter sample=2 route=drain seq=5 count=32 rc=0 "
                  "isolated=ffffffff freed=ffffffff",
                  RING + "9 tid=78 cgid=80 op=122 seq=5 rc=0"]
-    if mode in ("four", "steady"):
+    if mode in ("four", "steady", "empty", "cool"):
         # Use the second wave as a template. Each trace site has a distinct
         # sample counter: two claims, three ring operations, one of each other.
         second = rows[rows.index(rearm[-3]):]
         for wave, seq, claims, ring in ((3, 6, (5, 6), (10, 11, 12)),
-                                        (4, 7, (7, 8), (13, 14, 15))):
+                                        (4, 7, (7, 8), (13, 14, 15)),
+                                        (5, 9, (9, 10), (17, 18, 19))):
+            if wave == 5:
+                if mode in ("four", "steady"):
+                    break
+                rows += ["vmscan: UP_CHARGE ring_limit=32", RING + "16 tid=78 cgid=80 op=115 seq=8 rc=0"]
+                if mode == "empty":
+                    rows += [RING + "17 tid=78 cgid=80 op=115 seq=9 rc=0", "UP_CHOICE wave=5"]
+                    native(5)
+                    rows.append(RING + "18 tid=78 cgid=80 op=115 seq=10 rc=0")
+                    break
             numbers = dict(zip((2, 3, 4, 7, 8, 9), (wave, *claims, *ring)))
             for row in second:
                 if row == "UP_CHOICE wave=2":
@@ -74,6 +88,78 @@ def fixture(mode="paced", cold=0, *, progress=(0, 0, 3, 18), scan=71, returned=4
 
 
 class WaveTraceTest(TestCase):
+    def test_fifth_charge(self):
+        for cold in (0, 1):
+            self.assertEqual(verify_wave_trace(*fixture("cool", cold)), ((0, 0, 32),)*5)
+            for progress, scan, stolen in (((0,), 32, 32), ((0,)*10 + (26,), 51, 51),
+                                           ((0, 0, 9, 31), 99, 49)):
+                args = fixture("empty", cold, progress=progress, scan=scan, returned=stolen)
+                self.assertEqual(verify_wave_trace(*args), ((0, 0, 32),)*4 + ((scan, stolen, stolen),))
+        for changes in (dict(progress=()), dict(progress=(0,)*12), dict(progress=(0, 3, 1)),
+                        dict(progress=(1,)), dict(progress=(0, 32)), dict(scan=41)):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                verify_wave_trace(*fixture("empty", **changes))
+
+    def test_interleaved_refresh(self):
+        rows, *args = fixture("empty")
+        refresh = rows.pop()
+        marker = rows.index("UP_CHOICE wave=5")
+        split = next(i for i in range(marker, len(rows)) if " ub_ring_reclaim+" in rows[i])
+        for i in range(marker+1, len(rows)+1):
+            case = rows[:i] + [refresh] + rows[i:] + ["UP_ACCESS_END"]
+            original = case.copy()
+            self.assertEqual(verify_wave_trace(case, *args)[-1], (71, 42, 42))
+            self.assertEqual(case, original)
+        for bad in (rows[:marker] + [refresh] + rows[marker:],
+                    rows + ["UP_ACCESS_END", refresh],
+                    rows[:split] + [refresh] + rows[split+1:],
+                    rows[:split] + [refresh, "UP_CHARGE unexpected"] + rows[split:],
+                    rows[:split] + [refresh, rows[split]] + rows[split:]):
+            with self.assertRaises(ValueError):
+                verify_wave_trace(bad, *args)
+
+    def test_extension_and_fifth_events(self):
+        for mode in ("empty", "cool"):
+            rows, *args = fixture(mode, 1)
+            # Optional '?' frames cannot satisfy a required frame.
+            rows = [s for s in rows if not s.lstrip().startswith("? ")]
+            start = rows.index("vmscan: UP_CHARGE ring_limit=32")
+            for i in range(start, len(rows)):
+                for bad in (rows[:i]+rows[i+1:], rows[:i+1]+rows[i:]):
+                    with self.subTest(mode=mode, line=i), self.assertRaises(ValueError):
+                        verify_wave_trace(bad, *args)
+                if mode == "empty" and i == len(rows)-1:
+                    continue  # final refresh may precede charge completion
+                bad = rows.copy()
+                bad[i-1], bad[i] = bad[i], bad[i-1]
+                with self.subTest(mode=mode, swap=i), self.assertRaises(ValueError):
+                    verify_wave_trace(bad, *args)
+
+    def test_fifth_fields(self):
+        for mode, key, old, new in (
+                ("empty", "ring_limit=", "=32", "=16"),
+                ("cool", "enabled=1 limit=", "=16", "=32"),
+                ("empty", "sample=16 tid=", "seq=8", "seq=9"),
+                ("cool", "sample=17 tid=", "op=115", "op=136"),
+                ("empty", "sample=18 tid=", "tid=78", "tid=72"),
+                ("empty", "sample=18 tid=", "cgid=80", "cgid=81"),
+                ("empty", "sample=18 tid=", "seq=10", "seq=9"),
+                ("empty", "sample=18 tid=", "op=115", "op=122"),
+                ("empty", "inactive sample=5", "tid=72", "tid=78"),
+                ("empty", "branch sample=5", "cgid=80", "cgid=81"),
+                ("cool", "sample=18 tid=", "seq=9", "seq=8"),
+                ("cool", "sample=9 route=claim", "sent=ffffffff", "sent=00000000"),
+                ("cool", "sample=5 route=pair", "prefix=32", "prefix=31"),
+                ("cool", "sample=10 route=claim", "seq=9", "seq=8"),
+                ("cool", "inactive sample=5", "scan=0", "scan=1"),
+                ("cool", "sample=5 route=drain", "freed=ffffffff", "freed=fffffffe"),
+                ("cool", "sample=19 tid=", "tid=78", "tid=72")):
+            rows, *args = fixture(mode)
+            bad = [s.replace(old, new) if key in s else s for s in rows]
+            self.assertNotEqual(rows, bad)
+            with self.subTest(mode=mode, key=key, old=old), self.assertRaises(ValueError):
+                verify_wave_trace(bad, *args)
+
     def test_four_charges(self):
         for cold in (0, 1):
             for mode in ("four", "steady"):

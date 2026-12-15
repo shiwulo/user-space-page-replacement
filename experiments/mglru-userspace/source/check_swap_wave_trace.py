@@ -1,18 +1,37 @@
 # SPDX-License-Identifier: GPL-2.0
-"""Verify two or four direct charges and deferred swap completions after dump_boot()."""
+"""Verify repeated direct charges and deferred swap completions after dump_boot()."""
 import re
 
 from check_access import MASK, require
 from check_access_path import PREFIX
 from check_charge_decision import ARM, BRANCH, CHARGE, CLAIM, DIRECT, LIMIT, _stack
 
+WAVES = {"paced": 2, "early": 2, "burst": 2, "four": 4, "steady": 4, "empty": 5, "cool": 5}
+RING = "vmscan: UP_CHARGE ring sample="
+RING_LIMIT = 32
+
+
+def _order_empty(dump):
+    # The last daemon refresh races the worker and can even split the first
+    # miss stack. Move only that line after the fault for normal ioctl checks.
+    marker = "UP_CHOICE wave=5"
+    matches = [i for i, row in enumerate(dump) if row.startswith(RING + "18 ")]
+    end = dump.index("UP_ACCESS_END") if "UP_ACCESS_END" in dump else len(dump)
+    require(len(matches) == 1 and dump.count(marker) == 1 and dump.index(marker) < matches[0] < end,
+            "missing, duplicate or early empty refresh")
+    rows = list(dump)
+    rows.insert(end-1, rows.pop(matches[0]))
+    return rows
+
 
 def verify_wave_trace(dump, mode, cold, cgid):
     """Return (native scans, native steals, direct return) for each fault."""
-    require(mode in ("paced", "early", "burst", "four", "steady")
+    require(isinstance(mode, str) and mode in WAVES
             and type(cold) is int and cold in (0, 1)
             and type(cgid) is int and 1 < cgid <= MASK, "invalid wave inputs")
-    waves = 4 if mode in ("four", "steady") else 2
+    waves = WAVES[mode]
+    if mode == "empty":
+        dump = _order_empty(dump)
     commands = [i for i, row in enumerate(dump) if row.startswith("Kernel command line:")]
     events = [i for i, row in enumerate(dump) if re.search(r"UP_[A-Z]", row)
               and not row.startswith("UP_PATH_BOOT ") and row != "UP_ACCESS_END"]
@@ -35,41 +54,41 @@ def verify_wave_trace(dump, mode, cold, cgid):
         return match
 
     take(PREFIX + f"enabled=1 limit={LIMIT}")
-    ring = "vmscan: UP_CHARGE ring sample="
-    daemon = take(ring + rf"1 tid=([1-9]\d*) cgid={cgid} op=115 seq=1 rc=0")[1]
+    daemon = take(RING + rf"1 tid=([1-9]\d*) cgid={cgid} op=115 seq=1 rc=0")[1]
     operations = 1
+    ring_limit = LIMIT
 
     def ioctl(op, seq):
-        nonlocal operations
+        nonlocal operations, ring_limit
         operations += 1
-        # Four waves consume 15 of the 16 printk slots. At saturation
-        # an unobserved operation could follow the last visible record.
-        require(operations < LIMIT, "saturated ring trace")
-        take(ring + f"{operations} tid={daemon} cgid={cgid} op={op} seq={seq} rc=0")
+        if operations == LIMIT:
+            take(f"vmscan: UP_CHARGE ring_limit={RING_LIMIT}")
+            ring_limit = RING_LIMIT
+        require(operations < ring_limit, "saturated ring trace")
+        take(RING + f"{operations} tid={daemon} cgid={cgid} op={op} seq={seq} rc=0")
 
-    def arm(n):
+    def arm(n, seq):
         take(PREFIX + f"fn=ub_ring_ioctl sample={n} route=arm op=136 posted=2 rc=0",
              ARM if n == 1 else (), daemon)
-        ioctl(136, n+3)
+        ioctl(136, seq)
 
-    def drain(n):
-        take(PREFIX + f"fn=ub_ring_enter sample={n} route=drain seq={n+3} count=32 rc=0 "
+    def drain(n, seq):
+        take(PREFIX + f"fn=ub_ring_enter sample={n} route=drain seq={seq} count=32 rc=0 "
              "isolated=ffffffff freed=ffffffff", ARM if n == 1 else (), daemon)
-        ioctl(122, n+3)
+        ioctl(122, seq)
 
     for seq in range(2, 5):
         ioctl(115, seq)
-    arm(1)
+    arm(1, 4)
     worker = take(rf"UP_CHOICE mode={mode} cold={cold} cgid={cgid} tid=([1-9]\d*)")[1]
     require(worker != daemon and max(int(worker), int(daemon)) < 1 << 31, "invalid wave threads")
     owner = f"tid={worker} cgid={cgid}"
     reclaim = PREFIX + "fn=ub_ring_reclaim sample="
     direct = PREFIX + "fn=shrink_lruvec sample="
 
-    def claim(n):
+    def claim(n, seq):
         # The two claims share a direct call. Only the file command advances
         # immediate reclaim. The anonymous command leaves 32 writes to drain.
-        seq = n+3
         stack = CLAIM if n == 1 else ()
         take(reclaim + f"{2*n-1} route=claim bg=0 anon=1 seq={seq} index=0 run=0 count=32 rc=0 "
              "scanned=32 isolated=ffffffff recent=00000000 sent=ffffffff freed=00000000 budget=0",
@@ -81,19 +100,19 @@ def verify_wave_trace(dump, mode, cold, cgid):
         take(direct + f"{n} route=direct prior=0 goal=32 freed=32 satisfied=1",
              DIRECT if n == 1 else (), worker)
 
-    def misses():
+    def misses(previous):
         # The empty gate has its own sample counter. The direct counter
-        # includes the first charge and must remain below the printk cap.
+        # includes earlier charges and must remain below the printk cap.
         count = prior = 0
         while pos + 1 < len(events) and dump[events[pos]].startswith(reclaim):
             count += 1
-            require(count + 1 < LIMIT, "saturated wave trace")
+            require(count + previous < LIMIT, "saturated wave trace")
             take(reclaim + f"{count} route=miss gate=empty take=0",
                  CLAIM if count == 1 else (), worker)
-            progress = int(take(direct + rf"{count+1} route=direct prior=(0|[1-9]\d*) "
+            progress = int(take(direct + rf"{count+previous} route=direct prior=(0|[1-9]\d*) "
                                 "goal=32 freed=0 satisfied=0")[1])
             require(prior <= progress < 32 and (count > 1 or progress == 0),
-                    "invalid second-fault progress")
+                    "invalid native reclaim progress")
             prior = progress
         require(count, "missing empty registry evidence")
         return prior
@@ -115,19 +134,30 @@ def verify_wave_trace(dump, mode, cold, cgid):
 
     results = []
     for n in range(1, waves+1):
+        seq = n+3
         if n > 1:
-            ioctl(115, n+3)
-            arm(n)
+            if n == 5:
+                # Epoch 8 is observation-only in both five-wave workloads.
+                ioctl(115, seq)
+                seq += 1
+            ioctl(115, seq)
+            if n == 5 and mode == "empty":
+                take("UP_CHOICE wave=5")
+                results.append(charge(n, False, misses(n-1)))
+                ioctl(115, 10)
+                break
+            arm(n, seq)
             if mode == "burst":
                 # The second offer arrived after the fault and was canceled unused.
-                ioctl(119, n+3)
+                ioctl(119, seq)
                 break
             take(f"UP_CHOICE wave={n}")
-        claim(n)
+        claim(n, seq)
         results.append(charge(n, True))
         if mode == "burst":
             take("UP_CHOICE wave=2")
-            results.append(charge(2, False, misses()))
-        drain(n)
-    require(operations == 3 + 3*waves and pos + 1 == len(events), "unexpected wave trace length")
+            results.append(charge(2, False, misses(1)))
+        drain(n, seq)
+    require(operations == 3 + 3*waves + (mode == "cool") and pos + 1 == len(events),
+            "unexpected wave trace length")
     return tuple(results)
