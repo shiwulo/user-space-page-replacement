@@ -28,6 +28,11 @@ static void ub_quota_drop(struct up_pre_stats *s)
 	s->queued = 0;
 }
 
+static unsigned int ub_retry_left(const struct ub_quota *q)
+{
+	return q->reuse ? q->reuse->info.retry.queued : 0;
+}
+
 static void ub_quota_release(struct ub_ticket *t)
 {
 	struct ub_quota *q = t->quota;
@@ -36,8 +41,13 @@ static void ub_quota_release(struct ub_ticket *t)
 	for (i = 0; i < t->stats.selected; i++)
 		if (t->pages[i])
 			folio_put(t->pages[i]);
+	if (q->reuse)
+		for (i = q->reuse->info.retry.taken; i < q->reuse->info.retry.selected; i++)
+			folio_put(q->reuse->held[i]);
 	spin_lock(&ub_ticket_lock);
 	if (q->late) {
+		if (q->reuse)
+			ub_quota_drop(&q->reuse->info.retry);
 		ub_quota_drop(&q->result.quad.tri.base.anon);
 		ub_quota_drop(&q->result.quad.tri.base.file);
 		ub_quota_drop(&q->result.quad.tri.active);
@@ -71,7 +81,7 @@ static void ub_bg_record_stop(struct ub_quota *q, enum up_bg_stop_reason reason,
 	s->before[3] = nr[LRU_ACTIVE_ANON];
 	s->cap[0] = caps[0];
 	s->cap[1] = caps[1];
-	s->left[0] = r->tri.base.anon.queued;
+	s->left[0] = r->tri.base.anon.queued + ub_retry_left(q);
 	s->left[1] = r->tri.base.file.queued;
 	s->left[2] = r->tri.active.queued;
 	s->left[3] = r->active_anon.queued;
@@ -216,7 +226,7 @@ static enum up_bg_stop_reason ub_quota_take(struct ub_ticket *t, struct scan_con
 		return UP_BG_STOP_CAP_ANON;
 	if (f > caps[1])
 		return UP_BG_STOP_CAP_FILE;
-	if (a > r->anon.queued)
+	if (a > r->anon.queued + ub_retry_left(q))
 		return UP_BG_STOP_LEFT_ANON;
 	if (f > r->file.queued) {
 		const struct up_bg_alt_reply *alt = (const void *)q->table;
@@ -276,9 +286,47 @@ static enum up_bg_stop_reason ub_quota_take(struct ub_ticket *t, struct scan_con
 	return UP_BG_STOP_NONE;
 }
 
-static noinline unsigned long ub_quota_run(struct ub_ticket *t, struct lruvec *lv,
+static void ub_reuse_mark(u64 map[][UP_BATCH_WORDS], unsigned int slot)
+{
+	map[slot / UP_BATCH_MAX][slot % UP_BATCH_MAX / 64] |= BIT_ULL(slot % 64);
+}
+
+/* Append in offer order even though isolation reverses each cluster. */
+static void ub_reuse_record(struct ub_reuse *u, unsigned int offset, struct folio **pages)
+{
+	struct up_reuse_info *info = &u->info;
+	struct ub_capture *c = &u->cap;
+	unsigned int i;
+
+	for (i = 0; i < c->count; i++) {
+		unsigned int slot = offset + i;
+
+		if (c->retry) {
+			slot = u->origin[slot];
+			ub_reuse_mark(info->consumed, slot);
+			if (!pages[i])
+				ub_reuse_mark(info->isolated, slot);
+			if (c->reclaimed & BIT(i))
+				ub_reuse_mark(info->reclaimed, slot);
+			continue;
+		}
+		if (c->sent & BIT(i))
+			ub_reuse_mark(info->sent, slot);
+		if (c->saved[i]) {
+			unsigned int j = info->retry.selected++;
+
+			ub_reuse_mark(info->saved, slot);
+			info->retry.queued++;
+			u->held[j] = c->saved[i];
+			u->entries[j] = c->entry[i];
+			u->origin[j] = slot;
+		}
+	}
+}
+
+static noinline unsigned long ub_quota_cluster(struct ub_ticket *t, struct lruvec *lv,
 					   struct scan_control *sc, enum lru_list lru,
-					   unsigned long n)
+					   unsigned long n, bool retry)
 {
 	struct up_quota_round *row = &t->quota->row;
 	struct up_quota_result *r = &t->quota->result.quad.tri.base;
@@ -288,8 +336,15 @@ static noinline unsigned long ub_quota_run(struct ub_ticket *t, struct lruvec *l
 	unsigned int i, isolated = 0, pageout = 0;
 	struct folio **pages = t->pages + offset;
 	struct up_cluster_time *sample = NULL;
+	struct ub_reuse *u = file ? NULL : t->quota->reuse;
+	struct ub_capture *cap = NULL;
 	unsigned long got;
 
+	if (retry) {
+		s = &u->info.retry;
+		offset = s->taken;
+		pages = u->held + offset;
+	}
 	if (WARN_ON_ONCE(!n || n > s->queued || n > SWAP_CLUSTER_MAX))
 		return 0;
 	/* Only the running owner writes, prior to publication at finish. */
@@ -301,7 +356,27 @@ static noinline unsigned long ub_quota_run(struct ub_ticket *t, struct lruvec *l
 		sample->pages = n;
 		sample->start_ns = ktime_get_ns();
 	}
-	got = shrink_inactive_list(n, lv, sc, lru, pages, &pageout);
+	if (u) {
+		const struct up_bg_reuse_reply *req = (const void *)t->quota->table;
+
+		cap = &u->cap;
+		memset(cap, 0, sizeof(*cap));
+		cap->count = n;
+		cap->retry = retry;
+		for (i = 0; i < n; i++) {
+			unsigned int slot = offset + i;
+
+			cap->original[i] = pages[i];
+			if (retry)
+				cap->entry[i] = u->entries[slot];
+			else if (req->allow[slot / UP_BATCH_MAX][slot % UP_BATCH_MAX / 64] &
+				 BIT_ULL(slot % 64))
+				cap->allow |= BIT(i);
+		}
+	}
+	got = __shrink_inactive_list(n, lv, sc, lru, pages, &pageout, cap);
+	if (u)
+		ub_reuse_record(u, offset, pages);
 	if (sample)
 		sample->end_ns = ktime_get_ns();
 	for (i = 0; i < n; i++) {
@@ -334,6 +409,20 @@ static noinline unsigned long ub_quota_run(struct ub_ticket *t, struct lruvec *l
 		row->isolated_anon += isolated;
 		row->reclaimed_anon += got;
 	}
+	return got;
+}
+
+static unsigned long ub_quota_run(struct ub_ticket *t, struct lruvec *lv,
+				  struct scan_control *sc, enum lru_list lru, unsigned long n)
+{
+	unsigned long first = n, got = 0;
+
+	if (t->quota->reuse && lru == LRU_INACTIVE_ANON)
+		first = min_t(unsigned long, n, t->quota->result.quad.tri.base.anon.queued);
+	if (first)
+		got = ub_quota_cluster(t, lv, sc, lru, first, false);
+	if (first < n)
+		got += ub_quota_cluster(t, lv, sc, lru, n - first, true);
 	return got;
 }
 
@@ -394,7 +483,7 @@ static void ub_quota_finish(struct ub_ticket *t, bool tail)
 		r->count++;
 	}
 	q->running = false;
-	t->stats.queued = r->anon.queued + r->file.queued +
+	t->stats.queued = r->anon.queued + ub_retry_left(q) + r->file.queued +
 			  q->result.quad.tri.active.queued + q->result.quad.active_anon.queued;
 	release = (q->closing || !t->stats.queued ||
 		   (!q->paired && ((!q->file_only && !r->anon.queued) || !r->file.queued)) ||

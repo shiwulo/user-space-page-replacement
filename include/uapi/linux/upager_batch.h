@@ -350,6 +350,26 @@ struct up_bg_log_result {
 };
 #define UP_PRE_LOG_RETIRE _IOR(0xb7, 52, struct up_bg_log_result)
 
+/* Full IA selection. Authorize up to 1024 original slots for one
+ * additional clean swapcache attempt, after the initial FIFO.
+ */
+#define UP_PRE_BIND_BG_REUSE _IOW(0xb7, 59, __s32)
+#define UP_REUSE_MAX 1024
+struct up_bg_reuse_reply {
+	struct up_bg_long_reply base;
+	__aligned_u64 allow[UP_LONG_ANON_WINDOWS][UP_BATCH_WORDS];
+};
+struct up_reuse_info {
+	struct up_pre_stats retry;
+	__aligned_u64 sent[UP_LONG_ANON_WINDOWS][UP_BATCH_WORDS];
+	__aligned_u64 saved[UP_LONG_ANON_WINDOWS][UP_BATCH_WORDS];
+	__aligned_u64 consumed[UP_LONG_ANON_WINDOWS][UP_BATCH_WORDS];
+	__aligned_u64 isolated[UP_LONG_ANON_WINDOWS][UP_BATCH_WORDS];
+	__aligned_u64 reclaimed[UP_LONG_ANON_WINDOWS][UP_BATCH_WORDS];
+};
+#define UP_PRE_REUSE_INFO _IOR(0xb7, 60, struct up_reuse_info)
+
+
 struct up_bg_compact_reply {
 	struct up_batch_reply masks[UP_COMPACT_WINDOWS];
 	__u16 anon[513], file[513], age[513], age_anon[513];

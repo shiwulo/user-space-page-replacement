@@ -306,10 +306,11 @@ int main(int argc, char **argv)
 	int file_only = argc == 2 && !strcmp(argv[1], "kswapd-bg-file");
 	int positions = argc == 2 && (!strcmp(argv[1], "kswapd-bg-span-first") ||
 					  !strcmp(argv[1], "kswapd-bg-span-last"));
-	const char *span = argc == 2 && (positions || !strcmp(argv[1], "kswapd-bg-log") || !strcmp(argv[1], "kswapd-bg-long") || !strcmp(argv[1], "kswapd-bg-pair") || !strcmp(argv[1], "kswapd-bg-span") ||
+	const char *span = argc == 2 && (positions || !strcmp(argv[1], "kswapd-bg-log") || !strcmp(argv[1], "kswapd-bg-reuse") || !strcmp(argv[1], "kswapd-bg-reuse-zero") || !strcmp(argv[1], "kswapd-bg-long") || !strcmp(argv[1], "kswapd-bg-pair") || !strcmp(argv[1], "kswapd-bg-span") ||
 		!strcmp(argv[1], "kswapd-bg-span-half") || !strcmp(argv[1], "kswapd-bg-span-cap")) ?
 		argv[1] + 7 : NULL;
-	int pairguard = argc == 2 && !strcmp(argv[1], "kswapd-bg-pairguard");
+	int reuseguard = argc == 2 && !strcmp(argv[1], "kswapd-bg-reuseguard");
+	int pairguard = reuseguard || (argc == 2 && !strcmp(argv[1], "kswapd-bg-pairguard"));
 	int fixed = pairguard || span || file_only || trim || (argc == 2 && !strcmp(argv[1], "kswapd-bg-trim-guard"));
 	int carry = (fixed && !pairguard) || (argc == 2 && !strcmp(argv[1], "kswapd-bg-continue"));
 	int offsetguard = argc == 2 && !strcmp(argv[1], "kswapd-bg-offsetguard");
@@ -527,7 +528,9 @@ int main(int argc, char **argv)
 			      "large ticket unexpectedly available");
 			if (positions)
 				file_presence(file, 0);
-			if (pairguard)
+			if (reuseguard)
+				reuse_guards(ctl, cg);
+			else if (pairguard)
 				pair_guards(ctl, cg, z.fi / PAGE);
 			if (endguard)
 				span_guards(ctl, cg, z.fi / PAGE, offsetguard ? disk : -1);

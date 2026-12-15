@@ -1080,13 +1080,29 @@ static bool may_enter_fs(struct folio *folio, gfp_t gfp_mask)
 	return !data_race(folio_swap_flags(folio) & SWP_FS_OPS);
 }
 
+/* Per-cluster scratch owned by one background quota reservation. */
+struct ub_capture {
+	struct folio *original[SWAP_CLUSTER_MAX], *saved[SWAP_CLUSTER_MAX];
+	swp_entry_t entry[SWAP_CLUSTER_MAX];
+	unsigned int count;
+	unsigned long allow, sent, reclaimed;
+	bool retry;
+};
+
+static bool ub_clean_retry(struct folio *f, swp_entry_t entry)
+{
+	return !folio_test_large(f) && folio_test_anon(f) && !folio_mapped(f) &&
+	       !folio_test_dirty(f) && !folio_test_writeback(f) &&
+	       folio_matches_swap_entry(f, entry);
+}
+
 /*
  * shrink_folio_list() returns the number of reclaimed pages
  */
-static unsigned int shrink_folio_list(struct list_head *folio_list,
+static unsigned int __shrink_folio_list(struct list_head *folio_list,
 		struct pglist_data *pgdat, struct scan_control *sc,
 		struct reclaim_stat *stat, bool ignore_references,
-		struct mem_cgroup *memcg)
+		struct mem_cgroup *memcg, struct ub_capture *cap)
 {
 	struct folio_batch free_folios;
 	LIST_HEAD(ret_folios);
@@ -1099,7 +1115,7 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
 	folio_batch_init(&free_folios);
 	memset(stat, 0, sizeof(*stat));
 	cond_resched();
-	do_demote_pass = can_demote(pgdat->node_id, sc, memcg);
+	do_demote_pass = !(cap && cap->retry) && can_demote(pgdat->node_id, sc, memcg);
 
 retry:
 	while (!list_empty(folio_list)) {
@@ -1107,15 +1123,27 @@ retry:
 		struct folio *folio;
 		enum folio_references references = FOLIOREF_RECLAIM;
 		bool dirty, writeback;
-		unsigned int nr_pages;
+		unsigned int nr_pages, slot = 0;
+		bool sent = false;
 
 		cond_resched();
 
 		folio = lru_to_folio(folio_list);
+		if (cap) {
+			while (slot < cap->count && cap->original[slot] != folio)
+				slot++;
+			if (WARN_ON_ONCE(slot == cap->count)) {
+				list_move(&folio->lru, &ret_folios);
+				continue;
+			}
+		}
 		list_del(&folio->lru);
 
 		if (!folio_trylock(folio))
 			goto keep;
+
+		if (cap && cap->retry && !ub_clean_retry(folio, cap->entry[slot]))
+			goto keep_locked;
 
 		if (folio_contain_hwpoisoned_page(folio)) {
 			/*
@@ -1358,6 +1386,9 @@ retry:
 			enum ttu_flags flags = TTU_BATCH_FLUSH;
 			bool was_swapbacked = folio_test_swapbacked(folio);
 
+			if (cap && cap->retry)
+				goto keep_locked;
+
 			if (folio_test_pmd_mappable(folio))
 				flags |= TTU_SPLIT_HUGE_PMD;
 			/*
@@ -1397,6 +1428,8 @@ retry:
 
 		mapping = folio_mapping(folio);
 		if (folio_test_dirty(folio)) {
+			if (cap && cap->retry)
+				goto keep_locked;
 			if (folio_is_file_lru(folio)) {
 				/*
 				 * Immediately reclaim when written back.
@@ -1440,6 +1473,10 @@ retry:
 				}
 				goto activate_locked;
 			case PAGE_SUCCESS:
+				if (cap) {
+					cap->sent |= BIT(slot);
+					sent = true;
+				}
 				if (nr_pages > 1 && !folio_test_large(folio)) {
 					sc->nr_scanned -= (nr_pages - 1);
 					nr_pages = 1;
@@ -1536,6 +1573,8 @@ free_it:
 		 * all pages in it.
 		 */
 		nr_reclaimed += nr_pages;
+		if (cap && cap->retry)
+			cap->reclaimed |= BIT(slot);
 
 		folio_unqueue_deferred_split(folio);
 		if (folio_batch_add(&free_folios, folio) == 0) {
@@ -1569,6 +1608,17 @@ activate_locked:
 keep_locked:
 		folio_unlock(folio);
 keep:
+		/* Acquire only after pageout, while the isolate ref still exists. */
+		if (sent && (cap->allow & BIT(slot)) && folio_trylock(folio)) {
+			if (folio_test_swapcache(folio) && folio_test_anon(folio) &&
+			    !folio_test_large(folio) && !folio_test_active(folio) &&
+			    !folio_mapped(folio) && !folio_test_dirty(folio)) {
+				folio_get(folio);
+				cap->saved[slot] = folio;
+				cap->entry[slot] = folio->swap;
+			}
+			folio_unlock(folio);
+		}
 		list_add(&folio->lru, &ret_folios);
 		VM_BUG_ON_FOLIO(folio_test_lru(folio) ||
 				folio_test_unevictable(folio), folio);
@@ -1618,6 +1668,13 @@ keep:
 	if (plug)
 		swap_write_unplug(plug);
 	return nr_reclaimed;
+}
+
+static unsigned int shrink_folio_list(struct list_head *list, struct pglist_data *pgdat,
+		struct scan_control *sc, struct reclaim_stat *stat, bool ignore,
+		struct mem_cgroup *memcg)
+{
+	return __shrink_folio_list(list, pgdat, sc, stat, ignore, memcg, NULL);
 }
 
 unsigned int reclaim_clean_pages_from_list(struct zone *zone,
@@ -2013,9 +2070,10 @@ static bool up_classic_isolate(struct folio *f, struct lruvec *lv,
 	return true;
 }
 
-static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
+static unsigned long __shrink_inactive_list(unsigned long nr_to_scan,
 		struct lruvec *lruvec, struct scan_control *sc,
-		enum lru_list lru, struct folio **picked, unsigned int *pageout)
+		enum lru_list lru, struct folio **picked, unsigned int *pageout,
+		struct ub_capture *cap)
 {
 	LIST_HEAD(folio_list);
 	unsigned long nr_scanned;
@@ -2053,6 +2111,16 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 		nr_taken = 0;
 		nr_scanned = nr_to_scan;
 		for (slot = 0; slot < nr_to_scan; slot++) {
+			if (cap && cap->retry) {
+				bool valid;
+
+				if (!folio_trylock(picked[slot]))
+					continue;
+				valid = ub_clean_retry(picked[slot], cap->entry[slot]);
+				folio_unlock(picked[slot]);
+				if (!valid)
+					continue;
+			}
 			if (up_classic_isolate(picked[slot], lruvec, sc, &folio_list, lru)) {
 				isolated_mask |= BIT_ULL(slot);
 				nr_taken++;
@@ -2085,8 +2153,8 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 		}
 	}
 
-	nr_reclaimed = shrink_folio_list(&folio_list, pgdat, sc, &stat, false,
-					 lruvec_memcg(lruvec));
+	nr_reclaimed = __shrink_folio_list(&folio_list, pgdat, sc, &stat, false,
+					   lruvec_memcg(lruvec), cap);
 
 	if (pageout)
 		*pageout = stat.nr_pageout;
@@ -2143,6 +2211,13 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 	trace_mm_vmscan_lru_shrink_inactive(pgdat->node_id,
 			nr_scanned, nr_reclaimed, &stat, sc->priority, file);
 	return nr_reclaimed;
+}
+
+static unsigned long shrink_inactive_list(unsigned long n, struct lruvec *lv,
+		struct scan_control *sc, enum lru_list lru, struct folio **picked,
+		unsigned int *pageout)
+{
+	return __shrink_inactive_list(n, lv, sc, lru, picked, pageout, NULL);
 }
 
 /*

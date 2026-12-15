@@ -410,3 +410,41 @@ static void pair_guards(int ctl, int cg, unsigned expected)
 	check(!close(fd), "paired close");
 	printf("MIX_PAIR final=%u rejected=7 anon=2 file=1\n", n);
 }
+
+static void reuse_guards(int ctl, int cg)
+{
+	struct up_batch_offer offers[UP_LONG_WINDOWS];
+	struct up_bg_reuse_reply q = {};
+	struct up_bg_log_result result;
+	struct up_reuse_info info, empty = {};
+	int fd = ioctl(ctl, UP_PRE_BIND_BG_REUSE, &cg);
+
+	check(fd >= 0 && read(fd, offers, sizeof(offers)) == sizeof(offers), "reuse offers");
+	for (unsigned i = 0; i < UP_LONG_WINDOWS; i++) {
+		q.base.masks[i].seq = offers[i].seq;
+		if (i < UP_LONG_ANON_WINDOWS)
+			memset(q.base.masks[i].mask, 0xff, sizeof(q.base.masks[i].mask));
+	}
+	q.base.masks[UP_LONG_ANON_WINDOWS].mask[0] = 1;
+	q.base.anon[2048] = q.base.file[2048] = 2048;
+	for (unsigned i = 0; i < 4; i++)
+		for (unsigned j = 0; j < UP_BATCH_WORDS; j++)
+			q.allow[i][j] = UINT64_C(0xaaaaaaaaaaaaaaaa);
+	deep_rejected(fd, &q, sizeof(q.base), EMSGSIZE, "short reuse reply");
+	q.allow[6][7] = 1;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "1025 reuse slots");
+	q.allow[6][7] = 0;
+	q.base.masks[0].mask[0] &= ~UINT64_C(2);
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "unselected reuse slot");
+	q.base.masks[0].mask[0] |= 2;
+	check(write(fd, &q, sizeof(q)) == sizeof(q), "1024 alternating slots");
+	check(ioctl(fd, UP_PRE_REUSE_INFO, &info) == -1 && errno == EAGAIN, "early reuse");
+	deep_rejected(fd, &q, sizeof(q), ESTALE, "reuse repeat");
+	check(!ioctl(fd, UP_PRE_LOG_RETIRE, &result) && !result.base.quad.tri.base.count &&
+	      result.base.quad.tri.base.anon.queued == 3584 &&
+	      result.base.quad.tri.base.file.queued == 1 &&
+	      !ioctl(fd, UP_PRE_REUSE_INFO, &info) && !memcmp(&info, &empty, sizeof(info)),
+	      "unused reuse ticket");
+	check(!close(fd), "reuse close");
+	puts("MIX_REUSE rejected=5 alternating=1024 saved=0");
+}

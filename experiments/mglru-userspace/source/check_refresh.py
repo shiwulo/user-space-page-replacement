@@ -78,8 +78,10 @@ def account(suite, a, v0, z, v, w, c, g, *, paired=False):
     if paired:
         from check_quota_guest import totals
         used_pair, sent = totals([g], allow_cache=True)
-        check(used_pair["anon"]["reclaimed"] <= a["cached"] // PAGE, a)
-        print("paired cached reclaimed", used_pair["anon"]["reclaimed"], "new pageout", sent)
+        retry = g.get("reuse", {}).get("reclaimed", 0)
+        initial = used_pair["anon"]["reclaimed"] - retry
+        check(0 <= initial <= a["cached"] // PAGE, a)
+        print("paired cached reclaimed", initial, "new pageout", sent, "retry reclaimed", retry)
     else:
         check(g["pageout"] == g["anon"]["taken"] and not g["anon"]["reclaimed"] and
               g["file"]["taken"] == g["file"]["reclaimed"], suite)

@@ -22,7 +22,7 @@ UINT = r"([0-9]{1,20})"
 
 
 def max_budget(policy):
-    if policy in SPAN or policy in ("bg-pair", "bg-long", "bg-log"):
+    if policy in SPAN or policy in ("bg-pair", "bg-long", "bg-log", "bg-reuse", "bg-reuse-zero"):
         return 2048
     return {"bg-file": 2048, "bg-alt": 2048, "bg-reserve": 2048, "bg-deep": 2048, "bg-wide": 1024}.get(policy, 512)
 
@@ -34,7 +34,7 @@ def budget(policy, b):
 
 
 def amounts(policy, b):
-    if policy in ("bg-pair", "bg-long", "bg-log"):
+    if policy in ("bg-pair", "bg-long", "bg-log", "bg-reuse", "bg-reuse-zero"):
         # The hash covers both identity tables, not a mixed reservation.
         return b, b
     if policy in SPAN + ("bg-file", "bg-trim"):
@@ -138,10 +138,10 @@ def age_hash(policy, alt=False, conserve=False):
 
 def verify_daemon(take, policy, stop=False, refresh=False, timed=False):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
-    check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file", "bg-pair", "bg-long", "bg-log"), policy)
+    check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file", "bg-pair", "bg-long", "bg-log", "bg-reuse", "bg-reuse-zero"), policy)
     result = []
     span = policy in SPAN
-    pair = policy in ("bg-pair", "bg-long", "bg-log")
+    pair = policy in ("bg-pair", "bg-long", "bg-log", "bg-reuse", "bg-reuse-zero")
     files = span or policy == "bg-file" or pair
     tri = policy in TRI or files
     names = NAMES + ("active",) if tri else NAMES
@@ -152,7 +152,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False):
         "quad-full": "tri-full", "tail-full": "tri-full",
         "bg-wide": "bg-wide", "bg-deep": "bg-deep", "bg-reserve": "bg-deep", "bg-alt": "bg-deep",
     }.get(policy, "tri-half")
-    width = 7 if policy in ("bg-long", "bg-log") else 6 if span else 5 if files else 2 if policy in ("bg-compact", "bg-trim") else 4 if policy in WIDE + TRI else 1
+    width = 7 if policy in ("bg-long", "bg-log", "bg-reuse", "bg-reuse-zero") else 6 if span else 5 if files else 2 if policy in ("bg-compact", "bg-trim") else 4 if policy in WIDE + TRI else 1
     maximum = max_budget(policy)
     limit = 448 if files or policy in ("bg-deep", "bg-reserve", "bg-alt") else 384
     capacity = width * limit
@@ -232,6 +232,9 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False):
             extra += f" alt_hash={age_hash(policy, True, conserve)}"
         check(line == f"QD_STAGED gen={gen} policy={policy} seq_anon={a} seq_file={f} "
               f"hash={digest} anon={anon_capacity} file={capacity}{extra}", line)
+        reuse = policy in ("bg-reuse", "bg-reuse-zero")
+        if policy == "bg-reuse":
+            capacities["anon"] += 1024
         clusters = []
         line = take("QD_") if timed else take("QD_RETIRE ")
         while timed and line.startswith("QD_CLUSTER "):
@@ -240,7 +243,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False):
             line = take("QD_")
         m = re.fullmatch(rf"QD_RETIRE gen={gen} reason=(pri|timer|stop) waits={UINT} "
                          rf"count={UINT} overflow=0", line)
-        check(m and int(m[2]) <= 2000 and int(m[3]) <= (96 if policy == "bg-log" else 64), line)
+        check(m and int(m[2]) <= 2000 and int(m[3]) <= (96 if policy in ("bg-log", "bg-reuse", "bg-reuse-zero") else 64), line)
         entry = dict(gen=gen, reason=m[1], waits=int(m[2]), count=int(m[3]), overflow=0,
                      first_seq=first, seq_anon=a, seq_file=f, anon_fifo=selected, rows=[], aging=[], aging_anon=[], pageout=0)
         if policy in KEEP:
@@ -319,12 +322,18 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False):
             actor = "proactive" if proactive else "kswapd" if policy.startswith("bg-") else "direct"
             t = fields("CLASS " + take(prefix)[len(prefix):], CLASS + (" proactive" if proactive else ""))
             expected = capacities[name]
+            if reuse and name == "anon":
+                check(3584 <= t["selected"] <= expected, t)
+                expected = t["selected"]
             check(t["selected"] == expected == t["taken"] + t["queued"] + t["dropped"] and
                   t[actor] == t["taken"] == t["kswapd"] + t["direct"] + t.get("proactive", 0) and
                   not t["fallback"] and all(t[k] == v for k, v in totals[name].items()), t)
             entry[name] = t
         check(not (any(entry[k]["dropped"] for k in names) and
                    any(entry[k]["queued"] for k in names)), entry)
+        if reuse:
+            from check_reuse import read_reuse
+            read_reuse(take, entry, policy)
         check(take("QD_DONE ") == f"QD_DONE gen={gen} pageout={entry['pageout']}", gen)
         if stop or pair:
             from check_bg_stop import read_stop
@@ -350,7 +359,7 @@ def verify_text(text, policy):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file", "bg-pair", "bg-long", "bg-log"):
+    if len(sys.argv) != 3 or sys.argv[1] not in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file", "bg-pair", "bg-long", "bg-log", "bg-reuse", "bg-reuse-zero"):
         sys.exit("usage: check_quota_daemon.py POLICY daemon.log")
     logs = verify_text(Path(sys.argv[2]).read_text(), sys.argv[1])
     print(f"generations={len(logs)} rounds={sum(e['count'] for e in logs)}")

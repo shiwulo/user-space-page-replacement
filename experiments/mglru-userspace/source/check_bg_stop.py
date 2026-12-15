@@ -22,7 +22,7 @@ def read_stop(take, g, policy="bg-deep", conserve=False):
     check(left == [r["left_" + k] for k in NAMES], r)
     limit = 512 if policy in ("bg-compact", "bg-trim") else 2048
     b = r["before_anon"] + r["before_file"]
-    if policy in ("bg-pair", "bg-long", "bg-log"):
+    if policy in ("bg-pair", "bg-long", "bg-log", "bg-reuse", "bg-reuse-zero"):
         a, f = r["before_anon"], r["before_file"]
         want = (a, f) if b <= limit and not (a and f) else (0, 0)
         check([*want, 0, 0] == [r["want_" + k] for k in NAMES], r)
@@ -34,7 +34,7 @@ def read_stop(take, g, policy="bg-deep", conserve=False):
             eligible = not (r["age_mask"] & 1 or r["before_active_anon"])
         tests = ((2, not eligible), (3, f and not r["cap_file"]), (4, b > limit),
                  (9, f > r["cap_file"]), (10, a > left[0]), (11, f > left[1]),
-                 (12, g["count"] == (96 if policy == "bg-log" else 64)))
+                 (12, g["count"] == (96 if policy in ("bg-log", "bg-reuse", "bg-reuse-zero") else 64)))
         check(next((code for code, match in tests if match), None) == r["reason"], r)
         return r
     a, f = amounts(policy, b) if b <= limit else (0, 0)

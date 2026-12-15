@@ -2200,3 +2200,31 @@ bg-refresh 沿用命令 44。當上一次回收退役時 IF 剩餘少於 IA，da
 - qd-proactive-retry1 符合序列 `ebd91b799799edd2a6b690e70480bfc1a8a5c97e64e986b34aa9c7713b01de65`
 - qd-proactive-retry1 失敗序列 `ddf52e77b968262c0f1559c9c6af5063665ce20cd33aa837bcb80b7596c78487`
 - qd-proactive-retry1 符合序列 `9680ded741f93e6689f054c1908d3c509aa2886909cee42ad7d6507f76edbc74`
+
+### P9 由 daemon 預授權同票第二次取頁（206–208）
+
+以 199–200 的 96 輪表為基準。新命令 59 要求首輪選滿七個匿名窗，避免壓縮後失去原始槽號。daemon 另傳七組 512 位元遮罩，最多 1,024 位。正組授權前 1,024 槽，零組不授權。首次隔離後先放提名引用。只有在 PAGE_SUCCESS 後仍要放回 LRU、未映射、非髒且屬於 swapcache 的單頁，才可依授權新取引用。若當時仍在寫回，可先入列。
+
+每輪預約時只能計入已保留的頁，不能借用本輪預計寫出的頁。先取完原始 FIFO，再按原槽號取用第二列，每頁最多再試一次。隔離時與縮頁取得頁鎖後核對同一 swap entry、無映射、乾淨且寫回已完成。重試不做降級、解映射或二次寫出。停用時由原有票的釋放者清掉剩餘引用，queued 表示停止時未用的數量。命令 60 要等退役和釋放完成後才能讀取，輸出原槽的寫出、保留、消費、隔離、回收遮罩與第二列計數，不回傳 swap entry。
+
+重播器依原始旗標核對每輪首次寫出與既有乾淨 swapcache，另逐槽檢查第二列順序、祖先關係及每輪實收。合併列中的 selected 和 taken 包含重複提名與取用，不能當作相異頁數。嚴格 guest 判準要求二取頁全部實收，未隔離或未實收會拒收。70 項離線測試及 41 種策略的 ASan/UBSan 合成帳本通過。合成的 150 加 536 跨界案例另有真實 guest 對照。
+
+206 的正組第二波有 42 輪檔案與 35 輪匿名。原本乾淨的 376 頁已釋放，新寫出 3,208 頁，其中 648 頁入列，605 頁再取並實收。下一輪需要 73 頁，餘 43，票外另掃及回收 73。207 的兩次正組分別再取並實收 536 頁及零頁，後者只用到原列 702 頁。兩次票外掃描與實收皆為零。三次零授權皆無二取，兩次有 686 頁票外掃描及回收，一次提前結束，原版 BG_LOG 亦提前結束。各次壓力長度不同，不能用差額推論效能增益。
+
+208 再現 605 頁二取實收，但票外另有 491 頁掃描和回收。同組另測舊配對守衛，以及 1,024 個交錯槽合法提交後無壓力退役。短回覆、超出一槽、漏選原槽、提前查詢與重複提交都被拒絕。十次開機皆能重播，資料讀回一致。仍需驗證寫回未完成、重映射和過期交錯。下一步讓使用者策略略過原本已可釋放的乾淨頁。
+
+- 206 映像 SHA-256 `2ba04e4e9feb979f23841b4c3df4ac28d8a6da95742038c3d26d7208f3df66ce`
+- kswapd-bg-log 符合序列 `5830e63ab93d70b6546af22d13ce5ebbe1b82fef6c43c4235ffc46ccdb750f7d`
+- kswapd-bg-reuse-zero 符合序列 `87e9bd80e4e11e354fa7a1b488b8ee1a5716e137596a4627da3013e1d898ba61`
+- kswapd-bg-reuse 符合序列 `0400ee30166f9ef1c684bf12cde1ae8ed3b9dedd9f9896e1db2b5b3c0184f3a2`
+
+- 207 映像 SHA-256 `2ba04e4e9feb979f23841b4c3df4ac28d8a6da95742038c3d26d7208f3df66ce`
+- kswapd-bg-reuse-zero 符合序列 `3e44562c70e6028b06c338a3d7d94c02c6e553b8f63f8e0735a96137b264d970`
+- kswapd-bg-reuse-zero 符合序列 `bac9785d70dd8c0a734d08b8186e06acc2afc60b9c9a1138d71667464fe1604d`
+- kswapd-bg-reuse 符合序列 `8b9fe9827df0df9c8887b70ad982ca40d712e18310ff4af4f9de8fb63cc33121`
+- kswapd-bg-reuse 符合序列 `e5688da7c159e44c12b0eb8cd03bcb521587eaebb63ba726bae3b8679825607f`
+
+- 208 映像 SHA-256 `2ba04e4e9feb979f23841b4c3df4ac28d8a6da95742038c3d26d7208f3df66ce`
+- kswapd-bg-pairguard 符合序列 `df6d9c86a4881ad9c524c9b5aeb8c94e5bb68bda9732a668709a1aaf6cd601b2`
+- kswapd-bg-reuse 符合序列 `95f5929c37dcb017488b669abb7945d0d269af8c351e9f018418cf792d5ba4cf`
+- kswapd-bg-reuseguard 符合序列 `db942e81131938ddd3ee3726cdc482304b042c997d8d2b1c18c743c8fcf6d6fc`

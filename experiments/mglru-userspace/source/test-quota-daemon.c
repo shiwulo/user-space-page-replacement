@@ -5,6 +5,61 @@
 #undef main
 #include <assert.h>
 
+static void reuse_sample(struct up_reuse_info *info, struct up_quota_result *z,
+			 enum policy policy, unsigned gen)
+{
+	struct up_pre_stats *s = &info->retry;
+
+	/* Leave 150 initial IA slots for a 686-page reservation. Only
+	 * the positive arm has 536 saved pages to complete that row.
+	 */
+	if (gen == 3) {
+		const unsigned file[] = {2048, 1}, anon[] = {2048, 1386, 686};
+
+		z->count = policy == BG_REUSE ? 5 : 4;
+		for (unsigned i = 0; i < z->count; i++) {
+			struct up_quota_round *row = &z->rows[i];
+
+			row->priority = 1;
+			if (i < 2) {
+				row->before_file = row->cap_file = row->assigned_file = file[i];
+				row->taken_file = row->isolated_file = row->reclaimed_file = file[i];
+				z->file.taken += file[i];
+			} else {
+				unsigned n = anon[i - 2];
+
+				row->before_anon = row->cap_anon = row->assigned_anon = n;
+				row->taken_anon = row->isolated_anon = n;
+				row->pageout = i == 4 ? 150 : n;
+				row->reclaimed_anon = n - row->pageout;
+				z->anon.taken += row->pageout;
+				s->taken += row->reclaimed_anon;
+			}
+		}
+		z->anon.isolated = z->anon.kswapd = z->anon.taken;
+		z->file.isolated = z->file.kswapd = z->file.reclaimed = z->file.taken;
+	}
+	for (unsigned i = 0; i < z->anon.taken; i++) {
+		unsigned w = i / 512, j = i % 512 / 64;
+		uint64_t bit = UINT64_C(1) << (i % 64);
+
+		info->sent[w][j] |= bit;
+		if (policy == BG_REUSE && i < 1024) {
+			info->saved[w][j] |= bit;
+			s->selected++;
+		}
+		if (i < s->taken) {
+			info->consumed[w][j] |= bit;
+			info->isolated[w][j] |= bit;
+			info->reclaimed[w][j] |= bit;
+		}
+	}
+	s->isolated = s->reclaimed = s->kswapd = s->taken;
+	s->queued = s->selected - s->taken;
+	assert(s->selected == (policy == BG_REUSE && z->count ? 1024U : 0));
+	assert(s->taken == (policy == BG_REUSE && gen == 3 ? 536U : 0));
+}
+
 static void pair_sample(enum policy policy, unsigned gen)
 {
 	struct up_batch_offer q[UP_LONG_WINDOWS] = {};
@@ -16,19 +71,24 @@ static void pair_sample(enum policy policy, unsigned gen)
 	struct up_tail_result ledger = {};
 	struct up_quota_result *z = &ledger.quad.tri.base;
 	struct up_bg_stop stop = {};
+	struct up_reuse_info reuse = {};
 	__u32 proactive[4] = {};
 
 	_Static_assert(_IOC_NR(UP_PRE_BIND_BG_PAIR) == 49, "pair bind");
 	_Static_assert(_IOC_NR(UP_PRE_BIND_BG_LONG) == 50, "long bind");
+	_Static_assert(_IOC_NR(UP_PRE_BIND_BG_REUSE) == 59, "reuse bind");
+	_Static_assert(_IOC_NR(UP_PRE_REUSE_INFO) == 60, "reuse info");
 	unsigned last = r.offers - 1;
 	assert(r.windows == (policy >= BG_LONG ? 7U : 5U) && r.offers == r.windows + 6);
-	assert(r.max_budget == 2048 && r.size == (policy >= BG_LONG ? 9136U : 8992U));
+	assert(r.max_budget == 2048 && r.size == (reuse_mode(policy) ? 9584U :
+					  policy >= BG_LONG ? 9136U : 8992U));
 	assert(r.anon && r.file && !r.age && !r.age_anon);
+	unsigned ia_flags = UP_BATCH_DIRTY | (reuse_mode(policy) ? 0 : UP_BATCH_UNMAPPED_SWAP);
 	for (unsigned i = 0; i < r.offers; i++) {
 		q[i].seq = r.offers * (gen - 1) + 1 + i;
 		q[i].limit = q[i].count = i == last ? count : 512;
 		for (unsigned j = 0; j < q[i].count; j++)
-			q[i].flags[j] = (i < r.windows ? UP_BATCH_DIRTY | UP_BATCH_UNMAPPED_SWAP : UP_BATCH_FILE) |
+			q[i].flags[j] = (i < r.windows ? ia_flags : UP_BATCH_FILE) |
 					(j % 4 ? 0 : UP_BATCH_REFERENCED);
 	}
 	for (unsigned i = 0; i < r.offers; i++) {
@@ -59,13 +119,18 @@ static void pair_sample(enum policy policy, unsigned gen)
 	}
 	for (unsigned b = 0; b <= 2048; b++)
 		assert(r.anon[b] == b && r.file[b] == b);
-	const __u16 *padding = policy >= BG_LONG ? buf.longer.reserved : buf.pair.reserved;
+	if (reuse_mode(policy))
+		for (unsigned i = 0; i < UP_LONG_ANON_WINDOWS; i++)
+			for (unsigned j = 0; j < UP_BATCH_WORDS; j++)
+				assert(buf.reuse.allow[i][j] == (policy == BG_REUSE && i < 2 ? UINT64_MAX : 0));
+	const __u16 *padding = reuse_mode(policy) ? buf.reuse.base.reserved :
+			       policy >= BG_LONG ? buf.longer.reserved : buf.pair.reserved;
 	assert(!padding[0] && !padding[1]);
 	staged(gen, q, r, policy);
 	z->anon.selected = 512 * r.windows;
 	z->file.selected = 2559 + count;
-	if (gen == 2 || gen == 3) {
-		z->count = gen == 2 ? (policy == BG_LOG ? 96 : 64) : 3;
+	if (gen == 2 || (gen == 3 && !reuse_mode(policy))) {
+		z->count = gen == 2 ? (policy >= BG_LOG ? 96 : 64) : 3;
 		for (unsigned i = 0; i < z->count; i++) {
 			struct up_quota_round *row = i < 64 ? &z->rows[i] : &more[i - 64];
 
@@ -87,18 +152,22 @@ static void pair_sample(enum policy policy, unsigned gen)
 		z->anon.isolated = z->anon.kswapd = z->anon.taken;
 		z->file.isolated = z->file.kswapd = z->file.reclaimed = z->file.taken;
 	}
+	if (reuse_mode(policy))
+		reuse_sample(&reuse, z, policy, gen);
 	z->anon.queued = z->anon.selected - z->anon.taken;
 	z->file.queued = z->file.selected - z->file.taken;
 	if (z->count) {
 		stop.accepted = z->count;
 		stop.priority = 1;
 		stop.reason = gen == 2 ? UP_BG_STOP_ROWS : UP_BG_STOP_LEFT_ANON;
-		stop.before[0] = stop.want[0] = stop.cap[0] = gen == 2 ? 1 : z->anon.queued + 1;
-		stop.left[0] = z->anon.queued;
+		stop.before[0] = stop.want[0] = stop.cap[0] = gen == 2 ? 1 :
+							 reuse_mode(policy) ? 686 : z->anon.queued + 1;
+		stop.left[0] = z->anon.queued + reuse.retry.queued;
 		stop.left[1] = z->file.queued;
 	}
 	assert(!report(gen, gen == 1 ? "timer" : gen == 4 ? "stop" : "pri", gen - 1,
-		       &ledger, 4, policy, proactive, policy == BG_LOG ? more : NULL));
+		       &ledger, 4, policy, proactive, policy >= BG_LOG ? more : NULL,
+		       reuse_mode(policy) ? &buf.reuse : NULL, reuse_mode(policy) ? &reuse : NULL));
 	print_bg_stop(gen, &stop);
 }
 
@@ -171,7 +240,7 @@ static void file_sample(enum policy policy, unsigned gen)
 	else
 		z->file.queued = z->file.selected - z->file.taken;
 	assert(!report(gen, gen == 1 ? "timer" : gen == 4 ? "stop" : "pri", gen - 1, &ledger,
-		       4, policy, proactive, NULL));
+		       4, policy, proactive, NULL, NULL, NULL));
 }
 
 static void sample(enum policy p, unsigned gen)
@@ -428,7 +497,7 @@ static void sample(enum policy p, unsigned gen)
 			s->queued = s->selected - s->taken;
 	}
 	assert(!report(gen, gen == 1 ? "timer" : gen == 4 ? "stop" : "pri", gen - 1, &ledger,
-		       n / r.windows, p, proactive, NULL));
+		       n / r.windows, p, proactive, NULL, NULL, NULL));
 }
 
 int main(int argc, char **argv)
