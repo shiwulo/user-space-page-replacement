@@ -3,6 +3,7 @@
 # Separate, disposable q35 TCG experiment using host user-space PEBS.
 set -euo pipefail
 umask 077
+(( UID != 0 && EUID == UID )) || { echo "run the controller as a non-root user" >&2; exit 2; }
 src=$(cd "$(dirname "$0")" && pwd)
 (( $# <= 1 )) || exit 2
 case "${1:-minute}" in
@@ -18,9 +19,10 @@ cp "${BUSYBOX:?set BUSYBOX}" root/bin/busybox
 cp "${KERNEL:?set KERNEL}" bzImage
 "${CC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror -static "$src/access-minute.c" -o root/bin/access-minute
 "${HOSTCC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror -DUPAGER_TCG_CONTROL -DUPAGER_BYTE_AUDIT \
-    "$src/host-vcpu-perf.c" -o host-vcpu-perf
+    -DUPAGER_MINUTE_RAW "$src/host-vcpu-perf.c" -o host-vcpu-perf
 cat >root/init <<'EOF'
 #!/bin/busybox sh
+# UPAGER_MINUTE_RAW=1
 set -eu
 b=/bin/busybox
 trap '$b poweroff -f' EXIT
@@ -40,5 +42,5 @@ timeout -k 5 245 python3 -B "$src/qemu_minute.py" "${QEMU:-qemu-system-x86_64}" 
     -kernel bzImage -initrd initrd.gz -serial stdio \
     -append 'console=ttyS0 rdinit=/init loglevel=3 oops=panic panic=1' \
     </dev/null >serial.raw 2>qemu.err
-sha256sum serial.raw minute.log >manifest.after
-python3 -B "$src/check_minute.py" "${arg:-minute}" .
+sha256sum serial.raw minute.log minute.perf minute-proof.jsonl >manifest.after
+python3 -B "$src/check_minute.py" --require-raw "${arg:-minute}" .

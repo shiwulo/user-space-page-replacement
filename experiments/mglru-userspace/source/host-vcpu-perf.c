@@ -17,6 +17,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -29,6 +30,9 @@
 #define MAX_PAGES 32
 #if defined(UPAGER_TAGGED) && (!defined(UPAGER_TCG_CONTROL) || !defined(UPAGER_BYTE_AUDIT))
 #error "UPAGER_TAGGED requires the TCG byte audit"
+#endif
+#if defined(UPAGER_MINUTE_RAW) && (!defined(UPAGER_BYTE_AUDIT) || !defined(UPAGER_TCG_CONTROL) || defined(UPAGER_TAGGED))
+#error "UPAGER_MINUTE_RAW is only for the nine-window TCG byte audit"
 #endif
 #if defined(UPAGER_BYTE_AUDIT) && !defined(UPAGER_TAGGED)
 #define WINDOWS 9
@@ -50,6 +54,25 @@ struct target {
 	uint64_t base;
 };
 
+struct sample {
+	struct perf_event_header header;
+	uint32_t pid, tid;
+#ifdef UPAGER_MINUTE_RAW
+	uint64_t time;
+#endif
+	uint64_t addr;
+};
+#ifdef UPAGER_MINUTE_RAW
+_Static_assert(sizeof(struct sample) == 32, "TID + TIME + ADDR layout");
+static uint64_t monotonic_ns(void);
+struct clock_mark {
+	uint64_t mono_lo, tsc, mono_hi, caps, zero, mult, shift, seq;
+};
+_Static_assert(sizeof(struct clock_mark) == 8 * 8, "clock mark layout");
+#else
+_Static_assert(sizeof(struct sample) == 24, "TID + ADDR layout");
+#endif
+
 struct window {
 	int pebs, cycles, err, cycles_err;
 	struct perf_event_mmap_page *meta;
@@ -57,7 +80,15 @@ struct window {
 	unsigned overflow;
 	unsigned n, pages[MAX_PAGES];
 #ifdef UPAGER_BYTE_AUDIT
-	uint64_t private_hva[RING_BYTES / 24];
+	uint64_t private_hva[RING_BYTES / sizeof(struct sample)];
+#endif
+#ifdef UPAGER_MINUTE_RAW
+	struct perf_event_attr attr;
+	uint64_t before_ns, after_ns, head, tail, counters[4];
+	struct clock_mark marks[4];
+	bool clock_error;
+	unsigned throttle, unthrottle;
+	const uint8_t *raw;
 #endif
 };
 
@@ -178,8 +209,16 @@ static void prepare(struct window *w, const struct target *t)
 		.size = sizeof(pebs), .type = PERF_TYPE_RAW, .config = 0x81d0,
 		.precise_ip = 2, .sample_period = SAMPLE_PERIOD, .disabled = 1,
 		.exclude_kernel = 1, .exclude_hv = 1, .exclude_guest = 1,
+#ifdef UPAGER_MINUTE_RAW
+		/* Keep the default perf clock so Intel can convert the PEBS TSC.
+		 * Record the mmap conversion at both ioctl boundaries. */
+		.sample_type = PERF_SAMPLE_TID | PERF_SAMPLE_TIME | PERF_SAMPLE_ADDR,
+		.read_format = PERF_FORMAT_LOST | PERF_FORMAT_TOTAL_TIME_ENABLED |
+			       PERF_FORMAT_TOTAL_TIME_RUNNING,
+#else
 		.sample_type = PERF_SAMPLE_TID | PERF_SAMPLE_ADDR,
 		.read_format = PERF_FORMAT_LOST,
+#endif
 	};
 	struct perf_event_attr cycles = {
 		.size = sizeof(cycles), .type = PERF_TYPE_HARDWARE,
@@ -192,6 +231,9 @@ static void prepare(struct window *w, const struct target *t)
 		w->err = w->cycles_err = err ? err : EOPNOTSUPP;
 		return;
 	}
+#ifdef UPAGER_MINUTE_RAW
+	w->attr = pebs;
+#endif
 	w->pebs = syscall(SYS_perf_event_open, &pebs, t->tid, -1, -1, PERF_FLAG_FD_CLOEXEC);
 	if (w->pebs < 0) {
 		w->err = errno;
@@ -209,13 +251,6 @@ static void prepare(struct window *w, const struct target *t)
 	if (err)
 		w->err = w->cycles_err = err;
 }
-
-struct sample {
-	struct perf_event_header header;
-	uint32_t pid, tid;
-	uint64_t addr;
-};
-_Static_assert(sizeof(struct sample) == 24, "TID + ADDR layout");
 
 /* Raw HVAs stay on the private helper pipe. Keep the full byte audit
  * before limiting the ordinary page list so the tagged controller can
@@ -296,6 +331,10 @@ static int parse(struct window *w, const struct target *t,
 		case PERF_RECORD_UNTHROTTLE:
 			if (h.size != 32)
 				return EPROTO;
+#ifdef UPAGER_MINUTE_RAW
+			w->throttle += h.type == PERF_RECORD_THROTTLE;
+			w->unthrottle += h.type == PERF_RECORD_UNTHROTTLE;
+#endif
 			throttled = true;
 			break;
 		default:
@@ -313,14 +352,21 @@ static int drain(struct window *w, const struct target *t)
 	struct perf_event_mmap_page *m = w->meta;
 	const uint8_t *ring = (const uint8_t *)m + PAGE_BYTES;
 	uint64_t head = __atomic_load_n(&m->data_head, __ATOMIC_ACQUIRE);
-	uint64_t tail = m->data_tail, bytes = head - tail, counters[2];
+	uint64_t tail = m->data_tail, bytes = head - tail;
+#ifdef UPAGER_MINUTE_RAW
+	uint64_t counters[4];
+#else
+	uint64_t counters[2];
+#endif
+	uint64_t drops;
 	size_t off = tail % RING_BYTES, first = RING_BYTES - off;
 	ssize_t n = read(w->pebs, counters, sizeof(counters));
 
 	if (n != sizeof(counters))
 		return n < 0 ? errno : EIO;
+	drops = counters[sizeof(counters) / sizeof(*counters) - 1];
 	if (bytes > RING_BYTES) {
-		w->lost = counters[1];
+		w->lost = drops;
 		w->overflow++;
 		return EOVERFLOW;
 	}
@@ -328,9 +374,54 @@ static int drain(struct window *w, const struct target *t)
 		first = bytes;
 	memcpy(raw, ring + off, first);
 	memcpy(raw + first, ring, bytes - first);
+#ifdef UPAGER_MINUTE_RAW
+	/* drain() owns this copy until the next window. Save every record,
+	 * including zero addresses and loads outside guest RAM. */
+	w->raw = raw;
+	w->head = head;
+	w->tail = tail;
+	memcpy(w->counters, counters, sizeof(counters));
+#endif
 	__atomic_store_n(&m->data_tail, head, __ATOMIC_RELEASE);
-	return parse(w, t, raw, bytes, counters[1]);
+	return parse(w, t, raw, bytes, drops);
 }
+
+#ifdef UPAGER_MINUTE_RAW
+static void mark_clock(struct window *w, unsigned index)
+{
+	const struct perf_event_mmap_page *m = w->meta;
+	struct clock_mark *p = &w->marks[index];
+
+	if (w->err || w->clock_error)
+		return;
+	/* Copy one consistent perf userpage snapshot, including the TSC.
+	 * Leave w->err clear on clock failure so DISABLE still runs. */
+	for (unsigned i = 0; i < 1024; i++) {
+		uint32_t seq = __atomic_load_n(&m->lock, __ATOMIC_ACQUIRE);
+		uint32_t hi, lo;
+
+		if (seq & 1)
+			continue;
+		p->seq = seq;
+		p->caps = __atomic_load_n(&m->capabilities, __ATOMIC_RELAXED);
+		p->zero = __atomic_load_n(&m->time_zero, __ATOMIC_RELAXED);
+		p->mult = __atomic_load_n(&m->time_mult, __ATOMIC_RELAXED);
+		p->shift = __atomic_load_n(&m->time_shift, __ATOMIC_RELAXED);
+		p->mono_lo = monotonic_ns();
+		__asm__ volatile("lfence; rdtsc; lfence" : "=a"(lo), "=d"(hi) :: "memory");
+		p->tsc = ((uint64_t)hi << 32) | lo;
+		p->mono_hi = monotonic_ns();
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		if (__atomic_load_n(&m->lock, __ATOMIC_RELAXED) != seq)
+			continue;
+		/* cap_user_time and cap_user_time_zero, no truncated counter. */
+		if ((p->caps & 0x38) == 0x18 && p->mult && p->shift < 64)
+			return;
+		break;
+	}
+	w->clock_error = true;
+}
+#endif
 
 static void start(struct window *w, const struct target *t)
 {
@@ -342,8 +433,15 @@ static void start(struct window *w, const struct target *t)
 	}
 	if (!w->cycles_err && ioctl(w->cycles, PERF_EVENT_IOC_ENABLE, 0))
 		w->cycles_err = errno;
+#ifdef UPAGER_MINUTE_RAW
+	w->before_ns = monotonic_ns();
+	mark_clock(w, 0);
+#endif
 	if (!w->err && ioctl(w->pebs, PERF_EVENT_IOC_ENABLE, 0))
 		w->err = errno;
+#ifdef UPAGER_MINUTE_RAW
+	mark_clock(w, 1);
+#endif
 }
 
 static void stop(struct window *w, const struct target *t)
@@ -351,8 +449,15 @@ static void stop(struct window *w, const struct target *t)
 	ssize_t n;
 	int err;
 
+#ifdef UPAGER_MINUTE_RAW
+	mark_clock(w, 2);
+#endif
 	if (!w->err && ioctl(w->pebs, PERF_EVENT_IOC_DISABLE, 0))
 		w->err = errno;
+#ifdef UPAGER_MINUTE_RAW
+	mark_clock(w, 3);
+	w->after_ns = monotonic_ns();
+#endif
 	if (!w->cycles_err && ioctl(w->cycles, PERF_EVENT_IOC_DISABLE, 0))
 		w->cycles_err = errno;
 	err = verify(t);
@@ -390,10 +495,53 @@ static uint64_t monotonic_ns(void)
 }
 #endif
 
+#ifdef UPAGER_MINUTE_RAW
+/* Only fixed reason codes and aggregate counters may travel on error. */
+static int report_failure(FILE *stream, unsigned window, const char *stage,
+			  const struct window *w)
+{
+	const char *reason;
+
+	if (w->throttle || w->unthrottle)
+		reason = "throttled";
+	else if (w->overflow)
+		reason = "overflow";
+	else if (w->lost)
+		reason = "lost";
+	else if (w->err == EPROTO && w->raw)
+		reason = "invalid_record";
+	else if (w->err)
+		reason = "perf";
+	else if (w->clock_error)
+		reason = "clock";
+	else if (w->cycles_err || !w->guest_cycles)
+		reason = "cycles";
+	else if (w->exact != w->samples)
+		reason = "inexact";
+	else
+		reason = "empty";
+	fprintf(stream, "PERF_ERROR window=%u stage=%s reason=%s err=%d cycles_err=%d"
+		" bytes=%" PRIu64 " samples=%" PRIu64 " lost=%" PRIu64
+		" overflow=%u throttle=%u unthrottle=%u\n",
+		window, stage, reason, w->err, w->cycles_err, w->head - w->tail,
+		w->samples, w->lost, w->overflow, w->throttle, w->unthrottle);
+	fflush(stream);
+	return 2;
+}
+#endif
+
 int main(int argc, char **argv)
 {
 	struct target t;
 
+#ifdef UPAGER_MINUTE_RAW
+	struct stat st;
+
+	/* The launcher owns the private files. This helper accepts no
+	 * output pathname and only sends records over the controller pipe. */
+	if (fstat(STDOUT_FILENO, &st) || !S_ISFIFO(st.st_mode))
+		return 2;
+#endif
 	(void)argv;
 	if (argc != 1 || !setup(&t))
 		return 2;
@@ -401,7 +549,14 @@ int main(int argc, char **argv)
 		struct window w = { .pebs = -1, .cycles = -1, .meta = MAP_FAILED };
 
 		prepare(&w, &t);
+#ifdef UPAGER_MINUTE_RAW
+		const char *stage = w.err || w.cycles_err ? "prepare" : "stop";
+#endif
 		if (i == 1) {
+#ifdef UPAGER_MINUTE_RAW
+			if (w.err)
+				report_failure(stderr, i, stage, &w);
+#endif
 			if (printf("READY errno=%d\n", w.err) < 0 || fflush(stdout))
 				return 2;
 			if (w.err)
@@ -410,6 +565,10 @@ int main(int argc, char **argv)
 		if (!command("START", i))
 			return 2;
 		start(&w, &t);
+#ifdef UPAGER_MINUTE_RAW
+		if ((w.err || w.cycles_err) && !strcmp(stage, "stop"))
+			stage = "enable";
+#endif
 #ifdef UPAGER_BYTE_AUDIT
 		uint64_t enabled_ns = monotonic_ns();
 #endif
@@ -429,6 +588,22 @@ int main(int argc, char **argv)
 			w.n = 0;
 #ifdef UPAGER_BYTE_AUDIT
 		printf("TIMES %" PRIu64 " %" PRIu64 "\n", enabled_ns, stopping_ns);
+#ifdef UPAGER_MINUTE_RAW
+		/* Framed, native x86-64 perf ABI. Only emit raw addresses when
+		 * the post-disable target and every sample identity checked out. */
+		if (w.err || w.cycles_err || w.clock_error || !w.guest_cycles || !w.raw || !w.samples ||
+		    w.lost || w.overflow || w.exact != w.samples)
+			return report_failure(stdout, i, stage, &w);
+		if (printf("PERF2 %u %d %d %" PRIu64 " %" PRIu64
+					  " %" PRIu64 " %" PRIu64 " %" PRIu64 " %zu %" PRIu64 "\n",
+					  i, t.tgid, t.tid, t.base, w.before_ns, w.after_ns,
+					  w.head, w.tail, sizeof(w.attr), w.guest_cycles) < 0 ||
+		    fwrite(&w.attr, sizeof(w.attr), 1, stdout) != 1 ||
+		    fwrite(w.counters, sizeof(w.counters), 1, stdout) != 1 ||
+		    fwrite(w.marks, sizeof(w.marks), 1, stdout) != 1 ||
+		    fwrite(w.raw, 1, w.head - w.tail, stdout) != w.head - w.tail)
+			return 2;
+#endif
 		printf("AUDIT");
 		for (uint64_t j = 0; j < w.ram; j++)
 			printf(" %016" PRIx64, w.private_hva[j]);

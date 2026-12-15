@@ -6,6 +6,8 @@ from pathlib import Path
 import re
 import sys
 
+from check_minute_raw import PERF_FILE, PROOF_FILE, private_files, verify_raw
+
 NS = 1_000_000_000
 
 
@@ -79,15 +81,30 @@ def parse(mode, guest, host):
     return results, int(end[1])
 
 
-def verify(mode, run):
+def verify(mode, run, require_raw=False):
     attest(run, "manifest.before", ["bzImage", "initrd.gz", "host-vcpu-perf", "root/init",
                                     "root/bin/access-minute", "root/bin/busybox"])
-    attest(run, "manifest.after", ["serial.raw", "minute.log"])
+    init = (run / "root/init").read_text("ascii").splitlines()
+    names = ["serial.raw", "minute.log"]
+    raw = "# UPAGER_MINUTE_RAW=1" in init
+    if raw:
+        private_files(run)
+        names.extend((PERF_FILE, PROOF_FILE))
+    else:
+        require(not require_raw and not any((run / name).exists() for name in (PERF_FILE, PROOF_FILE)),
+                "raw evidence required or inconsistent run format")
+    attest(run, "manifest.after", names)
     command = "/bin/access-minute" + (" quick" if mode == "quick" else "")
-    require((run / "root/init").read_text("ascii").splitlines()[-1:] == [command],
-            "guest launch mode")
+    require(init[-1:] == [command], "guest launch mode")
+    host = (run / "minute.log").read_text("ascii")
     results, duration = parse(mode, (run / "serial.raw").read_text("ascii", errors="replace"),
-                              (run / "minute.log").read_text("ascii"))
+                              host)
+    if raw:
+        count, edges, multiplexed = verify_raw(run, host)
+        print(f"evidence=raw source=host_tcg perf_clock=default_tsc samples={count} "
+              f"edge_samples={edges} multiplexed_windows={multiplexed}")
+    else:
+        print("evidence=aggregate_only")
     for group, when, n, checked, bins in results:
         print(f"group={group} switch_ns={when} samples={n} roundtrips={checked} "
               f"A={sum(bins[:8])} B={sum(bins[8:])} matched={sum(bins)}")
@@ -96,9 +113,13 @@ def verify(mode, run):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        sys.exit("usage: check_minute.py minute|quick RUN")
+    args = sys.argv[1:]
+    strict = args[:1] == ["--require-raw"]
+    if strict:
+        args = args[1:]
+    if len(args) != 2:
+        sys.exit("usage: check_minute.py [--require-raw] minute|quick RUN")
     try:
-        verify(sys.argv[1], Path(sys.argv[2]))
+        verify(args[0], Path(args[1]), require_raw=strict)
     except (ValueError, OSError) as exc:
         sys.exit(f"minute verification failed: {exc}")
