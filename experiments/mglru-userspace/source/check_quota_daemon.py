@@ -107,7 +107,7 @@ def age_hash(policy):
     return f"{h:016x}"
 
 
-def verify_daemon(take, policy):
+def verify_daemon(take, policy, stop=False):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI, policy)
     result = []
@@ -215,6 +215,9 @@ def verify_daemon(take, policy):
         check(not (any(entry[k]["dropped"] for k in names) and
                    any(entry[k]["queued"] for k in names)), entry)
         check(take("QD_DONE ") == f"QD_DONE gen={gen} pageout={entry['pageout']}", gen)
+        if stop:
+            from check_bg_stop import read_stop
+            entry["stop"] = read_stop(take, entry)
         result.append(entry)
 
 

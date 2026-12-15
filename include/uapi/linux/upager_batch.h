@@ -228,4 +228,33 @@ struct up_bg_deep_reply {
 	struct up_batch_reply masks[UP_QUAD_WINDOWS];
 	__u16 anon[2049], file[2049], age[2049], age_anon[2049];
 };
+/* Read-only after retirement of a BG_DEEP ticket. Only the main scan
+ * refusal which closed an idle, unexpired ticket is recorded. NONE
+ * means no such event; it does not imply that every pass used a ticket.
+ */
+enum up_bg_stop_reason {
+	UP_BG_STOP_NONE = 0,
+	UP_BG_STOP_ROUTE = 1,
+	UP_BG_STOP_WEIGHT = 2,
+	UP_BG_STOP_CAP_ZERO = 3,
+	UP_BG_STOP_BUDGET = 4,
+	UP_BG_STOP_PERMISSION = 5,
+	UP_BG_STOP_SWAP = 6,
+	UP_BG_STOP_EMPTY = 7,
+	UP_BG_STOP_CAP_ANON = 8,
+	UP_BG_STOP_CAP_FILE = 9,
+	UP_BG_STOP_LEFT_ANON = 10,
+	UP_BG_STOP_LEFT_FILE = 11,
+	UP_BG_STOP_ROWS = 12,
+	UP_BG_STOP_AA_RANGE = 13,
+	UP_BG_STOP_AA_LEFT = 14,
+	UP_BG_STOP_AF_RANGE = 15,
+	UP_BG_STOP_AF_LEFT = 16,
+};
+struct up_bg_stop {
+	__u32 reason, accepted, priority, age_mask; /* bit 0 AF, bit 1 AA */
+	__aligned_u64 before[4], cap[2]; /* IA, IF, AF, AA; caps IA, IF */
+	__u32 want[4], left[4]; /* disabled or out-of-range wants are zero */
+};
+#define UP_PRE_BG_STOP _IOR(0xb7, 43, struct up_bg_stop)
 #endif

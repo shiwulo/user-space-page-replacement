@@ -43,6 +43,7 @@ static void deep_rejected(int fd, const struct up_bg_deep_reply *q, size_t n,
 static void deep_unused(int fd)
 {
 	struct up_tail_result a, b;
+	struct up_bg_stop stop, empty = {};
 	const struct up_pre_stats *stats[] = {
 		&a.quad.tri.base.anon, &a.quad.tri.base.file,
 		&a.quad.tri.active, &a.quad.active_anon
@@ -50,6 +51,7 @@ static void deep_unused(int fd)
 
 	check(!ioctl(fd, UP_PRE_TAIL_RETIRE, &a) && !ioctl(fd, UP_PRE_TAIL_RETIRE, &b) &&
 	      !memcmp(&a, &b, sizeof(a)), "repeat deep retirement");
+	check(!ioctl(fd, UP_PRE_BG_STOP, &stop) && !memcmp(&stop, &empty, sizeof(stop)), "idle stop");
 	check(!a.calls && !a.reserved && !a.quad.tri.base.count && !a.quad.tri.base.overflow,
 	      "no deep consumption");
 	for (unsigned i = 0; i < 4; i++) {
@@ -66,11 +68,13 @@ static void deep_guards(int ctl, int cg)
 {
 	struct up_bg_deep_reply q;
 	struct up_tail_result result;
+	struct up_bg_stop stop;
 	int fd = deep_open(ctl, cg, &q);
 	struct pollfd ev = { .fd = fd, .events = POLLPRI };
 
 	check(ioctl(ctl, UP_PRE_BIND_BG_DEEP, &cg) == -1 && errno == EBUSY, "duplicate bind");
 	check(ioctl(fd, UP_PRE_TAIL_RETIRE, &result) == -1 && errno == EINVAL, "early retire");
+	check(ioctl(fd, UP_PRE_BG_STOP, &stop) == -1 && errno == EAGAIN, "premature stop");
 	check(ioctl(fd, UP_PRE_BG_NEXT) == -1 && errno == EOPNOTSUPP, "deep successor");
 	check(ioctl(fd, UP_PRE_QUAD_RETIRE, &result.quad) == -1 && errno == EOPNOTSUPP,
 	      "wrong deep retire");

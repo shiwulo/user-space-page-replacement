@@ -21,6 +21,7 @@ struct ub_quota {
 	};
 	bool proactive;
 	struct up_quota_round row;
+	struct up_bg_stop stop;
 	bool deep, extended, tail, quad, flexible, early, plan, running, closing, releasing, released, late;
 };
 
@@ -739,6 +740,9 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 	struct up_pre_stats stats;
 	bool notify = false, complete;
 
+	if (cmd == UP_PRE_BG_STOP)
+		return ub_bg_read_stop(t, arg);
+
 	if (t->quota)
 		return ub_quota_retire(t, cmd, arg);
 	if (t->mixed) {
@@ -1257,17 +1261,25 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 	struct up_pre_mix *m;
 	bool age_only = !a && !f;
 	bool route = ub_mix_route(lv, sc, memcg);
-	bool eligible;
+	enum up_bg_stop_reason reason = UP_BG_STOP_NONE;
 
 	if (age_only && (!nr[LRU_ACTIVE_FILE] || !(sc->may_deactivate & DEACTIVATE_FILE)))
 		return NULL;
 	if (!memcg || (!route && age_only))
 		return NULL;
-	eligible = route && fractional && (age_only || (caps[0] && caps[1])) &&
-		   a <= 2048 && f <= 2048 && a + f <= 2048 &&
-		   sc->may_swap && sc->may_unmap && sc->may_writepage &&
-		   (sc->gfp_mask & __GFP_IO) &&
-		   mem_cgroup_get_nr_swap_pages(memcg) >= (long)max(a + f, 1UL);
+	if (!route)
+		reason = UP_BG_STOP_ROUTE;
+	else if (!fractional)
+		reason = UP_BG_STOP_WEIGHT;
+	else if (!age_only && (!caps[0] || !caps[1]))
+		reason = UP_BG_STOP_CAP_ZERO;
+	else if (a > 2048 || f > 2048 || a + f > 2048)
+		reason = UP_BG_STOP_BUDGET;
+	else if (!sc->may_swap || !sc->may_unmap || !sc->may_writepage ||
+		 !(sc->gfp_mask & __GFP_IO))
+		reason = UP_BG_STOP_PERMISSION;
+	else if (mem_cgroup_get_nr_swap_pages(memcg) < (long)max(a + f, 1UL))
+		reason = UP_BG_STOP_SWAP;
 	if (!spin_trylock(&ub_ticket_lock))
 		return NULL;
 	t = ub_for_node(lv);
@@ -1290,20 +1302,25 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 			ub_quota_detach(t);
 			goto skip;
 		}
-		eligible = false;
+		reason = UP_BG_STOP_ROUTE;
 	}
 	if (age_only && (!t->quota || !t->quota->early))
 		goto skip;
 	if (t->quota) {
 		if (t->quota->running || t->quota->closing)
 			goto skip;
-		if (!eligible || ((!a || !f) && !t->quota->plan) ||
-		    !ub_quota_take(t, sc, nr, caps)) {
+		if (!reason && (!a || !f) && !t->quota->plan)
+			reason = UP_BG_STOP_EMPTY;
+		if (!reason)
+			reason = ub_quota_take(t, sc, nr, caps);
+		if (reason) {
 			/* A native pass must not contend with our unused
 			 * nominations for pageout and mapping removal.
 			 */
 			if (!ub_quota_detach(t))
 				goto skip;
+			if (t->quota->deep && !t->quota->late)
+				ub_bg_record_stop(t->quota, reason, sc, nr, caps);
 			kref_get(&t->refs);
 			spin_unlock(&ub_ticket_lock);
 			ub_quota_release(t);
@@ -1313,7 +1330,7 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 		spin_unlock(&ub_ticket_lock);
 		return t;
 	}
-	if (!eligible || !a || !f || a + f < 4 || a + f > SWAP_CLUSTER_MAX)
+	if (reason || !a || !f || a + f < 4 || a + f > SWAP_CLUSTER_MAX)
 		goto skip;
 	m = &t->mix;
 	total = a + f;

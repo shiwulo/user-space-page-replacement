@@ -40,10 +40,11 @@ def verify_bg(take, suite):
         check(1024 <= c[k] == c[k+"_kswapd"] <= w[k+"_kswapd"], c)
     check(c["pgscan"] >= c["pgsteal"] and w["pgscan_kswapd"] >= w["pgsteal_kswapd"] ==
           w["pgsteal_file"] + w["pgsteal_anon"], w)
-    deep = suite == "kswapd-bg-deep"
+    stop = suite == "kswapd-bg-stop"
+    deep = stop or suite == "kswapd-bg-deep"
     wide = suite == "kswapd-bg-wide"
     reverse = suite == "kswapd-direct-guard"
-    gens = verify_daemon(take, "tail-half" if reverse else "bg-deep" if deep else "bg-wide" if wide else "bg-half")
+    gens = verify_daemon(take, "tail-half" if reverse else "bg-deep" if deep else "bg-wide" if wide else "bg-half", stop)
     check(len(gens) == 2, suite)
     idle, g = gens
     check(not idle["count"] and not idle["tail"]["calls"] and idle["reason"] == "timer", suite)
@@ -80,6 +81,9 @@ def verify_bg(take, suite):
               all(x[k]["queued"] == 1536 for x in gens for k in names), suite)
         return
     check(all(g[k]["isolated"] == g[k]["taken"] > 0 and not idle[k]["dropped"] for k in names), used)
+    if stop:
+        check(idle["stop"]["reason"] == 0 and g["stop"]["reason"] > 0, suite)
+        print("background refusal", g["stop"])
     if deep:
         check(g["reason"] == "pri" and all(not g[k]["dropped"] for k in names), suite)
         def deep_row(i, r):

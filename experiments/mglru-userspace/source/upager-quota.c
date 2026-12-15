@@ -388,7 +388,24 @@ static int retire(int fd, struct up_quota_result *q, unsigned *waits)
 	return retire_cmd(fd, UP_PRE_QUOTA_RETIRE, q, waits);
 }
 
-static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, int nid, int scope)
+static void print_bg_stop(uint64_t gen, const struct up_bg_stop *s)
+{
+	static const char *const names[] = {"anon", "file", "active", "active_anon"};
+
+	printf("QD_BG_STOP gen=%llu reason=%u accepted=%u priority=%u age_mask=%u",
+	       (unsigned long long)gen, s->reason, s->accepted, s->priority, s->age_mask);
+	for (unsigned i = 0; i < 4; i++)
+		printf(" before_%s=%llu", names[i], (unsigned long long)s->before[i]);
+	printf(" cap_anon=%llu cap_file=%llu", (unsigned long long)s->cap[0],
+	       (unsigned long long)s->cap[1]);
+	for (unsigned i = 0; i < 4; i++)
+		printf(" want_%s=%u", names[i], s->want[i]);
+	for (unsigned i = 0; i < 4; i++)
+		printf(" left_%s=%u", names[i], s->left[i]);
+	putchar('\n');
+}
+
+static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, int nid, int scope, int show_stop)
 {
 	static const char *const reasons[] = {"timer", "stop", "pri"};
 	uint64_t gen = 0, last = 0, retries = 0;
@@ -461,6 +478,14 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			  r.age_anon ? retire_cmd(fd, UP_PRE_QUAD_RETIRE, &result.base.quad, &waits) :
 			  r.age ? retire_cmd(fd, UP_PRE_TRI_RETIRE, &result.base.quad.tri, &waits) :
 			  retire(fd, &result.base.quad.tri.base, &waits);
+		struct up_bg_stop stop = {}, repeat = {};
+
+		if (!err && show_stop) {
+			if (ioctl(fd, UP_PRE_BG_STOP, &stop) || ioctl(fd, UP_PRE_BG_STOP, &repeat))
+				err = errno;
+			else if (memcmp(&stop, &repeat, sizeof(stop)))
+				err = EPROTO;
+		}
 		if (close(fd) && !rc)
 			rc = errno;
 		if (err)
@@ -470,6 +495,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		rc = report(gen, reasons[why], waits, &result.base, r.offers / r.windows, p, result.proactive);
 		if (rc)
 			return rc;
+		if (show_stop)
+			print_bg_stop(gen, &stop);
 		if (why == STOP)
 			break;
 		if ((single || p == BG_HALF || p == BG_WIDE || p == BG_DEEP) && gen == 2) {
@@ -533,12 +560,15 @@ int main(int argc, char **argv)
 			break;
 		}
 	}
+	int show_stop = name && !strcmp(name, "bg-stop");
+	if (show_stop)
+		name = "bg-deep";
 	for (p = ANON; p < POLICY_COUNT && name && strcmp(name, policies[p]); p++)
 		;
 	if (i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|proactive-aa-full|proactive-aa-75 [--node N | --scope N (proactive policies only)] [--single-wave]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|proactive-aa-full|proactive-aa-75 [--node N | --scope N (proactive policies only)] [--single-wave]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -556,7 +586,7 @@ int main(int argc, char **argv)
 		goto fail;
 	int rc = watch(ep, sig, EPOLLIN);
 	if (!rc)
-		rc = serve(ctl, cg, ep, sig, p, single, nid, scope);
+		rc = serve(ctl, cg, ep, sig, p, single, nid, scope, show_stop);
 	close(ctl);
 	close(cg);
 	close(ep);

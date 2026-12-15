@@ -49,6 +49,67 @@ static void ub_quota_release(struct ub_ticket *t)
 	wake_up_interruptible_poll(&t->notifications, EPOLLPRI);
 }
 
+/* Only the owner of the first idle detach can reach this point.
+ * No successful reservation has changed nr on this failure path.
+ */
+static void ub_bg_record_stop(struct ub_quota *q, enum up_bg_stop_reason reason,
+			      const struct scan_control *sc, const unsigned long *nr,
+			      const unsigned long *caps)
+{
+	const struct up_quad_result *r = &q->result.quad;
+	struct up_bg_stop *s = &q->stop;
+
+	lockdep_assert_held(&ub_ticket_lock);
+	s->reason = reason;
+	s->accepted = r->tri.base.count;
+	s->priority = sc->priority;
+	s->age_mask = (sc->may_deactivate & DEACTIVATE_FILE ? 1U : 0U) |
+		      (sc->may_deactivate & DEACTIVATE_ANON ? 2U : 0U);
+	s->before[0] = nr[LRU_INACTIVE_ANON];
+	s->before[1] = nr[LRU_INACTIVE_FILE];
+	s->before[2] = nr[LRU_ACTIVE_FILE];
+	s->before[3] = nr[LRU_ACTIVE_ANON];
+	s->cap[0] = caps[0];
+	s->cap[1] = caps[1];
+	s->left[0] = r->tri.base.anon.queued;
+	s->left[1] = r->tri.base.file.queued;
+	s->left[2] = r->tri.active.queued;
+	s->left[3] = r->active_anon.queued;
+}
+
+static long ub_bg_read_stop(struct ub_ticket *t, unsigned long arg)
+{
+	struct ub_quota *q = t->quota;
+	struct up_bg_stop s;
+
+	if (!q || !q->deep)
+		return -EOPNOTSUPP;
+	spin_lock(&ub_ticket_lock);
+	if (!t->retired || !q->released) {
+		spin_unlock(&ub_ticket_lock);
+		return -EAGAIN;
+	}
+	s = q->stop;
+	spin_unlock(&ub_ticket_lock);
+
+	/* The immutable reply lives until the last file/ticket reference.
+	 * Resolve requested amounts here, not in the reclaim path.
+	 */
+	if (s.reason) {
+		if (s.before[0] <= 2048 && s.before[1] <= 2048 - s.before[0]) {
+			unsigned int b = s.before[0] + s.before[1];
+
+			s.want[0] = q->anon[b];
+			s.want[1] = q->file[b];
+		}
+		if ((s.age_mask & 1) && s.before[2] <= 2048)
+			s.want[2] = q->age[s.before[2]];
+		if ((s.age_mask & 2) && s.before[3] <= 2048)
+			s.want[3] = q->age_anon[s.before[3]];
+	}
+	return copy_to_user((void __user *)arg, &s, sizeof(s)) ? -EFAULT : 0;
+}
+
 static long ub_quota_retire(struct ub_ticket *t, unsigned int cmd, unsigned long arg)
 {
 	struct ub_quota *q = t->quota;
@@ -115,8 +176,8 @@ static bool ub_mix_route(struct lruvec *lv, struct scan_control *sc,
 }
 
 /* Called with the ticket lock held after checking the reclaim route. */
-static bool ub_quota_take(struct ub_ticket *t, struct scan_control *sc,
-			  unsigned long *nr, const unsigned long *caps)
+static enum up_bg_stop_reason ub_quota_take(struct ub_ticket *t, struct scan_control *sc,
+					    unsigned long *nr, const unsigned long *caps)
 {
 	struct ub_quota *q = t->quota;
 	struct up_quota_result *r = &q->result.quad.tri.base;
@@ -126,31 +187,42 @@ static bool ub_quota_take(struct ub_ticket *t, struct scan_control *sc,
 
 	lockdep_assert_held(&ub_ticket_lock);
 	if (b > max_budget)
-		return false;
+		return UP_BG_STOP_BUDGET;
 	a = q->anon[b];
 	f = q->file[b];
 	if (!b && (!q->early || !q->age || !nr[LRU_ACTIVE_FILE] ||
 		   !(sc->may_deactivate & DEACTIVATE_FILE)))
-		return false;
-	if (q->running || (b && !a && !f) || a > caps[0] || f > caps[1] ||
-	    a > r->anon.queued || f > r->file.queued)
-		return false;
+		return UP_BG_STOP_EMPTY;
+	if (q->running || (b && !a && !f))
+		return UP_BG_STOP_EMPTY;
+	if (a > caps[0])
+		return UP_BG_STOP_CAP_ANON;
+	if (f > caps[1])
+		return UP_BG_STOP_CAP_FILE;
+	if (a > r->anon.queued)
+		return UP_BG_STOP_LEFT_ANON;
+	if (f > r->file.queued)
+		return UP_BG_STOP_LEFT_FILE;
 	if (r->count == ARRAY_SIZE(r->rows)) {
 		r->overflow = 1;
-		return false;
+		return UP_BG_STOP_ROWS;
 	}
 	if (q->age_anon && (sc->may_deactivate & DEACTIVATE_ANON)) {
 		unsigned long before = nr[LRU_ACTIVE_ANON];
 
-		if (before > max_budget || q->age_anon[before] > q->result.quad.active_anon.queued)
-			return false;
+		if (before > max_budget)
+			return UP_BG_STOP_AA_RANGE;
+		if (q->age_anon[before] > q->result.quad.active_anon.queued)
+			return UP_BG_STOP_AA_LEFT;
 	}
 	if (q->age && (sc->may_deactivate & DEACTIVATE_FILE)) {
 		unsigned long before = nr[LRU_ACTIVE_FILE];
 		struct up_age_row *row = &q->result.quad.tri.aging[r->count];
 
-		if (before > max_budget || q->age[before] > q->result.quad.tri.active.queued)
-			return false;
+		if (before > max_budget)
+			return UP_BG_STOP_AF_RANGE;
+		if (q->age[before] > q->result.quad.tri.active.queued)
+			return UP_BG_STOP_AF_LEFT;
 		row->before = before;
 		row->assigned = q->age[before];
 		nr[LRU_ACTIVE_FILE] = row->assigned;
@@ -174,7 +246,7 @@ static bool ub_quota_take(struct ub_ticket *t, struct scan_control *sc,
 	};
 	nr[LRU_INACTIVE_ANON] = a;
 	nr[LRU_INACTIVE_FILE] = f;
-	return true;
+	return UP_BG_STOP_NONE;
 }
 
 static noinline unsigned long ub_quota_run(struct ub_ticket *t, struct lruvec *lv,

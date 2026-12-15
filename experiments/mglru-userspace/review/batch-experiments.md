@@ -1825,3 +1825,23 @@ CPU 0 發出一次 2 MiB memory.reclaim，各節點同屬一個 cgroup，依序�
 - qd-proactive-scope0 符合序列 `994da13bb857ea8829d4c5707915cf8fb2da1521506ed76269040986f2fb12f4`
 - qd-proactive-scope1 符合序列 `5f227a10f7d5521f0e94b085a0754494a64c76b414101d1e2dd410d9720fffb7`
 - qd-proactive-scope1 符合序列 `74d99959eb87936bed1b01c09b5388aeb8c347292dd06ba5a57d6cd1e6d8f4f7`
+
+### 背景票拒絕原因
+
+162、163 以 bg-stop 選用相同 bg-deep 表，另在退役後以命令 43 讀取兩次快照。三次均在完成 14 輪後、優先級 7 的下一輪因 IF 不足停止。該輪原額度 IA 11、IF 14，分配 6、19，兩個類別上限分別為 36、22，但清單只剩 404、17。AF、AA 尚餘 259、793。離線依原表重算需求、剩餘與首個未滿足條件。閒置票查詢全零，退役前拒收。新增分支另經 24612 組合成比較，保留原接受與拒絕結果。
+
+快照僅記錄未過期且沒有在途使用者的主掃描拒絕。零值不能證明沒有原生回收。原生計數仍為全窗差額，無法切分拒絕前後。
+
+- 162 映像 SHA-256 `bb66154f4c9e2dfd2fa883a205119bc1a0e7b3a80864f2767c8778c792b1b684`
+- kswapd-bg-deep 符合序列 `b4f998a6714a1359a0e49340cbae378c428a0d5a04415abcab0ddca556feedc0`
+- kswapd-bg-stop 符合序列 `d68b351d9b71e8cd88c04dd79dfa97aa43aea7fee982e5c5af7a8930f4288161`
+- qd-deep-guard 符合序列 `9db10bc8ded83c5b6013f78a5b8ec4d2b515a0356a02003dd629d4b4e7b45acd`
+
+- 163 映像 SHA-256 `bb66154f4c9e2dfd2fa883a205119bc1a0e7b3a80864f2767c8778c792b1b684`
+- kswapd-bg-stop 符合序列 `7884b25596daf151d00dfef6ae996128b736e8f0542adf2a3837c45a5178cc1f`
+- kswapd-bg-stop 符合序列 `490f0ca6dd57a4bc207a7289900b497f0a11d8789f35c2e22cc9dc365d21f594`
+- kswapd-direct-guard 符合序列 `c6dcbe73599c100cd8c2bb6f1fe90dfcfc99ae25fa20e5dae726963e57404732`
+- qd-deep-guard 符合序列 `f31c95ad165b1ab65b5778a2b48d26c017b717b0008dc5242e2c68e5885e1589`
+- qd-long-tail-half 符合序列 `a38142297a321b476e70aaae5625690969d96343b91cdf3ccd4929a32a204a5c`
+- qd-proactive-half 符合序列 `c8a3cfbaad5e37a3e2c4b3141ffd8479d4c94901de417bfbc8d19ab1d43c49e7`
+- small 符合序列 `4201ece4363b6dff6493cf7be4a5981d56e1fd4cf1a24bd445f400ea65b4ed77`
