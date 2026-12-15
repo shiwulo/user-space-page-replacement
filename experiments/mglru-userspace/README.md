@@ -27,10 +27,18 @@ For example, with the ring open on fd 3, the following command waits for two
 file batches under memory.max pressure.
 
 ```sh
-upager-ringd --ring-fd 3 --interval-ms 50 --batch 32 --swappiness 0 \
+upager-ringd --ring-fd 3 --interval-ms 250 --batch 32 --swappiness 0 \
     --hold-ms 3000 --max-dones 2
 ```
 
 The guest disables in-kernel MGLRU for these experiments. The daemon selects
 logical slots. The kernel validates each selection and reports actual reclaim.
 The guest fragment is for disposable test VMs only.
+
+Set `BUSYBOX` to an absolute path to a static BusyBox with the required
+mount, cgroup setup, swap and shell utilities. Set `QEMU` if the KVM-capable
+QEMU binary is outside PATH. Run these cases one at a time from a scratch
+directory using the absolute path to `source/run-batch-guest.sh` with
+`mglru-ringd-cold0` or `mglru-ringd-cold1` as the argument. Each invocation
+creates fresh data and swap images in its own temporary run directory.
+The two cases reverse which half of the file is repeatedly read.
