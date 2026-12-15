@@ -121,18 +121,22 @@ int up_ring_on_readable(struct up_ring_client *r, struct up_mglru_epoch *epoch_o
 			bool *updated_out);
 
 /* Copy the latest reconstructed up_mglru_epoch without any syscall.
+ * This is the inventory as sampled. DONE does not rewrite the sample.
  * Returns -EAGAIN if no BEGIN..END batch has completed yet. */
 int up_ring_get_epoch(const struct up_ring_client *r, struct up_mglru_epoch *epoch_out);
 
 /* Resolve a physical address (page-aligned internally) to its logical slot
  * (0..8191 anon, 8192..16383 file).  Only currently ELIGIBLE slots with a
- * nonzero kernel-supplied phys_addr are indexed.  Never prints PA/PFN/VA.
+ * nonzero kernel-supplied phys_addr are indexed. A reclaimed slot is
+ * unavailable from consumption of DONE until a new inventory confirms
+ * eligibility. Never prints PA/PFN/VA.
  * Returns 0 on hit, -ENOENT on miss, -EINVAL on invalid arguments. */
 int up_ring_lookup_pa(const struct up_ring_client *r, uint64_t phys_addr,
 		      uint16_t *slot_out);
 
 /* First inventory with this canonical eligible identity. Zero if stale,
- * missing or superseded by another slot. No PA escapes. */
+ * missing, reclaimed or superseded by another slot. Reclaim ends identity
+ * even if the next inventory reports the same PA. No PA escapes. */
 uint64_t up_ring_slot_since(const struct up_ring_client *r, uint64_t seq, uint32_t slot);
 static inline bool up_ring_slot_unique(const struct up_ring_client *r, uint64_t seq,
 				      uint32_t slot)

@@ -34,8 +34,9 @@ struct up_ring_client {
 	bool owns_fd, owns_mmap, have_epoch, revoked, last_full, armed, can_drain;
 	bool discard_pending;
 	enum up_arm_flavor arm_flavor;
-	uint64_t run_seq;
-	uint32_t run_count, run_index, run_size[UP_RING_FILE_RUN_MAX];
+	uint32_t run_count, run_index;
+	/* ARM releases SQ storage before the corresponding DONEs arrive. */
+	struct up_mglru_apply armed_req[UP_RING_FILE_RUN_MAX];
 	size_t page_sz, cq_map_len, sq_map_len;
 	const struct up_ring_cq *cq;
 	struct up_ring_sq *sq;
@@ -425,35 +426,54 @@ static int consume_one_batch(struct up_ring_client *r, uint32_t cq_tail)
 	return 0;
 }
 
-static int consume_done_event(struct up_ring_client *r, struct up_mglru_result *res_out,
-			      int *done_status_out)
+static int consume_done_event(struct up_ring_client *r, const struct up_mglru_apply *req,
+			      struct up_mglru_result *res_out, int *done_status_out)
 {
 	struct up_ring_event ev = r->cq->event[r->cq_head & (UP_RING_CQ_SIZE - 1U)];
-	uint32_t valid_mask;
+	uint32_t i, valid_mask;
 
 	if (ev.op != UP_RING_DONE || ev.reserved != 0 ||
-	    ev.done.count > UP_MGLRU_BATCH) {
+	    ev.seq != req->seq || ev.done.count != req->count ||
+	    !ev.done.count || ev.done.count > UP_MGLRU_BATCH) {
 		r->st.proto_errors++;
 		return -EPROTO;
 	}
 	if (r->arm_flavor == UPR_ARM_FILE_RUN &&
-	    (r->run_index >= r->run_count || ev.seq != r->run_seq ||
-	     ev.slot != r->run_index || ev.state != r->run_count ||
-	     ev.done.count != r->run_size[r->run_index] || ev.done.pageout ||
+	    (ev.slot != r->run_index || ev.state != r->run_count || ev.done.pageout ||
 	     (ev.done.status && (ev.done.isolated || ev.done.reclaimed || ev.done.recent)))) {
 		r->st.proto_errors++;
 		return -EPROTO;
 	}
-	valid_mask = ev.done.count == 32U ? 0xffffffffU :
-		     (ev.done.count ? ((1U << ev.done.count) - 1U) : 0U);
+	valid_mask = ev.done.count == 32U ? 0xffffffffU : (1U << ev.done.count) - 1U;
 	if (ev.done.status == 0) {
-		if (((ev.done.isolated | ev.done.pageout | ev.done.reclaimed |
+		if ((r->have_epoch && ev.seq != r->epoch.seq) ||
+		    ((ev.done.isolated | ev.done.pageout | ev.done.reclaimed |
 		      ev.done.recent) & ~valid_mask) != 0 ||
 		    (ev.done.reclaimed & ~ev.done.isolated) != 0 ||
 		    (ev.done.pageout & ~ev.done.isolated) != 0 ||
 		    (ev.done.recent & (ev.done.reclaimed | ev.done.pageout)) != 0) {
 			r->st.proto_errors++;
 			return -EPROTO;
+		}
+		for (i = 0; i < req->count; i++) {
+			if (req->slot[i] >= UPR_SLOTS) {
+				r->st.proto_errors++;
+				return -EPROTO;
+			}
+		}
+		/* Reclaim breaks physical identity even if a refault gets the
+		 * same PA before REFRESH. Keep the old PA as a delta baseline:
+		 * an unchanged slot emits no event. Hide it until the next
+		 * inventory, which must be consecutive or a full rebuild. */
+		for (i = 0; i < req->count; i++) {
+			uint16_t slot = req->slot[i];
+
+			if (!(ev.done.reclaimed & (1U << i)) || !r->slot_pa[slot])
+				continue;
+			if (ev.seq == UINT64_MAX)
+				drop_slot_pa(r, slot);
+			else
+				r->slot_since[slot] = ev.seq + 1;
 		}
 	} else if (ev.done.status > 0) {
 		r->st.proto_errors++;
@@ -876,7 +896,7 @@ int up_ring_lookup_pa(const struct up_ring_client *r, uint64_t phys_addr,
 	if (!aligned)
 		return -ENOENT;
 	slot = pamap_get(&r->pamap, aligned);
-	if (slot < 0)
+	if (slot < 0 || r->slot_since[slot] > r->epoch.seq)
 		return -ENOENT;
 	*slot_out = (uint16_t)slot;
 	return 0;
@@ -885,7 +905,7 @@ int up_ring_lookup_pa(const struct up_ring_client *r, uint64_t phys_addr,
 uint64_t up_ring_slot_since(const struct up_ring_client *r, uint64_t seq, uint32_t slot)
 {
 	if (!r || !r->have_epoch || r->revoked || slot >= UPR_SLOTS ||
-	    seq != r->epoch.seq || !r->slot_pa[slot] ||
+	    seq != r->epoch.seq || !r->slot_pa[slot] || r->slot_since[slot] > seq ||
 	    (load_acq_u32(&r->cq->flags) & UP_RING_OVERFLOW))
 		return 0;
 	return r->slot_since[slot];
@@ -960,6 +980,7 @@ static int validate_apply_class(const struct up_mglru_apply *req, bool want_anon
 static int enter_common(struct up_ring_client *r, bool is_drain,
 			struct up_mglru_result *res_out, int *done_status_out)
 {
+	struct up_mglru_apply req;
 	uint32_t sq_head_before, cq_tail, sq_head_after;
 	int rc;
 
@@ -984,6 +1005,9 @@ static int enter_common(struct up_ring_client *r, bool is_drain,
 	if (r->sq_tail == sq_head_before)
 		return -EAGAIN;
 
+	/* ENTER consumes the oldest posted command. DRAIN may reorder the
+	 * subset, so its bit positions refer to this command alone. */
+	req = r->sq->cmd[sq_head_before & (UP_RING_SQ_SIZE - 1U)];
 	rc = is_drain ? call_drain(r) : call_enter(r);
 	if (rc == -ENOSPC || (load_acq_u32(&r->cq->flags) & UP_RING_OVERFLOW)) {
 		int rrc;
@@ -1016,7 +1040,7 @@ static int enter_common(struct up_ring_client *r, bool is_drain,
 		r->st.proto_errors++;
 		return -EPROTO;
 	}
-	return consume_done_event(r, res_out, done_status_out);
+	return consume_done_event(r, &req, res_out, done_status_out);
 }
 
 int up_ring_enter(struct up_ring_client *r, struct up_mglru_result *res_out,
@@ -1180,6 +1204,7 @@ static int arm_common(struct up_ring_client *r, const struct up_mglru_apply *req
 	if (rc)
 		return rc;
 
+	r->armed_req[0] = *req;
 	if (flavor == UPR_ARM_SWAP)
 		rc = call_arm_swap(r);
 	else if (flavor == UPR_ARM_BG)
@@ -1258,7 +1283,7 @@ static int validate_file_run(const struct up_ring_client *r,
 int up_ring_arm_file_run(struct up_ring_client *r,
 			 const struct up_mglru_apply *reqs, uint32_t nr)
 {
-	struct up_mglru_apply commands[UP_RING_FILE_RUN_MAX];
+	struct up_mglru_apply *commands;
 	uint32_t head, after, i;
 	int rc;
 
@@ -1287,6 +1312,7 @@ int up_ring_arm_file_run(struct up_ring_client *r,
 		return rc;
 	if (r->sq_tail != head)
 		return -EBUSY;
+	commands = r->armed_req;
 	memcpy(commands, reqs, nr * sizeof(*commands));
 	rc = validate_file_run(r, commands, nr);
 	if (rc)
@@ -1295,11 +1321,8 @@ int up_ring_arm_file_run(struct up_ring_client *r,
 	/* Publish the whole SQ unit once. The kernel consumes all posted
 	 * commands and reserves all DONEs atomically, including on wrap. */
 	r->can_drain = false;
-	for (i = 0; i < nr; i++) {
+	for (i = 0; i < nr; i++)
 		r->sq->cmd[(head + i) & (UP_RING_SQ_SIZE - 1U)] = commands[i];
-		r->run_size[i] = commands[i].count;
-	}
-	r->run_seq = commands[0].seq;
 	r->run_count = nr;
 	r->run_index = 0;
 	r->sq_tail += nr;
@@ -1352,7 +1375,7 @@ static int try_consume_armed_done(struct up_ring_client *r,
 				  int *done_status_out, bool *got_done_out)
 {
 	enum up_arm_flavor flavor;
-	uint32_t cq_tail;
+	uint32_t cq_tail, index = 0;
 	int rc;
 
 	*got_done_out = false;
@@ -1362,11 +1385,13 @@ static int try_consume_armed_done(struct up_ring_client *r,
 	if (r->arm_flavor == UPR_ARM_FILE_RUN) {
 		/* There can be only DONEs here. Never apply a new inventory
 		 * while userspace has selected pages from the previous one. */
-		if (cq_tail - r->cq_head > r->run_count - r->run_index ||
+		if (r->run_index >= r->run_count ||
+		    cq_tail - r->cq_head > r->run_count - r->run_index ||
 		    load_acq_u32(&r->cq->sq_head) != r->sq_tail) {
 			r->st.proto_errors++;
 			return -EPROTO;
 		}
+		index = r->run_index;
 	} else {
 		rc = drain_batches(r, true, NULL);
 		if (rc)
@@ -1374,7 +1399,7 @@ static int try_consume_armed_done(struct up_ring_client *r,
 	}
 	if (r->cq_head == cq_tail)
 		return 0;
-	rc = consume_done_event(r, res_out, done_status_out);
+	rc = consume_done_event(r, &r->armed_req[index], res_out, done_status_out);
 	if (rc)
 		return rc;
 	flavor = r->arm_flavor;

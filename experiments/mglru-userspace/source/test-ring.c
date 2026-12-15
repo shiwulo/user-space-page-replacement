@@ -778,6 +778,8 @@ static void test_apply_enter_done_and_estale(void)
 	CHECK(res.isolated == 0x3U && res.pageout == 0x1U &&
 	      res.reclaimed == 0x1U && res.recent == 0x2U);
 	CHECK(k.cq->sq_head == 1U && k.sq->tail == 1U);
+	CHECK(!up_ring_slot_unique(r, ep->seq, req.slot[0]));
+	CHECK(up_ring_slot_since(r, ep->seq, req.slot[1]) == 1);
 
 	/* Duplicate resend on consumed epoch -> DONE.status == -ESTALE, zero reclaimed. */
 	status = 0;
@@ -786,6 +788,8 @@ static void test_apply_enter_done_and_estale(void)
 
 	/* Refresh new epoch, then invalidate mapping generation before ENTER -> -ESTALE. */
 	CHECK(up_ring_refresh(r, ep) == 0);
+	CHECK(up_ring_slot_since(r, ep->seq, req.slot[0]) == ep->seq);
+	CHECK(up_ring_slot_since(r, ep->seq, req.slot[1]) == 1);
 	req.seq = ep->seq;
 	k.generation++;
 	status = 0;
@@ -796,6 +800,47 @@ static void test_apply_enter_done_and_estale(void)
 	up_ring_close(r);
 	fk_free(&k);
 	free(ep);
+}
+
+static void test_reclaim_delta_variants(void)
+{
+	struct fake_kernel k;
+	struct up_ring_client *r;
+	struct up_mglru_apply req = { .seq = 1, .count = 4, .slot = { 0, 1, 2, 3 } };
+	struct up_mglru_result res;
+	uint16_t slot;
+	int status;
+
+	fk_init(&k);
+	for (unsigned i = 0; i < 5; i++) {
+		k.live_state[0][i] = UP_MGLRU_PRESENT | UP_MGLRU_ELIGIBLE;
+		k.live_pa[i] = synth_pa(20 + i);
+	}
+	r = fk_client(&k);
+	CHECK(up_ring_refresh(r, NULL) == 0);
+	/* The first ENTER must use the oldest SQ entry, not the last submitted. */
+	CHECK(up_ring_sq_enqueue(r, &req) == 0);
+	req = (struct up_mglru_apply){ .seq = 1, .count = 1, .slot = { 4 } };
+	CHECK(up_ring_sq_enqueue(r, &req) == 0);
+	CHECK(!up_ring_enter(r, &res, &status) && !status && res.reclaimed == 0xfU);
+	CHECK(!up_ring_enter(r, &res, &status) && status == -ESTALE);
+	for (unsigned i = 0; i < 4; i++)
+		CHECK(up_ring_lookup_pa(r, synth_pa(20 + i), &slot) == -ENOENT);
+	CHECK(up_ring_slot_since(r, 1, 4) == 1);
+	k.live_state[0][0] |= UP_MGLRU_YOUNG; /* same address, different flags */
+	k.live_pa[1] = synth_pa(40);
+	k.live_state[0][2] = 0;
+	k.live_state[0][3] = UP_MGLRU_PRESENT;
+	CHECK(up_ring_refresh(r, NULL) == 0 && !up_ring_last_batch_full(r));
+	CHECK(up_ring_lookup_pa(r, synth_pa(20), &slot) == 0 && slot == 0);
+	CHECK(up_ring_lookup_pa(r, synth_pa(40), &slot) == 0 && slot == 1);
+	CHECK(up_ring_slot_since(r, 2, 0) == 2 && up_ring_slot_since(r, 2, 1) == 2);
+	for (unsigned i = 1; i < 4; i++)
+		CHECK(up_ring_lookup_pa(r, synth_pa(20 + i), &slot) == -ENOENT);
+	CHECK(!up_ring_slot_unique(r, 2, 2) && !up_ring_slot_unique(r, 2, 3));
+	CHECK(up_ring_slot_since(r, 2, 4) == 1);
+	up_ring_close(r);
+	fk_free(&k);
 }
 
 static void test_overflow_discards_cq_sq_and_resyncs(void)
@@ -1073,15 +1118,44 @@ static void test_arm_cancel_and_attach(void)
 	CHECK(up_ring_poll_armed(r, &res, &status, &got_done) == 0 && !got_done);
 
 	/* Simulated memory.max charge completes the armed batch. */
+	uint64_t original = ep->seq;
+	uint16_t slot;
+
+	memset(k.sq->cmd, 0xff, sizeof(k.sq->cmd)); /* kernel released the SQ */
 	k.next_isolated = 0x3U;
 	k.next_reclaimed = 0x1U;
 	k.next_recent = 0x2U;
 	fk_complete_job(&k, 0);
+	/* A malformed DONE must neither advance the CQ nor retire any identity. */
+	uint32_t head = k.sq->cq_head;
+	struct up_ring_event *event = &k.cq->event[head & (UP_RING_CQ_SIZE - 1U)];
+
+	event->seq++;
+	CHECK(up_ring_poll_armed(r, &res, &status, &got_done) == -EPROTO && !got_done);
+	event->seq--;
+	event->done.count++;
+	CHECK(up_ring_poll_armed(r, &res, &status, &got_done) == -EPROTO && !got_done);
+	event->done.count--;
+	CHECK(k.sq->cq_head == head && up_ring_is_armed(r));
+	CHECK(up_ring_slot_since(r, original, req.slot[0]) == original);
 	CHECK(up_ring_poll_armed(r, &res, &status, &got_done) == 0 && got_done);
 	CHECK(!up_ring_is_armed(r) && status == 0 && res.reclaimed == 0x1U && res.recent == 0x2U);
+	CHECK(!up_ring_slot_since(r, original, req.slot[0]));
+	CHECK(up_ring_lookup_pa(r, synth_pa(10), &slot) == -ENOENT);
+	CHECK(up_ring_lookup_pa(r, synth_pa(11), &slot) == 0 && slot == req.slot[1]);
+	CHECK(up_ring_slot_since(r, original, req.slot[1]) == original);
+
+	/* Refault at the same PA with identical flags. The kernel emits only
+	 * BEGIN and END. Only the reclaimed slot starts a new identity. */
+	uint32_t tail = k.cq->tail;
+
+	CHECK(up_ring_refresh(r, ep) == 0 && !up_ring_last_batch_full(r));
+	CHECK(k.cq->tail == tail + 2 && ep->seq == original + 1);
+	CHECK(up_ring_lookup_pa(r, synth_pa(10), &slot) == 0 && slot == req.slot[0]);
+	CHECK(up_ring_slot_since(r, ep->seq, slot) == ep->seq);
+	CHECK(up_ring_slot_since(r, ep->seq, req.slot[1]) == original);
 
 	/* ARM again, test -EBUSY when RUNNING, then active CANCEL (-ECANCELED). */
-	CHECK(up_ring_refresh(r, ep) == 0 && !up_ring_last_batch_full(r));
 	req.seq = ep->seq;
 	CHECK(up_ring_arm(r, &req) == 0 && up_ring_is_armed(r));
 	k.job_phase = 2;	/* RUNNING */
@@ -1089,6 +1163,9 @@ static void test_arm_cancel_and_attach(void)
 	k.job_phase = 1;	/* back to ARMED */
 	CHECK(up_ring_cancel(r, &res, &status) == 0 && !up_ring_is_armed(r));
 	CHECK(status == -ECANCELED && res.reclaimed == 0);
+	CHECK(up_ring_refresh(r, ep) == 0);
+	CHECK(up_ring_slot_since(r, ep->seq, req.slot[0]) == original + 1);
+	CHECK(up_ring_slot_since(r, ep->seq, req.slot[1]) == original);
 
 	up_ring_close(r);
 	fk_free(&k);
@@ -1306,6 +1383,9 @@ static void test_arm_swap_bg_and_drain(void)
 	CHECK(up_ring_poll_armed(r, &res, &status, &got_done) == 0 && got_done);
 	CHECK(status == 0 && res.pageout == 0x17U && res.reclaimed == 0x01U);
 	CHECK(up_ring_can_drain(r));
+	CHECK(!up_ring_slot_unique(r, ep->seq, 1));
+	CHECK(up_ring_slot_unique(r, ep->seq, 2) && up_ring_slot_unique(r, ep->seq, 4));
+	CHECK(up_ring_slot_unique(r, ep->seq, 5) && up_ring_slot_unique(r, ep->seq, 7));
 
 	/* Already-reclaimed slot 1 or non-pageout slot 5 rejected by DRAIN with -EINVAL. */
 	memset(&dreq, 0, sizeof(dreq));
@@ -1332,6 +1412,8 @@ static void test_arm_swap_bg_and_drain(void)
 	CHECK(up_ring_drain(r, &dreq, &dres, &status) == 0);
 	CHECK(status == 0 && dres.seq == ep->seq && dres.count == 3);
 	CHECK(dres.pageout == 0 && dres.isolated == 0x5U && dres.reclaimed == 0x5U);
+	CHECK(!up_ring_slot_unique(r, ep->seq, 7) && !up_ring_slot_unique(r, ep->seq, 4));
+	CHECK(up_ring_slot_unique(r, ep->seq, 2) && up_ring_slot_unique(r, ep->seq, 5));
 	CHECK(!up_ring_can_drain(r));
 	CHECK(up_ring_get_stats(r)->drains == 3);
 
@@ -1345,6 +1427,10 @@ static void test_arm_swap_bg_and_drain(void)
 
 	/* DRAIN invalidated by REFRESH before DRAIN -> DONE.status == -ESTALE. */
 	CHECK(up_ring_refresh(r, ep) == 0);
+	CHECK(up_ring_slot_since(r, ep->seq, 1) == ep->seq);
+	CHECK(up_ring_slot_since(r, ep->seq, 4) == ep->seq);
+	CHECK(up_ring_slot_since(r, ep->seq, 7) == ep->seq);
+	CHECK(up_ring_slot_since(r, ep->seq, 2) == 1 && up_ring_slot_since(r, ep->seq, 5) == 1);
 	req.seq = ep->seq;
 	CHECK(up_ring_arm_swap(r, &req) == 0);
 	fk_complete_job(&k, 0);
@@ -1501,10 +1587,16 @@ static void test_file_run(void)
 		CHECK(up_ring_poll_armed(r, &res, &status, &got) == 0 && got);
 		CHECK(status == 0 && res.count == 32U - n && res.seq == k.seq);
 		CHECK(res.isolated == (1U << (31U - n)) && res.isolated == res.reclaimed);
+		CHECK(!up_ring_slot_unique(r, k.seq, k.run[n].slot[31U - n]));
+		CHECK(up_ring_slot_since(r, k.seq, k.run[n].slot[0]) == 1);
 	}
 	CHECK(!up_ring_is_armed(r) && !up_ring_can_drain(r));
 	CHECK(k.sq->cq_head == 2 && up_ring_get_stats(r)->ev_done == 4);
 	CHECK(up_ring_refresh(r, NULL) == 0);
+	for (n = 0; n < 4; n++) {
+		CHECK(up_ring_slot_since(r, k.seq, k.run[n].slot[31U - n]) == k.seq);
+		CHECK(up_ring_slot_since(r, k.seq, k.run[n].slot[0]) == 1);
+	}
 	up_ring_close(r);
 	fk_free(&k);
 }
@@ -1609,6 +1701,7 @@ int main(void)
 	test_initial_full_and_delta_epoch();
 	test_select_wakeup_empty_cq_and_revoke();
 	test_apply_enter_done_and_estale();
+	test_reclaim_delta_variants();
 	test_overflow_discards_cq_sq_and_resyncs();
 	test_wraparound_and_protocol_bounds();
 	test_timer_loop_and_pa_stress();
