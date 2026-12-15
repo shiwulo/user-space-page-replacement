@@ -67,15 +67,15 @@ def read_ticket(take, suite, node, guard, full=False):
     return idle, g, current
 
 
-def validate_active(g, used, suite):
-    reasons = ("timer",) if suite in ("qd-direct-renewal0", "qd-direct-renewal1", "qd-direct-second0", "qd-direct-second1", "qd-direct-extend0", "qd-direct-extend1", "qd-direct-tight0", "qd-direct-tight1") else ("stop", "pri")
+def validate_active(g, used, suite, *, retained=0):
+    reasons = ("timer",) if suite in ("qd-direct-renewal0", "qd-direct-renewal1", "qd-direct-second0", "qd-direct-second1", "qd-direct-extend0", "qd-direct-extend1", "qd-direct-tight0", "qd-direct-tight1", "qd-direct-ref0", "qd-direct-ref1") else ("stop", "pri")
     check(g["reason"] in reasons and g["count"] and sum(used[:2]) > 0 and
           all(not g[k]["dropped"] for k in NAMES), suite)
     check(g["anon"]["reclaimed"] + g["file"]["reclaimed"] + g["pageout"] > 0, suite)
     check(all(g[k]["taken"] == g[k]["isolated"] > 0 for k in NAMES), used)
     check(g["tail"]["calls"] and g["tail"]["taken"] < used[3], g["tail"])
     check(g["pageout"] == used[0] and not g["anon"]["reclaimed"] and
-          g["file"]["reclaimed"] == used[1], used)
+          g["file"]["reclaimed"] == used[1] - retained, used)
 
 
 def combined(a, b):

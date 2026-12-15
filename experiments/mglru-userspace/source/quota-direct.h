@@ -369,6 +369,12 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 			usleep(10000);
 		}
 	}
+	if (late_ref)
+		for (unsigned i = 0; i < 2; i++) {
+			check(p[1].side[i].file[1024], "late read resident");
+			signal_fd(w[i].resume);
+			await_fd(w[i].touched);
+		}
 	if (second_wave) {
 		memcpy(first_anon, anon_changes, sizeof(first_anon));
 		memcpy(first_file, demoted, sizeof(first_file));
@@ -399,6 +405,8 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 			memcpy(anon_changes, last_anon, sizeof(last_anon));
 			memcpy(demoted, last_file, sizeof(last_file));
 			puts("MIX_SECOND gen=5");
+			if (late_ref)
+				printf("MIX_LATE reads_per_side=1 normal=%d offset=1024\n", touch_side);
 			for (unsigned i = 0; i < 2; i++)
 				direct_presence(&later[1], i, mode);
 			concurrent_report(&follow);

@@ -884,7 +884,8 @@ static bool lru_gen_set_refs(struct folio *folio)
 #endif /* CONFIG_LRU_GEN */
 
 static enum folio_references folio_check_references(struct folio *folio,
-						  struct scan_control *sc)
+						  struct scan_control *sc,
+						  struct up_file_refs *refs)
 {
 	int referenced_ptes, referenced_folio;
 	vm_flags_t vm_flags;
@@ -896,8 +897,11 @@ static enum folio_references folio_check_references(struct folio *folio,
 	 * The supposedly reclaimable folio was found to be in a VM_LOCKED vma.
 	 * Let the folio, now marked Mlocked, be moved to the unevictable list.
 	 */
-	if (vm_flags & VM_LOCKED)
+	if (vm_flags & VM_LOCKED) {
+		if (refs)
+			refs->locked++;
 		return FOLIOREF_ACTIVATE;
+	}
 
 	/*
 	 * There are two cases to consider.
@@ -905,8 +909,13 @@ static enum folio_references folio_check_references(struct folio *folio,
 	 * 2) Skip the non-shared swapbacked folio mapped solely by
 	 *    the exiting or OOM-reaped process.
 	 */
-	if (referenced_ptes == -1)
+	if (referenced_ptes == -1) {
+		if (refs)
+			refs->indeterminate++;
 		return FOLIOREF_KEEP;
+	}
+	if (refs && referenced_ptes > 0)
+		refs->positive++;
 
 	if (lru_gen_enabled()) {
 		if (!referenced_ptes)
@@ -1083,6 +1092,7 @@ static bool may_enter_fs(struct folio *folio, gfp_t gfp_mask)
 /* Per-cluster scratch owned by one background quota reservation. */
 struct ub_capture {
 	struct up_file_paths *paths;
+	struct up_file_refs *refs;
 	struct folio *original[SWAP_CLUSTER_MAX], *saved[SWAP_CLUSTER_MAX];
 	swp_entry_t entry[SWAP_CLUSTER_MAX];
 	unsigned int count;
@@ -1305,7 +1315,7 @@ retry:
 		}
 
 		if (!ignore_references)
-			references = folio_check_references(folio, sc);
+			references = folio_check_references(folio, sc, cap ? cap->refs : NULL);
 
 		if (cap && cap->paths &&
 		    (references == FOLIOREF_ACTIVATE || references == FOLIOREF_KEEP))

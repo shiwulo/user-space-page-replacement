@@ -43,6 +43,7 @@ struct ub_quota {
 	struct up_scope_times *times;
 	struct ub_capture *file_cap;
 	struct up_file_paths paths;
+	struct up_file_refs refs;
 	struct up_bg_stop stop;
 	bool paired, file_only, trim, alternate, deep, extended, tail, quad, flexible, early, plan, running, closing, releasing, released, late;
 };
@@ -1293,16 +1294,18 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 	if (cmd == UP_PRE_INDICES && t->quota &&
 	    (t->quota->file_cap || t->quota->file_only || (t->quota->reuse && t->quota->reuse->ordered)))
 		return ub_indices(t, (void __user *)arg, cmd);
-	if (cmd == UP_PRE_FILE_PATHS) {
+	if (cmd == UP_PRE_FILE_PATHS || cmd == UP_PRE_FILE_REFS) {
 		struct ub_quota *q = t->quota;
 
-		if (!q || !q->file_cap)
+		if (!q || !q->file_cap || (cmd == UP_PRE_FILE_REFS && !t->pooled))
 			return -EOPNOTSUPP;
 		ub_registry_lock();
 		complete = t->retired && q->released;
 		ub_registry_unlock();
 		if (!complete)
 			return -EAGAIN;
+		if (cmd == UP_PRE_FILE_REFS)
+			return copy_to_user((void __user *)arg, &q->refs, sizeof(q->refs)) ? -EFAULT : 0;
 		return copy_to_user((void __user *)arg, &q->paths, sizeof(q->paths)) ? -EFAULT : 0;
 	}
 	if (cmd == UP_PRE_RETRY_PAIRS || cmd == UP_PRE_SAVED_NS || cmd == UP_PRE_RETRY_NS ||
@@ -1602,6 +1605,8 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 				goto put_fd;
 			}
 			t->quota->file_cap->paths = &t->quota->paths;
+			if (pooled)
+				t->quota->file_cap->refs = &t->quota->refs;
 		}
 		if (timed) {
 			t->quota->times = kzalloc(sizeof(*t->quota->times), GFP_KERNEL);

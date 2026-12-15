@@ -181,7 +181,7 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False, single_try=False, reset_refs=False, renew=False, flush_epoch=False, rearm=False, keep_window=False, pooled=False, dense=False, watch_pool=False, choice=False, normal=False, feedback=False, extend=False, tight=False, renewed=None):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False, single_try=False, reset_refs=False, renew=False, flush_epoch=False, rearm=False, keep_window=False, pooled=False, dense=False, watch_pool=False, choice=False, normal=False, feedback=False, extend=False, tight=False, late_ref=False, renewed=None):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     older_file, older_anon = set(), set()
@@ -431,6 +431,8 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                 print("additional lock acquisitions", stride, acquired)
         if audit_file:
             path_line = take("QD_PATHS ")
+            if late_ref:
+                refs = fields(take("QD_REFS "), "gen locked indeterminate positive")
         clusters = []
         line = take("QD_") if timed else take("QD_RETIRE ")
         while timed and line.startswith("QD_CLUSTER "):
@@ -567,6 +569,11 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
         if audit_file:
             entry["paths"] = file_paths(path_line, gen, entry["file"])
             print("file paths", entry["paths"])
+            if late_ref:
+                expected = int(gen == 5 and stride == high)
+                check(refs == dict(gen=gen, locked=0, indeterminate=0, positive=expected)
+                      and entry["paths"]["referenced"] == entry["paths"]["kept"] == expected,
+                      refs)
         result.append(entry)
 
 

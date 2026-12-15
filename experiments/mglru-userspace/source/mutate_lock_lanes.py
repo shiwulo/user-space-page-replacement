@@ -25,6 +25,12 @@ def damaged(raw):
     for replacement in ("", line + "\n" + line, "QD_LANE gen=4 slot=2",
                         f"QD_LANE gen=4 slot={slots[1]}", f"QD_LANE gen=3 slot={slots[0]}"):
         yield raw.replace(line, replacement, 1)
+    if "MIX_LATE " in raw:
+        yield raw.replace("offset=1024", "offset=1025", 1)
+        for changed in ("0 0 0", "0 1 0", "1 0 0", "0 0 2"):
+            a, b, c = changed.split()
+            yield raw.replace("locked=0 indeterminate=0 positive=1",
+                              f"locked={a} indeterminate={b} positive={c}", 1)
     if "MIX_PRIME " in raw:
         yield raw.replace("start=1024 pages=256", "start=1024 pages=255", 1)
         yield raw.replace("young_anon=448", "young_anon=447", 1)
@@ -111,7 +117,7 @@ def damaged(raw):
 
 def replay(path):
     raw = path.read_text()
-    suite = re.search(r"(?m)^START (qd-direct-(?:lanes|single|epoch|renew|flush|rearm|readback|window|revisit|return|pool|dense|during|watch|choice|normal|four|spread|renewal|second|extend|tight)[01])$", raw)[1]
+    suite = re.search(r"(?m)^START (qd-direct-(?:lanes|single|epoch|renew|flush|rearm|readback|window|revisit|return|pool|dense|during|watch|choice|normal|four|spread|renewal|second|extend|tight|ref)[01])$", raw)[1]
     with contextlib.redirect_stdout(io.StringIO()):
         verify(Stream(raw), suite)
         count = 0

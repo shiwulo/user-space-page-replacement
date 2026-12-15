@@ -3428,3 +3428,17 @@ audit_file_prefix.py 另外列出配置差額，不會放寬完整檢查。六�
 - 361 映像 SHA-256 `3fee291a4d21ff16d3163a6e67ce6a0d14d622868c118d6dafefaa52f88c2f1c`
 - qd-direct-tight0 符合序列 `706705479da96d9e8622489935482ead21d1e2742e746a9d68856b006847dfbf`
 - qd-direct-tight1 符合序列 `bc87ed9ed718eddf98c98b4f441f7325a6dae7874c22969b7fd9f0d689878f53`
+
+### 362–363 · 提交與消費之間的新讀取
+
+362 兩方向都未看到預期正值。僅指定側在提交後讀一次，兩側沿用 MADV_RANDOM。mm/rmap.c 的 invalid_folio_referenced_vma 會略過 vma_has_recency 為假的映射，include/linux/mm_inline.h 將 VM_RAND_READ 歸在這類。保留這兩個失敗窗。
+
+363 兩側都在第五票提交後讀取相對偏移 1024，且都確認位於實際消費前綴。兩方向各自通過，MADV_NORMAL 側取用 607 頁、回收 606 頁，唯一保留頁正是 1024，正值計數為 1。MADV_RANDOM 側取用並回收 691 頁，正值計數為零。兩側 locked、indeterminate 都是零。兩側的先前熱度和配額不同，不能用回收總數比較兩種提示的效能。此結果無法倒推 360 的保留原因。
+
+- 362 映像 SHA-256 `2c3a90eeed55e703330f03a95eff6f6161fe6b816a225cc13f2d61de3fa23172`
+- qd-direct-ref0 失敗序列 `c714bbe41129b93a85164328344aaace41b756d9b583200e6839b1459465dd46`
+- qd-direct-ref1 失敗序列 `169d23cd6251baf73022fb6c0fa52ef6d5e9ed3040863d157cb557bdff0f8b77`
+
+- 363 映像 SHA-256 `2c3a90eeed55e703330f03a95eff6f6161fe6b816a225cc13f2d61de3fa23172`
+- qd-direct-ref0 符合序列 `6369f10a5143774b2a01d8daa4e7f124a17c2dcb9ad3c779c58ce81ce778896e`
+- qd-direct-ref1 符合序列 `5ea00861d677ef12148de8f70a12c97698f98dd651a4539ba5e6c73c30b51149`
