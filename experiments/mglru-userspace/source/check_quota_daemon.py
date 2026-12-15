@@ -12,7 +12,7 @@ PLANS = ("plan-file", "plan-anon", "plan-balanced", "plan-only")
 WIDE = ("wide-anon", "wide-file", "wide-balanced")
 BUDGET = ("tri-trim", "tri-slim")
 EARLY = ("tri-early", "tri-light") + BUDGET
-TAIL = ("bg-compact", "tail-full", "tail-half", "bg-half", "bg-wide", "bg-reserve", "bg-alt", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75")
+TAIL = ("bg-compact", "bg-trim", "tail-full", "tail-half", "bg-half", "bg-wide", "bg-reserve", "bg-alt", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75")
 QUAD = ("quad-full", "quad-half") + TAIL
 TRI = ("tri-full", "tri-half") + EARLY + QUAD
 U64 = (1 << 64) - 1
@@ -30,6 +30,8 @@ def budget(policy, b):
 
 
 def amounts(policy, b):
+    if policy == "bg-trim":
+        return 0, b
     if policy in ("bg-alt", "bg-reserve") and b > 1024:
         return b - 384, 384
     if policy == "bg-deep" and b > 1024:
@@ -135,7 +137,7 @@ def verify_daemon(take, policy, stop=False, refresh=False):
         "quad-full": "tri-full", "tail-full": "tri-full",
         "bg-wide": "bg-wide", "bg-deep": "bg-deep", "bg-reserve": "bg-deep", "bg-alt": "bg-deep",
     }.get(policy, "tri-half")
-    width = 2 if policy == "bg-compact" else 4 if policy in WIDE + TRI else 1
+    width = 2 if policy in ("bg-compact", "bg-trim") else 4 if policy in WIDE + TRI else 1
     maximum = max_budget(policy)
     limit = 448 if policy in ("bg-deep", "bg-reserve", "bg-alt") else 384
     capacity = width * limit
@@ -197,6 +199,8 @@ def verify_daemon(take, policy, stop=False, refresh=False):
             row = fields(take("QD_ROW "), "gen " + ROW)
             check(row.pop("gen") == gen and row["idx"] == idx and max(row.values()) < 2**32, row)
             b = row["before_anon"] + row["before_file"]
+            if policy == "bg-trim":
+                check(not row["before_anon"] and b, row)
             minimum = 0 if policy in EARLY + QUAD else 2 if policy in POLICIES else 1
             check(minimum <= b <= maximum and 1 <= row["priority"] <= 12, row)
             check(sum(amounts(policy, b)) == budget(policy, b), row)

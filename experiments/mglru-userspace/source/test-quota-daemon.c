@@ -16,9 +16,9 @@ static void sample(enum policy p, unsigned gen)
 	struct up_quad_result *result = &ledger.quad;
 	struct up_quota_result *z = &result->tri.base;
 
-	assert(n == (p == BG_COMPACT ? 8 : p >= QUAD_FULL ? 16 : p >= TRI_FULL ? 12 : p >= WIDE_ANON ? 8 : 2));
+	assert(n == ((p == BG_COMPACT || p == BG_TRIM) ? 8 : p >= QUAD_FULL ? 16 : p >= TRI_FULL ? 12 : p >= WIDE_ANON ? 8 : 2));
 	assert(r.max_budget == ((p == BG_DEEP || p == BG_RESERVE || p == BG_ALT) ? 2048 : p == BG_WIDE ? 1024 : 512));
-	assert(r.size == (p == BG_COMPACT ? sizeof(buf.compact) : p == BG_ALT ? sizeof(buf.alt) : (p == BG_DEEP || p == BG_RESERVE || p == BG_ALT) ? sizeof(buf.deep) : p == BG_WIDE ? sizeof(buf.bg) : p >= QUAD_FULL ? sizeof(buf.quad) :
+	assert(r.size == ((p == BG_COMPACT || p == BG_TRIM) ? sizeof(buf.compact) : p == BG_ALT ? sizeof(buf.alt) : (p == BG_DEEP || p == BG_RESERVE || p == BG_ALT) ? sizeof(buf.deep) : p == BG_WIDE ? sizeof(buf.bg) : p >= QUAD_FULL ? sizeof(buf.quad) :
 			  p >= TRI_FULL ? sizeof(buf.tri) : p >= WIDE_ANON ? sizeof(buf.wide) : sizeof(buf.quota)));
 	for (unsigned k = 0; k < n; k++) {
 		unsigned file = k >= r.windows && k < 3 * r.windows;
@@ -97,6 +97,8 @@ static void sample(enum policy p, unsigned gen)
 
 			if ((p == BG_DEEP || p == BG_RESERVE || p == BG_ALT) && b > 1024)
 				a = b - (p == BG_DEEP ? 576 : 384);
+			if (p == BG_TRIM)
+				a = 0;
 			assert(r.anon[b] == a && r.file[b] == total - a);
 		}
 		if (p >= QUAD_FULL) {
@@ -128,12 +130,14 @@ static void sample(enum policy p, unsigned gen)
 			assert(!r.anon[b] && r.file[b] == (b <= 384 ? b : 0));
 			continue;
 		}
-		if (p == TRI_TRIM || p == TRI_SLIM)
+		if (p == BG_TRIM)
+			assert(!r.anon[b] && r.file[b] == b);
+		else if (p == TRI_TRIM || p == TRI_SLIM)
 			assert(r.anon[b] + r.file[b] >= (b + 1) / 2 && r.anon[b] + r.file[b] <= b);
 		else
 			assert(r.anon[b] && r.file[b] && r.anon[b] + r.file[b] == b);
 		assert(r.anon[b] <= ((p == BG_DEEP || p == BG_RESERVE || p == BG_ALT) ? (p == BG_DEEP ? 1472 : 1664) : 384));
-		assert(r.file[b] <= (p == BG_WIDE || (p == BG_DEEP || p == BG_RESERVE || p == BG_ALT) ? 768 : 384));
+		assert(r.file[b] <= (p == BG_TRIM || p == BG_WIDE || (p == BG_DEEP || p == BG_RESERVE || p == BG_ALT) ? 768 : 384));
 	}
 	staged(gen, q, r, p);
 	if (gen == 2) {
@@ -141,7 +145,7 @@ static void sample(enum policy p, unsigned gen)
 			struct up_quota_round *row = &z->rows[i];
 			unsigned b = i ? ((p == BG_DEEP || p == BG_RESERVE || p == BG_ALT) ? 2048 : p == BG_WIDE ? 1024 : 191) : p >= PLAN_ANON ? 1 : 6;
 
-			row->before_anon = b / 2;
+			row->before_anon = p == BG_TRIM ? 0 : b / 2;
 			row->before_file = b - row->before_anon;
 			row->cap_anon = row->cap_file = b;
 			row->priority = (p == BG_DEEP || p == BG_RESERVE || p == BG_ALT) && i ? 1 : 9;
@@ -158,7 +162,7 @@ static void sample(enum policy p, unsigned gen)
 			z->anon.isolated += row->isolated_anon;
 			z->file.isolated += row->isolated_file;
 			z->file.reclaimed += row->reclaimed_file;
-			if (r.age) {
+			if (r.age && p != BG_TRIM) {
 				struct up_age_row *a = &result->tri.aging[i];
 
 				a->before = i ? r.max_budget : 3;
@@ -169,7 +173,7 @@ static void sample(enum policy p, unsigned gen)
 				result->tri.active.taken += a->taken;
 				result->tri.active.isolated += a->isolated;
 			}
-			if (r.age_anon) {
+			if (r.age_anon && p != BG_TRIM) {
 				struct up_age_row *a = &result->aging_anon[i];
 
 				a->before = i ? r.max_budget - 1 : 1;
@@ -185,11 +189,11 @@ static void sample(enum policy p, unsigned gen)
 	}
 	if (p >= TAIL_FULL) {
 		union wire_reply ref;
-		enum policy twin = p == BG_COMPACT ? BG_COMPACT : (p == BG_DEEP || p == BG_RESERVE || p == BG_ALT) ? BG_WIDE : p == BG_WIDE ? BG_HALF : p == BG_HALF ? TAIL_HALF : (p == TAIL_FULL || p == PROACTIVE_AA_FULL) ? QUAD_FULL : QUAD_HALF;
+		enum policy twin = (p == BG_COMPACT || p == BG_TRIM) ? p : (p == BG_DEEP || p == BG_RESERVE || p == BG_ALT) ? BG_WIDE : p == BG_WIDE ? BG_HALF : p == BG_HALF ? TAIL_HALF : (p == TAIL_FULL || p == PROACTIVE_AA_FULL) ? QUAD_FULL : QUAD_HALF;
 		struct reply old = reply_for(&ref, twin);
 
 		if ((p == BG_DEEP || p == BG_RESERVE || p == BG_ALT)) {
-			assert(r.size == (p == BG_COMPACT ? sizeof(buf.compact) : p == BG_ALT ? 21648 : 17544));
+			assert(r.size == ((p == BG_COMPACT || p == BG_TRIM) ? sizeof(buf.compact) : p == BG_ALT ? 21648 : 17544));
 			if (p == BG_ALT)
 				for (unsigned j = 0; j <= 2048; j++)
 					assert(buf.alt.alt_file[j] == (j < 4 || j > 512 ? 0 : (2*j-1)/7+1));
@@ -222,7 +226,7 @@ static void sample(enum policy p, unsigned gen)
 			assert(r.size == old.size && !memcmp(&buf, &ref, r.size));
 		}
 		assert(r.age_anon[32] == ((p == TAIL_FULL || p == PROACTIVE_AA_FULL) ? 32 : p == PROACTIVE_AA_75 ? 24 : 16));
-		if (gen == 2) {
+		if (gen == 2 && p != BG_TRIM) {
 			struct up_age_row *tail = &ledger.tail;
 
 			ledger.calls = 2;
@@ -244,7 +248,7 @@ static void sample(enum policy p, unsigned gen)
 
 		if (p == PROACTIVE_HALF || p == PROACTIVE_AA_FULL || p == PROACTIVE_AA_75)
 			proactive[k] = s->taken;
-		else if (p == BG_COMPACT || p == BG_HALF || p == BG_WIDE || (p == BG_DEEP || p == BG_RESERVE || p == BG_ALT))
+		else if (p == BG_COMPACT || p == BG_TRIM || p == BG_HALF || p == BG_TRIM || p == BG_WIDE || (p == BG_DEEP || p == BG_RESERVE || p == BG_ALT))
 			s->kswapd = s->taken;
 		else
 			s->direct = s->taken;

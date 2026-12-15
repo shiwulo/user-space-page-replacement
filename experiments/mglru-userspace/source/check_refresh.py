@@ -10,19 +10,22 @@ def state(take, phase):
     return tagged(take, "MIX_STATE phase=" + phase, STATE), tagged(take, "MIX_VM phase=" + phase, VM)
 
 
-def read_wave(take, wave):
+def read_wave(take, wave, *, previous=None, refresh=True):
     suite = f"refresh wave={wave}"
     check(take("ZONE_PCP ") == f"ZONE_PCP wave={wave} fraction=512", suite)
     check(take("ZONE_POLICY ") == "ZONE_POLICY swappiness=100", suite)
     pre = fields(take("PRE "), "free min low high managed bg direct used")
-    if wave == 1:
+    if previous is not None:
+        a, v0 = previous
+    elif wave == 1:
         a, v0 = baseline(take, True)
     else:
         a, v0 = state(take, "before2")
         check(a["present"] == a["resident"] == 8192 and a["swapped"] == a["swap"] == a["cached"] == 0, a)
         check(a["active_anon"] == a["active_file"] == 5120 * PAGE and
               a["inactive_anon"] == a["inactive_file"] == 3072 * PAGE and a["bytes"] > 128 * PAGE, a)
-    ticket = fields(take("MIX_WAVE "), "wave staged retired")
+    ticket = fields(take("MIX_WAVE "), "wave staged retired") if refresh else dict(
+        wave=wave, staged=2, retired=1)
     check(ticket["wave"] == wave and ticket["staged"] == ticket["retired"] + 1, ticket)
     fill = fields(take("ZONE_FILL "), "free target pages final")
     check(fill["target"] == pre["min"] + pre["managed"] * 130 // 10000 - 384, fill)
@@ -61,11 +64,7 @@ def read_wave(take, wave):
     return ticket["staged"], a, v0, w, c, vm, cg
 
 
-def attribute(wave, data, after, gens):
-    suite = f"refresh wave={wave}"
-    gen, a, v0, w, c, _, _ = data
-    z, v = after
-    idle, g = gens[gen - 2:gen]
+def account(suite, a, v0, z, v, w, c, g):
     check(v["refill"] - v0["refill"] == c["pgrefill"] and
           v["deact"] - v0["deact"] == c["pgdeactivate"], v)
     check(v["scan"] == v0["scan"] and v["steal"] == v0["steal"] and
@@ -73,9 +72,9 @@ def attribute(wave, data, after, gens):
     file = a["resident"] - z["resident"]
     anon = c["pgsteal"] - file
     check(0 <= anon <= w["pgsteal_anon"] and 0 < file <= w["pgsteal_file"], z)
-    check(z["present"] + z["swapped"] == a["present"] and z["in"] == a["in"] and
-          z["swap"] == z["swapped"] * PAGE == z["cached"] + anon * PAGE, z)
-    check(z["out"] - a["out"] == z["swapped"] >= g["pageout"], z)
+    check(z["present"] + z["swapped"] == a["present"] + a["swapped"] and z["in"] == a["in"] and
+          z["swap"] == z["swapped"] * PAGE == z["cached"] + anon * PAGE + a["swap"] - a["cached"], z)
+    check(z["out"] - a["out"] == z["swapped"] - a["swapped"] >= g["pageout"], z)
     check(g["pageout"] == g["anon"]["taken"] and not g["anon"]["reclaimed"] and
           g["file"]["taken"] == g["file"]["reclaimed"], suite)
     names = ("anon", "file", "active", "active_anon")
@@ -89,6 +88,16 @@ def attribute(wave, data, after, gens):
           f"other_scan={scan} other_steal={steal} other_refill={refill} other_deact={deact}")
     check(scan >= steal >= 0 and refill >= deact >= 0 and
           anon >= g["anon"]["reclaimed"] and file >= g["file"]["reclaimed"], c)
+    return used
+
+
+def attribute(wave, data, after, gens):
+    suite = f"refresh wave={wave}"
+    gen, a, v0, w, c, _, _ = data
+    z, v = after
+    idle, g = gens[gen - 2:gen]
+    used = account(suite, a, v0, z, v, w, c, g)
+    names = NAMES
     check(all(g[k]["isolated"] == g[k]["taken"] > 0 and not idle[k]["dropped"] for k in names), used)
     check(idle["stop"]["reason"] == 0 and g["stop"]["reason"] > 0, suite)
     print("background refusal", g["stop"])

@@ -277,7 +277,10 @@ int main(int argc, char **argv)
 	int expired = argc == 2 && !strcmp(argv[1], "qd-expire");
 	int stall = expired || (argc == 2 && !strcmp(argv[1], "qd-stall"));
 	int stop = argc == 2 && !strcmp(argv[1], "kswapd-bg-stop");
-	int compact = argc == 2 && !strcmp(argv[1], "kswapd-bg-compact");
+	int trim = argc == 2 && !strcmp(argv[1], "kswapd-bg-trim");
+	int fixed = trim || (argc == 2 && !strcmp(argv[1], "kswapd-bg-trim-guard"));
+	int carry = fixed || (argc == 2 && !strcmp(argv[1], "kswapd-bg-continue"));
+	int compact = carry || (argc == 2 && !strcmp(argv[1], "kswapd-bg-compact"));
 	refresh_bg = argc == 2 && !strcmp(argv[1], "kswapd-bg-refresh");
 	int alt = refresh_bg || compact || (argc == 2 && !strcmp(argv[1], "kswapd-bg-alt"));
 	int reserve = alt || (argc == 2 && !strcmp(argv[1], "kswapd-bg-reserve"));
@@ -384,6 +387,14 @@ int main(int argc, char **argv)
 	int ctl = open("/sys/kernel/debug/upager_policy", O_RDWR | O_CLOEXEC);
 	int cg = open(CG, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	check(pm >= 0 && ctl >= 0 && cg >= 0, "control");
+	const char *boost = "/proc/sys/vm/watermark_boost_factor";
+	unsigned long old_boost = 0;
+	if (fixed) {
+		old_boost = value(boost);
+		control(boost, "0");
+		check(!value(boost), "disable boost");
+		puts("MIX_BOOST disabled=1");
+	}
 	if (background)
 		zone_prepare(1);
 	struct state a = snapshot("before", pm, anon, file);
@@ -397,6 +408,7 @@ int main(int argc, char **argv)
 	if (deep_guard) {
 		deep_guards(ctl, cg);
 		alt_guards(ctl, cg);
+		trim_guards(ctl, cg);
 		signal_fd(resume[1]);
 		check(join(child), "deep guard readback");
 		puts("MIX_DEEP_READ data_ok=1");
@@ -477,17 +489,34 @@ int main(int argc, char **argv)
 			check(ioctl(ctl, UP_PRE_BIND_BG_ALT, &cg) == -1 && errno == EAGAIN,
 			      "large ticket unexpectedly available");
 			check(!unlink("/quota.log"), "clear retired log");
-			pid_t follow = start_quota("bg-compact", 1);
+			pid_t follow = start_quota(trim ? "bg-trim" : carry ? "bg-compact-stop" : "bg-compact", 1);
 
 			printf("MIX_COMPACT large_errno=%d\n", EAGAIN);
+			if (carry) {
+				zone_prepare(2);
+				zone_fire(2);
+			}
 			stop_quota(follow, value(CG "memory.current"), 0);
+			wait_idle();
 			struct state end = snapshot("compact", pm, anon, file);
 
-			check(end.present == z.present && end.swapped == z.swapped &&
+			if (carry)
+				check(end.bg > z.bg && end.disk < z.disk && end.in == z.in &&
+				      end.present + end.swapped == anon_pages, "compact pressure");
+			else
+				check(end.present == z.present && end.swapped == z.swapped &&
 			      end.disk == z.disk && end.bg == z.bg, "refill disturbed workload");
 		}
 		signal_fd(resume[1]);
 		check(join(child), "background readback");
+		if (fixed) {
+			char setting[32];
+
+			snprintf(setting, sizeof(setting), "%lu", old_boost);
+			control(boost, setting);
+			check(value(boost) == old_boost, "restore boost");
+			puts("MIX_BOOST restored=1");
+		}
 		check(!counter(CG "memory.events", "oom") &&
 		      !counter(CG "memory.events", "oom_kill"), "background oom");
 		printf("MIX_READ data_ok=1 oom=0 killed=0\n");

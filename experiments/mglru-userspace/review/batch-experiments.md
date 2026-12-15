@@ -1928,3 +1928,43 @@ bg-refresh 沿用命令 44。當上一次回收退役時 IF 剩餘少於 IA，da
 - kswapd-bg-refresh 符合序列 `ff846f48700257207642a9a5a9269f4d11adf606608bae36bc2d4c473c46c760`
 - kswapd-bg-refresh 符合序列 `ccab9fa663390c319fa1a044e6e0bede15b756c6b2fb52c9f39388fa586fdde0`
 - kswapd-bg-refresh 符合序列 `05bbc63ab44673ab5036615f0ea3a25e00af9a56aafe7fecdbbad0b11412314c`
+
+### P9 不喚醒工作負載的第二波背景壓力（176–181）
+
+沿用第一波映射和交換狀態。原 daemon 已停止，新 daemon 的第一張小清單閒置退役，再以第二張承受下一波。要求前窗終點等於後窗起點，按新增 swapped PTE 核對新增 pageout，以 swap 計費減 swapcache 的增量核對匿名實收。每波都要求無直接回收，最後才喚醒工作負載逐位元組核對。
+
+176 小清單第二波未取頁。177 加入退役查詢，三次均回報優先級 11、僅需一頁檔案頁，混合票因權重條件退出。兩次準備和觸發時 min 不同，三次均未達原四類消費門檻。保留 kswapd-bg-continue 探索窗。另立 trim 與 trim-guard，在同一隔離條件下暫停動態水位提升，結束後還原。178 兩組均遇可降級匿名頁但需求為零，當時核心與判讀都要求整個遮罩為零。修正後要求不得降級檔案頁、匿名掃描與匿名降級需求均為零，原負對照回放符合，正例仍失敗。
+
+命令 46 共用命令 45 的四類格式。daemon 指定僅取 inactive file，每輪最多 512 頁，核心限制為 kswapd cache trim，排除匿名重平衡，拒絕非零匿名分配。179–181 新模式五次均接手九輪，檔案頁取用、隔離、實收均為 660，其他三類未取。後續需要 558 頁，超過表上限且剩餘僅 108。整窗四次通過，額外實收 3069 至 3938 頁。另一次 swap-in 增加 5，整窗失敗。三次舊票負對照均未取頁。這些數字不能推出效能改善、四類持續消費或無縫換票。
+
+另驗過短回覆、最後一列混入匿名或少配一頁、重複提交、提前讀退役原因與閒置重讀。179 正反兩份序列共 22 個欄位變造全拒收。原有小清單、重建負載和直接壓力負對照另行回歸。
+
+- 176 映像 SHA-256 `546b4ac6f10bb99aa98d7577c6a002b7ade30f8e15a09f1ae4b456512bc649a3`
+- kswapd-bg-continue 失敗序列 `49b815581bd17fea667fd2a30748a601f7ed2236b32d939aef5ed21354339cc8`
+
+- 177 映像 SHA-256 `4298d187303c73dd422ceceb2683a286264f4152fd84fdb8c97ed88240c20a3e`
+- kswapd-bg-continue 失敗序列 `25dee83e5422796a13590ef7c4bae22561a52ade941803e45248efe61862d703`
+- kswapd-bg-continue 失敗序列 `d8ea394cf3add6c3bc6a9f03e10f1974ed515971f4001c3726fd86d26df63340`
+- kswapd-bg-continue 失敗序列 `0b36449e698dc00389e284a1b95081d35da48bfdb29b7103a2c1d8f1bb870d6d`
+
+- 178 映像 SHA-256 `fca96d01d34d00e1eba3d74c94a231608850905238324875f0239e6c2aff192a`
+- kswapd-bg-trim-guard 原判失敗，修正遮罩判讀後回放符合，序列 `01b64fb0afb35cd126d963ac6a763951f1674797e9afec2f8c3b1f1526f428a4`
+- kswapd-bg-trim 失敗序列 `ae6937df605463af7478b452dd69f2b81d87816c99e58dad62dcd259d5d08760`
+
+- 179 映像 SHA-256 `8449fbb33e9e29894e30a004f690599d1b069cbe786943d296e5b1e46b033582`
+- kswapd-bg-trim-guard 符合序列 `2a931363e15ee3905375243e21303cf6d569495e55e70807ab7861641f9acbe1`
+- kswapd-bg-trim 符合序列 `0b5005155ad0425910086c0d1ae9c8f0b8b7956d1159e574ddc73a2af9c4e8a5`
+- qd-deep-guard 符合序列 `9ee9c7df4b2561f2214910b14679e6be994d9f719adbbf98da2e99f95026e69e`
+
+- 180 映像 SHA-256 `8449fbb33e9e29894e30a004f690599d1b069cbe786943d296e5b1e46b033582`
+- kswapd-bg-compact 符合序列 `721ce7dfa665dc43d75e501d787f9ff0ceb64059928bce2bbfd1c012e9df8f88`
+- kswapd-bg-refresh 符合序列 `efc821153552c1f587d3fcb71cd5b783e31f5d3455c09b988b00c83134d90a3e`
+- kswapd-bg-trim-guard 符合序列 `96aaa3d0ea4cc86c802ee04ab8bd629229fb0709c2156759625303c7bdd76c7f`
+- kswapd-bg-trim-guard 符合序列 `e50a7097e18a6d076ec5b36704c51eecc9154bfb58cf0a9771f3c7309e5b66d3`
+- kswapd-bg-trim 失敗序列 `f3cf64f508b720f4c080beefbe602e71a0b31e46850192807a9676f867100d4e`
+- kswapd-bg-trim 符合序列 `104bb7a245b45d3f61f7c128b9a75509e4d217046082c8d628425d02dc8bbd9c`
+- qd-bg-guard 符合序列 `68217f9048bdfed4377bbf6799f071aae88f919e56378659e5d88ad25e9aff64`
+
+- 181 映像 SHA-256 `8449fbb33e9e29894e30a004f690599d1b069cbe786943d296e5b1e46b033582`
+- kswapd-bg-trim 符合序列 `182334ff27d53e18479cb9c4f1ad18d7a00fc0756ea45510b5e23cb0bb31f6ff`
+- kswapd-bg-trim 符合序列 `8cc15eea69054e26589edfea2920fa3d96a3cc5ac4a9158d06aa25bbfea91948`

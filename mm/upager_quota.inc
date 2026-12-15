@@ -81,8 +81,9 @@ static long ub_bg_read_stop(struct ub_ticket *t, unsigned long arg)
 {
 	struct ub_quota *q = t->quota;
 	struct up_bg_stop s;
+	unsigned int limit;
 
-	if (!q || !q->deep)
+	if (!q || (!q->deep && !(t->background && q->quad && t->windows == UP_COMPACT_WINDOWS)))
 		return -EOPNOTSUPP;
 	spin_lock(&ub_ticket_lock);
 	if (!t->retired || !q->released) {
@@ -95,16 +96,17 @@ static long ub_bg_read_stop(struct ub_ticket *t, unsigned long arg)
 	/* The immutable reply lives until the last file/ticket reference.
 	 * Resolve requested amounts here, not in the reclaim path.
 	 */
+	limit = q->deep ? 2048 : 512;
 	if (s.reason) {
-		if (s.before[0] <= 2048 && s.before[1] <= 2048 - s.before[0]) {
+		if (s.before[0] <= limit && s.before[1] <= limit - s.before[0]) {
 			unsigned int b = s.before[0] + s.before[1];
 
 			s.want[0] = q->anon[b];
 			s.want[1] = q->file[b];
 		}
-		if ((s.age_mask & 1) && s.before[2] <= 2048)
+		if ((s.age_mask & 1) && s.before[2] <= limit)
 			s.want[2] = q->age[s.before[2]];
-		if ((s.age_mask & 2) && s.before[3] <= 2048)
+		if ((s.age_mask & 2) && s.before[3] <= limit)
 			s.want[3] = q->age_anon[s.before[3]];
 	}
 	return copy_to_user((void __user *)arg, &s, sizeof(s)) ? -EFAULT : 0;
@@ -388,7 +390,7 @@ static noinline bool ub_quota_tail(struct lruvec *lv, struct scan_control *sc,
 		return false;
 	t = ub_for_node(lv);
 	if (!t || t->background != !!current_is_kswapd() ||
-	    !t->committed || !t->quota || !t->quota->tail ||
+	    !t->committed || !t->quota || !t->quota->tail || t->quota->trim ||
 	    t->quota->proactive != !!sc->proactive ||
 	    t->memcg != memcg || t->nid != lruvec_pgdat(lv)->node_id ||
 	    css_is_dying(&memcg->css) || t->retired ||

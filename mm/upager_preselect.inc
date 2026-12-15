@@ -22,7 +22,7 @@ struct ub_quota {
 	bool proactive;
 	struct up_quota_round row;
 	struct up_bg_stop stop;
-	bool alternate, deep, extended, tail, quad, flexible, early, plan, running, closing, releasing, released, late;
+	bool trim, alternate, deep, extended, tail, quad, flexible, early, plan, running, closing, releasing, released, late;
 };
 
 /* Bounded selection for the guest pressure experiment. */
@@ -507,6 +507,8 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 		if (compact) {
 			struct up_bg_compact_reply *bg = (void *)r;
 
+			if (t->quota->trim && memchr_inv(bg->anon, 0, sizeof(bg->anon)))
+				goto invalid;
 			anon = bg->anon;
 			file_budget = bg->file;
 			age = bg->age;
@@ -956,7 +958,8 @@ static const struct file_operations ub_bound_ops = {
 static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *parent,
 		      enum lru_list lru, bool chain, bool background, unsigned int joint_cmd)
 {
-	bool compact = joint_cmd == UP_PRE_BIND_BG_COMPACT;
+	bool trim = joint_cmd == UP_PRE_BIND_BG_TRIM;
+	bool compact = trim || joint_cmd == UP_PRE_BIND_BG_COMPACT;
 	bool alternate = joint_cmd == UP_PRE_BIND_BG_ALT;
 	bool deep = alternate || joint_cmd == UP_PRE_BIND_BG_DEEP;
 	bool extended = deep || joint_cmd == UP_PRE_BIND_BG_WIDE;
@@ -992,6 +995,7 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 		struct ub_ticket *t = ticket->private_data;
 
 		t->quota->plan = true;
+		t->quota->trim = trim;
 		t->quota->early = early;
 		t->quota->tail = tail;
 		t->quota->extended = extended;
@@ -1052,7 +1056,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    cmd != UP_PRE_BIND_EARLY && cmd != UP_PRE_BIND_BUDGET &&
 	    cmd != UP_PRE_BIND_QUAD && cmd != UP_PRE_BIND_TAIL &&
 	    cmd != UP_PRE_BIND_BG_TAIL && cmd != UP_PRE_BIND_BG_WIDE &&
-	    cmd != UP_PRE_BIND_BG_COMPACT &&
+	    cmd != UP_PRE_BIND_BG_COMPACT && cmd != UP_PRE_BIND_BG_TRIM &&
 	    cmd != UP_PRE_BIND_BG_ALT && cmd != UP_PRE_BIND_BG_DEEP && cmd != UP_PRE_BIND_PROACTIVE &&
 	    cmd != UP_PRE_BIND_NODE && cmd != UP_PRE_BIND_SCOPE && cmd != UP_PRE_FILE_BUSY)
 		return -ENOTTY;
@@ -1091,6 +1095,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 				     cmd == UP_PRE_BIND_SCOPE ? cmd : UP_PRE_BIND_PROACTIVE);
 		put_online_mems();
 		break;
+	case UP_PRE_BIND_BG_TRIM:
 	case UP_PRE_BIND_BG_COMPACT:
 	case UP_PRE_BIND_BG_ALT:
 	case UP_PRE_BIND_BG_DEEP:
@@ -1291,6 +1296,8 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 	struct up_pre_mix *m;
 	bool age_only = !a && !f;
 	bool route = ub_mix_route(lv, sc, memcg);
+	bool trim = !fractional && current_is_kswapd() && sc->cache_trim_mode &&
+		    !(sc->may_deactivate & DEACTIVATE_FILE) && !a && f && !nr[LRU_ACTIVE_ANON];
 	enum up_bg_stop_reason reason = UP_BG_STOP_NONE;
 
 	if (age_only && (!nr[LRU_ACTIVE_FILE] || !(sc->may_deactivate & DEACTIVATE_FILE)))
@@ -1299,9 +1306,9 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 		return NULL;
 	if (!route)
 		reason = UP_BG_STOP_ROUTE;
-	else if (!fractional)
+	else if (!fractional && !trim)
 		reason = UP_BG_STOP_WEIGHT;
-	else if (!age_only && (!caps[0] || !caps[1]))
+	else if (!age_only && ((!trim && !caps[0]) || !caps[1]))
 		reason = UP_BG_STOP_CAP_ZERO;
 	else if (a > 2048 || f > 2048 || a + f > 2048)
 		reason = UP_BG_STOP_BUDGET;
@@ -1334,6 +1341,11 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 		}
 		reason = UP_BG_STOP_ROUTE;
 	}
+	/* A file-only pass may never authorize an anonymous allocation.
+	 * A trim ticket cannot consume a weighted or active pass either.
+	 */
+	if (route && trim != !!(t->quota && t->quota->trim) && reason != UP_BG_STOP_ROUTE)
+		reason = UP_BG_STOP_WEIGHT;
 	if (age_only && (!t->quota || !t->quota->early))
 		goto skip;
 	if (t->quota) {
@@ -1349,7 +1361,8 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 			 */
 			if (!ub_quota_detach(t))
 				goto skip;
-			if (t->quota->deep && !t->quota->late)
+			if (!t->quota->late && (t->quota->deep ||
+			    (t->background && t->quota->quad && t->windows == UP_COMPACT_WINDOWS)))
 				ub_bg_record_stop(t->quota, reason, sc, nr, caps);
 			kref_get(&t->refs);
 			spin_unlock(&ub_ticket_lock);

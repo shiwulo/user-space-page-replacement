@@ -20,21 +20,26 @@ def read_stop(take, g, policy="bg-deep", conserve=False):
           r["priority"] <= 12 and r["age_mask"] <= 3, r)
     left = [g[k]["queued"] for k in NAMES]
     check(left == [r["left_" + k] for k in NAMES], r)
+    limit = 512 if policy in ("bg-compact", "bg-trim") else 2048
     b = r["before_anon"] + r["before_file"]
-    a, f = amounts(policy, b) if b <= 2048 else (0, 0)
+    a, f = amounts(policy, b) if b <= limit else (0, 0)
     af, aa = r["before_active"], r["before_active_anon"]
     mask = r["age_mask"]
-    file_age = (af+1)//2 if mask & 1 and af <= 2048 else 0
-    anon_age = (aa+1)//2 if mask & 2 and aa <= 2048 else 0
+    file_age = (af+1)//2 if mask & 1 and af <= limit else 0
+    anon_age = (aa+1)//2 if mask & 2 and aa <= limit else 0
     check([a, f, file_age, anon_age] == [r["want_" + k] for k in NAMES], r)
-    if b <= 2048:
+    if policy == "bg-compact" and r["reason"] == 2:
+        check(not r["accepted"] and not (mask & 1) and not r["before_active_anon"] and not r["before_anon"] and
+              r["before_file"] == r["cap_file"] > 0, r)
+        return r
+    if b <= limit:
         a, f = preferred(policy, b, [r["cap_anon"], r["cap_file"]], left, conserve)
     # This fixture requires a refusal independently visible in the quota
     # inputs. Route, permissions and available swap need separate evidence.
     tests = ((3, b and min(r["cap_anon"], r["cap_file"]) == 0),
-             (4, b > 2048), (8, a > r["cap_anon"]), (9, f > r["cap_file"]),
+             (4, b > limit), (8, a > r["cap_anon"]), (9, f > r["cap_file"]),
              (10, a > left[0]), (11, f > left[1]), (12, g["count"] == 64),
-             (13, mask & 2 and aa > 2048), (14, anon_age > left[3]),
-             (15, mask & 1 and af > 2048), (16, file_age > left[2]))
+             (13, mask & 2 and aa > limit), (14, anon_age > left[3]),
+             (15, mask & 1 and af > limit), (16, file_age > left[2]))
     check(next((code for code, match in tests if match), None) == r["reason"], r)
     return r

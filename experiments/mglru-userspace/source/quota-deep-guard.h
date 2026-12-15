@@ -40,7 +40,7 @@ static void deep_rejected(int fd, const void *q, size_t n,
 	check(write(fd, q, n) == -1 && errno == expected, what);
 }
 
-static void deep_unused(int fd)
+static void unused_quota(int fd, unsigned capacity)
 {
 	struct up_tail_result a, b;
 	struct up_bg_stop stop, empty = {};
@@ -57,7 +57,7 @@ static void deep_unused(int fd)
 	for (unsigned i = 0; i < 4; i++) {
 		const struct up_pre_stats *s = stats[i];
 
-		check(s->selected == 1792 && s->queued == 1792 && !s->taken && !s->dropped &&
+		check(s->selected == capacity && s->queued == capacity && !s->taken && !s->dropped &&
 		      !s->isolated && !s->reclaimed && !s->direct && !s->kswapd && !s->fallback,
 		      "deep unused class");
 	}
@@ -120,13 +120,13 @@ static void deep_guards(int ctl, int cg)
 	check(write(fd, &q, sizeof(q)) == sizeof(q), "deep last index accepted");
 	check(!poll(&ev, 1, 0), "last index keeps ticket live");
 	deep_rejected(fd, &q, sizeof(q), ESTALE, "second commit");
-	deep_unused(fd);
+	unused_quota(fd, 1792);
 
 	fd = deep_open(ctl, cg, UP_PRE_BIND_BG_DEEP, &q);
 	ev.fd = fd;
 	check(write(fd, &q, sizeof(q)) == sizeof(q) && poll(&ev, 1, 0) == 1 &&
 	      ev.revents == POLLPRI, "empty deep reply releases immediately");
-	deep_unused(fd);
+	unused_quota(fd, 1792);
 	puts("MIX_DEEP windows=16 limit=448 budget=2048 capacity=1792 unused=7168");
 }
 
@@ -177,7 +177,7 @@ static void alt_guards(int ctl, int cg)
 	check(write(fd, &alt, sizeof(alt)) == sizeof(alt) && !poll(&ev, 1, 0),
 	      "alt 1792 anon accepted");
 	deep_rejected(fd, &alt, sizeof(alt), ESTALE, "second alt commit");
-	deep_unused(fd);
+	unused_quota(fd, 1792);
 
 	fd = deep_open(ctl, cg, UP_PRE_BIND_BG_DEEP, q);
 	deep_rejected(fd, &alt, sizeof(alt), EMSGSIZE, "deep excludes alt extension");
@@ -187,6 +187,39 @@ static void alt_guards(int ctl, int cg)
 	q->anon[2048] = 1792;
 	q->file[2048] = 256;
 	check(write(fd, &alt, sizeof(alt)) == sizeof(alt), "all alternatives disabled");
-	deep_unused(fd);
+	unused_quota(fd, 1792);
 	puts("MIX_ALT windows=16 limit=448 budget=2048 capacity=1792 alt_file=256");
+}
+
+static void trim_guards(int ctl, int cg)
+{
+	struct up_bg_compact_reply q = {};
+	struct up_batch_offer offers[UP_COMPACT_WINDOWS];
+	struct up_bg_stop stop;
+	int fd = ioctl(ctl, UP_PRE_BIND_BG_TRIM, &cg);
+
+	check(fd >= 0 && read(fd, offers, sizeof(offers)) == sizeof(offers), "trim offers");
+	for (unsigned i = 0; i < UP_COMPACT_WINDOWS; i++) {
+		check(offers[i].count == 512 && offers[i].limit == 384 &&
+		      offers[i].seq == offers[0].seq + i, "trim shape");
+		q.masks[i].seq = offers[i].seq;
+		for (unsigned j = 2; j < 8; j++)
+			q.masks[i].mask[j] = UINT64_MAX;
+	}
+	for (unsigned b = 1; b <= 512; b++) {
+		q.file[b] = b;
+		q.age[b] = q.age_anon[b] = (b + 1) / 2;
+	}
+	deep_rejected(fd, &q, sizeof(q) - 1, EMSGSIZE, "short trim");
+	q.anon[512] = 1;
+	q.file[512] = 511;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "trim mixed last row");
+	q.anon[512] = 0;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "trim partial last row");
+	q.file[512] = 512;
+	check(write(fd, &q, sizeof(q)) == sizeof(q), "trim full table");
+	check(ioctl(fd, UP_PRE_BG_STOP, &stop) == -1 && errno == EAGAIN, "live trim");
+	deep_rejected(fd, &q, sizeof(q), ESTALE, "second trim commit");
+	unused_quota(fd, 768);
+	puts("MIX_TRIM mixed=0 partial=0 repeat=0 budget=512");
 }
