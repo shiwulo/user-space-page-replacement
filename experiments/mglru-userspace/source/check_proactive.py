@@ -68,7 +68,7 @@ def read_ticket(take, suite, node, guard, full=False):
 
 
 def validate_active(g, used, suite, *, retained=0):
-    reasons = ("timer",) if suite in ("qd-direct-renewal0", "qd-direct-renewal1", "qd-direct-second0", "qd-direct-second1", "qd-direct-extend0", "qd-direct-extend1", "qd-direct-tight0", "qd-direct-tight1", "qd-direct-ref0", "qd-direct-ref1", "qd-direct-rise0", "qd-direct-rise1", "qd-direct-stay0", "qd-direct-stay1", "qd-direct-override0", "qd-direct-override1", "qd-direct-native0", "qd-direct-native1", "qd-direct-nodes0", "qd-direct-nodes1", "qd-direct-survive0", "qd-direct-survive1", "qd-direct-rebind0", "qd-direct-rebind1", "qd-direct-restart0", "qd-direct-restart1", "qd-direct-resume0", "qd-direct-resume1") else ("stop", "pri")
+    reasons = ("timer",) if suite in ("qd-direct-renewal0", "qd-direct-renewal1", "qd-direct-second0", "qd-direct-second1", "qd-direct-extend0", "qd-direct-extend1", "qd-direct-tight0", "qd-direct-tight1", "qd-direct-ref0", "qd-direct-ref1", "qd-direct-rise0", "qd-direct-rise1", "qd-direct-stay0", "qd-direct-stay1", "qd-direct-override0", "qd-direct-override1", "qd-direct-native0", "qd-direct-native1", "qd-direct-nodes0", "qd-direct-nodes1", "qd-direct-survive0", "qd-direct-survive1", "qd-direct-rebind0", "qd-direct-rebind1", "qd-direct-restart0", "qd-direct-restart1", "qd-direct-resume0", "qd-direct-resume1", "qd-direct-initial0", "qd-direct-initial1") else ("stop", "pri")
     check(g["reason"] in reasons and g["count"] and sum(used[:2]) > 0 and
           all(not g[k]["dropped"] for k in NAMES), suite)
     check(g["anon"]["reclaimed"] + g["file"]["reclaimed"] + g["pageout"] > 0, suite)

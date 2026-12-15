@@ -184,7 +184,7 @@ static void restart_pool_daemon(struct concurrent_pair *pair, unsigned side)
 
 	region_launch = pair->saved_region;
 	pair->replacement = launch_at("tail-half", 1, side, RESTART_LOG,
-				      scope_group[side], "--volume-auto");
+				      scope_group[side], trim_initial ? "--volume-start" : "--volume-auto");
 	check(!close(pair->saved_region), "close saved region");
 	region_launch = -1;
 	while (!staged_in(RESTART_LOG, side, 1)) {

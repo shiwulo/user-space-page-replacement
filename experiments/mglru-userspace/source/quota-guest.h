@@ -68,7 +68,8 @@ static pid_t launch_at(const char *policy, int single, int nid, const char *path
 			      "--mapping", "/dev/vdb", "--single-wave", NULL);
 			_exit(127);
 		}
-		if (nid >= 0 && !strcmp(selector, "--volume-auto") && use_region) {
+		if (nid >= 0 && use_region && (!strcmp(selector, "--volume-auto") ||
+					       !strcmp(selector, "--volume-start"))) {
 			char arg[24];
 
 			check(!fcntl(region_launch, F_SETFD, 0), "inherit region");
@@ -85,6 +86,7 @@ static pid_t launch_at(const char *policy, int single, int nid, const char *path
 				      "--anon-percent", "auto", "--scan-percent", "auto", "--age", "mapped",
 				      "--region-fd", arg, no_extra ? NULL : "--lock-tries", single_try ? "0" : "4", "--try-report", show_lane ? "lane" : meter_try ? "both" : "1",
 				      rearm ? "--range-epoch" : renew ? "--epoch-fd" : NULL, normal_policy ? "2" : choice_mode ? "choice" : cap_control ? "cap" : watch_pool ? "watch" : dense ? "all" : pool_mode ? "pool" : keep_window ? "2" : rearm ? "1" : renew ? epoch : NULL, normal_policy ? "--pool-policy" : flush_epoch ? "--flush-epoch" : NULL,
+				      !strcmp(selector, "--volume-start") ? "feedback-start" :
 				      extend_history ? "feedback-history" : second_wave ? "feedback" : use_adaptive ? "adaptive" : normal_policy ? "file-first" : "1",
 				      late_ref ? "--file-refs" : NULL, rise_file ?
 				      (track_actions ? "promote" : "promote-test") : "1",

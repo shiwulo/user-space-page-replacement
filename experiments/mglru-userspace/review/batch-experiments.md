@@ -3531,3 +3531,11 @@ qd-direct-rebind0、qd-direct-rebind1 雙向通過。延續 370 的中間快照�
 - 376 映像 SHA-256 `8880f6d7fbebc869a20c03bbc8e4c99e31efd4b9d31d6ddf5e7c5efa3a136e63`
 - qd-direct-resume0 符合序列 `a909b480ce6f8d858eb2124b3a856918be57c82facb2435d5d975d84f54d4dcf`
 - qd-direct-resume1 符合序列 `d9538884cf86c58a10f4cef5f41a0bb09042048426249652c7bcf019c8bac414`
+
+### 377 · 重啟首票縮量
+
+qd-direct-initial0、1 恢復 374 的 256 頁壓力。新程序選用 --pool-policy feedback-start，沿用 feedback-history，僅在第一票且未觀察到標記的非活躍檔案候選時，將備選分配的掃描量改為 75%。檔案優先表及核心上限維持原樣。兩方向皆通過，首票各換出 67 頁、移除檔案 507 頁、降級檔案 352 頁及匿名 212 頁。兩份紀錄各拒絕 133 個變造。最近讀過的檔案 48 頁全失，重讀第三代各出現檔案主要缺頁 119、匿名次要缺頁 2。縮量在本例避免配額拒絕，超過目標的回收及重啟後歷史遺失仍待處理。
+
+- 377 映像 SHA-256 `8880f6d7fbebc869a20c03bbc8e4c99e31efd4b9d31d6ddf5e7c5efa3a136e63`
+- qd-direct-initial0 符合序列 `1d1e2289f825240814a113d1420a09ee387e3f09bba9bbd9ce45f399df055e39`
+- qd-direct-initial1 符合序列 `de5786ef56b969776e273895fcb77b388153b350b6ce84d27499df9d85c8c49d`

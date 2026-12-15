@@ -144,7 +144,9 @@ def verify_concurrent(take, suite):
     miss_probe = no_extra or suite in ("qd-direct-miss0", "qd-direct-miss1")
     flush_epoch = suite in ("qd-direct-flush0", "qd-direct-flush1")
     rebind = suite[:-1] == "qd-direct-rebind"
-    resume = suite[:-1] == "qd-direct-resume"
+    initial = suite[:-1] == "qd-direct-initial"
+    pressure_pages = 256 if initial else 48
+    resume = initial or suite[:-1] == "qd-direct-resume"
     restart = resume or suite[:-1] == "qd-direct-restart"
     survive = restart or rebind or suite[:-1] == "qd-direct-survive"
     nodes = survive or suite[:-1] == "qd-direct-nodes"
@@ -324,7 +326,7 @@ def verify_concurrent(take, suite):
     if resume:
         side = 1-high
         third = fields(take("MIX_THIRD "), "side before limit after start_ns end_ns")
-        check(third["side"] == side and third["before"] - third["limit"] == 48*PAGE and
+        check(third["side"] == side and third["before"] - third["limit"] == pressure_pages*PAGE and
               0 < third["after"] <= third["limit"] and
               later[high]["end_ns"] < third["start_ns"] < third["end_ns"] < new["exit_ns"], third)
         from check_stride import history
@@ -470,7 +472,7 @@ def verify_concurrent(take, suite):
                              region=True, protect=True, sample=True, sample_file=True, lanes=True,
                              single_try=True, reset_refs=True, rearm=True, keep_window=True, pooled=True,
                              dense=True, watch_pool=True, choice=True, normal=True, feedback=True,
-                             extend=True, late_ref=True, rise=True, actions=True, restart=True,
+                             extend=True, late_ref=True, rise=True, actions=True, restart=True, trim_initial=initial,
                              renewed=state, stride=side, bitmap="both", meter=True, trace_try=True, reserve=True)
         check(len(rows) == 1, "replacement generation count")
         r = rows[0]
@@ -488,7 +490,7 @@ def verify_concurrent(take, suite):
                 check(old.isdisjoint(picks) and now == old.union(picks), "replacement queue")
             a, z = end[side][1], final[side][1]
             check(z["pgscan_direct"] - a["pgscan_direct"] == ia+fi and
-                  z["pgsteal_direct"] - a["pgsteal_direct"] == fi >= 48 and
+                  z["pgsteal_direct"] - a["pgsteal_direct"] == fi >= pressure_pages and
                   z["pgrefill"] - a["pgrefill"] == z["pgdeactivate"] - a["pgdeactivate"] == af+aa,
                   counts)
             check([v3[k]-v2[k] for k in VM.split()] == [ia, fi, 0, fi, 0, 0], counts)

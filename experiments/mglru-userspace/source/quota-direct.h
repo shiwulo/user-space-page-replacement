@@ -423,7 +423,7 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 
 			before[0] = value(current);
 			check(before[0] > LEN, "resume baseline");
-			limit[0] = before[0] - 48 * PAGE;
+			limit[0] = before[0] - (trim_initial ? 256 : 48) * PAGE;
 			snprintf(text, sizeof(text), "%lu", limit[0]);
 			begin = stamp_ns();
 			control(max, text);
