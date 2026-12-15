@@ -57,6 +57,14 @@ enum swap_case {
 	SW_WRONG_SLOT, SW_NO_TAG, SW_WRONG_SEQ,
 };
 
+enum pair_case {
+	PAIR_FULL = 1, PAIR_PREFIX, PAIR_ZERO, PAIR_FEW, PAIR_NO_SPARE,
+	PAIR_NO_FILE, PAIR_LIMIT, PAIR_NO_DRAIN, PAIR_FILE_ERROR, PAIR_CANCEL,
+	PAIR_UNSUPPORTED, PAIR_BAD_ORDER, PAIR_MUTATED,
+	PAIR_FILE_IDLE, PAIR_ANON_IDLE, PAIR_FILE_HOT, PAIR_EXACT,
+	PAIR_BAD_SHORT, PAIR_BAD_FILE_SLOT,
+};
+
 struct sim_kernel {
 	struct up_ring_cq *cq;
 	struct up_ring_sq *sq;
@@ -81,6 +89,9 @@ struct sim_kernel {
 	enum sim_workload_kind wl;
 	enum anon_sim_case anon_case;
 	enum swap_case swap_case;
+	enum pair_case pair_case;
+	unsigned file_cold;
+	uint16_t file_spare;
 	uint32_t refreshes, arms, arm_swaps, arm_bgs, drains;
 	uint32_t arm_bg_swaps;
 	int bg_swap_rc;
@@ -158,6 +169,13 @@ static void sim_touch_workload(struct sim_kernel *k)
 {
 	uint32_t i;
 
+	if (k->pair_case) {
+		for (i = 128; i < k->pages[0]; i++)
+			k->live_state[0][i] |= UP_MGLRU_YOUNG;
+		for (i = k->file_cold; i < k->pages[1]; i++)
+			k->live_state[1][i] |= UP_MGLRU_YOUNG;
+		return;
+	}
 	if (k->wl == WL_ANON_SWAP) {
 		/* Hot anon half [0..31] and all 32 file pages stay active;
 		 * cold anon half [32..63] is never touched after initial fault-in. */
@@ -406,7 +424,8 @@ static int sim_arm_swap_common(void *priv, bool bg)
 	for (i = 0; i < k->armed_req.count; i++) {
 		uint16_t sl = k->armed_req.slot[i];
 
-		if (sl < sim_hot_anon(k) || sl >= 64U || (bg && (k->live_state[0][sl] & UP_MGLRU_ACTIVE)))
+		if (sl < sim_hot_anon(k) || sl >= k->pages[0] ||
+		    (bg && (k->live_state[0][sl] & UP_MGLRU_ACTIVE)))
 			k->non_cold_nominated_bug = true;
 	}
 	k->ready = 0;
@@ -539,6 +558,91 @@ static int sim_arm_swap_spare(void *priv, const struct up_ring_swap_spare *req)
 	if (k->swap_case == SW_BAD_ACK)
 		return 0; /* SQ head did not move */
 	return sim_arm_swap_common(k, false);
+}
+
+static void sim_finish_pair(struct sim_kernel *k, int status)
+{
+	uint32_t tail = k->cq->tail;
+	struct up_ring_event *a = sim_ev(k, tail, k->seq, UP_RING_DONE);
+	struct up_ring_event *f = sim_ev(k, tail + 1, k->seq, UP_RING_DONE);
+
+	a->state = f->state = 2;
+	f->slot = k->pair_case == PAIR_BAD_ORDER ? 0 : 1;
+	a->done.count = k->armed_req.count;
+	f->done.count = k->run[1].count;
+	a->done.status = f->done.status = status;
+	if (!status) {
+		unsigned count = f->done.count;
+
+		a->done.isolated = a->done.pageout = ~0U;
+		if (k->pair_case == PAIR_NO_DRAIN)
+			a->done.reclaimed = ~0U;
+		if (k->pair_case == PAIR_PREFIX || k->pair_case == PAIR_FILE_ERROR)
+			a->done.reclaimed = 3U;
+		if (k->spare_calls && k->pair_case != PAIR_FEW && k->pair_case != PAIR_ANON_IDLE)
+			a->spare_slot = UP_RING_ANON_SPARE | k->spare_slot;
+		for (unsigned i = 0; i < a->done.count; i++) {
+			uint16_t slot = i == 31 && a->spare_slot ? k->spare_slot : k->armed_req.slot[i];
+
+			if (!(a->done.reclaimed & (1U << i))) {
+				k->drain_avail = true;
+				k->drain_slot_ok[slot] = k->swapcache_clean[slot] = true;
+			}
+		}
+		k->drain_seq = k->seq;
+		k->drain_ring_gen = k->generation;
+		if (k->pair_case == PAIR_FILE_ERROR) {
+			f->done.status = -ESTALE;
+		} else {
+			if (k->pair_case == PAIR_ZERO || k->pair_case == PAIR_NO_DRAIN)
+				count = 0;
+			if (k->pair_case == PAIR_PREFIX)
+				count = 7;
+			if (k->pair_case == PAIR_BAD_SHORT)
+				count = 31;
+			if ((count == 32 && k->pair_case != PAIR_FILE_IDLE) ||
+			    k->pair_case == PAIR_BAD_SHORT)
+				f->spare_slot = k->file_spare;
+			if (k->pair_case == PAIR_BAD_FILE_SLOT)
+				f->spare_slot = k->run[1].slot[31];
+			f->done.count = count;
+			f->done.isolated = f->done.reclaimed = count == 32 ? ~0U : (1U << count) - 1;
+			if (k->pair_case == PAIR_PREFIX || k->pair_case == PAIR_FILE_HOT) {
+				f->done.recent = 1U << (count - 1);
+				f->done.reclaimed &= ~f->done.recent;
+			}
+		}
+	}
+	k->job_phase = 0;
+	__atomic_store_n(&k->cq->tail, tail + 2, __ATOMIC_RELEASE);
+	sim_wake(k);
+}
+
+static int sim_arm_swap_file(void *priv, const struct up_ring_swap_file *options)
+{
+	struct sim_kernel *k = priv;
+	uint32_t head = k->cq->sq_head;
+
+	CHECK(k->pair_case && options->slot == 0);
+	CHECK(!options->reserved && options->file_spare < RD_SLOTS);
+	k->file_spare = options->file_spare;
+	CHECK(options->flags == (k->pair_case == PAIR_NO_SPARE ? 0 : UP_RING_SWAP_FILE_SPARE));
+	if (k->pair_case == PAIR_UNSUPPORTED)
+		return -ENOTTY;
+	k->spare_calls = !!options->flags;
+	k->spare_slot = options->slot;
+	k->armed_req = k->sq->cmd[head & (UP_RING_SQ_SIZE - 1)];
+	k->run[1] = k->sq->cmd[(head + 1) & (UP_RING_SQ_SIZE - 1)];
+	CHECK(k->armed_req.count == 32 && k->armed_req.slot[31] == 101);
+	CHECK(k->run[1].seq == k->seq && k->armed_req.seq == k->seq);
+	for (unsigned i = 0; i < k->run[1].count; i++)
+		CHECK(k->run[1].slot[i] >= UP_MGLRU_PAGES &&
+		      k->run[1].slot[i] < UP_MGLRU_PAGES + k->file_cold);
+	k->job_phase = 1;
+	__atomic_store_n(&k->cq->sq_head, head + 2, __ATOMIC_RELEASE);
+	if (k->pair_case != PAIR_CANCEL)
+		sim_finish_pair(k, 0);
+	return 0;
 }
 
 static int sim_arm_bg_swap(void *priv)
@@ -762,7 +866,9 @@ static int sim_cancel(void *priv)
 	if (k->job_phase == 0)
 		return -ENOENT;
 	k->cancels++;
-	if (k->run_count) {
+	if (k->pair_case == PAIR_CANCEL) {
+		sim_finish_pair(k, -ECANCELED);
+	} else if (k->run_count) {
 		while (k->run_count)
 			sim_finish_run(k, -ECANCELED);
 	} else {
@@ -1023,6 +1129,7 @@ static struct up_ring_client *sim_client(struct sim_kernel *k)
 		.priv = k,
 		.arm_swap = sim_arm_swap,
 		.arm_swap_spare = sim_arm_swap_spare,
+		.arm_swap_file = sim_arm_swap_file,
 		.arm_bg = sim_arm_bg,
 		.drain = sim_drain,
 		.arm_file_run = sim_arm_file_run,
@@ -3794,8 +3901,250 @@ done:
 	free(buf);
 }
 
+static void test_swap_file_cli(void)
+{
+	int fd = open("/dev/null", O_RDONLY);
+	char number[16];
+	const char *argv[] = {
+		"ringd", "--ring-fd", number, "--batch", "32", "--interval-ms", "250",
+		"--swappiness", "201", "--tie-seed", "159", "--mode", "anon",
+		"--swap-file", "32", "--drain-ms", "300", "--swap-spare", "1",
+		"--max-dones", "2", "--swap-file-spare", "1", "--swap-file-spare", "1",
+	};
+	struct rd_cfg cfg;
+	FILE *out = tmpfile();
+
+	CHECK(fd >= 0 && out);
+	snprintf(number, sizeof(number), "%d", fd);
+	CHECK(rd_parse_cli(15, argv, &cfg, out) == 2);
+	CHECK(!rd_parse_cli(17, argv, &cfg, out) && cfg.swap_file == 32 && !cfg.swap_spare);
+	CHECK(!rd_parse_cli(21, argv, &cfg, out) && cfg.swap_file == 32 && cfg.swap_spare);
+	CHECK(!rd_parse_cli(23, argv, &cfg, out) && cfg.swap_file_spare);
+	CHECK(rd_parse_cli(25, argv, &cfg, out) == 2);
+	argv[22] = "0";
+	CHECK(rd_parse_cli(23, argv, &cfg, out) == 2);
+	argv[22] = "1";
+	argv[14] = "31";
+	CHECK(rd_parse_cli(23, argv, &cfg, out) == 2);
+	argv[13] = "--swap-file-spare";
+	argv[14] = "1";
+	CHECK(rd_parse_cli(17, argv, &cfg, out) == 2);
+	argv[13] = "--swap-file";
+	argv[14] = "0";
+	CHECK(rd_parse_cli(17, argv, &cfg, out) == 2);
+	argv[14] = "33";
+	CHECK(rd_parse_cli(17, argv, &cfg, out) == 2);
+	argv[14] = "1";
+	argv[16] = "1";
+	CHECK(!rd_parse_cli(17, argv, &cfg, out) && cfg.swap_file == 1 && cfg.drain_ms == 1);
+	argv[16] = "0";
+	CHECK(rd_parse_cli(17, argv, &cfg, out) == 2);
+	argv[16] = "300";
+	argv[8] = "200";
+	CHECK(rd_parse_cli(17, argv, &cfg, out) == 2);
+	argv[8] = "201";
+	argv[4] = "31";
+	CHECK(rd_parse_cli(17, argv, &cfg, out) == 2);
+	argv[4] = "32";
+	argv[12] = "bg-anon";
+	CHECK(rd_parse_cli(17, argv, &cfg, out) == 2);
+	argv[12] = "anon";
+	argv[17] = "--swap-file";
+	CHECK(rd_parse_cli(19, argv, &cfg, out) == 2);
+	argv[17] = "--access-feed";
+	argv[18] = "disabled";
+	CHECK(rd_parse_cli(19, argv, &cfg, out) == 2);
+	argv[9] = "--max-samples";
+	CHECK(rd_parse_cli(17, argv, &cfg, out) == 2);
+	close(fd);
+	fclose(out);
+}
+
+static void test_swap_file(enum pair_case which, bool want_spare)
+{
+	struct rd_cfg cfg = {
+		.ring_fd = 3, .interval_ms = 250, .hold_ms = 3000, .batch = 32,
+		.swappiness = 201, .max_dones = which == PAIR_LIMIT ? 1 : 2, .max_samples = 4,
+		.mode = RD_MODE_ANON, .random_ties = true, .tie_seed = 159,
+		.drain_enabled = true, .drain_ms = 300, .swap_spare = which != PAIR_NO_SPARE,
+		.swap_file = !want_spare && which == PAIR_NO_SPARE ? 1 : 32,
+		.swap_file_spare = want_spare,
+	};
+	struct sim_kernel k;
+	struct rd_ctx c;
+	struct up_ring_client *r;
+	bool paired = which != PAIR_NO_FILE && which != PAIR_LIMIT;
+	bool switched = cfg.swap_spare && which != PAIR_FEW && which != PAIR_CANCEL &&
+			which != PAIR_ANON_IDLE;
+	bool active = which == PAIR_PREFIX;
+	unsigned offered = !paired ? 0 : which == PAIR_FEW ? 5 : cfg.swap_file;
+	unsigned reserve = !want_spare || offered < 32 || which == PAIR_EXACT ? 0 :
+			   cfg.swap_spare ? 8193 : 8202;
+	unsigned prefix = which == PAIR_ZERO || which == PAIR_NO_DRAIN ? 0 :
+			  which == PAIR_PREFIX ? 7 : offered;
+	bool file_used = reserve && prefix == 32 && which != PAIR_FILE_IDLE &&
+			 which != PAIR_FILE_ERROR && which != PAIR_CANCEL;
+	unsigned file_ok = which == PAIR_FILE_ERROR || which == PAIR_CANCEL ? 0 :
+			   prefix - (which == PAIR_PREFIX || which == PAIR_FILE_HOT);
+	unsigned anon_ok = which == PAIR_NO_DRAIN ? 32 :
+			   which == PAIR_PREFIX || which == PAIR_FILE_ERROR || !paired ? 2 : 0;
+	unsigned pending = which == PAIR_CANCEL ? 0 : 32 - anon_ok;
+	unsigned charge = anon_ok + file_ok;
+	unsigned rejected = switched + file_used + prefix - file_ok + (which == PAIR_CANCEL ? 32 : 0);
+	struct upm_page_info page;
+	char *buf = NULL, expected[160];
+	size_t len = 0;
+	FILE *out = open_memstream(&buf, &len);
+	int err;
+
+	sim_setup_anon_swap(&k, ANON_WITH_SPARE);
+	k.pair_case = which;
+	k.swap_case = SW_USED;
+	k.file_cold = which == PAIR_NO_FILE ? 0 : which == PAIR_FEW ? 5 :
+		      which == PAIR_EXACT ? 32 : 128;
+	k.pages[0] = k.pages[1] = 256;
+	for (unsigned i = 0; i < 256; i++) {
+		k.live_state[0][i] = k.live_state[0][0];
+		k.live_state[1][i] = UP_MGLRU_PRESENT | UP_MGLRU_YOUNG | UP_MGLRU_ELIGIBLE |
+				      (active ? UP_MGLRU_ACTIVE : 0);
+		k.live_pa[i] = sim_pa(i + 1);
+		k.live_pa[UP_MGLRU_PAGES + i] = sim_pa(1000 + i);
+	}
+	r = sim_client(&k);
+	CHECK(!rd_init(&c, &cfg, r, k.sig_pfd[0], &err));
+	for (unsigned i = 0; i < 3; i++)
+		CHECK(!rd_step_unarmed(&c, false, out) && !c.armed);
+	CHECK(rd_step_unarmed(&c, false, out) == (which == PAIR_UNSUPPORTED ? -1 : 0));
+	CHECK(k.file_spare == reserve);
+	if (which == PAIR_UNSUPPORTED) {
+		CHECK(!c.armed && !c.confirmed_total && c.rejected_total == 64);
+		CHECK(!c.spare.nr_pages && !upm_selected_count(c.v) && !k.arm_swaps);
+		goto done;
+	}
+	CHECK(c.armed && c.npicks == 32 + offered && c.run_count == 1U + paired);
+	CHECK(upm_selected_count(c.v) == c.npicks + cfg.swap_spare + !!reserve);
+	CHECK(c.draws == 1U + cfg.swap_spare + paired + !!reserve && c.armed_total == 1U + paired);
+	CHECK(up_ring_get_stats(r)->arm_swap_files == paired && k.arm_swaps == !paired);
+	if (cfg.swap_spare)
+		CHECK(strstr(buf, " spare=0 spare_seed=160"));
+	if (paired) {
+		CHECK(c.picks[32].seq == 1U + active && c.picks[32].type == UPM_FILE);
+		CHECK(k.run[1].count == offered && c.run_size[1] == offered);
+		CHECK(strstr(buf, " run_index=0 run_count=2\nARMED "));
+		if (reserve) {
+			CHECK(c.file_spare.type == UPM_FILE && c.file_spare.seq == c.picks[63].seq);
+			CHECK(!upm_page_info(c.v, reserve, &page) && page.selected);
+			snprintf(expected, sizeof(expected),
+				 " hold_ms=3000 spare=%u spare_seed=%u run_index=1 run_count=2\n",
+				 reserve, cfg.swap_spare ? 162 : 161);
+			CHECK(strstr(buf, expected));
+		} else if (want_spare) {
+			CHECK(strstr(buf, " hold_ms=3000 spare=- spare_seed=0 run_index=1 run_count=2\n"));
+		} else {
+			CHECK(strstr(buf, " hold_ms=3000 run_index=1 run_count=2\n"));
+		}
+		if (offered == 32 && which != PAIR_EXACT)
+			CHECK(k.run[1].slot[0] == (cfg.swap_spare ? 8294 : 8192) &&
+			      k.run[1].slot[31] == 8304);
+	} else {
+		CHECK(!strstr(buf, "run_index="));
+	}
+	if (which == PAIR_BAD_ORDER || which == PAIR_BAD_SHORT || which == PAIR_BAD_FILE_SLOT) {
+		CHECK(rd_step_armed(&c, true, false, out) == -1 && c.unsettled_picks == 64);
+		CHECK(!c.dones && !c.confirmed_total && !c.spare.nr_pages && !k.drains);
+		goto done;
+	}
+	if (which == PAIR_MUTATED || which == PAIR_PREFIX) {
+		struct up_mglru_result res;
+		bool got;
+		int code;
+
+		CHECK(!up_ring_poll_armed(r, &res, &code, &got) && got && !code);
+		CHECK(!settle_done(&c, &res, code, "charge", out));
+		CHECK(c.armed && c.run_index == 1 && c.npicks == offered && c.dones == 1);
+		CHECK(!c.drain_pending && c.drain_count == pending && !k.drains);
+		CHECK(upm_selected_count(c.v) == offered + pending + !!reserve);
+		CHECK(!c.spare.nr_pages && c.file_spare.nr_pages == !!reserve);
+		if (which == PAIR_MUTATED) {
+			k.cq->event[k.sq->cq_head & (UP_RING_CQ_SIZE - 1)].seq++;
+			CHECK(rd_step_armed(&c, true, false, out) == -1 && c.unsettled_picks == 32);
+			CHECK(!c.drain_count && !k.drains && c.drain_unreclaimed_total == pending);
+			CHECK(c.dones == 1 && !c.confirmed_total && c.rejected_total == 33);
+			goto done;
+		}
+	}
+	if (which == PAIR_CANCEL)
+		CHECK(!rd_disarm_for_shutdown(&c, out) && k.cancels == 1 && c.canceled_total == 2);
+	else
+		CHECK(!rd_step_armed(&c, true, false, out));
+	CHECK(!c.armed && c.dones == 1U + paired && !c.npicks && !c.spare.nr_pages);
+	CHECK(c.confirmed_total == charge && c.charge_confirmed_total == charge);
+	CHECK(c.rejected_total == rejected && upm_selected_count(c.v) == pending);
+	CHECK(c.drain_count == pending && c.drain_pending == !!pending);
+	for (unsigned i = prefix; i < offered; i++)
+		CHECK(!upm_page_info(c.v, k.run[1].slot[i], &page) && !page.selected && !page.eligible);
+	if (pending) {
+		CHECK(c.drain_picks[pending - 1].cookie == (switched ? 0 : 101));
+		CHECK(c.drain_charge_confirmed == charge && !rd_step_drain(&c, out));
+	}
+	CHECK(!rd_run_loop(&c, out) && k.refreshes == 4 && k.drains == !!pending);
+	CHECK(!!strstr(buf, " swap_file_spare=1\n") == want_spare);
+	CHECK(!k.drain_proto_bug && c.confirmed_total == charge + pending);
+	CHECK(c.drain_confirmed_total == pending && !upm_selected_count(c.v));
+	if (reserve) {
+		snprintf(expected, sizeof(expected), "SPARE primary=8304 spare=%u used=%u\nDONE ",
+			 reserve, (unsigned)file_used);
+		const char *line = strstr(buf, expected);
+
+		CHECK(line && !strstr(line + 1, "SPARE primary="));
+		if (!file_used) {
+			CHECK(!upm_page_info(c.v, reserve, &page) && !page.selected && !page.eligible);
+		} else {
+			CHECK(!upm_page_info(c.v, 8304, &page) && !page.selected);
+			CHECK(up_ring_slot_since(r, k.seq, 8304) != 0);
+			CHECK((up_ring_slot_since(r, k.seq, reserve) != 0) == (which == PAIR_FILE_HOT));
+			snprintf(expected, sizeof(expected), ",%u isolated=", reserve);
+			CHECK(line && strstr(line, expected));
+			CHECK(line && strstr(line, which == PAIR_FILE_HOT ?
+				"recent=0x80000000 confirmed=31 rejected=1 reason=charge run_index=1" :
+				"recent=0x00000000 confirmed=32 rejected=0 reason=charge run_index=1"));
+		}
+	} else {
+		CHECK(!strstr(buf, "SPARE primary=8"));
+	}
+	if (paired) {
+		snprintf(expected, sizeof(expected), " run_index=1 run_count=2 withdrawn=%u\n",
+			 offered - prefix);
+		const char *tail = strstr(buf, expected);
+		const char *drain = strstr(buf, "DRAIN status=");
+
+		CHECK(tail && (which == PAIR_CANCEL ? !drain : drain && drain > tail));
+		if (!prefix)
+			CHECK(strstr(buf, "DONE status=ok code=0 epoch=4 count=0 slots=- "));
+		if (drain) {
+			snprintf(expected, sizeof(expected), " charge_confirmed=%u drain_confirmed=%u ",
+				 charge, pending);
+			CHECK(strstr(drain, expected));
+		}
+	}
+done:
+	CHECK(!c.file_spare.nr_pages);
+	CHECK(!c.confirm_errors && !upm_selfcheck(c.v));
+	CHECK(upm_selected_count(c.v) == c.unsettled_picks);
+	fclose(out);
+	rd_free(&c);
+	up_ring_close(r);
+	sim_free(&k);
+	free(buf);
+}
+
 int main(void)
 {
+	test_swap_file_cli();
+	for (enum pair_case which = PAIR_FULL; which <= PAIR_MUTATED; which++)
+		test_swap_file(which, false);
+	for (enum pair_case which = PAIR_FULL; which <= PAIR_BAD_FILE_SLOT; which++)
+		test_swap_file(which, true);
 	test_swap_spare_cli();
 	test_swap_spare_generation();
 	for (enum swap_case which = SW_UNUSED; which <= SW_WRONG_SEQ; which++)

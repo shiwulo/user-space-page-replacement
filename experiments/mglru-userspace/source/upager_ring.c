@@ -28,6 +28,7 @@ enum up_arm_flavor {
 	UPR_ARM_BG_SWAP = 4,
 	UPR_ARM_FILE_RUN = 5,
 	UPR_ARM_SWAP_SPARE = 6,
+	UPR_ARM_SWAP_FILE = 7,
 };
 
 struct up_ring_client {
@@ -36,8 +37,9 @@ struct up_ring_client {
 	bool discard_pending;
 	enum up_arm_flavor arm_flavor;
 	uint32_t run_count, run_index;
-	uint16_t spare_slot;
+	uint16_t spare_slot; /* Raw file slot for FILE_RUN or the file half of SWAP_FILE. */
 	uint16_t swap_spare_tag;
+	struct up_ring_event paired_file_done;
 	/* Packed effective slots eligible for the current spare ARM's DRAIN.
 	 * A later failed submission may already have reused armed_req[]. */
 	struct up_mglru_apply swap_drain;
@@ -440,33 +442,35 @@ static uint16_t done_slot(const struct up_mglru_apply *req, uint32_t i, uint16_t
 	return req->slot[i];
 }
 
-static int consume_done_event(struct up_ring_client *r, const struct up_mglru_apply *req,
-			      struct up_mglru_result *res_out, int *done_status_out)
+static int validate_done_event(struct up_ring_client *r, const struct up_mglru_apply *req,
+			       struct up_ring_event ev, uint32_t index)
 {
-	struct up_ring_event ev = r->cq->event[r->cq_head & (UP_RING_CQ_SIZE - 1U)];
+	bool pair = r->arm_flavor == UPR_ARM_SWAP_FILE;
+	bool prefix = pair && index == 1 && !ev.done.status;
 	uint16_t accepted = 0;
 	uint32_t i, valid_mask;
 
-	if (ev.op != UP_RING_DONE ||
-	    ev.seq != req->seq || ev.done.count != req->count ||
-	    !ev.done.count || ev.done.count > UP_MGLRU_BATCH) {
+	if (ev.op != UP_RING_DONE || ev.seq != req->seq || ev.done.count > UP_MGLRU_BATCH ||
+	    ev.done.count > req->count || (!prefix && (!ev.done.count || ev.done.count != req->count))) {
 		r->st.proto_errors++;
 		return -EPROTO;
 	}
 	/* Compare the entire wire value before decoding the slot. Anonymous
 	 * slot zero has a nonzero tag, and file slots never have that tag. */
-	if (r->arm_flavor == UPR_ARM_FILE_RUN && r->run_index + 1 == r->run_count)
+	if ((r->arm_flavor == UPR_ARM_FILE_RUN && r->run_index + 1 == r->run_count) ||
+	    (pair && index == 1))
 		accepted = r->spare_slot;
-	else if (r->arm_flavor == UPR_ARM_SWAP_SPARE)
+	else if (r->arm_flavor == UPR_ARM_SWAP_SPARE || (pair && !index))
 		accepted = r->swap_spare_tag;
 	if (ev.spare_slot && (ev.done.status || ev.done.count != UP_MGLRU_BATCH ||
 			      ev.spare_slot != accepted)) {
 		r->st.proto_errors++;
 		return -EPROTO;
 	}
-	if (r->arm_flavor == UPR_ARM_SWAP_SPARE &&
-	    (ev.slot || ev.state || (ev.done.status && (ev.done.isolated ||
-	     ev.done.pageout || ev.done.reclaimed || ev.done.recent)))) {
+	if ((r->arm_flavor == UPR_ARM_SWAP_SPARE || pair) &&
+	    (ev.slot != index || ev.state != (pair ? 2U : 0U) || (index && ev.done.pageout) ||
+	     (ev.done.status && (ev.done.isolated || ev.done.pageout ||
+				 ev.done.reclaimed || ev.done.recent)))) {
 		r->st.proto_errors++;
 		return -EPROTO;
 	}
@@ -487,17 +491,55 @@ static int consume_done_event(struct up_ring_client *r, const struct up_mglru_ap
 			r->st.proto_errors++;
 			return -EPROTO;
 		}
-		for (i = 0; i < req->count; i++) {
+		for (i = 0; i < ev.done.count; i++) {
 			if (req->slot[i] >= UPR_SLOTS) {
 				r->st.proto_errors++;
 				return -EPROTO;
 			}
 		}
+	} else if (ev.done.status > 0) {
+		r->st.proto_errors++;
+		return -EPROTO;
+	}
+	return 0;
+}
+
+static int consume_done_event(struct up_ring_client *r, const struct up_mglru_apply *req,
+			      struct up_mglru_result *res_out, int *done_status_out)
+{
+	struct up_ring_event ev = r->cq->event[r->cq_head & (UP_RING_CQ_SIZE - 1U)];
+	bool pair = r->arm_flavor == UPR_ARM_SWAP_FILE;
+	int rc = validate_done_event(r, req, ev, pair ? r->run_index : 0);
+
+	if (rc)
+		return rc;
+	/* Validate both halves before changing PA history or releasing either
+	 * CQ slot. Keep a private copy of the second until its own poll. */
+	if (pair && !r->run_index) {
+		struct up_ring_event file = r->cq->event[(r->cq_head + 1U) & (UP_RING_CQ_SIZE - 1U)];
+		uint32_t budget = UP_MGLRU_BATCH;
+
+		rc = validate_done_event(r, &r->armed_req[1], file, 1);
+		if (rc)
+			return rc;
+		for (uint32_t bits = ev.done.reclaimed; bits; bits &= bits - 1U)
+			budget--;
+		if ((ev.done.status && ev.done.status != file.done.status) ||
+		    (!file.done.status && file.done.count > budget)) {
+			r->st.proto_errors++;
+			return -EPROTO;
+		}
+		r->paired_file_done = file;
+	} else if (pair && memcmp(&ev, &r->paired_file_done, sizeof(ev))) {
+		r->st.proto_errors++;
+		return -EPROTO;
+	}
+	if (!ev.done.status) {
 		/* Reclaim breaks physical identity even if a refault gets the
 		 * same PA before REFRESH. Keep the old PA as a delta baseline:
 		 * an unchanged slot emits no event. Hide it until the next
 		 * inventory, which must be consecutive or a full rebuild. */
-		for (i = 0; i < req->count; i++) {
+		for (uint32_t i = 0; i < ev.done.count; i++) {
 			uint16_t slot = done_slot(req, i, ev.spare_slot);
 
 			if (!(ev.done.reclaimed & (1U << i)) || !r->slot_pa[slot])
@@ -507,9 +549,6 @@ static int consume_done_event(struct up_ring_client *r, const struct up_mglru_ap
 			else
 				r->slot_since[slot] = ev.seq + 1;
 		}
-	} else if (ev.done.status > 0) {
-		r->st.proto_errors++;
-		return -EPROTO;
 	}
 
 	r->cq_head++;
@@ -1711,21 +1750,21 @@ int up_ring_arm_swap(struct up_ring_client *r, const struct up_mglru_apply *req)
 	return arm_common(r, req, UPR_ARM_SWAP);
 }
 
-static int validate_swap_spare(const struct up_ring_client *r,
-			       const struct up_mglru_apply *req, uint16_t spare)
+static int validate_swap_choice(const struct up_ring_client *r,
+				const struct up_mglru_apply *req, bool has_spare, uint32_t spare)
 {
 	int rc = validate_apply_class(req, true);
 
 	if (rc)
 		return rc;
-	if (req->count != UP_MGLRU_BATCH || spare >= UP_MGLRU_PAGES)
+	if (has_spare ? (req->count != UP_MGLRU_BATCH || spare >= UP_MGLRU_PAGES) : spare != 0)
 		return -EINVAL;
 	if (!r->have_epoch)
 		return -EAGAIN;
 	if (!req->seq || req->seq != r->epoch.seq)
 		return -ESTALE;
-	for (uint32_t i = 0; i <= UP_MGLRU_BATCH; i++) {
-		uint16_t slot = i == UP_MGLRU_BATCH ? spare : req->slot[i];
+	for (uint32_t i = 0; i < req->count + has_spare; i++) {
+		uint16_t slot = i == req->count ? spare : req->slot[i];
 		uint16_t state;
 
 		if (slot >= r->epoch.pages[0])
@@ -1742,10 +1781,12 @@ static int validate_swap_spare(const struct up_ring_client *r,
 	return 0;
 }
 
-int up_ring_arm_swap_spare(struct up_ring_client *r, const struct up_mglru_apply *req,
-			   uint16_t slot)
+static int arm_swap_choice(struct up_ring_client *r, const struct up_mglru_apply *req,
+			   struct up_ring_swap_file options, bool pair)
 {
-	const struct up_ring_swap_spare reserve = { .slot = slot };
+	const struct up_ring_swap_spare reserve = { .slot = options.slot };
+	bool has_spare = options.flags & UP_RING_SWAP_FILE_SPARE;
+	uint32_t nr = pair ? 2U : 1U;
 	uint32_t head, after, tail;
 	int rc;
 
@@ -1756,7 +1797,9 @@ int up_ring_arm_swap_spare(struct up_ring_client *r, const struct up_mglru_apply
 		return rc;
 	if (r->revoked)
 		return -ESTALE;
-	if (r->custom_ops && !r->ops.arm_swap_spare)
+	if (options.reserved || (options.flags & ~UP_RING_SWAP_FILE_SPARE))
+		return -EINVAL;
+	if (r->custom_ops && (pair ? !r->ops.arm_swap_file : !r->ops.arm_swap_spare))
 		return -ENOTTY;
 	if (r->discard_pending)
 		return -EAGAIN;
@@ -1773,18 +1816,39 @@ int up_ring_arm_swap_spare(struct up_ring_client *r, const struct up_mglru_apply
 		return rc;
 	if (head != r->sq_tail)
 		return -EBUSY;
-	rc = validate_swap_spare(r, req, slot);
+	rc = validate_swap_choice(r, req, has_spare, options.slot);
 	if (rc)
 		return rc;
-	r->armed_req[0] = *req;
-	rc = up_ring_sq_enqueue(r, &r->armed_req[0]);
-	if (rc)
-		return rc;
+	if (pair) {
+		/* Check the full wire value before narrowing to a file slot. */
+		if (options.file_spare && (req[1].count != UP_MGLRU_BATCH ||
+		    options.file_spare < UP_MGLRU_PAGES || options.file_spare >= UPR_SLOTS))
+			return -EINVAL;
+		rc = validate_file_run(r, &req[1], 1, options.file_spare);
+		if (rc)
+			return rc;
+		if (options.file_spare &&
+		    (r->epoch.state[1][options.file_spare - UP_MGLRU_PAGES] & UP_MGLRU_YOUNG))
+			return -EINVAL;
+		for (uint32_t i = 0; i < req[1].count; i++)
+			if (r->epoch.state[1][req[1].slot[i] - UP_MGLRU_PAGES] & UP_MGLRU_YOUNG)
+				return -EINVAL;
+	}
+	/* Publish the two commands with a single release store, even on
+	 * wrap. Neither SQ storage nor caller arguments survive the ioctl. */
+	memcpy(r->armed_req, req, nr * sizeof(*req));
+	for (uint32_t i = 0; i < nr; i++)
+		r->sq->cmd[(head + i) & (UP_RING_SQ_SIZE - 1U)] = r->armed_req[i];
+	r->sq_tail += nr;
+	store_rel_u32(&r->sq->tail, r->sq_tail);
+	r->st.sq_queued += nr;
 	r->can_drain = false;
 	if (r->custom_ops) {
-		rc = r->ops.arm_swap_spare(r->ops.priv, &reserve);
+		rc = pair ? r->ops.arm_swap_file(r->ops.priv, &options) :
+			    r->ops.arm_swap_spare(r->ops.priv, &reserve);
 	} else {
-		rc = ioctl(r->fd, UP_RING_ARM_SWAP_SPARE, &reserve);
+		rc = pair ? ioctl(r->fd, UP_RING_ARM_SWAP_FILE, &options) :
+			    ioctl(r->fd, UP_RING_ARM_SWAP_SPARE, &reserve);
 		if (rc < 0)
 			rc = neg_errno();
 	}
@@ -1800,14 +1864,35 @@ int up_ring_arm_swap_spare(struct up_ring_client *r, const struct up_mglru_apply
 		return rc;
 	}
 	r->armed = true;
-	r->arm_flavor = UPR_ARM_SWAP_SPARE;
-	r->swap_spare_tag = UP_RING_ANON_SPARE | slot;
-	if (rc || after != r->sq_tail || tail - r->cq_head > 1U) {
+	r->arm_flavor = pair ? UPR_ARM_SWAP_FILE : UPR_ARM_SWAP_SPARE;
+	r->run_index = 0;
+	r->spare_slot = options.file_spare;
+	r->swap_spare_tag = has_spare ? UP_RING_ANON_SPARE | options.slot : 0;
+	if (rc || after != r->sq_tail || (tail != r->cq_head && tail - r->cq_head != nr)) {
 		r->st.proto_errors++;
 		return -EPROTO;
 	}
-	r->st.arm_swap_spares++;
+	if (pair)
+		r->st.arm_swap_files++;
+	else
+		r->st.arm_swap_spares++;
 	return 0;
+}
+
+int up_ring_arm_swap_spare(struct up_ring_client *r, const struct up_mglru_apply *req,
+			   uint16_t slot)
+{
+	struct up_ring_swap_file options = { .slot = slot, .flags = UP_RING_SWAP_FILE_SPARE };
+
+	return arm_swap_choice(r, req, options, false);
+}
+
+int up_ring_arm_swap_file(struct up_ring_client *r, const struct up_mglru_apply req[2],
+			  const struct up_ring_swap_file *options)
+{
+	if (!options)
+		return -EINVAL;
+	return arm_swap_choice(r, req, *options, true);
 }
 
 int up_ring_arm_bg(struct up_ring_client *r, const struct up_mglru_apply *req)
@@ -1818,6 +1903,18 @@ int up_ring_arm_bg(struct up_ring_client *r, const struct up_mglru_apply *req)
 int up_ring_arm_bg_swap(struct up_ring_client *r, const struct up_mglru_apply *req)
 {
 	return arm_common(r, req, UPR_ARM_BG_SWAP);
+}
+
+static void save_swap_drain(struct up_ring_client *r, const struct up_mglru_result *res)
+{
+	uint32_t pending = res->pageout & ~res->reclaimed;
+	struct up_mglru_apply *d = &r->swap_drain;
+
+	d->seq = res->seq;
+	d->count = 0;
+	for (uint32_t i = 0; i < res->count; i++)
+		if (pending & (1U << i))
+			d->slot[d->count++] = done_slot(&r->armed_req[0], i, res->spare_slot);
 }
 
 static int try_consume_armed_done(struct up_ring_client *r,
@@ -1842,6 +1939,15 @@ static int try_consume_armed_done(struct up_ring_client *r,
 			return -EPROTO;
 		}
 		index = r->run_index;
+	} else if (r->arm_flavor == UPR_ARM_SWAP_FILE) {
+		uint32_t ready = cq_tail - r->cq_head;
+
+		index = r->run_index;
+		if (index > 1U || ((index || ready) && ready != 2U - index) ||
+		    load_acq_u32(&r->cq->sq_head) != r->sq_tail) {
+			r->st.proto_errors++;
+			return -EPROTO;
+		}
 	} else if (r->arm_flavor == UPR_ARM_SWAP_SPARE) {
 		if (cq_tail - r->cq_head > 1U || load_acq_u32(&r->cq->sq_head) != r->sq_tail) {
 			r->st.proto_errors++;
@@ -1863,25 +1969,25 @@ static int try_consume_armed_done(struct up_ring_client *r,
 		r->run_replaced = r->cool_requested = false;
 		if (++r->run_index < r->run_count)
 			return 0;
-		r->spare_slot = 0;
+	}
+	if (flavor == UPR_ARM_SWAP_FILE && !index) {
+		save_swap_drain(r, res_out);
+		r->run_index = 1;
+		return 0;
 	}
 	r->armed = false;
 	r->arm_flavor = UPR_ARM_NONE;
+	r->spare_slot = 0;
 	r->swap_spare_tag = 0;
-	r->swap_drain.count = 0;
-	r->can_drain = ((flavor == UPR_ARM_SWAP || flavor == UPR_ARM_BG_SWAP ||
-			 flavor == UPR_ARM_SWAP_SPARE) &&
-			*done_status_out == 0 &&
-			(res_out->pageout & ~res_out->reclaimed) != 0);
-	if (r->can_drain && flavor == UPR_ARM_SWAP_SPARE) {
-		uint32_t pending = res_out->pageout & ~res_out->reclaimed;
-		struct up_mglru_apply *d = &r->swap_drain;
-
-		d->seq = res_out->seq;
-		for (uint32_t i = 0; i < res_out->count; i++)
-			if (pending & (1U << i))
-				d->slot[d->count++] = done_slot(&r->armed_req[0], i,
-								res_out->spare_slot);
+	if (flavor == UPR_ARM_SWAP_SPARE || flavor == UPR_ARM_SWAP_FILE) {
+		if (flavor == UPR_ARM_SWAP_SPARE)
+			save_swap_drain(r, res_out);
+		r->can_drain = r->swap_drain.count != 0;
+	} else {
+		r->swap_drain.count = 0;
+		r->can_drain = ((flavor == UPR_ARM_SWAP || flavor == UPR_ARM_BG_SWAP) &&
+				*done_status_out == 0 &&
+				(res_out->pageout & ~res_out->reclaimed) != 0);
 	}
 	return 0;
 }

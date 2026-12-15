@@ -41,7 +41,7 @@ struct fake_kernel {
 	int force_apply_rc;
 	/* ARM / ARM_SWAP / ARM_BG / CANCEL / DRAIN job model */
 	int job_phase;		/* 0 = IDLE, 1 = ARMED, 2 = RUNNING */
-	int job_flavor;		/* 0 = NONE, 1 = ARM, 2 = ARM_SWAP, 3 = ARM_BG */
+	int job_flavor;		/* 0 = NONE, 1 = ARM, 2 = ARM_SWAP, 3 = ARM_BG, 4 = SWAP_FILE */
 	struct up_mglru_apply armed_req;
 	struct up_mglru_apply run[UP_RING_FILE_RUN_MAX];
 	uint32_t run_index, run_count;
@@ -55,6 +55,12 @@ struct fake_kernel {
 	uint16_t swap_tag;
 	bool swap_switch, swap_immediate;
 	int swap_ack_rc;
+	unsigned swap_files;
+	struct up_mglru_apply paired_file;
+	uint16_t paired_file_spare;
+	bool file_switch;
+	uint32_t file_count, file_reclaimed, file_recent;
+	int file_status;
 	unsigned bad_cursor;
 	bool no_cold, cool_fixture;
 	bool bad_peek_seq;
@@ -442,7 +448,7 @@ static void fk_complete_job(struct fake_kernel *k, int status)
 		e->done.reclaimed = k->next_reclaimed & e->done.isolated;
 		e->done.recent = k->next_recent & valid & ~(e->done.reclaimed | e->done.pageout);
 		po_unrec = e->done.pageout & ~e->done.reclaimed;
-		if (flavor == 2 && po_unrec != 0) {
+		if ((flavor == 2 || flavor == 4) && po_unrec != 0) {
 			k->drain_avail = true;
 			k->drain_expired = false;
 			k->drain_seq = k->armed_req.seq;
@@ -452,6 +458,20 @@ static void fk_complete_job(struct fake_kernel *k, int status)
 				    k->armed_req.slot[i] < UP_MGLRU_PAGES)
 					k->drain_slot_ok[k->armed_req.slot[i]] = true;
 			}
+		}
+	}
+	if (flavor == 4) {
+		struct up_ring_event *file = fk_ev(k, ++tail, k->paired_file.seq, UP_RING_DONE);
+
+		e->state = file->state = 2;
+		file->slot = 1;
+		file->done.status = status ? status : k->file_status;
+		file->done.count = file->done.status ? k->paired_file.count : k->file_count;
+		if (!file->done.status) {
+			if (k->file_switch && k->file_count == UP_MGLRU_BATCH)
+				file->spare_slot = k->paired_file_spare;
+			file->done.isolated = file->done.reclaimed = k->file_reclaimed;
+			file->done.recent = k->file_recent;
 		}
 	}
 	k->job_phase = 0;
@@ -475,6 +495,36 @@ static int fk_arm_swap_spare(void *priv, const struct up_ring_swap_spare *arg)
 	k->swap_tag = UP_RING_ANON_SPARE | arg->slot;
 	if (k->bad_ack)
 		k->cq->sq_head = head;
+	if (k->swap_immediate)
+		fk_complete_job(k, 0);
+	return k->swap_ack_rc;
+}
+
+static int fk_arm_swap_file(void *priv, const struct up_ring_swap_file *options)
+{
+	struct fake_kernel *k = priv;
+	uint32_t tail = __atomic_load_n(&k->sq->tail, __ATOMIC_ACQUIRE);
+	uint32_t head = k->cq->sq_head;
+
+	k->swap_files++;
+	CHECK(tail - head == 2 && !k->job_phase && k->ready);
+	CHECK(options->flags == UP_RING_SWAP_FILE_SPARE ? options->slot < UP_MGLRU_PAGES :
+	      !options->flags && !options->slot);
+	CHECK(!options->reserved && (!options->file_spare ||
+	      (options->file_spare >= UP_MGLRU_PAGES && options->file_spare < UPR_SLOTS)));
+	if (k->force_arm_rc)
+		return k->force_arm_rc;
+	k->armed_req = k->sq->cmd[head & (UP_RING_SQ_SIZE - 1U)];
+	k->paired_file = k->sq->cmd[(head + 1U) & (UP_RING_SQ_SIZE - 1U)];
+	CHECK(k->armed_req.seq == k->ready && k->paired_file.seq == k->ready);
+	CHECK(k->armed_req.slot[0] < UP_MGLRU_PAGES && k->paired_file.slot[0] >= UP_MGLRU_PAGES);
+	k->swap_tag = options->flags ? UP_RING_ANON_SPARE | options->slot : 0;
+	k->paired_file_spare = options->file_spare;
+	k->drain_avail = false;
+	k->ready = 0;
+	k->job_phase = 1;
+	k->job_flavor = 4;
+	__atomic_store_n(&k->cq->sq_head, k->bad_ack ? head + 1U : tail, __ATOMIC_RELEASE);
 	if (k->swap_immediate)
 		fk_complete_job(k, 0);
 	return k->swap_ack_rc;
@@ -742,6 +792,7 @@ static struct up_ring_client *fk_client(struct fake_kernel *k)
 		.cool_run = fk_cool_run,
 		.replace_spare = fk_replace_spare,
 		.arm_swap_spare = fk_arm_swap_spare,
+		.arm_swap_file = fk_arm_swap_file,
 	};
 	int err = -1;
 	struct up_ring_client *r = up_ring_open_custom(k->pfd[0], k->cq, k->sq, &ops, &err);
@@ -2856,6 +2907,428 @@ static void test_swap_spare_ack(void)
 	fk_free(&k);
 }
 
+static struct up_ring_client *fk_pair_setup(struct fake_kernel *k, struct up_mglru_apply req[2])
+{
+	struct up_ring_client *r;
+	const struct up_ring_swap_file none = { 0 };
+
+	fk_init(k);
+	k->pages[0] = 33;
+	k->pages[1] = 33;
+	/* Both SQ publication and the joint completion cross u32 wrap. */
+	k->cq->tail = k->sq->cq_head = UINT32_MAX - 68U;
+	k->cq->sq_head = k->sq->tail = UINT32_MAX;
+	for (unsigned t = 0; t < 2; t++) {
+		req[t] = (struct up_mglru_apply){ .seq = 1, .count = UP_MGLRU_BATCH };
+		for (unsigned i = 0; i < k->pages[t]; i++) {
+			uint16_t slot = t * UP_MGLRU_PAGES + i;
+
+			k->live_state[t][i] = UP_MGLRU_PRESENT | UP_MGLRU_ELIGIBLE;
+			k->live_pa[slot] = synth_pa(slot);
+			if (i < UP_MGLRU_BATCH)
+				req[t].slot[i] = t ? slot : slot + 1;
+		}
+	}
+	r = fk_client(k);
+	CHECK(up_ring_arm_swap_file(r, req, &none) == -EAGAIN);
+	CHECK(!up_ring_refresh(r, NULL) && k->sq->cq_head == UINT32_MAX);
+	return r;
+}
+
+static void test_pair_inputs(void)
+{
+	struct fake_kernel k;
+	struct up_mglru_apply req[2], bad[2];
+	struct up_ring_client *r = fk_pair_setup(&k, req);
+	struct up_ring_swap_file opts = { 0 };
+	struct up_ring_ops ops = { .priv = &k, .arm_swap = fk_arm_swap_op };
+	struct up_mglru_result res;
+	int status;
+
+	CHECK(up_ring_arm_swap_file(r, req, NULL) == -EINVAL);
+	CHECK(up_ring_arm_swap_file(r, NULL, &opts) == -EINVAL);
+	opts.flags = 2;
+	CHECK(up_ring_arm_swap_file(r, req, &opts) == -EINVAL);
+	opts.flags = 0;
+	opts.slot = 1;
+	CHECK(up_ring_arm_swap_file(r, req, &opts) == -EINVAL);
+	opts.flags = UP_RING_SWAP_FILE_SPARE;
+	CHECK(up_ring_arm_swap_file(r, req, &opts) == -EINVAL);
+	opts.slot = 1U << 16;
+	CHECK(up_ring_arm_swap_file(r, req, &opts) == -EINVAL);
+	opts.slot = 0;
+	opts.reserved = 1;
+	CHECK(up_ring_arm_swap_file(r, req, &opts) == -EINVAL);
+	opts.reserved = 0;
+	const uint32_t invalid[] = { 1, UP_MGLRU_PAGES - 1, UP_MGLRU_PAGES,
+				     UP_MGLRU_PAGES + 31, UP_MGLRU_PAGES + 33, UPR_SLOTS,
+				     UP_RING_ANON_SPARE, (1U << 16) + UP_MGLRU_PAGES + 32 };
+	for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+		opts.file_spare = invalid[i];
+		CHECK(up_ring_arm_swap_file(r, req, &opts) == -EINVAL);
+	}
+	opts.file_spare = UP_MGLRU_PAGES + 32;
+	memcpy(bad, req, sizeof(bad));
+	bad[1].slot[--bad[1].count] = 0;
+	CHECK(up_ring_arm_swap_file(r, bad, &opts) == -EINVAL);
+	k.live_state[1][32] |= UP_MGLRU_YOUNG;
+	CHECK(!up_ring_refresh(r, NULL));
+	req[0].seq = req[1].seq = k.ready;
+	CHECK(up_ring_arm_swap_file(r, req, &opts) == -EINVAL);
+	k.live_state[1][32] = UP_MGLRU_PRESENT;
+	CHECK(!up_ring_refresh(r, NULL));
+	req[0].seq = req[1].seq = k.ready;
+	CHECK(up_ring_arm_swap_file(r, req, &opts) == -EINVAL);
+	opts.file_spare = 0;
+	for (unsigned t = 0; t < 2; t++) {
+		memcpy(bad, req, sizeof(bad));
+		bad[t].seq++;
+		CHECK(up_ring_arm_swap_file(r, bad, &opts) == -ESTALE);
+		bad[t] = req[t];
+		bad[t].slot[1] = bad[t].slot[0];
+		CHECK(up_ring_arm_swap_file(r, bad, &opts) == -EINVAL);
+		bad[t].slot[1] = req[1 - t].slot[1];
+		CHECK(up_ring_arm_swap_file(r, bad, &opts) == -EOPNOTSUPP);
+		bad[t] = req[t];
+		bad[t].count = 0;
+		CHECK(up_ring_arm_swap_file(r, bad, &opts) == -EINVAL);
+		bad[t].count = UP_MGLRU_BATCH + 1;
+		CHECK(up_ring_arm_swap_file(r, bad, &opts) == -EINVAL);
+		k.live_state[t][1] |= UP_MGLRU_YOUNG;
+		CHECK(!up_ring_refresh(r, NULL));
+		req[0].seq = req[1].seq = k.ready;
+		CHECK(up_ring_arm_swap_file(r, req, &opts) == -EINVAL);
+		k.live_state[t][1] = UP_MGLRU_PRESENT;
+		CHECK(!up_ring_refresh(r, NULL));
+		req[0].seq = req[1].seq = k.ready;
+		CHECK(up_ring_arm_swap_file(r, req, &opts) == -EINVAL);
+		k.live_state[t][1] |= UP_MGLRU_ELIGIBLE;
+		CHECK(!up_ring_refresh(r, NULL));
+		req[0].seq = req[1].seq = k.ready;
+	}
+	for (unsigned t = 0; t < 2; t++)
+		req[t] = (struct up_mglru_apply){ .seq = k.ready, .count = 1,
+					       .slot = { t * UP_MGLRU_PAGES } };
+	CHECK(up_ring_arm_swap_file(r, req, &opts) == -EINVAL);
+	CHECK(!k.swap_files && k.sq->tail == UINT32_MAX && !up_ring_get_stats(r)->sq_queued);
+	opts.flags = 0;
+	CHECK(!up_ring_arm_swap_file(r, req, &opts));
+	CHECK(!up_ring_cancel(r, &res, &status) && status == -ECANCELED && res.count == 1);
+	CHECK(up_ring_is_armed(r) && !up_ring_can_drain(r));
+	CHECK(!up_ring_cancel(r, &res, &status) && status == -ECANCELED && res.count == 1);
+	CHECK(!up_ring_is_armed(r) && up_ring_get_stats(r)->cancels == 1);
+	up_ring_close(r);
+	r = up_ring_open_custom(k.pfd[0], k.cq, k.sq, &ops, NULL);
+	CHECK(r && up_ring_arm_swap_file(r, req, &opts) == -ENOTTY);
+	CHECK(!k.job_phase && k.sq->tail == k.cq->sq_head);
+	up_ring_close(r);
+	fk_free(&k);
+}
+
+static void test_pair_prefix(unsigned freed)
+{
+	struct fake_kernel k;
+	struct up_mglru_apply req[2];
+	struct up_ring_client *r = fk_pair_setup(&k, req);
+	struct up_ring_swap_file opts = { .flags = UP_RING_SWAP_FILE_SPARE };
+	struct up_mglru_result res;
+	unsigned prefix = UP_MGLRU_BATCH - freed;
+	int status;
+	bool got;
+
+	k.swap_switch = k.swap_immediate = true;
+	k.next_reclaimed = freed == 32 ? UINT32_MAX : (1U << freed) - 1U;
+	k.file_count = prefix;
+	k.file_reclaimed = prefix ? 1U << (prefix - 1) : 0;
+	CHECK(!up_ring_arm_swap_file(r, req, &opts));
+	CHECK(k.cq->tail == 1 && k.cq->sq_head == 1 && k.sq->tail == 1);
+	CHECK(up_ring_get_stats(r)->arm_swap_files == 1 && up_ring_get_stats(r)->sq_queued == 2);
+	CHECK(!k.swap_spares && !up_ring_get_stats(r)->arm_file_runs);
+	CHECK(up_ring_peek_run(r, &(struct up_ring_run_peek){ 0 }) == -EOPNOTSUPP);
+	CHECK(up_ring_arm_swap_spare(r, req, 0) == -EBUSY);
+	memset(req, 0xff, sizeof(req));
+	memset(k.sq->cmd, 0xff, sizeof(k.sq->cmd));
+	CHECK(!up_ring_poll_armed(r, &res, &status, &got) && got && !status);
+	CHECK(res.count == 32 && res.reclaimed == k.next_reclaimed && res.spare_slot == UP_RING_ANON_SPARE);
+	CHECK(!k.sq->cq_head && up_ring_is_armed(r) && !up_ring_can_drain(r));
+	CHECK(up_ring_slot_since(r, 1, 32) && !!up_ring_slot_since(r, 1, 0) == (freed != 32));
+	CHECK(up_ring_refresh(r, NULL) == -EBUSY && up_ring_resync(r, NULL) == -EBUSY);
+	CHECK(!up_ring_cancel(r, &res, &status) && !status && !up_ring_get_stats(r)->cancels);
+	CHECK(!res.spare_slot && !res.pageout && res.count == prefix && res.reclaimed == k.file_reclaimed);
+	CHECK(k.sq->cq_head == 1 && !up_ring_is_armed(r) && !up_ring_can_drain(r));
+	CHECK(up_ring_get_stats(r)->ev_done == 2);
+	for (unsigned i = 0; i < 32; i++)
+		CHECK(!up_ring_slot_since(r, 1, UP_MGLRU_PAGES + i) == (i + 1 == prefix));
+	up_ring_close(r);
+	fk_free(&k);
+}
+
+static void test_pair_protocol(void)
+{
+	struct fake_kernel k;
+	struct up_mglru_apply req[2];
+	struct up_ring_client *r = fk_pair_setup(&k, req);
+	const struct up_ring_swap_file none = { 0 };
+	struct up_ring_event *anon, *file, a, f;
+	struct up_mglru_result res = { .seq = 77 };
+	int status = 77;
+	bool got;
+
+	req[1].count = 8;
+	memset(req[1].slot + 8, 0, 24 * sizeof(req[1].slot[0]));
+	CHECK(!up_ring_arm_swap_file(r, req, &none));
+	CHECK(!up_ring_poll_armed(r, &res, &status, &got) && !got);
+	k.next_reclaimed = (1U << 28) - 1U; /* max file prefix is four */
+	k.file_count = 3; /* smaller goal */
+	k.file_reclaimed = 2;
+	fk_complete_job(&k, 0);
+	anon = &k.cq->event[UP_RING_CQ_SIZE - 1U];
+	file = &k.cq->event[0];
+	a = *anon;
+	f = *file;
+	for (unsigned i = 0; i < 23; i++) {
+		*anon = a;
+		*file = f;
+		k.cq->tail = 1;
+		switch (i) {
+		case 0: k.cq->tail--; break; /* a single published DONE */
+		case 1: k.cq->tail++; break;
+		case 2: anon->state = 0; break;
+		case 3: anon->slot++; break;
+		case 4: anon->done.count = 0; break;
+		case 5: anon->spare_slot = UP_RING_ANON_SPARE; break;
+		case 6: file->op = UP_RING_END; break;
+		case 7: file->seq++; break;
+		case 8: file->slot--; break;
+		case 9: file->state++; break;
+		case 10: file->done.pageout = 2; break;
+		case 11: file->spare_slot = UP_MGLRU_PAGES; break;
+		case 12: file->done.count = 5; break;
+		case 13: file->done.count = 0; break; /* nonempty masks */
+		case 14: file->done.count = UP_MGLRU_BATCH + 1; break;
+		case 15: file->done.recent = 8; break;
+		case 16: file->done.status = -ESTALE; break;
+		case 17: file->done.status = -ESTALE;
+			 file->done.reclaimed = file->done.isolated = 0; break; /* short error */
+		case 18: anon->done.status = -EAGAIN;
+			 anon->done.isolated = anon->done.reclaimed = 0; break;
+		case 19: anon->done.status = -ECANCELED;
+			 file->done.status = -ETIMEDOUT;
+			 anon->done.isolated = anon->done.reclaimed = 0;
+			 file->done.isolated = file->done.reclaimed = 0;
+			 file->done.count = 8; break;
+		case 20: anon->done.reclaimed = 0; file->done.count = 9; break;
+		case 21: anon->done.status = file->done.status = -EAGAIN;
+			 file->done.isolated = file->done.reclaimed = 0;
+			 file->done.count = 8; break;
+		case 22: file->done.count = 8; file->done.status = -EAGAIN; break;
+		}
+		CHECK(up_ring_poll_armed(r, &res, &status, &got) == -EPROTO && !got);
+		CHECK(up_ring_is_armed(r) && !up_ring_can_drain(r) && k.sq->cq_head == UINT32_MAX);
+		CHECK(res.seq == 77 && status == 77 && !up_ring_get_stats(r)->ev_done);
+		CHECK(up_ring_slot_since(r, 1, 1) && up_ring_slot_since(r, 1, UP_MGLRU_PAGES + 1));
+	}
+	*anon = a;
+	*file = f;
+	CHECK(!up_ring_poll_armed(r, &res, &status, &got) && got && !status);
+	CHECK(!up_ring_slot_since(r, 1, 1) && up_ring_is_armed(r));
+	/* A peer may reuse the first CQ slot now, but never change the
+	 * second. Even another valid subset differs from the joint DONE. */
+	memset(anon, 0xff, sizeof(*anon));
+	file->done.isolated = file->done.reclaimed = 1;
+	CHECK(up_ring_cancel(r, &res, &status) == -EPROTO && up_ring_is_armed(r));
+	CHECK(!k.sq->cq_head && up_ring_slot_since(r, 1, UP_MGLRU_PAGES));
+	*file = f;
+	k.cq->tail--;
+	CHECK(up_ring_poll_armed(r, &res, &status, &got) == -EPROTO && !got);
+	k.cq->tail++;
+	CHECK(!up_ring_poll_armed(r, &res, &status, &got) && got && !status);
+	CHECK(res.count == 3 && res.reclaimed == 2 && !up_ring_is_armed(r));
+	CHECK(!up_ring_slot_since(r, 1, UP_MGLRU_PAGES + 1));
+	up_ring_close(r);
+	fk_free(&k);
+}
+
+static void test_pair_drain(int file_error, bool switched)
+{
+	struct fake_kernel k;
+	struct up_mglru_apply req[2], sub = { .seq = 1, .count = 1 };
+	struct up_ring_client *r = fk_pair_setup(&k, req);
+	struct up_ring_swap_file opts = { .flags = UP_RING_SWAP_FILE_SPARE,
+					  .file_spare = UP_MGLRU_PAGES + 32 };
+	struct up_ring_event *file = &k.cq->event[0];
+	struct up_mglru_result res;
+	const uint32_t last = 1U << 31;
+	uint16_t effective = switched ? 0 : 32, other = switched ? 32 : 0;
+	int status;
+	bool got;
+
+	k.next_isolated = k.next_pageout = UINT32_MAX;
+	k.next_reclaimed = 1;
+	k.file_count = 31; /* pageout alone does not reduce the file budget */
+	k.file_reclaimed = 4;
+	k.file_status = file_error;
+	k.swap_switch = switched;
+	k.swap_immediate = true;
+	CHECK(!up_ring_arm_swap_file(r, req, &opts));
+	/* A short prefix or file error forbids a switch even when the
+	 * submission had a reserve. Neither error can consume the first DONE. */
+	file->spare_slot = opts.file_spare;
+	CHECK(up_ring_cancel(r, &res, &status) == -EPROTO && k.sq->cq_head == UINT32_MAX);
+	CHECK(!up_ring_get_stats(r)->ev_done && up_ring_slot_since(r, 1, 1));
+	file->spare_slot = 0;
+	CHECK(!up_ring_cancel(r, &res, &status) && !status && (res.pageout & last));
+	CHECK(res.spare_slot == (switched ? UP_RING_ANON_SPARE : 0));
+	CHECK(!up_ring_can_drain(r) && up_ring_is_armed(r));
+	sub.slot[0] = effective;
+	CHECK(up_ring_drain(r, &sub, &res, &status) == -EBUSY);
+	CHECK(!up_ring_poll_armed(r, &res, &status, &got) && got && status == file_error);
+	CHECK(res.count == (file_error ? 32U : 31U) && !res.spare_slot && !res.pageout);
+	CHECK(res.reclaimed == (file_error ? 0U : 4U));
+	CHECK(up_ring_slot_since(r, 1, opts.file_spare) && up_ring_slot_since(r, 1, req[1].slot[31]));
+	CHECK(!up_ring_slot_since(r, 1, 1) && up_ring_slot_since(r, 1, effective));
+	CHECK(!up_ring_is_revoked(r) && up_ring_can_drain(r) && !up_ring_is_armed(r));
+	sub.slot[0] = other;
+	CHECK(up_ring_drain(r, &sub, &res, &status) == -EINVAL);
+	sub.slot[0] = UP_MGLRU_PAGES;
+	CHECK(up_ring_drain(r, &sub, &res, &status) == -EOPNOTSUPP);
+	sub.slot[0] = 1;
+	CHECK(up_ring_drain(r, &sub, &res, &status) == -EINVAL);
+	sub.slot[0] = effective;
+	k.swapcache_clean[effective] = true;
+	CHECK(!up_ring_drain(r, &sub, &res, &status) && !status && res.reclaimed == 1);
+	CHECK(!up_ring_slot_since(r, 1, effective) && up_ring_slot_since(r, 1, other));
+	CHECK(!up_ring_can_drain(r) && up_ring_get_stats(r)->ev_done == 3);
+	up_ring_close(r);
+	fk_free(&k);
+}
+
+static void test_pair_spares(bool has_anon, bool anon_switch, bool file_switch, bool hot)
+{
+	struct fake_kernel k;
+	struct up_mglru_apply req[2], drain = { .seq = 1, .count = 1 };
+	struct up_ring_client *r = fk_pair_setup(&k, req);
+	const struct up_ring_swap_file opts = {
+		.flags = has_anon ? UP_RING_SWAP_FILE_SPARE : 0,
+		.file_spare = UP_MGLRU_PAGES,
+	};
+	struct up_ring_event *anon = &k.cq->event[UP_RING_CQ_SIZE - 1], *file = &k.cq->event[0];
+	struct up_mglru_result res;
+	const uint32_t last = 1U << 31;
+	uint16_t effective = anon_switch ? 0 : 32, other = anon_switch ? 32 : 0;
+	uint16_t file_slot = file_switch ? opts.file_spare : req[1].slot[31];
+	uint16_t untouched = file_switch ? req[1].slot[31] : opts.file_spare, slot;
+	int status;
+	bool got;
+
+	/* The spare file offset and optional anon alternate both have offset
+	 * zero. Their wire tags and PA identities must remain independent. */
+	req[1].slot[0] = UP_MGLRU_PAGES + 32;
+	k.swap_switch = anon_switch;
+	k.file_switch = file_switch;
+	k.next_isolated = k.next_pageout = last;
+	k.next_reclaimed = 0;
+	k.file_count = UP_MGLRU_BATCH;
+	k.file_reclaimed = hot ? 0 : last;
+	k.file_recent = hot ? last : 0;
+	CHECK(!up_ring_arm_swap_file(r, req, &opts));
+	CHECK(k.paired_file_spare == opts.file_spare && k.swap_tag == (has_anon ? UP_RING_ANON_SPARE : 0));
+	fk_complete_job(&k, 0);
+	anon->spare_slot = opts.file_spare;
+	CHECK(up_ring_poll_armed(r, &res, &status, &got) == -EPROTO && !got);
+	anon->spare_slot = anon_switch ? UP_RING_ANON_SPARE : 0;
+	file->spare_slot = UP_RING_ANON_SPARE;
+	CHECK(up_ring_poll_armed(r, &res, &status, &got) == -EPROTO && !got);
+	file->spare_slot = opts.file_spare + 1;
+	CHECK(up_ring_poll_armed(r, &res, &status, &got) == -EPROTO && !got);
+	CHECK(k.sq->cq_head == UINT32_MAX && !up_ring_can_drain(r));
+	file->spare_slot = file_switch ? opts.file_spare : 0;
+	CHECK(!up_ring_poll_armed(r, &res, &status, &got) && got && !status);
+	CHECK(res.pageout == last && res.spare_slot == (anon_switch ? UP_RING_ANON_SPARE : 0));
+	CHECK(!up_ring_can_drain(r) && up_ring_slot_since(r, 1, file_slot));
+	CHECK(!up_ring_cancel(r, &res, &status) && !status && res.count == 32);
+	CHECK(res.spare_slot == (file_switch ? opts.file_spare : 0));
+	CHECK(res.reclaimed == k.file_reclaimed && res.recent == k.file_recent && !res.pageout);
+	CHECK(up_ring_can_drain(r) && up_ring_slot_since(r, 1, untouched));
+	CHECK(!!up_ring_slot_since(r, 1, file_slot) == hot);
+	CHECK(up_ring_lookup_pa(r, k.live_pa[file_slot], &slot) == (hot ? 0 : -ENOENT));
+	CHECK(up_ring_slot_since(r, 1, effective) && up_ring_slot_since(r, 1, other));
+	drain.slot[0] = file_slot;
+	CHECK(up_ring_drain(r, &drain, &res, &status) == -EOPNOTSUPP);
+	drain.slot[0] = other;
+	CHECK(up_ring_drain(r, &drain, &res, &status) == -EINVAL);
+	drain.slot[0] = effective;
+	k.swapcache_clean[effective] = true;
+	CHECK(!up_ring_drain(r, &drain, &res, &status) && !status && res.reclaimed == 1);
+	CHECK(!up_ring_slot_since(r, 1, effective) && up_ring_slot_since(r, 1, other));
+	CHECK(!!up_ring_slot_since(r, 1, file_slot) == hot && up_ring_slot_since(r, 1, untouched));
+
+	/* Reuse the same fd with both reserves disabled. */
+	CHECK(!up_ring_refresh(r, NULL));
+	req[0].seq = req[1].seq = k.ready;
+	CHECK(!up_ring_arm_swap_file(r, req, &(struct up_ring_swap_file){ 0 }));
+	fk_complete_job(&k, 0);
+	file = &k.cq->event[(k.sq->cq_head + 1U) & (UP_RING_CQ_SIZE - 1)];
+	file->spare_slot = opts.file_spare;
+	CHECK(up_ring_cancel(r, &res, &status) == -EPROTO && up_ring_is_armed(r));
+	file->spare_slot = 0;
+	CHECK(!up_ring_cancel(r, &res, &status) && !status && !res.spare_slot);
+	CHECK(!up_ring_cancel(r, &res, &status) && !status && !res.spare_slot);
+	up_ring_close(r);
+	fk_free(&k);
+}
+
+static void test_pair_ack(void)
+{
+	struct fake_kernel k;
+	struct up_mglru_apply req[2];
+	struct up_ring_client *r = fk_pair_setup(&k, req);
+	struct up_ring_swap_file none = { 0 };
+	struct up_mglru_result res;
+	int status;
+	bool got;
+
+	k.force_arm_rc = -ENOTTY;
+	k.resync_busy = true;
+	CHECK(up_ring_arm_swap_file(r, req, &none) == -ENOTTY && !up_ring_is_armed(r));
+	CHECK(up_ring_enter(r, &res, &status) == -EAGAIN && !up_ring_get_stats(r)->enters);
+	CHECK(up_ring_arm_swap_file(r, req, &none) == -EAGAIN && k.swap_files == 1);
+	k.resync_busy = false;
+	k.force_arm_rc = 0;
+	CHECK(!up_ring_refresh(r, NULL) && up_ring_get_stats(r)->sq_discarded == 2);
+	req[0].seq = req[1].seq = k.ready;
+	k.swap_ack_rc = -EIO;
+	k.swap_immediate = true;
+	CHECK(up_ring_arm_swap_file(r, req, &none) == -EPROTO && up_ring_is_armed(r));
+	CHECK(up_ring_arm_swap(r, req) == -EBUSY && up_ring_resync(r, NULL) == -EBUSY);
+	CHECK(!up_ring_cancel(r, &res, &status) && !status && res.count == 32);
+	CHECK(!up_ring_cancel(r, &res, &status) && !status && !res.count && !up_ring_is_armed(r));
+	CHECK(!up_ring_get_stats(r)->cancels);
+
+	CHECK(!up_ring_refresh(r, NULL));
+	req[0] = (struct up_mglru_apply){ .seq = k.ready, .count = 1 };
+	req[1].seq = k.ready;
+	k.swap_ack_rc = 0;
+	k.swap_immediate = false;
+	k.bad_ack = true;
+	CHECK(up_ring_arm_swap_file(r, req, &none) == -EPROTO && up_ring_is_armed(r));
+	CHECK(up_ring_poll_armed(r, &res, &status, &got) == -EPROTO && !got);
+	CHECK(up_ring_refresh(r, NULL) == -EBUSY && up_ring_enter(r, &res, &status) == -EBUSY);
+	k.cq->sq_head = k.sq->tail;
+	k.job_phase = 2;
+	CHECK(up_ring_cancel(r, &res, &status) == -EBUSY && up_ring_is_armed(r));
+	k.revoked = true;
+	CHECK(up_ring_poll_armed(r, &res, &status, &got) == -ESTALE && !got);
+	k.job_phase = 1;
+	CHECK(!up_ring_cancel(r, &res, &status) && status == -ECANCELED && res.count == 1);
+	CHECK(up_ring_is_armed(r) && !up_ring_can_drain(r));
+	CHECK(!up_ring_poll_armed(r, &res, &status, &got) && got && status == -ECANCELED);
+	CHECK(res.count == 32 && !up_ring_is_armed(r) && !up_ring_can_drain(r));
+	CHECK(up_ring_can_drain(r) == false && up_ring_get_stats(r)->cancels == 1);
+	up_ring_close(r);
+	fk_free(&k);
+}
+
 static void test_file_run_protocol(void)
 {
 	struct fake_kernel k;
@@ -2926,6 +3399,18 @@ int main(void)
 	test_swap_spare_staged_drain();
 	test_swap_spare_protocol();
 	test_swap_spare_ack();
+	test_pair_inputs();
+	for (unsigned freed = 0; freed <= UP_MGLRU_BATCH; freed++)
+		test_pair_prefix(freed);
+	test_pair_protocol();
+	test_pair_drain(0, true);
+	test_pair_drain(-ESTALE, true);
+	test_pair_drain(-EAGAIN, false);
+	test_pair_spares(false, false, true, false);
+	for (unsigned i = 0; i < 4; i++)
+		test_pair_spares(true, i & 1, i & 2, false);
+	test_pair_spares(true, true, true, true);
+	test_pair_ack();
 	test_bg_swap_limits();
 	test_file_run();
 	test_file_run_suffix();

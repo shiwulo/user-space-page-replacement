@@ -23,6 +23,10 @@
  * --spare-last 1 can add an alternative for the final cooled primary.
  * --swap-spare 1 can add a same-generation alternate to a seeded
  * direct anonymous batch of 32. DRAIN follows the effective pageouts.
+ * --swap-file N can submit up to N cold file slots alongside a direct
+ * anonymous batch. Only the prefix returned by the second DONE was used.
+ * --swap-file-spare 1 permits a separate same-generation file alternative
+ * when the submitted file list and the consumed prefix both have 32 slots.
  * Only DONE decides whether that extra nomination was used.
  * No stdin prompt.  Attaches to an inherited ring_fd opened by the non-root
  * memcg owner after ENABLE.  Uses timerfd + select() to refresh delta state,
@@ -99,6 +103,8 @@ struct rd_cfg {
 	bool trim_last;
 	bool spare_last;
 	bool swap_spare;
+	uint32_t swap_file;
+	bool swap_file_spare;
 	uint32_t tie_seed;
 	uint32_t offer_ms;
 	uint64_t start_ns;
@@ -144,6 +150,8 @@ struct rd_ctx {
 	/* FIFO of still-selected cookies. A file run shares one deadline. */
 	struct upm_pick picks[RD_MAX_PICKS];
 	struct upm_pick spare;	/* Separate from the FIFO until a confirmed switch. */
+	struct upm_pick file_spare; /* Optional second command of ARM_SWAP_FILE. */
+	uint64_t swap_spare_seed, file_spare_seed;
 	uint32_t run_count, run_index, run_size[UP_RING_FILE_RUN_MAX];
 	uint32_t cancel_busy_retries;
 	uint32_t unsettled_picks;
@@ -202,6 +210,11 @@ static bool rd_mode_is_bg(enum rd_mode m)
 static bool rd_file_run(const struct rd_ctx *c)
 {
 	return c->cfg.file_batches > 1U;
+}
+
+static bool rd_swap_file_pair(const struct rd_ctx *c)
+{
+	return c->cfg.swap_file && c->run_count == 2;
 }
 
 static const char *rd_mode_name(enum rd_mode m)
@@ -278,8 +291,15 @@ static int set_timer_ms(int tfd, uint64_t first_ns, uint32_t period_ms)
 
 static bool rd_grid_valid(const struct rd_cfg *cfg)
 {
-	if (cfg->swap_spare && (cfg->mode != RD_MODE_ANON || cfg->batch != UP_MGLRU_BATCH ||
+	if ((cfg->swap_spare || cfg->swap_file) &&
+	    (cfg->mode != RD_MODE_ANON || cfg->batch != UP_MGLRU_BATCH ||
 	    !cfg->random_ties || cfg->feed_mode || cfg->file_batches > 1))
+		return false;
+	if (cfg->swap_file && (cfg->swap_file > UP_MGLRU_BATCH ||
+	    cfg->swappiness != UPM_SWAPPINESS_ANON_ONLY || !cfg->drain_enabled ||
+	    !cfg->drain_ms || cfg->drain_ms > 9000))
+		return false;
+	if (cfg->swap_file_spare && cfg->swap_file != UP_MGLRU_BATCH)
 		return false;
 	if (cfg->spare_last && !cfg->cool_ms)
 		return false;
@@ -560,6 +580,7 @@ static int rd_reset_mglru(struct rd_ctx *c)
 	memset(c->last_refs, 0, sizeof(c->last_refs));
 	c->npicks = 0;
 	c->spare = (struct upm_pick){ 0 };
+	c->file_spare = (struct upm_pick){ 0 };
 	c->drain_count = 0;
 	c->drain_pending = false;
 	c->epochs_since_reset = 0;
@@ -593,7 +614,7 @@ static uint32_t reject_picks(struct rd_ctx *c, uint32_t count)
 
 static void rd_end_record(const struct rd_ctx *c, uint32_t index, FILE *out)
 {
-	if (rd_file_run(c))
+	if (rd_file_run(c) || rd_swap_file_pair(c))
 		fprintf(out, " run_index=%u run_count=%u", index, c->run_count);
 	fputc('\n', out);
 }
@@ -615,30 +636,41 @@ static const char *done_status_name(int code)
 
 static void rd_fail_unsettled(struct rd_ctx *c, int err_code, const char *reason, FILE *out);
 
-static void rd_withdraw_spare(struct rd_ctx *c)
+static void rd_withdraw_pick(struct rd_ctx *c, struct upm_pick *pick)
 {
-	if (!c->spare.nr_pages)
+	if (!pick->nr_pages)
 		return;
-	if (upm_withdraw(c->v, c->spare.cookie) != UPM_OK)
+	if (upm_withdraw(c->v, pick->cookie) != UPM_OK)
 		c->confirm_errors++;
-	c->spare = (struct upm_pick){ 0 };
+	*pick = (struct upm_pick){ 0 };
+}
+
+static void rd_withdraw_spares(struct rd_ctx *c)
+{
+	rd_withdraw_pick(c, &c->spare);
+	rd_withdraw_pick(c, &c->file_spare);
 }
 
 static int rd_settle_spare(struct rd_ctx *c, const struct up_mglru_result *res,
 			   int done_code, FILE *out)
 {
-	bool last = c->run_index + 1 == c->run_count;
+	bool pair = rd_swap_file_pair(c);
+	bool file_tail = pair && c->run_index == 1;
+	bool target = pair || c->run_index + 1 == c->run_count;
 	bool used = res->spare_slot != 0;
+	struct upm_pick *spare = file_tail ? &c->file_spare : &c->spare;
 	struct upm_pick *primary = &c->picks[UP_MGLRU_BATCH - 1];
+	uint32_t tag = c->cfg.swap_spare && !file_tail ? UP_RING_ANON_SPARE : 0U;
 	uint64_t cookie;
 
 	/* Slot zero is a valid anonymous pick. Only DONE carries the tag. */
-	if (used && (done_code || !last || !c->spare.nr_pages ||
-	    res->spare_slot != (c->spare.cookie | (c->cfg.swap_spare ? UP_RING_ANON_SPARE : 0U))))
+	if (used && (done_code || !target || !spare->nr_pages || res->count != UP_MGLRU_BATCH ||
+	    res->spare_slot != (spare->cookie | tag)))
 		return -EPROTO;
-	if (!last || !c->spare.nr_pages)
+	if (!target || !spare->nr_pages)
 		return 0;
-	if (c->npicks != UP_MGLRU_BATCH || c->run_size[c->run_index] != UP_MGLRU_BATCH)
+	if (c->npicks != UP_MGLRU_BATCH + (pair && !file_tail ? c->run_size[1] : 0) ||
+	    c->run_size[c->run_index] != UP_MGLRU_BATCH)
 		return -EPROTO;
 	cookie = primary->cookie;
 	if (used) {
@@ -648,22 +680,24 @@ static int rd_settle_spare(struct rd_ctx *c, const struct up_mglru_result *res,
 		if (upm_reject(c->v, cookie, UPM_REJ_ACTIVATED) != UPM_OK)
 			return -EPROTO;
 		c->rejected_total++;
-		*primary = c->spare;
-	} else if (upm_withdraw(c->v, c->spare.cookie) != UPM_OK) {
+		*primary = *spare;
+	} else if (upm_withdraw(c->v, spare->cookie) != UPM_OK) {
 		return -EPROTO;
 	}
 	fprintf(out, "SPARE primary=%" PRIu64 " spare=%" PRIu64 " used=%u\n",
-		cookie, c->spare.cookie, (unsigned)used);
-	c->spare = (struct upm_pick){ 0 };
+		cookie, spare->cookie, (unsigned)used);
+	*spare = (struct upm_pick){ 0 };
 	return 0;
 }
 
 static int settle_done(struct rd_ctx *c, const struct up_mglru_result *res,
 		       int done_code, const char *reason, FILE *out)
 {
-	uint32_t total_picks = c->run_size[c->run_index];
-	uint32_t valid_mask = total_picks == 32U ? 0xffffffffU :
-			      (total_picks ? ((1U << total_picks) - 1U) : 0U);
+	bool file_tail = rd_swap_file_pair(c) && c->run_index == 1;
+	uint32_t submitted = c->run_size[c->run_index];
+	uint32_t total_picks = file_tail && !done_code ? res->count : submitted;
+	uint32_t valid_mask = submitted == 32U ? 0xffffffffU :
+			      (submitted ? ((1U << submitted) - 1U) : 0U);
 	uint32_t i, confirmed = 0, rejected = 0;
 	uint32_t iso = done_code == 0 ? res->isolated : 0;
 	uint32_t po = done_code == 0 ? res->pageout : 0;
@@ -671,17 +705,30 @@ static int settle_done(struct rd_ctx *c, const struct up_mglru_result *res,
 	uint32_t recent = done_code == 0 ? res->recent : 0;
 	uint32_t po_unrec_mask = done_code == 0 ? ((po & ~rec) & valid_mask) : 0U;
 	uint32_t pageout_unreclaimed = popcount_u32(po_unrec_mask);
-	bool hold_drain = (done_code == 0 && rd_mode_is_anon(c->cfg.mode) &&
+	bool hold_drain = (!file_tail && done_code == 0 && rd_mode_is_anon(c->cfg.mode) &&
 			   c->cfg.drain_enabled);
 	char slots[512];
 
+	if (total_picks > submitted) {
+		rd_fail_unsettled(c, -EPROTO, "file_count", out);
+		return -1;
+	}
 	if (rd_settle_spare(c, res, done_code, out)) {
 		rd_fail_unsettled(c, -EPROTO, "spare", out);
 		return -1;
 	}
 	fmt_slots(slots, sizeof(slots), c->picks, total_picks);
-	c->drain_count = 0;
-	c->drain_pending = false;
+	if (!file_tail) {
+		c->drain_count = 0;
+		c->drain_pending = false;
+		c->drain_seq = hold_drain ? c->armed_seq : 0;
+		c->drain_charge_confirmed = 0;
+	}
+	/* A successful file DONE only consumes the prefix actually tried.
+	 * The unused suffix conveys no heat or reclaim outcome. */
+	for (i = total_picks; i < submitted; i++)
+		if (upm_withdraw(c->v, c->picks[i].cookie) != UPM_OK)
+			c->confirm_errors++;
 
 	if (done_code == 0) {
 		for (i = 0; i < total_picks; i++) {
@@ -727,13 +774,14 @@ static int settle_done(struct rd_ctx *c, const struct up_mglru_result *res,
 			c->canceled_total++;
 	}
 
-	if (rd_mode_is_anon(c->cfg.mode)) {
+	if (rd_mode_is_anon(c->cfg.mode) && !file_tail) {
 		fprintf(out, "DONE status=%s code=%d epoch=%" PRIu64 " count=%u slots=%s "
 			"isolated=0x%08x pageout=0x%08x reclaimed=0x%08x recent=0x%08x "
-			"confirmed=%u rejected=%u reason=%s pending=%u pageout_unreclaimed=%u\n",
+			"confirmed=%u rejected=%u reason=%s pending=%u pageout_unreclaimed=%u",
 			done_status_name(done_code), done_code, c->armed_seq,
 			total_picks, slots, iso, po, rec, recent,
 			confirmed, rejected, reason, c->drain_count, pageout_unreclaimed);
+		rd_end_record(c, c->run_index, out);
 	} else {
 		fprintf(out, "DONE status=%s code=%d epoch=%" PRIu64 " count=%u slots=%s "
 			"isolated=0x%08x pageout=0x%08x reclaimed=0x%08x recent=0x%08x "
@@ -741,16 +789,21 @@ static int settle_done(struct rd_ctx *c, const struct up_mglru_result *res,
 			done_status_name(done_code), done_code, c->armed_seq,
 			total_picks, slots, iso, po, rec, recent,
 			confirmed, rejected, reason);
-		rd_end_record(c, c->run_index, out);
+		if (file_tail)
+			fprintf(out, " run_index=1 run_count=2 withdrawn=%u\n", submitted - total_picks);
+		else
+			rd_end_record(c, c->run_index, out);
 	}
 	fflush(out);
 
-	c->npicks -= total_picks;
+	if (c->drain_seq)
+		c->drain_charge_confirmed += confirmed;
+	c->npicks -= submitted;
 	c->run_index++;
 	c->dones++;
 	c->cancel_busy_retries = 0;
 	if (c->run_index < c->run_count) {
-		memmove(c->picks, c->picks + total_picks, c->npicks * sizeof(*c->picks));
+		memmove(c->picks, c->picks + submitted, c->npicks * sizeof(*c->picks));
 		/* Only a real completion can authorize the next cursor. If
 		 * several are ready, consume all before sampling the remainder.
 		 */
@@ -763,18 +816,18 @@ static int settle_done(struct rd_ctx *c, const struct up_mglru_result *res,
 	c->armed = false;
 	c->ring_poll_muted = false;
 
-	if (hold_drain) {
+	/* Only the anonymous DONE opens this receipt. A file error does not
+	 * erase it. Do not schedule DRAIN until both commands have settled. */
+	if (c->drain_seq) {
 		if (c->drain_count == 0) {
 			fprintf(out, "DRAIN status=none code=0 epoch=%" PRIu64 " count=0 slots=- "
 				"isolated=0x00000000 pageout=0x00000000 reclaimed=0x00000000 "
 				"recent=0x00000000 charge_confirmed=%u drain_confirmed=0 "
 				"unreclaimed=0 rejected=0 reason=no_candidates\n",
-				c->armed_seq, confirmed);
+				c->armed_seq, c->drain_charge_confirmed);
 			fflush(out);
 		} else {
 			c->drain_pending = true;
-			c->drain_seq = c->armed_seq;
-			c->drain_charge_confirmed = confirmed;
 		}
 	}
 	return 0;
@@ -903,6 +956,55 @@ static void rd_log_tie(struct rd_ctx *c, const struct upm_pick *pick,
 	c->draws++;
 }
 
+/* A full draw may itself advance min_seq. Never borrow an alternate
+ * from a younger generation. ST_SELECTED excludes all primaries. */
+static int rd_select_spare(struct rd_ctx *c, const struct upm_pick *primary,
+			   struct upm_pick *spare, uint64_t *spare_seed)
+{
+	uint32_t sw = primary->type == UPM_ANON ? UPM_SWAPPINESS_ANON_ONLY : UPM_MIN_SWAPPINESS;
+	uint64_t seed = (uint64_t)c->cfg.tie_seed + c->draws;
+	struct upm_select_info si;
+
+	if (upm_min_seq(c->v, primary->type) != primary->seq)
+		return 0;
+	if (upm_select_seeded(c->v, sw, UPM_MAX_BATCH, spare, 1, &si, seed) < 0)
+		return -1;
+	if (si.picked) {
+		*spare_seed = seed;
+		rd_log_tie(c, spare, &si, seed, 1);
+	}
+	return 0;
+}
+
+static int rd_select_swap_file(struct rd_ctx *c)
+{
+	struct upm_pick *next = c->picks + c->npicks;
+	uint64_t seed = (uint64_t)c->cfg.tie_seed + c->draws;
+	struct upm_select_info si;
+
+	/* Anonymous aging can leave the oldest file generation empty.
+	 * A zero-scan pass skips the empty generations. Retry only then,
+	 * without aging or spending another seed or scan budget. */
+	for (unsigned pass = 0; pass < 2; pass++) {
+		uint64_t oldest = upm_min_seq(c->v, UPM_FILE);
+
+		if (upm_select_seeded(c->v, UPM_MIN_SWAPPINESS, UPM_MAX_BATCH,
+				      next, c->cfg.swap_file, &si, seed) < 0)
+			return -1;
+		if (si.picked || si.scanned || si.need_aging || upm_min_seq(c->v, UPM_FILE) == oldest)
+			break;
+	}
+	if (si.picked) {
+		rd_log_tie(c, next, &si, seed, c->cfg.swap_file);
+		c->run_size[c->run_count++] = si.picked;
+		c->npicks += si.picked;
+		if (c->cfg.swap_file_spare && si.picked == UP_MGLRU_BATCH)
+			return rd_select_spare(c, &next[si.picked - 1], &c->file_spare,
+					       &c->file_spare_seed);
+	}
+	return 0;
+}
+
 /* Keep the per-command MGLRU decisions in FIFO order. Never age between
  * calls: ST_SELECTED keeps the earlier nominations out of subsequent scans. */
 static const char *rd_select_picks(struct rd_ctx *c, uint32_t pol_sw)
@@ -940,22 +1042,15 @@ static const char *rd_select_picks(struct rd_ctx *c, uint32_t pol_sw)
 		if (si.need_aging)
 			break;
 	}
-	/* A full draw may itself advance min_seq. Never borrow an alternate
-	 * from a younger generation. ST_SELECTED excludes all primaries.
-	 */
 	if (c->cfg.swap_spare && c->npicks == UP_MGLRU_BATCH &&
-	    upm_min_seq(c->v, UPM_ANON) == c->picks[UP_MGLRU_BATCH - 1].seq) {
-		struct upm_select_info si;
-		uint64_t seed = (uint64_t)c->cfg.tie_seed + c->draws;
-
-		if (upm_select_seeded(c->v, UPM_SWAPPINESS_ANON_ONLY, UPM_MAX_BATCH,
-				      &c->spare, 1, &si, seed) < 0)
-			goto error;
-		if (si.picked)
-			rd_log_tie(c, &c->spare, &si, seed, 1);
-	}
+	    rd_select_spare(c, &c->picks[c->npicks - 1], &c->spare, &c->swap_spare_seed))
+		goto error;
+	if (c->cfg.swap_file && c->npicks &&
+	    (!c->cfg.max_dones || c->dones + 2 <= c->cfg.max_dones) && rd_select_swap_file(c))
+		goto error;
 	return status;
 error:
+	rd_withdraw_spares(c);
 	reject_picks(c, c->npicks);
 	c->npicks = c->run_count = 0;
 	return "error";
@@ -976,7 +1071,15 @@ static int rd_submit_picks(struct rd_ctx *c, FILE *out)
 		for (i = 0; i < req[n].count; i++)
 			req[n].slot[i] = (uint16_t)c->picks[offset++].cookie;
 	}
-	if (rd_file_run(c))
+	if (rd_swap_file_pair(c)) {
+		const struct up_ring_swap_file options = {
+			.flags = c->spare.nr_pages ? UP_RING_SWAP_FILE_SPARE : 0,
+			.slot = (uint16_t)c->spare.cookie,
+			.file_spare = (uint16_t)c->file_spare.cookie,
+		};
+
+		rc = up_ring_arm_swap_file(c->ring, req, &options);
+	} else if (rd_file_run(c))
 		rc = up_ring_arm_file_run(c->ring, req, c->run_count);
 	else if (c->cfg.swap_spare && c->spare.nr_pages)
 		rc = up_ring_arm_swap_spare(c->ring, req, (uint16_t)c->spare.cookie);
@@ -1016,10 +1119,12 @@ static int rd_submit_picks(struct rd_ctx *c, FILE *out)
 		fprintf(out, "ARMED status=%s errno=%d epoch=%" PRIu64 " count=%u "
 			"slots=%s hold_ms=%u", rc ? "arm_error" : "ok", -rc,
 			c->armed_seq, req[n].count, slots, c->cfg.hold_ms);
-		if (c->cfg.swap_spare) {
-			if (c->spare.nr_pages)
+		if (n ? c->cfg.swap_file_spare : c->cfg.swap_spare) {
+			const struct upm_pick *spare = n ? &c->file_spare : &c->spare;
+
+			if (spare->nr_pages)
 				fprintf(out, " spare=%" PRIu64 " spare_seed=%" PRIu64,
-					c->spare.cookie, (uint64_t)c->cfg.tie_seed + c->draws - 1);
+					spare->cookie, n ? c->file_spare_seed : c->swap_spare_seed);
 			else
 				fputs(" spare=- spare_seed=0", out);
 		}
@@ -1034,13 +1139,13 @@ static int rd_submit_picks(struct rd_ctx *c, FILE *out)
 		rd_fail_unsettled(c, rc, "arm_ack", out);
 		return -1;
 	}
-	rd_withdraw_spare(c);
+	rd_withdraw_spares(c);
 	reject_picks(c, c->npicks);
 	c->npicks = 0;
 	if (up_ring_is_revoked(c->ring))
 		return 1;
-	if ((rd_file_run(c) || c->cfg.swap_spare) && rc != -ESTALE && rc != -EAGAIN && rc != -ENOSPC &&
-	    rc != -EBUSY)
+	if ((rd_file_run(c) || c->cfg.swap_spare || c->cfg.swap_file) &&
+	    rc != -ESTALE && rc != -EAGAIN && rc != -ENOSPC && rc != -EBUSY)
 		return -1;
 	if (c->cfg.mode == RD_MODE_BG_ANON &&
 	    (rc == -ENOTTY || rc == -EOPNOTSUPP || rc == -ENOSYS || rc == -EINVAL))
@@ -1434,7 +1539,13 @@ static void rd_fail_unsettled(struct rd_ctx *c, int err_code, const char *reason
 	/* No trustworthy final result. Keep the original FIFO unresolved,
 	 * drop the auxiliary selection, and never claim a switch or credit.
 	 */
-	rd_withdraw_spare(c);
+	rd_withdraw_spares(c);
+	/* A malformed second result makes DRAIN unavailable. Resolve only
+	 * the known anonymous pageouts, without claiming any new credit. */
+	if (rd_swap_file_pair(c) && c->run_index == 1 && c->drain_count) {
+		c->drain_pending = true;
+		rd_cancel_pending_drain(c, out);
+	}
 	fmt_slots(slots, sizeof(slots), c->picks, c->npicks);
 	fprintf(out, "UNSETTLED status=error errno=%d epoch=%" PRIu64 " count=%u slots=%s "
 		"retries=%u reason=%s\n",
@@ -1805,12 +1916,17 @@ static int rd_run_loop(struct rd_ctx *c, FILE *out)
 		fputc('\n', out);
 	} else {
 		fprintf(out, "READY status=ok window=%u ring_fd=%d interval_ms=%u hold_ms=%u "
-			"swappiness=%u batch=%u slots=%u mode=%s drain=%u drain_ms=%u%s\n",
+			"swappiness=%u batch=%u slots=%u mode=%s drain=%u drain_ms=%u%s",
 			RD_WINDOW, c->cfg.ring_fd, c->cfg.interval_ms, c->cfg.hold_ms,
 			c->cfg.swappiness, c->cfg.batch, RD_SLOTS,
 			rd_mode_name(c->cfg.mode), c->cfg.drain_enabled ? 1U : 0U,
 			c->cfg.drain_enabled ? c->cfg.drain_ms : 0U,
 			c->cfg.swap_spare ? " swap_spare=1" : "");
+		if (c->cfg.swap_file)
+			fprintf(out, " swap_file=%u", c->cfg.swap_file);
+		if (c->cfg.swap_file_spare)
+			fputs(" swap_file_spare=1", out);
+		fputc('\n', out);
 	}
 	fflush(out);
 
@@ -1994,7 +2110,8 @@ static int usage_err(FILE *out)
 		"[--max-dones K] [--mode file|anon|bg|bg-anon] [--drain-ms 0..9000] "
 		"[--file-batches 1..4] [--tie-seed 0..4294967295] [--renew-on-timeout 1] "
 		"[--replace-ms 1..8999] [--replace-rounds 2..4] [--trim-last 1] "
-		"[--cool-ms 1..8999] [--spare-last 1] [--swap-spare 1] "
+		"[--cool-ms 1..8999] [--spare-last 1] [--swap-spare 1] [--swap-file 1..32] "
+		"[--swap-file-spare 1] "
 		"[--offer-ms 8000..60000 --start-ns N] "
 		"[--access-feed disabled|auto|all-loads|host-linux|host-shadow|host-protect]\n");
 	fflush(out);
@@ -2066,6 +2183,13 @@ static int rd_parse_cli(int argc, const char *const *argv, struct rd_cfg *cfg_ou
 			if (cfg.swap_spare || strcmp(argv[i + 1], "1"))
 				return usage_err(out);
 			cfg.swap_spare = true;
+		} else if (!strcmp(argv[i], "--swap-file")) {
+			if (cfg.swap_file || parse_u32(argv[i + 1], 1, UP_MGLRU_BATCH, &cfg.swap_file))
+				return usage_err(out);
+		} else if (!strcmp(argv[i], "--swap-file-spare")) {
+			if (cfg.swap_file_spare || strcmp(argv[i + 1], "1"))
+				return usage_err(out);
+			cfg.swap_file_spare = true;
 		} else if (!strcmp(argv[i], "--offer-ms")) {
 			if (cfg.offer_ms || parse_u32(argv[i + 1], 8000, 60000, &cfg.offer_ms) ||
 			    cfg.offer_ms % 1000)

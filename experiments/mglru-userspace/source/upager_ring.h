@@ -14,7 +14,8 @@
  *   solely for currently ELIGIBLE slots (never logs or prints PA/PFN/VA).
  * - Supports synchronous UP_RING_ENTER / UP_RING_DRAIN and asynchronous
  *   one-shot UP_RING_ARM / UP_RING_ARM_SWAP / UP_RING_ARM_SWAP_SPARE / UP_RING_ARM_BG /
- *   UP_RING_ARM_BG_SWAP and queued UP_RING_ARM_FILE_RUN / UP_RING_CANCEL.
+ *   UP_RING_ARM_BG_SWAP, paired UP_RING_ARM_SWAP_FILE and queued
+ *   UP_RING_ARM_FILE_RUN / UP_RING_CANCEL.
  */
 #ifndef UPAGER_RING_H
 #define UPAGER_RING_H
@@ -63,6 +64,7 @@ struct up_ring_ops {
 	int (*cool_run)(void *priv, struct up_ring_run_cool *out);
 	int (*replace_spare)(void *priv, const struct up_ring_run_spare *req);
 	int (*arm_swap_spare)(void *priv, const struct up_ring_swap_spare *req);
+	int (*arm_swap_file)(void *priv, const struct up_ring_swap_file *options);
 };
 
 struct up_ring_stats {
@@ -76,6 +78,7 @@ struct up_ring_stats {
 	uint64_t arm_bg_swaps;
 	uint64_t arm_file_runs;
 	uint64_t arm_swap_spares;
+	uint64_t arm_swap_files;
 };
 
 struct up_ring_client;
@@ -243,6 +246,19 @@ int up_ring_arm_swap(struct up_ring_client *r, const struct up_mglru_apply *req)
 int up_ring_arm_swap_spare(struct up_ring_client *r, const struct up_mglru_apply *req,
 			   uint16_t slot);
 
+/* One direct claim with two cold lists from the same inventory. Start
+ * with zeroed options. Each full list may have an independent spare.
+ * For anonymous slots use UP_RING_SWAP_FILE_SPARE and slot. For file
+ * slots use the raw absolute file_spare. Poll or cancel twice to consume
+ * the jointly published DONEs in anonymous, file order. A successful file
+ * DONE describes an effective prefix of 0..req[1].count slots. Only a
+ * 32-slot prefix can report a switch, with the raw file slot in spare_slot.
+ * Errors carry the submitted count. DRAIN opens
+ * only after both DONEs and uses only the effective anonymous slots.
+ * Ambiguous acknowledgement leaves the client armed with -EPROTO. */
+int up_ring_arm_swap_file(struct up_ring_client *r, const struct up_mglru_apply req[2],
+			  const struct up_ring_swap_file *options);
+
 /* Stage one homogeneous file-only up_mglru_apply (slots 8192..16383) into SQ
  * and issue UP_RING_ARM_BG(0) for background kswapd inactive-file reclaim. */
 int up_ring_arm_bg(struct up_ring_client *r, const struct up_mglru_apply *req);
@@ -254,9 +270,9 @@ int up_ring_arm_bg(struct up_ring_client *r, const struct up_mglru_apply *req);
  * (DONE.pageout & ~DONE.reclaimed) != 0. */
 int up_ring_arm_bg_swap(struct up_ring_client *r, const struct up_mglru_apply *req);
 
-/* Hint after a successful ARM_SWAP, ARM_SWAP_SPARE or ARM_BG_SWAP DONE
+/* Hint after a successful anonymous DONE (both DONEs for ARM_SWAP_FILE)
  * with (pageout & ~reclaimed) != 0. REFRESH, RESYNC, ENTER, ARM*, DRAIN
- * and revocation end it. For ARM_SWAP_SPARE a malformed subset rejected
+ * and revocation end it. For ARM_SWAP_SPARE and ARM_SWAP_FILE, a subset rejected
  * with -EINVAL leaves the DRAIN opportunity open. The kernel checks
  * the live receipt and its expiry at submission. */
 bool up_ring_can_drain(const struct up_ring_client *r);
@@ -270,7 +286,7 @@ int up_ring_drain_enter(struct up_ring_client *r, struct up_mglru_result *res_ou
 			int *done_status_out);
 
 /* Validate an anonymous request (slots 0..8191), stage one SQ command,
- * and execute up_ring_drain_enter(). During the ARM_SWAP_SPARE window
+ * and execute up_ring_drain_enter(). For ARM_SWAP_SPARE and ARM_SWAP_FILE
  * reject an invalid subset locally before publishing any SQ entry. */
 int up_ring_drain(struct up_ring_client *r, const struct up_mglru_apply *req,
 		  struct up_mglru_result *res_out, int *done_status_out);
@@ -278,9 +294,9 @@ int up_ring_drain(struct up_ring_client *r, const struct up_mglru_apply *req,
 /* Non-blocking check for UP_RING_DONE while armed (never calls REFRESH).
  * - If DONE is in CQ: consumes it, sets *got_done_out=true, populates
  *   *res_out and *done_status_out, and returns 0. Only the last DONE
- *   of a file run clears armed state. Only a successful final DONE may
- *   carry a nonzero res_out->spare_slot. In that case all mask bits at
- *   index 31 describe the spare, including recent. The same rule applies
+ *   of a file run or pair clears armed state. A full successful DONE can
+ *   report an accepted spare in res_out->spare_slot. In that case all
+ *   mask bits at index 31 describe the spare, including recent. The same rule applies
  *   to a DONE returned through up_ring_cancel().
  * - If CQ is empty and poll reports POLLHUP/POLLERR: latches revoked while
  *   keeping armed=true (*got_done_out=false) and returns -ESTALE so the caller
