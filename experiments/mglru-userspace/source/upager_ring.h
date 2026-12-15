@@ -61,6 +61,7 @@ struct up_ring_ops {
 	int (*replace_run)(void *priv, const struct up_ring_run_replace *req);
 	int (*replace_trim)(void *priv, const struct up_ring_run_replace *req);
 	int (*cool_run)(void *priv, struct up_ring_run_cool *out);
+	int (*replace_spare)(void *priv, const struct up_ring_run_spare *req);
 };
 
 struct up_ring_stats {
@@ -211,6 +212,13 @@ int up_ring_replace_run(struct up_ring_client *r,
 int up_ring_replace_trim(struct up_ring_client *r,
 			 const struct up_mglru_apply *reqs, uint32_t nr);
 
+/* Replace a full suffix and reserve one distinct absolute file slot for
+ * the final command's last entry. Any successful replacement supersedes
+ * the previous reserve. Failures leave the accepted commands and reserve
+ * intact. COOL is unavailable at a cursor replaced with a spare. */
+int up_ring_replace_spare(struct up_ring_client *r,
+			  const struct up_mglru_apply *reqs, uint32_t nr, uint16_t slot);
+
 /* After successful replace_run, start one observation at the same cursor
  * with at least two full commands pending. Only unselected file slots
  * can be marked. A dispatched ioctl may have cleared young bits even on
@@ -254,7 +262,10 @@ int up_ring_drain(struct up_ring_client *r, const struct up_mglru_apply *req,
 /* Non-blocking check for UP_RING_DONE while armed (never calls REFRESH).
  * - If DONE is in CQ: consumes it, sets *got_done_out=true, populates
  *   *res_out and *done_status_out, and returns 0. Only the last DONE
- *   of a file run clears armed state.
+ *   of a file run clears armed state. Only a successful final DONE may
+ *   carry a nonzero res_out->spare_slot. In that case all mask bits at
+ *   index 31 describe the spare, including recent. The same rule applies
+ *   to a DONE returned through up_ring_cancel().
  * - If CQ is empty and poll reports POLLHUP/POLLERR: latches revoked while
  *   keeping armed=true (*got_done_out=false) and returns -ESTALE so the caller
  *   can still issue UP_RING_CANCEL or wait boundedly for an in-flight DONE.

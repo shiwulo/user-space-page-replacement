@@ -946,7 +946,7 @@ static struct upm_vec *replace_file_run(const struct upm_vec *v, const struct up
 					uint32_t batches, const uint64_t *cold,
 					const uint64_t *cooled, uint32_t words, uint64_t seed,
 					struct upm_pick *next, struct upm_select_info *info,
-					enum replace_mode mode)
+					enum replace_mode mode, struct upm_pick *spare)
 {
 	struct upm_vec *copy;
 	uint32_t i, batch, count, n = 0, extra = 0;
@@ -964,7 +964,7 @@ static struct upm_vec *replace_file_run(const struct upm_vec *v, const struct up
 		return NULL;
 	}
 	for (i = 0; i < count; i++)
-		if (old + i == next || next + i == old)
+		if (old + i == next || next + i == old || spare == old + i || spare == next + i)
 			return NULL;
 	copy = clone_vec(v);
 	if (!copy) {
@@ -1050,6 +1050,8 @@ static struct upm_vec *replace_file_run(const struct upm_vec *v, const struct up
 			nominate(copy, copy->scratch[i], seq, &next[i]);
 		draw->status = UPM_OK;
 	}
+	if (spare)
+		*spare = (struct upm_pick){ 0 };
 	if (n < count && extra) {
 		struct upm_select_info *last = &info[batches - 1];
 		struct entry **items = copy->scratch + (copy->cfg.capacity - extra);
@@ -1067,6 +1069,17 @@ static struct upm_vec *replace_file_run(const struct upm_vec *v, const struct up
 			nominate(copy, items[i], seq, &next[n + i]);
 		}
 		last->picked += take;
+		/* Only a one-page deficit admits a spare. Rank the remaining
+		 * cooled group afresh, excluding the primary and preserving
+		 * the primary's tie statistics and the command size.
+		 */
+		if (spare && count - n == 1 && extra > 1) {
+			struct upm_select_info tie = { 0 };
+
+			order_candidates(items + 1, extra - 1, 1, seed + batches, &tie);
+			items[1]->eligible = 1;
+			nominate(copy, items[1], seq, spare);
+		}
 	}
 	return copy;
 discard:
@@ -1079,7 +1092,8 @@ struct upm_vec *upm_replace_file_run(const struct upm_vec *v, const struct upm_p
 				     uint64_t seed, struct upm_pick *next,
 				     struct upm_select_info *info)
 {
-	return replace_file_run(v, old, batches, cold, NULL, words, seed, next, info, REPLACE_FULL);
+	return replace_file_run(v, old, batches, cold, NULL, words, seed, next, info,
+				REPLACE_FULL, NULL);
 }
 
 struct upm_vec *upm_replace_file_trim(const struct upm_vec *v, const struct upm_pick *old,
@@ -1087,7 +1101,8 @@ struct upm_vec *upm_replace_file_trim(const struct upm_vec *v, const struct upm_
 				      uint64_t seed, struct upm_pick *next,
 				      struct upm_select_info *info)
 {
-	return replace_file_run(v, old, batches, cold, NULL, words, seed, next, info, REPLACE_TRIM);
+	return replace_file_run(v, old, batches, cold, NULL, words, seed, next, info,
+				REPLACE_TRIM, NULL);
 }
 
 struct upm_vec *upm_replace_file_cooled(const struct upm_vec *v, const struct upm_pick *old,
@@ -1095,7 +1110,23 @@ struct upm_vec *upm_replace_file_cooled(const struct upm_vec *v, const struct up
 					const uint64_t *cooled, uint32_t words, uint64_t seed,
 					struct upm_pick *next, struct upm_select_info *info)
 {
-	return replace_file_run(v, old, batches, cold, cooled, words, seed, next, info, REPLACE_COOLED);
+	return replace_file_run(v, old, batches, cold, cooled, words, seed, next, info,
+				REPLACE_COOLED, NULL);
+}
+
+struct upm_vec *upm_replace_file_spare(const struct upm_vec *v, const struct upm_pick *old,
+				       uint32_t batches, const uint64_t *cold,
+				       const uint64_t *cooled, uint32_t words, uint64_t seed,
+				       struct upm_pick *next, struct upm_select_info *info,
+				       struct upm_pick *spare)
+{
+	if (!spare) {
+		if (info)
+			info->status = UPM_E_INVAL;
+		return NULL;
+	}
+	return replace_file_run(v, old, batches, cold, cooled, words, seed, next, info,
+				REPLACE_COOLED, spare);
 }
 
 struct upm_vec *upm_replace_file(const struct upm_vec *v,

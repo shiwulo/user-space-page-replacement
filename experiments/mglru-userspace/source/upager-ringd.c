@@ -20,6 +20,8 @@
  * cannot fill the entire suffix. A shortened run is never revised again.
  * --cool-ms starts an optional PTE observation after the first replacement.
  * A later PEEK can supply cooled alternatives strictly for the missing tail.
+ * --spare-last 1 can add an alternative for the final cooled primary.
+ * Only DONE decides whether that extra nomination was used.
  * No stdin prompt.  Attaches to an inherited ring_fd opened by the non-root
  * memcg owner after ENABLE.  Uses timerfd + select() to refresh delta state,
  * feeds anon & file observations into user-space MGLRU (window=4), pre-arms
@@ -93,6 +95,7 @@ struct rd_cfg {
 	uint32_t replace_rounds;
 	uint32_t cool_ms;
 	bool trim_last;
+	bool spare_last;
 	uint32_t tie_seed;
 	uint32_t offer_ms;
 	uint64_t start_ns;
@@ -137,6 +140,7 @@ struct rd_ctx {
 	uint32_t npicks;
 	/* FIFO of still-selected cookies. A file run shares one deadline. */
 	struct upm_pick picks[RD_MAX_PICKS];
+	struct upm_pick spare;	/* Separate from the FIFO until a confirmed switch. */
 	uint32_t run_count, run_index, run_size[UP_RING_FILE_RUN_MAX];
 	uint32_t cancel_busy_retries;
 	uint32_t unsettled_picks;
@@ -271,6 +275,8 @@ static int set_timer_ms(int tfd, uint64_t first_ns, uint32_t period_ms)
 
 static bool rd_grid_valid(const struct rd_cfg *cfg)
 {
+	if (cfg->spare_last && !cfg->cool_ms)
+		return false;
 	if (cfg->cool_ms && (!cfg->trim_last || cfg->replace_rounds != 2 ||
 	    cfg->cool_ms < cfg->interval_ms || cfg->cool_ms > cfg->replace_ms))
 		return false;
@@ -547,6 +553,7 @@ static int rd_reset_mglru(struct rd_ctx *c)
 	c->v = n;
 	memset(c->last_refs, 0, sizeof(c->last_refs));
 	c->npicks = 0;
+	c->spare = (struct upm_pick){ 0 };
 	c->drain_count = 0;
 	c->drain_pending = false;
 	c->epochs_since_reset = 0;
@@ -600,8 +607,42 @@ static const char *done_status_name(int code)
 	return "error";
 }
 
-static void settle_done(struct rd_ctx *c, const struct up_mglru_result *res,
-			int done_code, const char *reason, FILE *out)
+static void rd_fail_unsettled(struct rd_ctx *c, int err_code, const char *reason, FILE *out);
+
+static int rd_settle_spare(struct rd_ctx *c, const struct up_mglru_result *res,
+			   int done_code, FILE *out)
+{
+	bool last = c->run_index + 1 == c->run_count;
+	bool used = res->spare_slot != 0;
+	struct upm_pick *primary = &c->picks[UP_MGLRU_BATCH - 1];
+	uint64_t cookie;
+
+	if (used && (done_code || !last || res->spare_slot != c->spare.cookie))
+		return -EPROTO;
+	if (!last || !c->spare.nr_pages)
+		return 0;
+	if (c->npicks != UP_MGLRU_BATCH || c->run_size[c->run_index] != UP_MGLRU_BATCH)
+		return -EPROTO;
+	cookie = primary->cookie;
+	if (used) {
+		/* Bit 31 belongs entirely to the spare. The switch itself is
+		 * the evidence that the primary failed its final young check.
+		 */
+		if (upm_reject(c->v, cookie, UPM_REJ_ACTIVATED) != UPM_OK)
+			return -EPROTO;
+		c->rejected_total++;
+		*primary = c->spare;
+	} else if (upm_withdraw(c->v, c->spare.cookie) != UPM_OK) {
+		return -EPROTO;
+	}
+	fprintf(out, "SPARE primary=%" PRIu64 " spare=%" PRIu64 " used=%u\n",
+		cookie, c->spare.cookie, (unsigned)used);
+	c->spare = (struct upm_pick){ 0 };
+	return 0;
+}
+
+static int settle_done(struct rd_ctx *c, const struct up_mglru_result *res,
+		       int done_code, const char *reason, FILE *out)
 {
 	uint32_t total_picks = c->run_size[c->run_index];
 	uint32_t valid_mask = total_picks == 32U ? 0xffffffffU :
@@ -617,6 +658,10 @@ static void settle_done(struct rd_ctx *c, const struct up_mglru_result *res,
 			   c->cfg.drain_enabled);
 	char slots[512];
 
+	if (rd_settle_spare(c, res, done_code, out)) {
+		rd_fail_unsettled(c, -EPROTO, "spare", out);
+		return -1;
+	}
 	fmt_slots(slots, sizeof(slots), c->picks, total_picks);
 	c->drain_count = 0;
 	c->drain_pending = false;
@@ -696,7 +741,7 @@ static void settle_done(struct rd_ctx *c, const struct up_mglru_result *res,
 			c->replace_at_ns = c->next_replace_ns;
 			c->next_replace_ns = 0;
 		}
-		return;
+		return 0;
 	}
 	c->armed = false;
 	c->ring_poll_muted = false;
@@ -715,6 +760,7 @@ static void settle_done(struct rd_ctx *c, const struct up_mglru_result *res,
 			c->drain_charge_confirmed = confirmed;
 		}
 	}
+	return 0;
 }
 
 /* Execute one-shot UP_RING_DRAIN on c->drain_picks[0..drain_count-1] and settle
@@ -827,8 +873,6 @@ static void rd_cancel_pending_drain(struct rd_ctx *c, FILE *out)
 		c->drain_charge_confirmed, d_cnt, rejected);
 	fflush(out);
 }
-
-static void rd_fail_unsettled(struct rd_ctx *c, int err_code, const char *reason, FILE *out);
 
 /* Keep the per-command MGLRU decisions in FIFO order. Never age between
  * calls: ST_SELECTED keeps the earlier nominations out of subsequent scans. */
@@ -1341,6 +1385,14 @@ static void rd_fail_unsettled(struct rd_ctx *c, int err_code, const char *reason
 
 	if (c->unsettled_reported)
 		return;
+	/* No trustworthy final result. Keep the original FIFO unresolved,
+	 * drop the auxiliary selection, and never claim a switch or credit.
+	 */
+	if (c->spare.nr_pages) {
+		if (upm_withdraw(c->v, c->spare.cookie) != UPM_OK)
+			c->confirm_errors++;
+		c->spare = (struct upm_pick){ 0 };
+	}
 	fmt_slots(slots, sizeof(slots), c->picks, c->npicks);
 	fprintf(out, "UNSETTLED status=error errno=%d epoch=%" PRIu64 " count=%u slots=%s "
 		"retries=%u reason=%s\n",
@@ -1448,6 +1500,7 @@ static void rd_replace(struct rd_ctx *c, FILE *out)
 	struct up_mglru_apply req[UP_RING_FILE_RUN_MAX] = { 0 };
 	struct up_ring_run_peek query;
 	struct upm_pick next[RD_MAX_PICKS];
+	struct upm_pick spare = { 0 };
 	struct upm_select_info si[UP_RING_FILE_RUN_MAX] = { 0 };
 	uint32_t pending = c->run_count - c->run_index;
 	uint32_t selected = 0;
@@ -1496,8 +1549,12 @@ static void rd_replace(struct rd_ctx *c, FILE *out)
 			cooled[i] = c->cool_eligible[i] & cold[i];
 			available += __builtin_popcountll(cooled[i]);
 		}
-		copy = upm_replace_file_cooled(c->v, c->picks, pending, cold, cooled,
-					       RD_SLOTS / 64, seed, next, si);
+		if (c->cfg.spare_last && c->replace_attempts == 2)
+			copy = upm_replace_file_spare(c->v, c->picks, pending, cold, cooled,
+						      RD_SLOTS / 64, seed, next, si, &spare);
+		else
+			copy = upm_replace_file_cooled(c->v, c->picks, pending, cold, cooled,
+						       RD_SLOTS / 64, seed, next, si);
 	} else if (c->cfg.trim_last)
 		copy = upm_replace_file_trim(c->v, c->picks, pending, cold,
 					     RD_SLOTS / 64, seed, next, si);
@@ -1509,7 +1566,6 @@ static void rd_replace(struct rd_ctx *c, FILE *out)
 		     si[0].status == UPM_E_NOMEM ? -ENOMEM : -EINVAL;
 		goto report;
 	}
-	c->draws += pending;
 	for (uint32_t n = 0; n < pending; n++) {
 		req[n].seq = c->armed_seq;
 		req[n].count = si[n].picked;
@@ -1519,15 +1575,20 @@ static void rd_replace(struct rd_ctx *c, FILE *out)
 	fmt_slots(slots, sizeof(slots), next, selected);
 	if (mono_ns() >= c->arm_deadline_ns)
 		rc = -ETIMEDOUT;
+	else if (spare.nr_pages)
+		rc = up_ring_replace_spare(c->ring, req, pending, (uint16_t)spare.cookie);
 	else if (c->cfg.trim_last && selected < c->npicks)
 		rc = up_ring_replace_trim(c->ring, req, pending);
 	else if (rd_file_run(c))
 		rc = up_ring_replace_run(c->ring, req, pending);
 	else
 		rc = up_ring_replace(c->ring, req);
+	if (!c->cfg.spare_last || !rc)
+		c->draws += pending + !!spare.nr_pages;
 	if (!rc) {
 		upm_destroy(c->v);
 		c->v = copy;
+		c->spare = spare;
 		if (selected > si[0].scanned)
 			added = selected - si[0].scanned;
 		if (selected < c->npicks) {
@@ -1550,6 +1611,9 @@ report:
 		fprintf(out, " window_ns=%" PRIu64 " cooled=%u added=%u", window_ns,
 			available, added);
 		rd_cool_mask(c, out, cooled);
+		if (c->cfg.spare_last)
+			fprintf(out, " spare=%" PRIu64 " spare_seed=%" PRIu64,
+				c->spare.cookie, c->spare.nr_pages ? seed + pending : UINT64_C(0));
 	}
 	fputc('\n', out);
 	if (!rc && c->cfg.cool_ms && c->replace_attempts == 1 && c->next_replace_ns &&
@@ -1613,7 +1677,8 @@ static int rd_step_armed(struct rd_ctx *c, bool ring_ready, bool timer_ready, FI
 				return -1;
 			}
 		}
-		settle_done(c, &res, code, rd_done_reason(c, code, false), out);
+		if (settle_done(c, &res, code, rd_done_reason(c, code, false), out))
+			return -1;
 		if (!c->armed)
 			return rd_after_armed_settled(c, code, out);
 		progressed = true;
@@ -1655,7 +1720,8 @@ static int rd_disarm_for_shutdown(struct rd_ctx *c, FILE *out)
 				return -1;
 			}
 		}
-		settle_done(c, &res, code, rd_done_reason(c, code, true), out);
+		if (settle_done(c, &res, code, rd_done_reason(c, code, true), out))
+			return -1;
 	}
 	rd_cancel_pending_drain(c, out);
 	return 0;
@@ -1692,6 +1758,8 @@ static int rd_run_loop(struct rd_ctx *c, FILE *out)
 			fputs(" trim_last=1", out);
 		if (c->cfg.cool_ms)
 			fprintf(out, " cool_ms=%u", c->cfg.cool_ms);
+		if (c->cfg.spare_last)
+			fputs(" spare_last=1", out);
 		fputc('\n', out);
 	} else {
 		fprintf(out, "READY status=ok window=%u ring_fd=%d interval_ms=%u hold_ms=%u "
@@ -1883,6 +1951,7 @@ static int usage_err(FILE *out)
 		"[--max-dones K] [--mode file|anon|bg|bg-anon] [--drain-ms 0..9000] "
 		"[--file-batches 1..4] [--tie-seed 0..4294967295] [--renew-on-timeout 1] "
 		"[--replace-ms 1..8999] [--replace-rounds 2..4] [--trim-last 1] "
+		"[--cool-ms 1..8999] [--spare-last 1] "
 		"[--offer-ms 8000..60000 --start-ns N] "
 		"[--access-feed disabled|auto|all-loads|host-linux|host-shadow|host-protect]\n");
 	fflush(out);
@@ -1946,6 +2015,10 @@ static int rd_parse_cli(int argc, const char *const *argv, struct rd_cfg *cfg_ou
 			if (cfg.trim_last || strcmp(argv[i + 1], "1"))
 				return usage_err(out);
 			cfg.trim_last = true;
+		} else if (!strcmp(argv[i], "--spare-last")) {
+			if (cfg.spare_last || strcmp(argv[i + 1], "1"))
+				return usage_err(out);
+			cfg.spare_last = true;
 		} else if (!strcmp(argv[i], "--offer-ms")) {
 			if (cfg.offer_ms || parse_u32(argv[i + 1], 8000, 60000, &cfg.offer_ms) ||
 			    cfg.offer_ms % 1000)

@@ -907,7 +907,7 @@ static void test_replace_file_cooled(void)
 {
 	enum { base = 8192, words = (base + 256) / 64 };
 	struct upm_vec *v = mk(4, 256, 128), *stage, *trim, *copy;
-	struct upm_pick old[128] = { 0 }, first[96], ordinary[64], next[64];
+	struct upm_pick old[128] = { 0 }, first[96], ordinary[64], next[64], spare;
 	struct upm_select_info si[4];
 	struct upm_page_info pi;
 	uint64_t cold[words] = { [130] = UINT64_MAX, [131] = UINT64_MAX };
@@ -988,6 +988,44 @@ static void test_replace_file_cooled(void)
 		CHECK(upm_selfcheck(copy) == 0);
 	}
 	upm_destroy(copy);
+	/* With exactly one hole, seed 23 fills the command as before. Seed
+	 * 24 draws from the other 14 eligible cookies in canonical order.
+	 */
+	CHECK(!upm_replace_file_spare(stage, first + 32, 2, cold, cooled, words, 22,
+				      next, si, NULL) && si->status == UPM_E_INVAL);
+	CHECK(!upm_replace_file_spare(stage, first + 32, 2, cold, cooled, words, 22,
+				      next, si, next + 63) && si->status == UPM_E_INVAL);
+	CHECK(!upm_replace_file_spare(stage, first + 32, 2, cold, cooled, words, 22,
+				      next, si, first + 33) && si->status == UPM_E_INVAL);
+	copy = upm_replace_file_spare(stage, first + 32, 2, cold, cooled, words, 22,
+				       next, si, &spare);
+	CHECK(copy && spare.nr_pages == 1 && spare.cookie == base + 12 && !spare.seq &&
+	      spare.type == UPM_FILE && !spare.tier);
+	if (copy) {
+		CHECK(si[1].picked == 32 && si[1].tie_size == 15 && si[1].tie_drawn == 1);
+		CHECK(next[63].cookie == base + 1 && upm_selected_count(copy) == 65);
+		for (i = 0; i < 63; i++)
+			CHECK(next[i].cookie == ordinary[i].cookie && next[i].cookie != spare.cookie);
+		CHECK(upm_page_info(copy, spare.cookie, &pi) == UPM_OK && pi.selected && pi.eligible);
+		CHECK(upm_page_info(stage, spare.cookie, &pi) == UPM_OK && !pi.selected && !pi.eligible);
+		CHECK(!upm_selfcheck(copy) && upm_get_stats(copy)->selected == 289);
+		CHECK(!upm_withdraw(copy, spare.cookie) && upm_selected_count(copy) == 64);
+		CHECK(!upm_page_info(copy, spare.cookie, &pi) && !pi.selected && !pi.eligible);
+		for (i = 0; i < 64; i++)
+			CHECK(!upm_confirm(copy, next[i].cookie));
+		CHECK(!upm_selected_count(copy) && !upm_selfcheck(copy));
+	}
+	upm_destroy(copy);
+	/* Two ordinary holes still fill two primaries. No spare is staged. */
+	uint64_t saved = cold[131];
+
+	cold[131] &= saved - 1;
+	copy = upm_replace_file_spare(stage, first + 32, 2, cold, cooled, words, 22,
+				       next, si, &spare);
+	CHECK(copy && si[0].scanned == 62 && si[1].picked == 32 && !spare.nr_pages &&
+	      upm_selected_count(copy) == 64 && !upm_selfcheck(copy));
+	upm_destroy(copy);
+	cold[131] = saved;
 	/* Slot 2 was nominated in the initial run but superseded before
 	 * claim. A later observation can admit it, unlike a consumed slot.
 	 */
@@ -997,6 +1035,12 @@ static void test_replace_file_cooled(void)
 	cooled[128] = UINT64_C(1) << 2;
 	copy = upm_replace_file_cooled(stage, first + 32, 2, cold, cooled, words, 22, next, si);
 	CHECK(copy && si[1].picked == 32 && !si[1].tie_drawn && next[63].cookie == base + 2);
+	upm_destroy(copy);
+	spare.nr_pages = 1;
+	copy = upm_replace_file_spare(stage, first + 32, 2, cold, cooled, words, 22,
+				       next, si, &spare);
+	CHECK(copy && !spare.nr_pages && !spare.cookie && next[63].cookie == base + 2 &&
+	      si[1].picked == 32 && upm_selected_count(copy) == 64 && !upm_selfcheck(copy));
 	upm_destroy(copy);
 	upm_destroy(trim);
 	CHECK(upm_selected_count(stage) == 64 && upm_hist_evicted(stage, 0, UPM_FILE, 0) == 64 &&

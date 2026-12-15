@@ -244,6 +244,17 @@ struct upm_vec *upm_replace_file_cooled(const struct upm_vec *v, const struct up
 					uint32_t batches, const uint64_t *cold,
 					const uint64_t *cooled, uint32_t words, uint64_t seed,
 					struct upm_pick *next, struct upm_select_info *info);
+/* Same staged picks as cooled. If exactly one ordinary slot is missing
+ * and a second cooled page qualifies, select it separately at seed+batches.
+ * On success spare->nr_pages is one if selected, zero otherwise. The
+ * caller must withdraw an unused spare or settle it instead of the last
+ * primary after rejecting that primary. spare must not alias old or next.
+ */
+struct upm_vec *upm_replace_file_spare(const struct upm_vec *v, const struct upm_pick *old,
+				       uint32_t batches, const uint64_t *cold,
+				       const uint64_t *cooled, uint32_t words, uint64_t seed,
+				       struct upm_pick *next, struct upm_select_info *info,
+				       struct upm_pick *spare);
 /* Single-batch form of upm_replace_file_run(). */
 struct upm_vec *upm_replace_file(const struct upm_vec *v,
 				 const struct upm_pick old[UPM_REPLACE_PAGES],

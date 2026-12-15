@@ -35,6 +35,7 @@ struct up_ring_client {
 	bool discard_pending;
 	enum up_arm_flavor arm_flavor;
 	uint32_t run_count, run_index;
+	uint16_t spare_slot;
 	bool run_replaced, cool_requested;
 	/* ARM releases SQ storage before the corresponding DONEs arrive. */
 	struct up_mglru_apply armed_req[UP_RING_FILE_RUN_MAX];
@@ -433,9 +434,17 @@ static int consume_done_event(struct up_ring_client *r, const struct up_mglru_ap
 	struct up_ring_event ev = r->cq->event[r->cq_head & (UP_RING_CQ_SIZE - 1U)];
 	uint32_t i, valid_mask;
 
-	if (ev.op != UP_RING_DONE || ev.reserved != 0 ||
+	if (ev.op != UP_RING_DONE ||
 	    ev.seq != req->seq || ev.done.count != req->count ||
 	    !ev.done.count || ev.done.count > UP_MGLRU_BATCH) {
+		r->st.proto_errors++;
+		return -EPROTO;
+	}
+	/* This header word remains reserved everywhere except the final
+	 * successful full command of a run with this exact spare accepted. */
+	if (ev.spare_slot && (r->arm_flavor != UPR_ARM_FILE_RUN ||
+	    r->run_index + 1 != r->run_count || ev.done.status ||
+	    ev.done.count != UP_MGLRU_BATCH || ev.spare_slot != r->spare_slot)) {
 		r->st.proto_errors++;
 		return -EPROTO;
 	}
@@ -467,7 +476,8 @@ static int consume_done_event(struct up_ring_client *r, const struct up_mglru_ap
 		 * an unchanged slot emits no event. Hide it until the next
 		 * inventory, which must be consecutive or a full rebuild. */
 		for (i = 0; i < req->count; i++) {
-			uint16_t slot = req->slot[i];
+			uint16_t slot = ev.spare_slot && i == UP_MGLRU_BATCH - 1 ?
+					ev.spare_slot : req->slot[i];
 
 			if (!(ev.done.reclaimed & (1U << i)) || !r->slot_pa[slot])
 				continue;
@@ -492,6 +502,7 @@ static int consume_done_event(struct up_ring_client *r, const struct up_mglru_ap
 	memset(res_out, 0, sizeof(*res_out));
 	res_out->seq = ev.seq;
 	res_out->count = ev.done.count;
+	res_out->spare_slot = ev.spare_slot;
 	if (ev.done.status == 0) {
 		res_out->isolated = ev.done.isolated;
 		res_out->pageout = ev.done.pageout;
@@ -1248,8 +1259,26 @@ int up_ring_arm(struct up_ring_client *r, const struct up_mglru_apply *req)
 	return arm_common(r, req, UPR_ARM_FILE);
 }
 
+static int validate_file_slot(const struct up_ring_client *r, uint8_t *seen, uint16_t slot)
+{
+	uint32_t idx = slot - UP_MGLRU_PAGES;
+	uint8_t bit = (uint8_t)(1U << (idx % 8U));
+	uint16_t st;
+
+	if (slot < UP_MGLRU_PAGES)
+		return -EOPNOTSUPP;
+	if (idx >= r->epoch.pages[1] || (seen[idx / 8U] & bit))
+		return -EINVAL;
+	st = r->epoch.state[1][idx];
+	if (!(st & UP_MGLRU_PRESENT) || !(st & UP_MGLRU_ELIGIBLE) ||
+	    (st & (UP_MGLRU_SWAPPED | UP_MGLRU_WRITEBACK | UP_MGLRU_UNSUPPORTED)))
+		return -EINVAL;
+	seen[idx / 8U] |= bit;
+	return 0;
+}
+
 static int validate_file_run(const struct up_ring_client *r,
-			     const struct up_mglru_apply *reqs, uint32_t nr)
+			     const struct up_mglru_apply *reqs, uint32_t nr, uint16_t spare)
 {
 	uint8_t seen[(UP_MGLRU_PAGES + 7U) / 8U] = { 0 };
 	uint32_t i, n;
@@ -1265,20 +1294,12 @@ static int validate_file_run(const struct up_ring_client *r,
 		if (!req->seq || req->seq != r->epoch.seq)
 			return -ESTALE;
 		for (i = 0; i < req->count; i++) {
-			uint32_t idx = req->slot[i] - UP_MGLRU_PAGES;
-			uint8_t bit = (uint8_t)(1U << (idx % 8U));
-			uint16_t st;
-
-			if (idx >= r->epoch.pages[1] || (seen[idx / 8U] & bit))
-				return -EINVAL;
-			st = r->epoch.state[1][idx];
-			if (!(st & UP_MGLRU_PRESENT) || !(st & UP_MGLRU_ELIGIBLE) ||
-			    (st & (UP_MGLRU_SWAPPED | UP_MGLRU_WRITEBACK | UP_MGLRU_UNSUPPORTED)))
-				return -EINVAL;
-			seen[idx / 8U] |= bit;
+			rc = validate_file_slot(r, seen, req->slot[i]);
+			if (rc)
+				return rc;
 		}
 	}
-	return 0;
+	return spare ? validate_file_slot(r, seen, spare) : 0;
 }
 
 /* The kernel serializes this decision against claim. Even a queued DONE
@@ -1334,7 +1355,7 @@ int up_ring_replace(struct up_ring_client *r, const struct up_mglru_apply *req)
 		return -ESTALE;
 	if (next.count != r->armed_req[0].count)
 		return -EINVAL;
-	rc = r->have_epoch ? validate_file_run(r, &next, 1) : validate_apply_class(&next, false);
+	rc = r->have_epoch ? validate_file_run(r, &next, 1, 0) : validate_apply_class(&next, false);
 	if (rc)
 		return rc;
 	if (r->custom_ops) {
@@ -1386,7 +1407,7 @@ int up_ring_arm_file_run(struct up_ring_client *r,
 		return -EBUSY;
 	commands = r->armed_req;
 	memcpy(commands, reqs, nr * sizeof(*commands));
-	rc = validate_file_run(r, commands, nr);
+	rc = validate_file_run(r, commands, nr, 0);
 	if (rc)
 		return rc;
 
@@ -1397,6 +1418,7 @@ int up_ring_arm_file_run(struct up_ring_client *r,
 		r->sq->cmd[(head + i) & (UP_RING_SQ_SIZE - 1U)] = commands[i];
 	r->run_count = nr;
 	r->run_index = 0;
+	r->spare_slot = 0;
 	r->run_replaced = r->cool_requested = false;
 	r->sq_tail += nr;
 	store_rel_u32(&r->sq->tail, r->sq_tail);
@@ -1476,9 +1498,10 @@ int up_ring_peek_run(struct up_ring_client *r, struct up_ring_run_peek *out)
 }
 
 static int replace_run(struct up_ring_client *r, const struct up_mglru_apply *reqs,
-		       uint32_t nr, bool trim)
+		       uint32_t nr, bool trim, uint16_t spare)
 {
-	struct up_ring_run_replace next = { 0 };
+	struct up_ring_run_spare update = { .slot = spare };
+	struct up_ring_run_replace *next = &update.run;
 	uint32_t i, index;
 	int rc = pending_file_run(r);
 
@@ -1487,54 +1510,70 @@ static int replace_run(struct up_ring_client *r, const struct up_mglru_apply *re
 	index = r->run_index;
 	if (!reqs || nr != r->run_count - index)
 		return -EINVAL;
-	next.index = index;
-	next.batches = r->run_count;
+	next->index = index;
+	next->batches = r->run_count;
 	/* Validate disjointness over the whole run, including all slots of
 	 * completed commands, then zero the prefix for the absolute ABI. */
-	memcpy(next.cmd, r->armed_req, index * sizeof(*reqs));
-	memcpy(next.cmd + index, reqs, nr * sizeof(*reqs));
-	for (i = index; i < next.batches; i++) {
-		if (next.cmd[i].seq != r->armed_req[i].seq)
+	memcpy(next->cmd, r->armed_req, index * sizeof(*reqs));
+	memcpy(next->cmd + index, reqs, nr * sizeof(*reqs));
+	for (i = index; i < next->batches; i++) {
+		if (next->cmd[i].seq != r->armed_req[i].seq)
 			return -ESTALE;
-		if (trim && r->armed_req[i].count != UP_MGLRU_BATCH)
+		if ((trim || spare) && r->armed_req[i].count != UP_MGLRU_BATCH)
 			return -EINVAL;
 		/* validate_file_run bounds the final count and checks padding. */
-		if ((!trim || i + 1 < next.batches) && next.cmd[i].count != r->armed_req[i].count)
+		if ((!trim || i + 1 < next->batches) && next->cmd[i].count != r->armed_req[i].count)
 			return -EINVAL;
 	}
-	rc = validate_file_run(r, next.cmd, next.batches);
+	rc = validate_file_run(r, next->cmd, next->batches, spare);
 	if (rc)
 		return rc;
-	memset(next.cmd, 0, index * sizeof(*reqs));
-	if (r->custom_ops) {
+	memset(next->cmd, 0, index * sizeof(*reqs));
+	if (r->custom_ops && spare) {
+		if (!r->ops.replace_spare)
+			return -ENOTTY;
+		rc = r->ops.replace_spare(r->ops.priv, &update);
+	} else if (r->custom_ops) {
 		int (*op)(void *, const struct up_ring_run_replace *) =
 			trim ? r->ops.replace_trim : r->ops.replace_run;
 
 		if (!op)
 			return -ENOTTY;
-		rc = op(r->ops.priv, &next);
+		rc = op(r->ops.priv, next);
 	} else {
-		rc = ioctl(r->fd, trim ? UP_RING_REPLACE_TRIM : UP_RING_REPLACE_RUN, &next);
+		if (spare)
+			rc = ioctl(r->fd, UP_RING_REPLACE_SPARE, &update);
+		else
+			rc = ioctl(r->fd, trim ? UP_RING_REPLACE_TRIM : UP_RING_REPLACE_RUN, next);
 		if (rc < 0)
 			return neg_errno();
 	}
 	if (rc)
 		return rc < 0 ? rc : -EPROTO;
-	memcpy(r->armed_req + index, next.cmd + index, nr * sizeof(*reqs));
-	r->run_replaced = !trim;
+	memcpy(r->armed_req + index, next->cmd + index, nr * sizeof(*reqs));
+	r->spare_slot = spare;
+	r->run_replaced = !trim && !spare;
 	return 0;
 }
 
 int up_ring_replace_run(struct up_ring_client *r,
 			const struct up_mglru_apply *reqs, uint32_t nr)
 {
-	return replace_run(r, reqs, nr, false);
+	return replace_run(r, reqs, nr, false, 0);
 }
 
 int up_ring_replace_trim(struct up_ring_client *r,
 			 const struct up_mglru_apply *reqs, uint32_t nr)
 {
-	return replace_run(r, reqs, nr, true);
+	return replace_run(r, reqs, nr, true, 0);
+}
+
+int up_ring_replace_spare(struct up_ring_client *r,
+			  const struct up_mglru_apply *reqs, uint32_t nr, uint16_t slot)
+{
+	if (!slot)
+		return -EINVAL;
+	return replace_run(r, reqs, nr, false, slot);
 }
 
 int up_ring_cool_run(struct up_ring_client *r, struct up_ring_run_cool *out)
@@ -1642,6 +1681,7 @@ static int try_consume_armed_done(struct up_ring_client *r,
 		r->run_replaced = r->cool_requested = false;
 		if (++r->run_index < r->run_count)
 			return 0;
+		r->spare_slot = 0;
 	}
 	r->armed = false;
 	r->arm_flavor = UPR_ARM_NONE;

@@ -49,6 +49,8 @@ struct fake_kernel {
 	bool resync_busy;
 	int force_arm_rc;
 	unsigned polls, peeks, replaces, trims, cools;
+	unsigned spares;
+	uint16_t spare_slot;
 	unsigned bad_cursor;
 	bool no_cold, cool_fixture;
 	bool bad_peek_seq;
@@ -380,6 +382,7 @@ static int fk_arm_file_run(void *priv)
 	}
 	k->run_count = nr;
 	k->run_index = 0;
+	k->spare_slot = 0;
 	k->ready = 0;
 	k->job_phase = 1;
 	__atomic_store_n(&k->cq->sq_head, k->bad_ack ? tail - 1U : tail, __ATOMIC_RELEASE);
@@ -621,6 +624,7 @@ static int fk_replace_suffix(struct fake_kernel *k, const struct up_ring_run_rep
 			CHECK(req->cmd[i].count == k->run[i].count);
 		k->run[i] = req->cmd[i];
 	}
+	k->spare_slot = 0;
 	return 0;
 }
 
@@ -632,6 +636,30 @@ static int fk_replace_run(void *priv, const struct up_ring_run_replace *req)
 static int fk_replace_trim(void *priv, const struct up_ring_run_replace *req)
 {
 	return fk_replace_suffix(priv, req, true);
+}
+
+static int fk_replace_spare(void *priv, const struct up_ring_run_spare *req)
+{
+	struct fake_kernel *k = priv;
+	int rc;
+
+	k->spares++;
+	CHECK(!req->reserved && req->slot >= UP_MGLRU_PAGES &&
+	      req->slot - UP_MGLRU_PAGES < k->pages[1]);
+	for (unsigned n = 0; n < k->run_count; n++) {
+		const struct up_mglru_apply *cmd = n < req->run.index ? &k->run[n] : &req->run.cmd[n];
+
+		if (n >= req->run.index && cmd->count != UP_MGLRU_BATCH)
+			return -EINVAL;
+		for (unsigned i = 0; i < cmd->count; i++)
+			if (req->slot == cmd->slot[i])
+				return -EINVAL;
+	}
+	rc = fk_replace_suffix(k, &req->run, false);
+	if (rc)
+		return rc;
+	k->spare_slot = req->slot;
+	return 0;
 }
 
 static int fk_cool_run(void *priv, struct up_ring_run_cool *out)
@@ -683,6 +711,7 @@ static struct up_ring_client *fk_client(struct fake_kernel *k)
 		.replace_run = fk_replace_run,
 		.replace_trim = fk_replace_trim,
 		.cool_run = fk_cool_run,
+		.replace_spare = fk_replace_spare,
 	};
 	int err = -1;
 	struct up_ring_client *r = up_ring_open_custom(k->pfd[0], k->cq, k->sq, &ops, &err);
@@ -1237,6 +1266,7 @@ static void test_arm_cancel_and_attach(void)
 	CHECK(up_ring_peek_run(r, &(struct up_ring_run_peek){ 0 }) == -EOPNOTSUPP);
 	CHECK(up_ring_replace_run(r, &req, 1) == -EOPNOTSUPP);
 	CHECK(up_ring_replace_trim(r, &req, 1) == -EOPNOTSUPP);
+	CHECK(up_ring_replace_spare(r, &req, 1, UP_MGLRU_PAGES + 2) == -EOPNOTSUPP);
 	CHECK(up_ring_cool_run(r, &(struct up_ring_run_cool){ 0 }) == -EOPNOTSUPP);
 	CHECK(up_ring_refresh(r, ep) == -EBUSY);
 	CHECK(up_ring_resync(r, ep) == -EBUSY);
@@ -1258,6 +1288,9 @@ static void test_arm_cancel_and_attach(void)
 	uint32_t head = k.sq->cq_head;
 	struct up_ring_event *event = &k.cq->event[head & (UP_RING_CQ_SIZE - 1U)];
 
+	event->reserved = UP_MGLRU_PAGES + 2;
+	CHECK(up_ring_poll_armed(r, &res, &status, &got_done) == -EPROTO && !got_done);
+	event->reserved = 0;
 	event->seq++;
 	CHECK(up_ring_poll_armed(r, &res, &status, &got_done) == -EPROTO && !got_done);
 	event->seq--;
@@ -1967,6 +2000,7 @@ static void test_run_handoff(void)
 	req[0].slot[0] = UP_MGLRU_PAGES + 127;
 	req[0].slot[31] = UP_MGLRU_PAGES + 126;
 	CHECK(up_ring_replace_run(r, req, 3) == 0 && k.replaces == 1);
+	CHECK(up_ring_replace_spare(r, req, 3, UP_MGLRU_PAGES + 125) == -EINVAL && !k.spares);
 	CHECK(up_ring_cool_run(r, &(struct up_ring_run_cool){ 0 }) == -EINVAL && !k.cools);
 	CHECK(!memcmp(req, k.run, 3 * sizeof(*req)));
 	fk_finish_run(&k, 0);
@@ -2250,6 +2284,196 @@ static void test_cool_run(void)
 	fk_free(&k);
 }
 
+static void test_spare_unavailable(void)
+{
+	struct fake_kernel k;
+	struct up_ring_ops ops = {
+		.refresh = fk_refresh_op, .check_poll = fk_poll_op, .priv = &k,
+		.arm_file_run = fk_arm_file_run, .peek_run = fk_peek_run,
+		.replace_run = fk_replace_run, .cancel = fk_cancel_op,
+	};
+	struct up_mglru_apply req = { .count = 32 };
+	struct up_ring_client *r;
+	struct up_ring_run_peek peek;
+	struct up_mglru_result res;
+	int status, err;
+
+	fk_init(&k);
+	k.pages[1] = 128;
+	for (unsigned i = 0; i <= 32; i++) {
+		k.live_state[1][i] = UP_MGLRU_PRESENT | UP_MGLRU_ELIGIBLE;
+		k.live_pa[UP_MGLRU_PAGES + i] = synth_pa(i + 1);
+		if (i < 32)
+			req.slot[i] = UP_MGLRU_PAGES + i;
+	}
+	k.live_state[1][33] = UP_MGLRU_PRESENT;
+	r = up_ring_open_custom(k.pfd[0], k.cq, k.sq, &ops, &err);
+	CHECK(r && !err && !up_ring_refresh(r, NULL));
+	req.seq = k.ready;
+	CHECK(!up_ring_arm_file_run(r, &req, 1) && !up_ring_peek_run(r, &peek));
+	CHECK(up_ring_replace_spare(r, &req, 1, UP_MGLRU_PAGES + 34) == -EINVAL);
+	CHECK(up_ring_replace_spare(r, &req, 1, UP_MGLRU_PAGES + 33) == -EINVAL);
+	CHECK(up_ring_replace_spare(r, &req, 1, UP_MGLRU_PAGES + 32) == -ENOTTY);
+	CHECK(!k.replaces && up_ring_is_armed(r));
+	CHECK(!up_ring_cancel(r, &res, &status) && status == -ECANCELED && !res.spare_slot);
+	up_ring_close(r);
+	fk_free(&k);
+}
+
+enum spare_case {
+	SPARE_PRIMARY, SPARE_RECLAIM, SPARE_HOT, SPARE_SKIP, SPARE_RENEW,
+	SPARE_DROP, SPARE_TRIM, SPARE_RACE, SPARE_REVOKE, SPARE_CANCEL, SPARE_EXPIRE,
+};
+
+static void test_file_spare(enum spare_case which)
+{
+	struct fake_kernel k;
+	struct up_mglru_apply req[4], alt;
+	struct up_ring_client *r = fk_run_setup(&k, req);
+	struct up_ring_run_peek peek;
+	struct up_mglru_result res;
+	struct up_ring_event *e;
+	uint16_t spare = UP_MGLRU_PAGES + 63, newer = UP_MGLRU_PAGES + 127;
+	uint16_t primary = UP_MGLRU_PAGES + 64, used = 0;
+	uint32_t head, bit = 1U << 31;
+	int status, code = 0;
+	bool got;
+
+	req[1].slot[req[1].count++] = spare;
+	CHECK(!up_ring_arm_file_run(r, req, 2));
+	CHECK(!up_ring_peek_run(r, &peek) && !peek.index);
+	/* The old final page becomes a spare outside the new lists. */
+	req[1].slot[31] = primary;
+	CHECK(up_ring_replace_spare(r, req, 2, 0) == -EINVAL);
+	CHECK(up_ring_replace_spare(r, req, 2, 1) == -EOPNOTSUPP);
+	CHECK(up_ring_replace_spare(r, req, 2, UP_MGLRU_PAGES + 128) == -EINVAL);
+	CHECK(up_ring_replace_spare(r, req, 2, UINT16_MAX) == -EINVAL);
+	CHECK(up_ring_replace_spare(r, req, 2, primary) == -EINVAL);
+	CHECK(up_ring_replace_spare(r, req, 2, req[0].slot[0]) == -EINVAL);
+	CHECK(up_ring_replace_spare(r, req, 1, spare) == -EINVAL);
+	req[1].slot[--req[1].count] = 0;
+	CHECK(up_ring_replace_spare(r, req, 2, spare) == -EINVAL && !k.spares);
+	req[1].slot[req[1].count++] = primary;
+	CHECK(!up_ring_replace_spare(r, req, 2, spare) && k.spares == 1 && k.spare_slot == spare);
+	CHECK(up_ring_cool_run(r, &(struct up_ring_run_cool){ 0 }) == -EINVAL && !k.cools);
+	fk_finish_run(&k, 0);
+	head = k.sq->cq_head;
+	e = &k.cq->event[head & (UP_RING_CQ_SIZE - 1)];
+	e->spare_slot = spare;
+	CHECK(up_ring_poll_armed(r, &res, &status, &got) == -EPROTO && !got);
+	CHECK(k.sq->cq_head == head && up_ring_slot_since(r, k.seq, req[0].slot[31]));
+	e->spare_slot = 0;
+	CHECK(!up_ring_poll_armed(r, &res, &status, &got) && got && !status && !res.spare_slot);
+	CHECK(!up_ring_slot_since(r, k.seq, req[0].slot[31]));
+	CHECK(!up_ring_peek_run(r, &peek) && peek.index == 1);
+	CHECK(up_ring_replace_spare(r, req + 1, 1, req[0].slot[0]) == -EINVAL);
+	CHECK(up_ring_replace_spare(r, req + 1, 1, req[0].slot[31]) == -EINVAL && k.spares == 1);
+
+	alt = req[1];
+	alt.slot[31] = UP_MGLRU_PAGES + 65;
+	switch (which) {
+	case SPARE_RENEW:
+		CHECK(!up_ring_replace_spare(r, &alt, 1, newer) && k.spare_slot == newer);
+		primary = alt.slot[31];
+		used = newer;
+		break;
+	case SPARE_DROP:
+		CHECK(!up_ring_replace_run(r, &alt, 1) && !k.spare_slot);
+		primary = alt.slot[31];
+		break;
+	case SPARE_TRIM:
+		alt.slot[--alt.count] = 0;
+		CHECK(!up_ring_replace_trim(r, &alt, 1) && !k.spare_slot);
+		primary = alt.slot[30];
+		bit = 1U << 30;
+		break;
+	case SPARE_RACE:
+		k.handoff_rc = -ESTALE;
+		CHECK(up_ring_replace_run(r, &alt, 1) == -ESTALE && !up_ring_is_revoked(r));
+		k.handoff_rc = 1;
+		CHECK(up_ring_replace_spare(r, &alt, 1, newer) == -EPROTO);
+		k.handoff_rc = 0;
+		k.job_phase = 2;
+		CHECK(up_ring_replace_spare(r, &alt, 1, newer) == -EBUSY);
+		CHECK(up_ring_cancel(r, &res, &status) == -EBUSY);
+		CHECK(up_ring_is_armed(r) && k.spare_slot == spare);
+		used = spare;
+		break;
+	case SPARE_REVOKE:
+		k.revoked = true;
+		CHECK(up_ring_poll_armed(r, &res, &status, &got) == -ESTALE && !got);
+		CHECK(up_ring_is_revoked(r) && up_ring_is_armed(r));
+		used = spare;
+		break;
+	case SPARE_CANCEL:
+		CHECK(!up_ring_cancel(r, &res, &status) && status == -ECANCELED && !res.spare_slot);
+		CHECK(!up_ring_is_armed(r) && up_ring_slot_since(r, k.seq, spare));
+		goto next_run;
+	case SPARE_EXPIRE:
+		code = -ETIMEDOUT;
+		break;
+	case SPARE_PRIMARY:
+		break;
+	default:
+		used = spare;
+		break;
+	}
+
+	fk_finish_run(&k, code);
+	head = k.sq->cq_head;
+	e = &k.cq->event[head & (UP_RING_CQ_SIZE - 1)];
+	if (which == SPARE_RACE)
+		CHECK(up_ring_replace_spare(r, &alt, 1, newer) == -ENOENT);
+	if (!code) {
+		e->done.isolated |= 1;
+		e->done.reclaimed |= 1;
+	}
+	/* Reject forged, superseded or expired spare headers before
+	 * accounting even the ordinary positions of a completion. */
+	e->spare_slot = k.spare_slot == spare && !code ? newer : spare;
+	CHECK(up_ring_cancel(r, &res, &status) == -EPROTO && up_ring_is_armed(r));
+	CHECK(k.sq->cq_head == head);
+	if (which != SPARE_REVOKE)
+		CHECK(up_ring_slot_since(r, k.seq, req[1].slot[0]) == k.seq);
+	e->spare_slot = used;
+	if (which == SPARE_HOT || which == SPARE_SKIP) {
+		e->done.isolated = e->done.reclaimed = 1;
+		if (which == SPARE_HOT)
+			e->done.recent = bit;
+	}
+	if (which == SPARE_RACE || which == SPARE_REVOKE)
+		CHECK(!up_ring_cancel(r, &res, &status) && !up_ring_get_stats(r)->cancels);
+	else
+		CHECK(!up_ring_poll_armed(r, &res, &status, &got) && got);
+	CHECK(status == code && !up_ring_is_armed(r) && res.spare_slot == used);
+	CHECK(res.recent == (which == SPARE_HOT ? bit : 0));
+	CHECK(res.reclaimed == (code ? 0 : (which == SPARE_HOT || which == SPARE_SKIP ? 1U : bit | 1U)));
+	CHECK(k.sq->cq_head == k.cq->tail && up_ring_get_stats(r)->ev_done == 2);
+	if (which == SPARE_REVOKE)
+		goto done;
+	CHECK(!!up_ring_slot_since(r, k.seq, req[1].slot[0]) == !!code);
+	CHECK(!up_ring_slot_since(r, k.seq, primary) == (!used && !code));
+	CHECK(!up_ring_slot_since(r, k.seq, spare) == (used == spare && (res.reclaimed & bit)));
+	CHECK(!up_ring_slot_since(r, k.seq, newer) == (used == newer));
+	if (primary != req[1].slot[31])
+		CHECK(up_ring_slot_since(r, k.seq, req[1].slot[31]));
+
+next_run:
+	/* A fresh run on the same fd must again treat that word as reserved. */
+	CHECK(!up_ring_refresh(r, NULL));
+	req[0].seq = k.seq;
+	CHECK(!up_ring_arm_file_run(r, req, 1));
+	fk_finish_run(&k, 0);
+	e = &k.cq->event[k.sq->cq_head & (UP_RING_CQ_SIZE - 1)];
+	e->reserved = spare;
+	CHECK(up_ring_poll_armed(r, &res, &status, &got) == -EPROTO && !got);
+	e->reserved = 0;
+	CHECK(!up_ring_poll_armed(r, &res, &status, &got) && got && !status && !res.spare_slot);
+done:
+	up_ring_close(r);
+	fk_free(&k);
+}
+
 static void test_file_run_protocol(void)
 {
 	struct fake_kernel k;
@@ -2323,6 +2547,9 @@ int main(void)
 	test_trim_suffix(32, false);
 	test_trim_suffix(7, true);
 	test_cool_run();
+	test_spare_unavailable();
+	for (unsigned i = SPARE_PRIMARY; i <= SPARE_EXPIRE; i++)
+		test_file_spare(i);
 	test_file_run_protocol();
 	printf("test-ring: %d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
