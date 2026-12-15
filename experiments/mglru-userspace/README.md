@@ -60,6 +60,10 @@ list of cold file pages to cover the direct reclaim shortfall during swap
 I/O. In 15 boots it compares the exact pages selected, the immediate
 charge return, and the later swap cache frees. It includes a case where
 both file candidates heat up and native reclaim takes another hot page.
+The [two-charge test](review/swap-waves.md) keeps the same owner, cgroup,
+daemon and ring through a second allocation failure. It varies the time
+between charges and the delay before swap cache cleanup. Both settings
+are checked against individual page outcomes and kernel return values.
 In a separate [paired memory.max test](review/host-pebs-selection.md),
 the daemon uses corroborated host PEBS hits to protect hot file pages
 accessed through a second mapping. Optional [same-boot kernel stacks](review/host-pebs-selection.md#同一次開機的核心回傳與呼叫堆疊)
