@@ -6063,6 +6063,9 @@ static void lru_gen_shrink_node(struct pglist_data *pgdat, struct scan_control *
 static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 {
 	unsigned long nr[NR_LRU_LISTS];
+#ifdef CONFIG_UPAGER_MGLRU
+	struct ub_ring_scan bg = { .nr = nr };
+#endif
 	unsigned long targets[NR_LRU_LISTS], caps[ANON_AND_FILE];
 	bool weighted;
 #if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
@@ -6122,8 +6125,8 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	 * The original targets above retain the user's scans in the ratio.
 	 */
 	if (current_is_kswapd() && !mixed && !READ_ONCE(ub_live) &&
-	    !lru_gen_enabled() && nr[LRU_INACTIVE_FILE])
-		nr_reclaimed += ub_ring_reclaim(lruvec, sc, &nr[LRU_INACTIVE_FILE]);
+	    !lru_gen_enabled() && (nr[LRU_INACTIVE_FILE] || nr[LRU_INACTIVE_ANON]))
+		nr_reclaimed += ub_ring_reclaim(lruvec, sc, &bg);
 #endif
 
 	/*
@@ -6151,6 +6154,11 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 				nr_to_scan = min(nr[lru], SWAP_CLUSTER_MAX);
 				nr[lru] -= nr_to_scan;
 
+#ifdef CONFIG_UPAGER_MGLRU
+				nr_to_scan = ub_ring_scan_left(&bg, lru, nr_to_scan);
+				if (!nr_to_scan)
+					continue;
+#endif
 #if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
 				if (mixed && mixed->quota && is_active_lru(lru) &&
 				    (sc->may_deactivate & (1 << is_file_lru(lru))) &&

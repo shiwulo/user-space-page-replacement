@@ -59,8 +59,8 @@ static int ub_ring_arm(struct file *file, u32 free, u32 posted, unsigned int cmd
 	/* A previous completion may have beaten its delayed timeout. */
 	cancel_delayed_work_sync(&b->timeout);
 	memset(j, 0, sizeof(*j));
-	j->anon = cmd == UP_RING_ARM_SWAP;
-	j->background = cmd == UP_RING_ARM_BG;
+	j->anon = cmd == UP_RING_ARM_SWAP || cmd == UP_RING_ARM_BG_SWAP;
+	j->background = cmd == UP_RING_ARM_BG || cmd == UP_RING_ARM_BG_SWAP;
 	memcpy(&j->req, &b->sq->cmd[head & (UP_RING_SQ_SIZE - 1)], sizeof(j->req));
 	barrier();
 	rc = ub_mglru_validate(s, &j->req);
@@ -235,17 +235,28 @@ static void ub_ring_expire(struct work_struct *work)
 	ub_ring_stop(b, -ETIMEDOUT);
 }
 
-static bool ub_job_matches(const struct ub_ring *b, struct mem_cgroup *memcg,
-			   int nid, bool background, struct mm_struct *mm,
-			   unsigned long budget)
+static enum lru_list ub_job_inactive(const struct ub_ring_job *j)
 {
-	const struct ub_mglru_scope *s = b->scope;
-
-	return s->memcg == memcg && s->nid == nid && b->job->background == background &&
-	       b->job->req.count <= budget && (background || s->region->mm == mm);
+	return j->anon ? LRU_INACTIVE_ANON : LRU_INACTIVE_FILE;
 }
 
-static struct file *ub_ring_take(struct lruvec *lv, bool background, unsigned long budget)
+/* Only kswapd supplies per-list budgets. Match the full immutable request
+ * before claiming it, and debit only the scans actually performed.
+ */
+static bool ub_job_matches(const struct ub_ring *b, struct mem_cgroup *memcg,
+			   int nid, struct mm_struct *mm, const unsigned long *nr)
+{
+	const struct ub_mglru_scope *s = b->scope;
+	const struct ub_ring_job *j = b->job;
+
+	if (s->memcg != memcg || s->nid != nid || j->background != !!nr)
+		return false;
+	if (nr)
+		return j->req.count <= nr[ub_job_inactive(j)];
+	return s->region->mm == mm;
+}
+
+static struct file *ub_ring_take(struct lruvec *lv, const unsigned long *nr)
 {
 	struct file *file = NULL;
 	unsigned int i;
@@ -259,7 +270,7 @@ static struct file *ub_ring_take(struct lruvec *lv, bool background, unsigned lo
 			continue;
 		b = ub_armed[i]->private_data;
 		if (!ub_job_matches(b, lruvec_memcg(lv), lruvec_pgdat(lv)->node_id,
-				    background, current->mm, budget))
+				    current->mm, nr))
 			continue;
 		file = get_file_active(&ub_armed[i]);
 		if (file) {
@@ -375,15 +386,35 @@ out:
 	return rc;
 }
 
+struct ub_ring_scan {
+	const unsigned long *nr;
+	enum lru_list lru;
+	unsigned int scanned;
+};
+
+/* Keep the first round intact even if the ring covered all inactive
+ * pages. Its scans replace part of one cluster on exactly one list.
+ */
+static unsigned long ub_ring_scan_left(struct ub_ring_scan *bg, enum lru_list lru,
+				       unsigned long cluster)
+{
+	BUILD_BUG_ON(UP_MGLRU_BATCH > SWAP_CLUSTER_MAX);
+	if (bg->scanned && bg->lru == lru) {
+		/* scanned <= req.count <= min(nr[lru], SWAP_CLUSTER_MAX) */
+		cluster -= bg->scanned;
+		bg->scanned = 0;
+	}
+	return cluster;
+}
+
 /* Only actual frees count toward the reclaim goal. A successful swap
  * write can leave an entire batch resident in the swap cache.
  */
 static noinline unsigned long ub_ring_reclaim(struct lruvec *lv, struct scan_control *sc,
-					      unsigned long *inactive_file)
+					      struct ub_ring_scan *bg)
 {
 	struct pglist_data *pgdat = lruvec_pgdat(lv);
 	struct mem_cgroup *memcg = lruvec_memcg(lv);
-	bool background = !!inactive_file;
 	struct reclaim_stat stat;
 	struct ub_ring_job *j;
 	struct ub_ring *b;
@@ -398,20 +429,20 @@ static noinline unsigned long ub_ring_reclaim(struct lruvec *lv, struct scan_con
 	if (!READ_ONCE(ub_nr_armed) || sc->proactive || !sc->may_unmap ||
 	    !(sc->gfp_mask & __GFP_FS) || fatal_signal_pending(current))
 		return 0;
-	if (background) {
-		if (!current_is_kswapd() || cgroup_reclaim(sc) || !*inactive_file)
+	if (bg) {
+		if (!current_is_kswapd() || cgroup_reclaim(sc))
 			return 0;
 	} else if (sc->target_mem_cgroup != memcg || !sc->max_charge ||
 		   !current->mm || current_is_kswapd() || current_is_khugepaged()) {
 		return 0;
 	}
-	file = ub_ring_take(lv, background, background ? *inactive_file : UP_MGLRU_BATCH);
+	file = ub_ring_take(lv, bg ? bg->nr : NULL);
 	if (!file)
 		return 0;
 	b = file->private_data;
 	j = b->job;
 	is_file = !j->anon;
-	if (background) {
+	if (bg) {
 		rc = -ESTALE;
 		if (!mmget_not_zero(b->scope->region->mm))
 			goto finish;
@@ -436,8 +467,10 @@ static noinline unsigned long ub_ring_reclaim(struct lruvec *lv, struct scan_con
 	 */
 	scanned = j->scanned;
 	taken = hweight32(j->result.isolated);
-	if (background)
-		*inactive_file -= scanned;
+	if (bg) {
+		bg->lru = ub_job_inactive(j);
+		bg->scanned = scanned;
+	}
 	mod_node_page_state(pgdat, NR_ISOLATED_ANON + is_file, taken);
 	event = PGSCAN_KSWAPD + reclaimer_offset(sc);
 	if (!cgroup_reclaim(sc))

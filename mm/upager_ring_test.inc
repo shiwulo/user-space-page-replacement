@@ -399,13 +399,16 @@ static void ub_ring_test_classes(struct kunit *test)
 	ub_ring_test_wrong_class(test, UP_RING_ARM_BG, pages, pages - 1);
 	ub_ring_test_wrong_class(test, UP_RING_ARM_SWAP, pages, 2 * pages - 1);
 	ub_ring_test_wrong_class(test, UP_RING_ARM_SWAP, pages - 1, pages);
+	ub_ring_test_wrong_class(test, UP_RING_ARM_BG_SWAP, pages, 2 * pages - 1);
+	ub_ring_test_wrong_class(test, UP_RING_ARM_BG_SWAP, pages - 1, pages);
 }
 
 static void ub_ring_test_endpoints(struct kunit *test, unsigned int cmd)
 {
 	struct ub_ring_fixture *f = test->priv;
 	struct up_mglru_apply *req = &f->sq.cmd[0];
-	bool anon = cmd == UP_RING_ARM_SWAP;
+	bool anon = cmd == UP_RING_ARM_SWAP || cmd == UP_RING_ARM_BG_SWAP;
+	bool background = cmd == UP_RING_ARM_BG || cmd == UP_RING_ARM_BG_SWAP;
 	unsigned long start = anon ? f->region.start : f->region.file_start;
 	unsigned long end = anon ? f->region.end : f->region.file_end;
 
@@ -417,7 +420,7 @@ static void ub_ring_test_endpoints(struct kunit *test, unsigned int cmd)
 	KUNIT_ASSERT_EQ(test, ub_ring_ioctl(&f->file, cmd, 0), 0);
 	KUNIT_ASSERT_EQ(test, ub_ring_phase(&f->ring), UB_JOB_ARMED);
 	KUNIT_EXPECT_EQ(test, f->job.anon, anon);
-	KUNIT_EXPECT_EQ(test, f->job.background, cmd == UP_RING_ARM_BG);
+	KUNIT_EXPECT_EQ(test, f->job.background, background);
 	KUNIT_EXPECT_EQ(test, f->ring.cq->sq_head, 1U);
 	KUNIT_EXPECT_EQ(test, f->scope.ready, 0ULL);
 	KUNIT_EXPECT_EQ(test, f->job.target[0].addr, start);
@@ -439,6 +442,11 @@ static void ub_ring_test_arm_bg(struct kunit *test)
 static void ub_ring_test_arm_swap(struct kunit *test)
 {
 	ub_ring_test_endpoints(test, UP_RING_ARM_SWAP);
+}
+
+static void ub_ring_test_arm_bg_swap(struct kunit *test)
+{
+	ub_ring_test_endpoints(test, UP_RING_ARM_BG_SWAP);
 }
 
 static void ub_ring_test_pageout(struct kunit *test)
@@ -514,7 +522,7 @@ static void ub_ring_test_swap_job(struct ub_ring_fixture *f)
 	};
 }
 
-static void ub_ring_test_drain_receipt(struct kunit *test)
+static void ub_ring_test_receipt(struct kunit *test, bool background)
 {
 	struct ub_ring_fixture *f = test->priv;
 	struct ub_ring *b = &f->ring;
@@ -523,6 +531,7 @@ static void ub_ring_test_drain_receipt(struct kunit *test)
 
 	f->scope.generation = 12;
 	ub_ring_test_swap_job(f);
+	f->job.background = background;
 	start = jiffies;
 	ub_ring_complete(b, 0);
 	KUNIT_ASSERT_EQ(test, smp_load_acquire(&b->cq->tail), 1U);
@@ -541,6 +550,16 @@ static void ub_ring_test_drain_receipt(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, index[0], 31);
 	KUNIT_EXPECT_EQ(test, index[1], 0);
 	KUNIT_EXPECT_EQ(test, b->drain.pending, BIT(31) | BIT(1) | BIT(0));
+}
+
+static void ub_ring_test_drain_receipt(struct kunit *test)
+{
+	ub_ring_test_receipt(test, false);
+}
+
+static void ub_ring_test_drain_bg_receipt(struct kunit *test)
+{
+	ub_ring_test_receipt(test, true);
 }
 
 static void ub_ring_test_drain_suppressed(struct kunit *test)
@@ -689,21 +708,77 @@ static void ub_ring_test_match(struct kunit *test)
 	struct ub_ring *b = &f->ring;
 	struct mem_cgroup *target = f->scope.memcg;
 	struct mm_struct *owner = f->region.mm;
+	unsigned long nr[NR_LRU_LISTS] = { [LRU_INACTIVE_FILE] = 32 };
 
 	KUNIT_ASSERT_NOT_NULL(test, target);
 	f->scope.nid = 0;
 	f->job.req.count = 32;
-	KUNIT_EXPECT_TRUE(test, ub_job_matches(b, target, 0, false, owner, 32));
-	KUNIT_EXPECT_FALSE(test, ub_job_matches(b, target, 0, false, NULL, 32));
-	KUNIT_EXPECT_FALSE(test, ub_job_matches(b, target, 0, true, NULL, 32));
+	KUNIT_EXPECT_TRUE(test, ub_job_matches(b, target, 0, owner, NULL));
+	KUNIT_EXPECT_FALSE(test, ub_job_matches(b, target, 0, NULL, NULL));
+	KUNIT_EXPECT_FALSE(test, ub_job_matches(b, target, 0, NULL, nr));
 	f->job.background = true;
-	KUNIT_EXPECT_FALSE(test, ub_job_matches(b, target, 0, false, owner, 32));
-	KUNIT_EXPECT_FALSE(test, ub_job_matches(b, NULL, 0, true, NULL, 32));
-	KUNIT_EXPECT_FALSE(test, ub_job_matches(b, target, 1, true, NULL, 32));
-	KUNIT_EXPECT_FALSE(test, ub_job_matches(b, target, 0, true, NULL, 31));
-	KUNIT_EXPECT_TRUE(test, ub_job_matches(b, target, 0, true, NULL, 32));
-	KUNIT_EXPECT_TRUE(test, ub_job_matches(b, target, 0, true, NULL, 33));
+	KUNIT_EXPECT_FALSE(test, ub_job_matches(b, target, 0, owner, NULL));
+	KUNIT_EXPECT_FALSE(test, ub_job_matches(b, NULL, 0, NULL, nr));
+	KUNIT_EXPECT_FALSE(test, ub_job_matches(b, target, 1, NULL, nr));
+	KUNIT_EXPECT_TRUE(test, ub_job_matches(b, target, 0, NULL, nr));
+	nr[LRU_INACTIVE_FILE] = 31;
+	nr[LRU_INACTIVE_ANON] = 32;
+	KUNIT_EXPECT_FALSE(test, ub_job_matches(b, target, 0, NULL, nr));
+	nr[LRU_INACTIVE_FILE] = 33;
+	KUNIT_EXPECT_TRUE(test, ub_job_matches(b, target, 0, NULL, nr));
 	KUNIT_EXPECT_FALSE(test, mmget_not_zero(owner));
+}
+
+static void ub_ring_test_bg_swap_budget(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct ub_ring *b = &f->ring;
+	struct mem_cgroup *target = f->scope.memcg;
+	unsigned long nr[NR_LRU_LISTS] = {
+		[LRU_INACTIVE_FILE] = 32, [LRU_ACTIVE_ANON] = 32,
+	};
+
+	KUNIT_ASSERT_NOT_NULL(test, target);
+	f->scope.nid = 0;
+	f->job.anon = true;
+	f->job.req.count = 32;
+	KUNIT_EXPECT_TRUE(test, ub_job_matches(b, target, 0, f->region.mm, NULL));
+	f->job.background = true;
+	KUNIT_EXPECT_FALSE(test, ub_job_matches(b, target, 0, f->region.mm, NULL));
+	KUNIT_EXPECT_FALSE(test, ub_job_matches(b, target, 0, NULL, nr));
+	nr[LRU_INACTIVE_ANON] = 31;
+	KUNIT_EXPECT_FALSE(test, ub_job_matches(b, target, 0, NULL, nr));
+	nr[LRU_INACTIVE_FILE] = 0;
+	nr[LRU_INACTIVE_ANON] = 32;
+	KUNIT_EXPECT_TRUE(test, ub_job_matches(b, target, 0, NULL, nr));
+	KUNIT_EXPECT_FALSE(test, ub_job_matches(b, NULL, 0, NULL, nr));
+	KUNIT_EXPECT_FALSE(test, ub_job_matches(b, target, 1, NULL, nr));
+	f->job.background = false;
+	KUNIT_EXPECT_FALSE(test, ub_job_matches(b, target, 0, f->region.mm, nr));
+}
+
+static void ub_ring_test_first_round(struct kunit *test)
+{
+	struct ub_ring_scan bg = { .lru = LRU_INACTIVE_ANON };
+
+	/* A full anonymous cluster leaves the active list untouched and
+	 * cannot reduce a second cluster or another class on the same pass.
+	 */
+	bg.scanned = 32;
+	KUNIT_EXPECT_EQ(test, ub_ring_scan_left(&bg, LRU_INACTIVE_ANON, 32), 0UL);
+	KUNIT_EXPECT_EQ(test, ub_ring_scan_left(&bg, LRU_ACTIVE_ANON, 16), 16UL);
+	KUNIT_EXPECT_EQ(test, ub_ring_scan_left(&bg, LRU_INACTIVE_FILE, 32), 32UL);
+	KUNIT_EXPECT_EQ(test, ub_ring_scan_left(&bg, LRU_INACTIVE_ANON, 32), 32UL);
+
+	bg.scanned = 7;
+	KUNIT_EXPECT_EQ(test, ub_ring_scan_left(&bg, LRU_INACTIVE_ANON, 32), 25UL);
+	KUNIT_EXPECT_EQ(test, ub_ring_scan_left(&bg, LRU_INACTIVE_ANON, 32), 32UL);
+	bg.lru = LRU_INACTIVE_FILE;
+	bg.scanned = 7;
+	KUNIT_EXPECT_EQ(test, ub_ring_scan_left(&bg, LRU_INACTIVE_ANON, 32), 32UL);
+	KUNIT_EXPECT_EQ(test, ub_ring_scan_left(&bg, LRU_ACTIVE_ANON, 16), 16UL);
+	KUNIT_EXPECT_EQ(test, ub_ring_scan_left(&bg, LRU_INACTIVE_FILE, 12), 5UL);
+	KUNIT_EXPECT_EQ(test, ub_ring_scan_left(&bg, LRU_INACTIVE_FILE, 12), 12UL);
 }
 
 /* Empty PTEs must clear recycled state in both arrays. Preserve sentinel
@@ -886,6 +961,8 @@ static struct kunit_case ub_ring_test_cases[] = {
 	KUNIT_CASE(ub_ring_test_anon),
 	KUNIT_CASE(ub_ring_test_holes),
 	KUNIT_CASE(ub_ring_test_match),
+	KUNIT_CASE(ub_ring_test_bg_swap_budget),
+	KUNIT_CASE(ub_ring_test_first_round),
 	KUNIT_CASE(ub_ring_test_validate),
 	KUNIT_CASE(ub_ring_test_indices),
 	KUNIT_CASE(ub_ring_test_wrap),
@@ -898,9 +975,11 @@ static struct kunit_case ub_ring_test_cases[] = {
 	KUNIT_CASE(ub_ring_test_running),
 	KUNIT_CASE(ub_ring_test_classes),
 	KUNIT_CASE(ub_ring_test_arm_bg),
+	KUNIT_CASE(ub_ring_test_arm_bg_swap),
 	KUNIT_CASE(ub_ring_test_arm_swap),
 	KUNIT_CASE(ub_ring_test_pageout),
 	KUNIT_CASE(ub_ring_test_drain_receipt),
+	KUNIT_CASE(ub_ring_test_drain_bg_receipt),
 	KUNIT_CASE(ub_ring_test_drain_suppressed),
 	KUNIT_CASE(ub_ring_test_drain_invalid),
 	KUNIT_CASE(ub_ring_test_drain_stale),

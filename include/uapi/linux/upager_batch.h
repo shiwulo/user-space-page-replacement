@@ -682,14 +682,20 @@ struct up_mglru_result {
  */
 #define UP_RING_ARM_SWAP  _IO(0xb7, 120)
 #define UP_RING_ARM_BG    _IO(0xb7, 121)
-/* After a successful ARM_SWAP completion and before refreshing, DRAIN
+/* ARM_BG_SWAP opts into kswapd reclaim of inactive anonymous pages.
+ * Only the inactive anonymous scan budget of the matching node and
+ * memory cgroup can fund this whole batch. No direct reclaim may take it.
+ * Completion masks have the same meaning as for ARM_SWAP.
+ */
+#define UP_RING_ARM_BG_SWAP _IO(0xb7, 124)
+/* After ARM_SWAP or ARM_BG_SWAP succeeds and before refreshing, DRAIN
  * accepts one SQ command with the same seq and a nonempty ordered subset
  * of submitted but unreclaimed logical slots. The first valid request
  * consumes the entire opportunity, even if pages are busy. It expires
  * after 10 seconds and may become stale earlier on mapping changes.
  * As with ENTER, inspect DONE.status. Masks refer to DRAIN order.
  * DRAIN only removes clean swap cache. It issues no I/O, leaves swap
- * PTEs intact and earns no credit toward the preceding charge reclaim.
+ * PTEs intact and earns no credit toward the preceding reclaim.
  */
 #define UP_RING_DRAIN     _IO(0xb7, 122)
 #define UP_RING_VERSION 1

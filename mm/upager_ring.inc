@@ -273,6 +273,8 @@ static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 {
 	struct ub_ring *b = file->private_data;
 	struct ub_mglru_scope *s = b->scope;
+	bool arm = cmd == UP_RING_ARM || cmd == UP_RING_ARM_SWAP ||
+		   cmd == UP_RING_ARM_BG || cmd == UP_RING_ARM_BG_SWAP;
 	u32 used, posted, sq_tail;
 	int rc;
 
@@ -281,8 +283,7 @@ static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	if (arg)
 		return -EINVAL;
 	if (cmd != UP_RING_REFRESH && cmd != UP_RING_RESYNC && cmd != UP_RING_ENTER &&
-	    cmd != UP_RING_ARM && cmd != UP_RING_CANCEL &&
-	    cmd != UP_RING_ARM_SWAP && cmd != UP_RING_ARM_BG && cmd != UP_RING_DRAIN)
+	    cmd != UP_RING_CANCEL && cmd != UP_RING_DRAIN && !arm)
 		return -ENOTTY;
 	mutex_lock(&s->region->lock);
 	if (cmd == UP_RING_CANCEL) {
@@ -308,7 +309,7 @@ static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		}
 	} else if (b->cq->flags & UP_RING_OVERFLOW) {
 		rc = -ENOSPC;
-	} else if (cmd == UP_RING_ARM || cmd == UP_RING_ARM_SWAP || cmd == UP_RING_ARM_BG) {
+	} else if (arm) {
 		rc = ub_ring_arm(file, UP_RING_CQ_SIZE - used, posted, cmd);
 	} else if (cmd == UP_RING_ENTER || cmd == UP_RING_DRAIN) {
 		rc = ub_ring_enter(b, UP_RING_CQ_SIZE - used, posted, cmd == UP_RING_DRAIN);
