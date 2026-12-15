@@ -1,0 +1,221 @@
+#!/bin/busybox sh
+# Isolated, disposable guest only. /dev/vda is the fixture's fresh swap image.
+set -eu
+b=/bin/busybox
+trap '$b poweroff -f' EXIT
+$b mount -t devtmpfs devtmpfs /dev
+$b mount -t proc proc /proc
+$b mount -t sysfs sysfs /sys
+$b mount -t debugfs debugfs /sys/kernel/debug
+$b mount -t cgroup2 none /sys/fs/cgroup
+echo +memory >/sys/fs/cgroup/cgroup.subtree_control
+$b mkswap /dev/vda
+$b swapon /dev/vda
+if [ -f /access-path ]; then
+    read -r access_boot </proc/sys/kernel/random/boot_id
+    echo UP_PATH_BOOT "$access_boot"
+    trap '{ echo UP_PATH_BOOT "$access_boot"; $b dmesg -s 262144 && echo UP_ACCESS_END; } >/dev/ttyS2 || true; $b poweroff -f' EXIT
+fi
+if [ -f /access-scan ]; then
+    mode=
+    for arg in $($b cat /proc/cmdline); do
+        case "$arg" in
+            upager_scan=off|upager_scan=on|upager_scan=drop|upager_scan=path) mode=access-scan-${arg#*=} ;;
+        esac
+    done
+    test -n "$mode"
+    echo y >/sys/kernel/mm/lru_gen/enabled
+    echo BATCH_BOOT "$($b uname -r)"
+    $b mkdir /sys/fs/cgroup/pagerlab
+    echo START "$mode"
+    /bin/native-scan-load
+    $b cat /sys/kernel/debug/upager_scan
+    if [ "$mode" = access-scan-path ]; then
+        $b dmesg -s 131072 | $b sed -n '/^vmscan: UP_SCAN_PATH/s/^vmscan: //p'
+        if [ -f /native-flow ]; then
+            $b cat /sys/kernel/debug/upager_lru_flow
+            $b dmesg -s 131072 | $b sed -n '/^vmscan: UP_LRU_FLOW /s/^vmscan: //p'
+        fi
+    fi
+    echo END "$mode" 0
+    echo BATCH_COMPLETE failed=0
+    exit 0
+fi
+echo 0 >/sys/kernel/mm/lru_gen/enabled
+test "$($b cat /sys/kernel/mm/lru_gen/enabled)" = 0x0000
+echo BATCH_BOOT "$($b uname -r)"
+if [ -f /rotate ]; then
+    read -r UPAGER_ROTATE </rotate
+    read -r UPAGER_TIE_SEED </tie-seed
+    read -r UPAGER_ACCESS_FEED </access-feed
+    export UPAGER_ROTATE UPAGER_TIE_SEED UPAGER_ACCESS_FEED
+    /bin/access-rotate "$UPAGER_ROTATE"
+    echo BATCH_COMPLETE failed=0
+    exit 0
+fi
+cases="off zero bad silent disconnect duplicate random cold drain"
+target=128
+if [ -f /large ]; then
+    cases="cold drain drain cold cold drain drain cold cold drain"
+    target=16384
+fi
+if [ -f /file ]; then
+    cases="file-zero file"
+fi
+if [ -f /age ]; then
+    cases="age-zero age"
+fi
+if [ -f /age-anon ]; then
+    cases="age-anon-zero age-anon"
+fi
+if [ -f /follow ]; then
+    cases="follow-zero follow-half follow"
+fi
+if [ -f /mixed ]; then
+    cases="mix32 mix96"
+fi
+if [ -f /pressure ]; then
+    cases="native empty expire staged"
+fi
+if [ -f /bulk ]; then
+    cases="bulk bulk bulk"
+fi
+if [ -f /charge ]; then
+    cases="charge charge charge"
+fi
+if [ -f /kswapd ]; then
+    cases="$($b cat /kswapd)"
+fi
+if [ -f /controls ]; then
+    cases="bulk-late bulk-expire bulk-exhaust bulk-stale bulk-locked"
+fi
+if [ -f /service ]; then
+    cases="service"
+fi
+if [ -f /policyd ]; then cases=cold; fi
+if [ -f /policyd-random ]; then cases=random; fi
+if [ -f /policyd-even ]; then cases=even; fi
+if [ -f /policyd-odd ]; then cases=odd; fi
+if [ -f /policyd-dual-even ]; then cases=dual-even; fi
+if [ -f /policyd-dual-odd ]; then cases=dual-odd; fi
+if [ -f /policyd-live-even ]; then cases=live-even; fi
+if [ -f /policyd-live-odd ]; then cases=live-odd; fi
+if [ -f /policyd-cycle-even ]; then cases=cycle-even; fi
+if [ -f /policyd-cycle-odd ]; then cases=cycle-odd; fi
+if [ -f /policyd-ahead-even ]; then cases=ahead-even; fi
+if [ -f /policyd-ahead-odd ]; then cases=ahead-odd; fi
+if [ -f /policyd-lead-even ]; then cases=lead-even; fi
+if [ -f /policyd-lead-odd ]; then cases=lead-odd; fi
+if [ -f /policyd-wake-even ]; then cases=wake-even; fi
+if [ -f /policyd-wake-odd ]; then cases=wake-odd; fi
+if [ -f /policyd-rush-even ]; then cases=rush-even; fi
+if [ -f /policyd-rush-odd ]; then cases=rush-odd; fi
+if [ -f /policyd-watch-even ]; then cases=watch-even; fi
+if [ -f /policyd-watch-odd ]; then cases=watch-odd; fi
+if [ -f /policyd-timer-even ]; then cases=timer-even; fi
+if [ -f /policyd-timer-odd ]; then cases=timer-odd; fi
+if [ -f /stream ]; then cases=stream; fi
+if [ -f /stream-stall ]; then cases=stream-stall; fi
+if [ -f /hint ]; then cases=hint; fi
+if [ -f /busy ]; then cases=busy; fi
+if [ -f /handoff ]; then cases=handoff; fi
+if [ -f /swap-pipe ]; then cases=swap-pipe; fi
+if [ -f /swap-cascade ]; then cases=swap-cascade; fi
+if [ -f /swap-hot ]; then cases=swap-hot; fi
+if [ -f /swap-warm ]; then cases=swap-warm; fi
+if [ -f /swap-native ]; then cases=swap-native; fi
+if [ -f /swap-policy ]; then cases=swap-policy; fi
+if [ -f /swap-drain ]; then cases=swap-drain; fi
+if [ -f /swap-recycle ]; then cases=swap-recycle; fi
+if [ -f /mglru-epoch ]; then cases=mglru-epoch; fi
+if [ -f /mglru-file-cold0 ]; then cases=mglru-file-cold0; fi
+if [ -f /mglru-file-cold1 ]; then cases=mglru-file-cold1; fi
+if [ -f /mglru-perf-probe ]; then cases=mglru-perf-probe; fi
+if [ -f /access-observe ]; then cases=access-observe; fi
+if [ -f /access-scope ]; then cases=access-scope; fi
+if [ -f /access-tie-cold0 ]; then cases=access-tie-cold0; fi
+if [ -f /access-tie-cold1 ]; then cases=access-tie-cold1; fi
+if [ -f /mglru-ring ]; then cases=mglru-ring; fi
+if [ -f /mglru-max-cold0 ]; then cases=mglru-max-cold0; fi
+if [ -f /mglru-max-cold1 ]; then cases=mglru-max-cold1; fi
+if [ -f /mglru-ringd-cold0 ]; then cases=mglru-ringd-cold0; fi
+if [ -f /mglru-ringd-cold1 ]; then cases=mglru-ringd-cold1; fi
+if [ -f /mglru-swap-cold0 ]; then cases=mglru-swap-cold0; fi
+if [ -f /mglru-swap-cold1 ]; then cases=mglru-swap-cold1; fi
+if [ -f /mglru-swap-noswap ]; then cases=mglru-swap-noswap; fi
+for hot in hot-expire hot-fault hot-paired hot-chain hot-half hot-zero hot-native hot-daemon hot-empty hot-policy hot-even hot-odd; do if [ -f "/$hot" ]; then cases=$hot; fi; done
+# All qd-* markers, including qd-flex-guard, run one mix-fixture case.
+for marker in /qd-* /mix-* /quota-*; do
+    if [ -f "$marker" ]; then cases=${marker#/}; fi
+done
+failed=0
+for mode in $cases; do
+    $b mkdir /sys/fs/cgroup/pagerlab
+    echo START "$mode"
+    rc=0
+    if [ "$mode" = mglru-epoch ]; then
+        /bin/mglru-epoch-fixture || rc=$?
+    elif [ "$mode" = mglru-file-cold0 ] || [ "$mode" = mglru-file-cold1 ]; then
+        /bin/mglru-file-fixture "$mode" || rc=$?
+    elif [ "$mode" = access-scope ]; then
+        /bin/access-scope || rc=$?
+    elif [ "$mode" = access-observe ]; then
+        $b dmesg | $b sed -n 's/^.*Performance Events:/QEMU_PEBS_CAP/p' || true
+        /bin/access-pmu --disabled || rc=$?
+        /bin/access-pmu || rc=$?
+        /bin/access-pmu --all-loads || rc=$?
+        /bin/access-pte || rc=$?
+    elif [ "$mode" = access-tie-cold0 ] || [ "$mode" = access-tie-cold1 ]; then
+        read -r seed </tie-seed
+        if [ -f /access-feed ]; then
+            read -r UPAGER_ACCESS_FEED </access-feed
+            export UPAGER_ACCESS_FEED
+        fi
+        UPAGER_TIE_SEED="$seed" /bin/mglru-ringd-fixture "mglru-ringd-${mode##*-}" \
+            >/ringd-log 2>/access-log || rc=$?
+        $b cat /access-log /ringd-log
+        $b rm -f /access-log /ringd-log
+    elif [ "$mode" = mglru-perf-probe ]; then
+        /bin/mglru-perf-probe || rc=$?
+    elif [ "$mode" = mglru-ring ]; then
+        /bin/mglru-ring-fixture || rc=$?
+    elif [ "$mode" = mglru-max-cold0 ] || [ "$mode" = mglru-max-cold1 ]; then
+        /bin/mglru-max-fixture "$mode" || rc=$?
+    elif [ "$mode" = mglru-ringd-cold0 ] || [ "$mode" = mglru-ringd-cold1 ]; then
+        /bin/mglru-ringd-fixture "$mode" >/ringd-log || rc=$?
+        $b cat /ringd-log
+        $b rm -f /ringd-log
+    elif [ "$mode" = mglru-swap-cold0 ] || [ "$mode" = mglru-swap-cold1 ] || [ "$mode" = mglru-swap-noswap ]; then
+        /bin/mglru-swap-fixture "$mode" >/swap-ringd-log || rc=$?
+        $b cat /swap-ringd-log
+        $b rm -f /swap-ringd-log
+    elif [ -f "/$mode" ] && [ "${mode#hot-}" != "$mode" ]; then
+        /bin/age-pressure "$mode" || rc=$?
+    elif [ "$mode" = kswapd-tail-half ] || [ "$mode" = kswapd-bg-wide ] || [ "$mode" = kswapd-bg-deep ] || [ "$mode" = kswapd-bg-stop ] || [ "$mode" = kswapd-bg-reserve ] || [ "$mode" = kswapd-bg-six-split ] || [ "$mode" = kswapd-bg-follow-native ] || [ "$mode" = kswapd-bg-follow-half ] || [ "$mode" = kswapd-bg-follow ] || [ "$mode" = kswapd-bg-follow-zero ] || [ "$mode" = kswapd-bg-follow-even ] || [ "$mode" = kswapd-bg-six ] || [ "$mode" = kswapd-bg-alt ] || [ "$mode" = kswapd-bg-compact ] || [ "$mode" = kswapd-bg-continue ] || [ "$mode" = kswapd-bg-trim ] || [ "$mode" = kswapd-bg-file ] || [ "$mode" = kswapd-bg-pairguard ] || [ "$mode" = kswapd-bg-reuseguard ] || [ "$mode" = kswapd-bg-orderguard ] || [ "$mode" = kswapd-bg-mapguard ] || [ "$mode" = kswapd-bg-log ] || [ "$mode" = kswapd-bg-reuse ] || [ "$mode" = kswapd-bg-reuse-zero ] || [ "$mode" = kswapd-bg-reuse-new ] || [ "$mode" = kswapd-bg-order-cache ] || [ "$mode" = kswapd-bg-order-write ] || [ "$mode" = kswapd-bg-watch-write ] || [ "$mode" = kswapd-bg-watch-split ] || [ "$mode" = kswapd-bg-keep-low ] || [ "$mode" = kswapd-bg-keep-low-one ] || [ "$mode" = kswapd-bg-probe-low ] || [ "$mode" = kswapd-bg-lfu ] || [ "$mode" = kswapd-bg-lfu-two-mirror ] || [ "$mode" = kswapd-bg-lru-two-mirror ] || [ "$mode" = kswapd-bg-lfu-two-pair ] || [ "$mode" = kswapd-bg-lru-two-pair ] || [ "$mode" = kswapd-bg-lfu-two-time ] || [ "$mode" = kswapd-bg-lru-two-time ] || [ "$mode" = kswapd-bg-lfu-two-auto ] || [ "$mode" = kswapd-bg-lru-two-auto ] || [ "$mode" = kswapd-bg-lfu-two-warm ] || [ "$mode" = kswapd-bg-lru-two-warm ] || [ "$mode" = kswapd-bg-lfu-two ] || [ "$mode" = kswapd-bg-lru-two ] || [ "$mode" = kswapd-bg-historyguard ] || [ "$mode" = kswapd-bg-lfu-live ] || [ "$mode" = kswapd-bg-lru-live ] || [ "$mode" = kswapd-bg-lfu-flip ] || [ "$mode" = kswapd-bg-lru-flip ] || [ "$mode" = kswapd-bg-lru ] || [ "$mode" = kswapd-bg-probe-high ] || [ "$mode" = kswapd-bg-keep-high-one ] || [ "$mode" = kswapd-bg-keep-high ] || [ "$mode" = kswapd-bg-watch-cache ] || [ "$mode" = kswapd-bg-reuse-expire ] || [ "$mode" = kswapd-bg-reuse-remap ] || [ "$mode" = kswapd-bg-reuse-audit ] || [ "$mode" = kswapd-bg-reuse-audit-map ] || [ "$mode" = kswapd-bg-long ] || [ "$mode" = kswapd-bg-pair ] || [ "$mode" = kswapd-bg-span ] || [ "$mode" = kswapd-bg-span-first ] || [ "$mode" = kswapd-bg-span-last ] || [ "$mode" = kswapd-bg-endguard ] || [ "$mode" = kswapd-bg-offsetguard ] || [ "$mode" = kswapd-bg-span-half ] || [ "$mode" = kswapd-bg-span-cap ] || [ "$mode" = kswapd-bg-trim-guard ] || [ "$mode" = kswapd-bg-cycle ] || [ "$mode" = kswapd-bg-cycle-probe ] || [ "$mode" = kswapd-bg-service50 ] || [ "$mode" = kswapd-bg-service75 ] || [ "$mode" = kswapd-bg-service100 ] || [ "$mode" = kswapd-bg-refresh ] || [ "$mode" = kswapd-direct-guard ] || [ "${mode#qd-}" != "$mode" ] || [ "${mode#mix-}" != "$mode" ] || [ "${mode#quota-}" != "$mode" ]; then
+        /bin/mix-fixture "$mode" || rc=$?
+    elif [ -f /swap-pipe ] || [ -f /swap-cascade ] || [ -f /swap-hot ] || [ -f /swap-warm ] || [ -f /swap-recycle ] || [ -f /swap-drain ] || [ -f /swap-native ] || [ -f /swap-policy ]; then
+        /bin/swap-fixture "$mode" || rc=$?
+    elif [ -f /hint ]; then
+        /bin/handoff-fixture hint || rc=$?
+    elif [ -f /busy ]; then
+        /bin/handoff-fixture busy || rc=$?
+    elif [ -f /handoff ]; then
+        /bin/handoff-fixture || rc=$?
+    elif [ -f /stream ] || [ -f /stream-stall ] || [ -f /policyd ] || [ -f /policyd-random ] || [ -f /policyd-even ] || [ -f /policyd-odd ] || [ -f /policyd-dual-even ] || [ -f /policyd-dual-odd ] || [ -f /policyd-live-even ] || [ -f /policyd-live-odd ] || [ -f /policyd-cycle-even ] || [ -f /policyd-cycle-odd ] || [ -f /policyd-ahead-even ] || [ -f /policyd-ahead-odd ] || [ -f /policyd-lead-even ] || [ -f /policyd-lead-odd ] || [ -f /policyd-wake-even ] || [ -f /policyd-wake-odd ] || [ -f /policyd-rush-even ] || [ -f /policyd-rush-odd ] || [ -f /policyd-watch-even ] || [ -f /policyd-watch-odd ] || [ -f /policyd-timer-even ] || [ -f /policyd-timer-odd ]; then
+        /bin/policyd-fixture "$mode" || rc=$?
+    elif [ -f /service ]; then
+        /bin/service-fixture || rc=$?
+    elif [ -f /pressure ] || [ -f /bulk ] || [ -f /charge ] || [ -f /kswapd ] || [ -f /controls ]; then
+        /bin/pressure-fixture "$mode" || rc=$?
+    else
+        /bin/batch-fixture "$mode" "$target" || rc=$?
+    fi
+    echo END "$mode" "$rc"
+    case "$rc" in
+        0) ;;
+        1|10|11) failed=$((failed + 1)) ;;
+        *) exit "$rc" ;;
+    esac
+    $b rmdir /sys/fs/cgroup/pagerlab
+done
+echo BATCH_COMPLETE failed=$failed

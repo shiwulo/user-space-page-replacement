@@ -39,6 +39,9 @@
 #include <linux/buffer_head.h>
 
 #include "internal.h"
+#ifdef CONFIG_UPAGER_MGLRU
+#include "upager_lru.h"
+#endif
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/pagemap.h>
@@ -178,6 +181,65 @@ static void folio_batch_move_lru(struct folio_batch *fbatch, move_fn_t move_fn)
 		unlock_page_lruvec_irqrestore(lruvec, flags);
 	folios_put(fbatch);
 }
+
+#ifdef CONFIG_UPAGER_MGLRU
+/* Sampling a remote count is only a scheduling hint. Never inspect
+ * the remote array. A later refresh can retry a missed addition.
+ */
+bool upager_lru_add_pending(unsigned int cpu)
+{
+	return READ_ONCE(per_cpu(cpu_fbatches, cpu).lru_add.nr) != 0;
+}
+
+/* Only take entries which already own an lru_add batch reference. A
+ * concurrent isolate can also make PG_lru false and must be left alone.
+ * Batch membership and all array edits are protected by the local lock.
+ */
+noinline unsigned int upager_lru_rejoin_local(const struct ub_rejoin_filter *f,
+					      unsigned long *moved,
+					      struct ub_rejoin_stats *stats, bool trace)
+{
+	struct folio_batch *pending, take;
+	unsigned long selected = 0;
+	unsigned int i;
+
+	folio_batch_init(&take);
+	local_lock(&cpu_fbatches.lock);
+	pending = this_cpu_ptr(&cpu_fbatches.lru_add);
+	for (i = 0; i < folio_batch_count(pending); i++) {
+		struct folio *folio = pending->folios[i];
+
+		if (folio_test_large(folio) || folio_test_anon(folio) ||
+		    READ_ONCE(folio->mapping) != f->mapping || !folio_trylock(folio))
+			continue;
+		if (!folio_test_lru(folio) &&
+		    ub_rejoin_match(f, folio_mapping(folio), folio->index,
+				    folio_memcg(folio), folio_nid(folio)) &&
+		    !test_and_set_bit(folio->index - f->first, moved))
+			selected |= BIT(i);
+		folio_unlock(folio);
+	}
+	/* The global drain checks the remote batch count without this
+	 * lock. Never advertise an empty batch before its last pending
+	 * insertion has completed. A partial split leaves nr nonzero.
+	 */
+	if (selected && hweight_long(selected) == folio_batch_count(pending)) {
+		folio_batch_move_lru(pending, lru_add);
+	} else if (selected) {
+		ub_rejoin_split(pending, &take, selected);
+		folio_batch_move_lru(&take, lru_add);
+	}
+	if (selected) {
+		stats->batches++;
+		stats->last_cpu = smp_processor_id();
+		stats->kept += folio_batch_count(pending);
+	}
+	local_unlock(&cpu_fbatches.lock);
+	if (trace && selected)
+		dump_stack();
+	return hweight_long(selected);
+}
+#endif
 
 static void __folio_batch_add_and_move(struct folio_batch __percpu *fbatch,
 		struct folio *folio, move_fn_t move_fn, bool disable_irq)

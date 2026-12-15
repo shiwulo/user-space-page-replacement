@@ -1,0 +1,52 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: GPL-2.0
+# Disposable VM only. No host disks are attached to this guest.
+set -eu
+b=/bin/busybox
+trap '$b poweroff -f' EXIT
+$b mount -t devtmpfs devtmpfs /dev
+$b mount -t proc proc /proc
+$b mount -t sysfs sysfs /sys
+$b mount -t debugfs debugfs /sys/kernel/debug
+$b mount -t cgroup2 none /sys/fs/cgroup
+echo +memory >/sys/fs/cgroup/cgroup.subtree_control
+$b mkdir /sys/fs/cgroup/pagerlab
+$b mkswap /dev/vda
+$b swapon /dev/vda
+read -r boot </proc/sys/kernel/random/boot_id
+echo UP_PATH_BOOT "$boot"
+trap '{ echo UP_PATH_BOOT "$boot"; $b dmesg -s 262144 && echo UP_ACCESS_END; } >/dev/ttyS1 || true; $b poweroff -f' EXIT
+$b mount -t ext4 -o ro,noload /dev/vdb /mnt
+echo 0 >/sys/kernel/mm/lru_gen/enabled
+test "$($b cat /sys/kernel/mm/lru_gen/enabled)" = 0x0000
+read -r mode seed </run-case
+echo BATCH_BOOT "$($b uname -r)"
+echo START "$mode"
+rc=0
+case "$mode" in
+    regular-rejoin*) /bin/regular-rejoin "$mode" || rc=$? ;;
+    regular-scope) /bin/regular-scope || rc=$? ;;
+    regular-live[01]|regular-off[01]|regular-late[01]|regular-flip[01]|regular-renew[01]|regular-empty[01]|\
+    regular-replace[01]|regular-race[01]|regular-hot[01]|\
+    regular-series[01]|regular-sprint[01]|regular-plain[01]|regular-follow[01]|\
+    regular-short[01]|regular-trim[01]|regular-cool[01]|regular-steady[01]|regular-rest[01]|regular-reheat[01]|\
+    regular-single[01]|regular-spare[01]|regular-partial[01]|regular-double[01])
+        name=${mode#regular-}
+        /bin/regular-live "${name%?}" "${name#${name%?}}" "$seed" || rc=$?
+        if [ -e /daemon.err ] || [ -e /daemon.out ]; then
+            $b cat /daemon.err /daemon.out
+        fi
+        ;;
+    regular-cold[01])
+        UPAGER_REGULAR_FILE=1 UPAGER_TIE_SEED="$seed" \
+            /bin/mglru-ringd-fixture "mglru-ringd-${mode##*-}" \
+            >/output 2>/observations || rc=$?
+        $b cat /observations /output
+        ;;
+    *) exit 2 ;;
+esac
+echo END "$mode" "$rc"
+test "$rc" = 0
+$b rmdir /sys/fs/cgroup/pagerlab
+$b umount /mnt
+echo BATCH_COMPLETE failed=0

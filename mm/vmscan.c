@@ -61,6 +61,9 @@
 #include <linux/random.h>
 #include <linux/mmu_notifier.h>
 #include <linux/parser.h>
+#include <linux/poll.h>
+#include <linux/vmalloc.h>
+#include <uapi/linux/upager_batch.h>
 
 #include <asm/tlbflush.h>
 #include <asm/div64.h>
@@ -69,7 +72,10 @@
 #include <linux/sched/sysctl.h>
 
 #include "internal.h"
+#include "upager_unmap.h"
 #include "swap.h"
+#include "upager_path.inc"
+#include "upager_charge_trace.h"
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/vmscan.h>
@@ -126,6 +132,7 @@ struct scan_control {
 
 	/* Proactive reclaim invoked by userspace */
 	unsigned int proactive:1;
+	unsigned int max_charge:1;
 
 	/*
 	 * Cgroup memory below memory.low is protected as long as we
@@ -172,6 +179,11 @@ struct scan_control {
 
 	/* Number of pages freed so far during a call to shrink_zones() */
 	unsigned long nr_reclaimed;
+
+#ifdef CONFIG_UPAGER_MGLRU
+	/* One max-charge reclaim invocation, across all priorities. */
+	unsigned long up_inactive_scan, up_inactive_steal;
+#endif
 
 	struct {
 		unsigned int dirty;
@@ -640,8 +652,6 @@ static pageout_t writeout(struct folio *folio, struct address_space *mapping,
 {
 	int res;
 
-	folio_set_reclaim(folio);
-
 	/*
 	 * The large shmem folio can be split if CONFIG_THP_SWAP is not enabled
 	 * or we failed to allocate contiguous swap entries, in which case
@@ -672,7 +682,8 @@ static pageout_t writeout(struct folio *folio, struct address_space *mapping,
  * pageout is called by shrink_folio_list() for each dirty folio.
  */
 static pageout_t pageout(struct folio *folio, struct address_space *mapping,
-			 struct swap_iocb **plug, struct list_head *folio_list)
+			 struct swap_iocb **plug, struct list_head *folio_list,
+			 bool userspace_drain)
 {
 	/*
 	 * We no longer attempt to writeback filesystem folios here, other
@@ -697,6 +708,12 @@ static pageout_t pageout(struct folio *folio, struct address_space *mapping,
 		return PAGE_ACTIVATE;
 	if (!folio_clear_dirty_for_io(folio))
 		return PAGE_CLEAN;
+	/* A ring-selected anonymous write can be followed by a userspace
+	 * DRAIN. Asynchronous tail rotation would leave a remote CPU holding
+	 * an extra reference until its LRU batch happens to fill up.
+	 */
+	if (!userspace_drain)
+		folio_set_reclaim(folio);
 	return writeout(folio, mapping, plug, folio_list);
 }
 
@@ -881,8 +898,15 @@ static bool lru_gen_set_refs(struct folio *folio)
 }
 #endif /* CONFIG_LRU_GEN */
 
+struct ub_file_refs {
+	struct up_file_refs base;
+	struct up_file_actions actions;
+	bool promote;
+};
+
 static enum folio_references folio_check_references(struct folio *folio,
-						  struct scan_control *sc)
+						  struct scan_control *sc,
+						  struct ub_file_refs *refs)
 {
 	int referenced_ptes, referenced_folio;
 	vm_flags_t vm_flags;
@@ -894,8 +918,11 @@ static enum folio_references folio_check_references(struct folio *folio,
 	 * The supposedly reclaimable folio was found to be in a VM_LOCKED vma.
 	 * Let the folio, now marked Mlocked, be moved to the unevictable list.
 	 */
-	if (vm_flags & VM_LOCKED)
+	if (vm_flags & VM_LOCKED) {
+		if (refs)
+			refs->base.locked++;
 		return FOLIOREF_ACTIVATE;
+	}
 
 	/*
 	 * There are two cases to consider.
@@ -903,8 +930,13 @@ static enum folio_references folio_check_references(struct folio *folio,
 	 * 2) Skip the non-shared swapbacked folio mapped solely by
 	 *    the exiting or OOM-reaped process.
 	 */
-	if (referenced_ptes == -1)
+	if (referenced_ptes == -1) {
+		if (refs)
+			refs->base.indeterminate++;
 		return FOLIOREF_KEEP;
+	}
+	if (refs && referenced_ptes > 0)
+		refs->base.positive++;
 
 	if (lru_gen_enabled()) {
 		if (!referenced_ptes)
@@ -941,6 +973,13 @@ static enum folio_references folio_check_references(struct folio *folio,
 		if ((vm_flags & VM_EXEC) && folio_is_file_lru(folio))
 			return FOLIOREF_ACTIVATE;
 
+		if (refs) {
+			refs->actions.eligible++;
+			if (refs->promote) {
+				refs->actions.promoted++;
+				return FOLIOREF_ACTIVATE;
+			}
+		}
 		return FOLIOREF_KEEP;
 	}
 
@@ -1078,13 +1117,48 @@ static bool may_enter_fs(struct folio *folio, gfp_t gfp_mask)
 	return !data_race(folio_swap_flags(folio) & SWP_FS_OPS);
 }
 
+/* Per-cluster scratch owned by one background quota reservation. */
+struct ub_capture {
+	struct up_file_paths *paths;
+	struct ub_file_refs *refs;
+	struct folio *original[SWAP_CLUSTER_MAX], *saved[SWAP_CLUSTER_MAX];
+	swp_entry_t entry[SWAP_CLUSTER_MAX];
+	unsigned int count;
+	unsigned long allow, sent, reclaimed;
+	unsigned long busy, mapped, writeback, dirty, stale;
+	bool retry, userspace_drain;
+	struct ub_unmap *exact;
+};
+
+enum ub_retry_state {
+	UB_RETRY_CLEAN, UB_RETRY_STALE, UB_RETRY_MAPPED, UB_RETRY_WRITEBACK, UB_RETRY_DIRTY
+};
+
+static enum ub_retry_state ub_retry_check(struct folio *f, swp_entry_t entry)
+{
+	if (folio_test_large(f) || !folio_test_anon(f))
+		return UB_RETRY_STALE;
+	if (folio_mapped(f))
+		return UB_RETRY_MAPPED;
+	if (folio_test_writeback(f))
+		return UB_RETRY_WRITEBACK;
+	if (folio_test_dirty(f))
+		return UB_RETRY_DIRTY;
+	return folio_matches_swap_entry(f, entry) ? UB_RETRY_CLEAN : UB_RETRY_STALE;
+}
+
+static bool ub_clean_retry(struct folio *f, swp_entry_t entry)
+{
+	return ub_retry_check(f, entry) == UB_RETRY_CLEAN;
+}
+
 /*
  * shrink_folio_list() returns the number of reclaimed pages
  */
-static unsigned int shrink_folio_list(struct list_head *folio_list,
+static unsigned int __shrink_folio_list(struct list_head *folio_list,
 		struct pglist_data *pgdat, struct scan_control *sc,
 		struct reclaim_stat *stat, bool ignore_references,
-		struct mem_cgroup *memcg)
+		struct mem_cgroup *memcg, struct ub_capture *cap)
 {
 	struct folio_batch free_folios;
 	LIST_HEAD(ret_folios);
@@ -1097,7 +1171,8 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
 	folio_batch_init(&free_folios);
 	memset(stat, 0, sizeof(*stat));
 	cond_resched();
-	do_demote_pass = can_demote(pgdat->node_id, sc, memcg);
+	do_demote_pass = !(cap && (cap->retry || cap->exact)) &&
+			 can_demote(pgdat->node_id, sc, memcg);
 
 retry:
 	while (!list_empty(folio_list)) {
@@ -1105,15 +1180,38 @@ retry:
 		struct folio *folio;
 		enum folio_references references = FOLIOREF_RECLAIM;
 		bool dirty, writeback;
-		unsigned int nr_pages;
+		unsigned int nr_pages, slot = 0;
+		bool sent = false, new_swap = false;
 
 		cond_resched();
 
 		folio = lru_to_folio(folio_list);
+		if (cap && !cap->paths) {
+			while (slot < cap->count && cap->original[slot] != folio)
+				slot++;
+			if (WARN_ON_ONCE(slot == cap->count)) {
+				list_move(&folio->lru, &ret_folios);
+				continue;
+			}
+		}
 		list_del(&folio->lru);
 
-		if (!folio_trylock(folio))
+		if (!folio_trylock(folio)) {
+			if (cap && cap->paths)
+				cap->paths->busy++;
 			goto keep;
+		}
+
+		if (cap && cap->exact &&
+		    (folio_mapcount(folio) != 1 || folio_contain_hwpoisoned_page(folio) ||
+		     folio_memcg(folio) != memcg || folio_maybe_dma_pinned(folio) ||
+		     folio_test_writeback(folio) || READ_ONCE(*cap->exact[slot].stale) ||
+		     (folio_test_anon(folio) ? !folio_test_swapbacked(folio) :
+					       folio_test_dirty(folio))))
+			goto keep_locked;
+
+		if (cap && cap->retry && !ub_clean_retry(folio, cap->entry[slot]))
+			goto keep_locked;
 
 		if (folio_contain_hwpoisoned_page(folio)) {
 			/*
@@ -1255,8 +1353,11 @@ retry:
 		}
 
 		if (!ignore_references)
-			references = folio_check_references(folio, sc);
+			references = folio_check_references(folio, sc, cap ? cap->refs : NULL);
 
+		if (cap && cap->paths &&
+		    (references == FOLIOREF_ACTIVATE || references == FOLIOREF_KEEP))
+			cap->paths->referenced++;
 		switch (references) {
 		case FOLIOREF_ACTIVATE:
 			goto activate_locked;
@@ -1323,6 +1424,7 @@ retry:
 				if (folio_alloc_swap(folio))
 					goto activate_locked_split;
 			}
+			new_swap = true;
 			/*
 			 * Normally the folio will be dirtied in unmap because
 			 * its pte should be dirty. A special case is MADV_FREE
@@ -1352,9 +1454,12 @@ retry:
 		 * The folio is mapped into the page tables of one or more
 		 * processes. Try to unmap it here.
 		 */
-		if (folio_mapped(folio)) {
+		if (folio_mapped(folio) || (cap && cap->exact)) {
 			enum ttu_flags flags = TTU_BATCH_FLUSH;
 			bool was_swapbacked = folio_test_swapbacked(folio);
+
+			if (cap && cap->retry)
+				goto keep_locked;
 
 			if (folio_test_pmd_mappable(folio))
 				flags |= TTU_SPLIT_HUGE_PMD;
@@ -1373,8 +1478,22 @@ retry:
 			if (folio_test_large(folio))
 				flags |= TTU_SYNC;
 
-			try_to_unmap(folio, flags);
+#ifdef CONFIG_UPAGER_MGLRU
+			if (cap && cap->exact) {
+				if (!ub_try_to_unmap(folio, &cap->exact[slot])) {
+					if (new_swap)
+						folio_free_swap(folio);
+					goto keep_locked;
+				}
+				/* Record the key before pageout can unlock the folio. */
+				if (folio_test_anon(folio) && folio_test_swapcache(folio))
+					cap->entry[slot] = folio->swap;
+			} else
+#endif
+				try_to_unmap(folio, flags);
 			if (folio_mapped(folio)) {
+				if (cap && cap->paths)
+					cap->paths->unmap++;
 				stat->nr_unmap_fail += nr_pages;
 				if (!was_swapbacked &&
 				    folio_test_swapbacked(folio))
@@ -1395,6 +1514,8 @@ retry:
 
 		mapping = folio_mapping(folio);
 		if (folio_test_dirty(folio)) {
+			if (cap && cap->retry)
+				goto keep_locked;
 			if (folio_is_file_lru(folio)) {
 				/*
 				 * Immediately reclaim when written back.
@@ -1423,7 +1544,8 @@ retry:
 			 * starts and then write it out here.
 			 */
 			try_to_unmap_flush_dirty();
-			switch (pageout(folio, mapping, &plug, folio_list)) {
+			switch (pageout(folio, mapping, &plug, folio_list,
+					cap && cap->userspace_drain)) {
 			case PAGE_KEEP:
 				goto keep_locked;
 			case PAGE_ACTIVATE:
@@ -1438,6 +1560,10 @@ retry:
 				}
 				goto activate_locked;
 			case PAGE_SUCCESS:
+				if (cap && !cap->paths) {
+					cap->sent |= BIT(slot);
+					sent = true;
+				}
 				if (nr_pages > 1 && !folio_test_large(folio)) {
 					sc->nr_scanned -= (nr_pages - 1);
 					nr_pages = 1;
@@ -1524,16 +1650,27 @@ retry:
 			count_vm_events(PGLAZYFREED, nr_pages);
 			count_memcg_folio_events(folio, PGLAZYFREED, nr_pages);
 		} else if (!mapping || !__remove_mapping(mapping, folio, true,
-							 sc->target_mem_cgroup))
+							 sc->target_mem_cgroup)) {
+			if (cap && cap->paths) {
+				if (mapping)
+					cap->paths->remove_failed++;
+				else
+					cap->paths->missing++;
+			}
 			goto keep_locked;
+		}
 
 		folio_unlock(folio);
 free_it:
+		if (cap && cap->paths)
+			cap->paths->freed++;
 		/*
 		 * Folio may get swapped out as a whole, need to account
 		 * all pages in it.
 		 */
 		nr_reclaimed += nr_pages;
+		if (cap && (cap->retry || cap->exact))
+			cap->reclaimed |= BIT(slot);
 
 		folio_unqueue_deferred_split(folio);
 		if (folio_batch_add(&free_folios, folio) == 0) {
@@ -1567,6 +1704,19 @@ activate_locked:
 keep_locked:
 		folio_unlock(folio);
 keep:
+		if (cap && cap->paths)
+			cap->paths->kept++;
+		/* Acquire only after pageout, while the isolate ref still exists. */
+		if (sent && (cap->allow & BIT(slot)) && folio_trylock(folio)) {
+			if (folio_test_swapcache(folio) && folio_test_anon(folio) &&
+			    !folio_test_large(folio) && !folio_test_active(folio) &&
+			    !folio_mapped(folio) && !folio_test_dirty(folio)) {
+				folio_get(folio);
+				cap->saved[slot] = folio;
+				cap->entry[slot] = folio->swap;
+			}
+			folio_unlock(folio);
+		}
 		list_add(&folio->lru, &ret_folios);
 		VM_BUG_ON_FOLIO(folio_test_lru(folio) ||
 				folio_test_unevictable(folio), folio);
@@ -1616,6 +1766,13 @@ keep:
 	if (plug)
 		swap_write_unplug(plug);
 	return nr_reclaimed;
+}
+
+static unsigned int shrink_folio_list(struct list_head *list, struct pglist_data *pgdat,
+		struct scan_control *sc, struct reclaim_stat *stat, bool ignore,
+		struct mem_cgroup *memcg)
+{
+	return __shrink_folio_list(list, pgdat, sc, stat, ignore, memcg, NULL);
 }
 
 unsigned int reclaim_clean_pages_from_list(struct zone *zone,
@@ -1977,45 +2134,49 @@ static int current_may_throttle(void)
  */
 /* Keep the guest experimental choice on the ordinary LRU under its lock. */
 static bool up_classic_eligible(struct folio *f, struct lruvec *lv,
-                               struct scan_control *sc)
+				struct scan_control *sc, bool file, bool active)
 {
- return !lru_gen_enabled() && folio_test_lru(f) && folio_test_anon(f) &&
-        !folio_test_active(f) && !folio_test_unevictable(f) && folio_evictable(f) &&
-        folio_nr_pages(f) == 1 && folio_zonenum(f) <= sc->reclaim_idx &&
-        !folio_test_writeback(f) && !folio_maybe_dma_pinned(f) &&
-        folio_memcg(f) == lruvec_memcg(lv) && folio_pgdat(f) == lruvec_pgdat(lv);
+	if (file != folio_is_file_lru(f))
+		return false;
+	if (file ? (folio_test_dirty(f) || !folio_mapping(f)) : !folio_test_anon(f))
+		return false;
+	return !lru_gen_enabled() && folio_test_lru(f) && folio_test_active(f) == active &&
+	       !folio_test_unevictable(f) && folio_evictable(f) &&
+	       folio_nr_pages(f) == 1 && folio_zonenum(f) <= sc->reclaim_idx &&
+	       !folio_test_writeback(f) && !folio_maybe_dma_pinned(f) &&
+	       folio_memcg(f) == lruvec_memcg(lv) && folio_pgdat(f) == lruvec_pgdat(lv);
 }
 
-static bool up_classic_isolate(struct folio *picked, struct lruvec *lv,
-                              struct scan_control *sc, struct list_head *dst)
+/* Each caller holds a snapshot ref from this lruvec. Revalidate under its
+ * lock after every userspace wait. Only base pages on the requested classic LRU
+ * are eligible. The snapshot ref is released outside the lock.
+ */
+static bool up_classic_isolate(struct folio *f, struct lruvec *lv,
+			       struct scan_control *sc, struct list_head *dst, enum lru_list lru)
 {
- struct folio *f;
- unsigned int checked = 0;
- lockdep_assert_held(&lv->lru_lock);
- if (!up_classic_eligible(picked, lv, sc))
-  return false;
- list_for_each_entry_reverse(f, &lv->lists[LRU_INACTIVE_ANON], lru) {
-  if (++checked > 64)
-   return false;
-  if (f != picked)
-   continue;
-  if (!folio_test_clear_lru(f))
-   return false;
-  folio_get(f); /* isolation ref; caller drops its snapshot ref */
-  lruvec_del_folio(lv, f);
-  list_add(&f->lru, dst);
-  return true;
- }
- return false;
+	lockdep_assert_held(&lv->lru_lock);
+	if (!up_classic_eligible(f, lv, sc, is_file_lru(lru), is_active_lru(lru)) ||
+	    (!sc->may_unmap && folio_mapped(f)) || folio_ref_count(f) <= 1 ||
+#ifdef CONFIG_LRU_GEN
+	    folio_lru_gen(f) >= 0 ||
+#endif
+	    !folio_test_clear_lru(f))
+		return false;
+	folio_get(f);
+	lruvec_del_folio(lv, f);
+	list_add(&f->lru, dst);
+	return true;
 }
 
-static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
+static unsigned long __shrink_inactive_list(unsigned long nr_to_scan,
 		struct lruvec *lruvec, struct scan_control *sc,
-		enum lru_list lru, struct folio **picked)
+		enum lru_list lru, struct folio **picked, unsigned int *pageout,
+		struct ub_capture *cap)
 {
 	LIST_HEAD(folio_list);
 	unsigned long nr_scanned;
-	struct folio *snapshot = picked ? *picked : NULL;
+	u64 isolated_mask = 0;
+	unsigned int slot;
 	unsigned int nr_reclaimed = 0;
 	unsigned long nr_taken;
 	struct reclaim_stat stat;
@@ -2023,6 +2184,9 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 	enum vm_event_item item;
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
 	bool stalled = false;
+
+	if (picked && WARN_ON_ONCE(nr_to_scan > 64))
+		return 0;
 
 	while (unlikely(too_many_isolated(pgdat, file, sc))) {
 		if (stalled)
@@ -2041,10 +2205,39 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 
 	spin_lock_irq(&lruvec->lru_lock);
 
-	if (snapshot) {
-		nr_taken = nr_scanned = up_classic_isolate(snapshot, lruvec, sc, &folio_list);
-		if (nr_taken)
-			trace_mm_vmscan_lru_isolate(sc->reclaim_idx, sc->order, 1, 1, 0, 1, lru);
+	if (picked) {
+		nr_taken = 0;
+		nr_scanned = nr_to_scan;
+		for (slot = 0; slot < nr_to_scan; slot++) {
+			if (cap && cap->retry) {
+				struct folio *f = picked[slot];
+				enum ub_retry_state state;
+
+				if (!folio_trylock(f)) {
+					cap->busy |= BIT(slot);
+					continue;
+				}
+				state = ub_retry_check(f, cap->entry[slot]);
+				folio_unlock(f);
+				if (state != UB_RETRY_CLEAN) {
+					if (state == UB_RETRY_MAPPED)
+						cap->mapped |= BIT(slot);
+					else if (state == UB_RETRY_WRITEBACK)
+						cap->writeback |= BIT(slot);
+					else if (state == UB_RETRY_DIRTY)
+						cap->dirty |= BIT(slot);
+					else
+						cap->stale |= BIT(slot);
+					continue;
+				}
+			}
+			if (up_classic_isolate(picked[slot], lruvec, sc, &folio_list, lru)) {
+				isolated_mask |= BIT_ULL(slot);
+				nr_taken++;
+			}
+		}
+		trace_mm_vmscan_lru_isolate(sc->reclaim_idx, sc->order,
+					    nr_scanned, nr_scanned, 0, nr_taken, lru);
 	} else {
 		nr_taken = isolate_lru_folios(nr_to_scan, lruvec, &folio_list,
 					     &nr_scanned, sc, lru);
@@ -2059,16 +2252,26 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 
 	spin_unlock_irq(&lruvec->lru_lock);
 
+#ifdef CONFIG_UPAGER_MGLRU
+	if (static_branch_unlikely(&upager_trace_max) && sc->max_charge && !picked && !cap)
+		sc->up_inactive_scan += nr_scanned;
+#endif
 	if (nr_taken == 0)
 		return 0;
-	if (snapshot) {
-		*picked = NULL;
-		folio_put(snapshot);
+	if (picked) {
+		for (slot = 0; slot < nr_to_scan; slot++) {
+			if (isolated_mask & BIT_ULL(slot)) {
+				folio_put(picked[slot]);
+				picked[slot] = NULL;
+			}
+		}
 	}
 
-	nr_reclaimed = shrink_folio_list(&folio_list, pgdat, sc, &stat, false,
-					 lruvec_memcg(lruvec));
+	nr_reclaimed = __shrink_folio_list(&folio_list, pgdat, sc, &stat, false,
+					   lruvec_memcg(lruvec), cap);
 
+	if (pageout)
+		*pageout = stat.nr_pageout;
 	spin_lock_irq(&lruvec->lru_lock);
 	move_folios_to_lru(lruvec, &folio_list);
 
@@ -2083,6 +2286,11 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 
 	lru_note_cost_unlock_irq(lruvec, file, stat.nr_pageout,
 					nr_scanned - nr_reclaimed);
+
+#ifdef CONFIG_UPAGER_MGLRU
+	if (static_branch_unlikely(&upager_trace_max) && sc->max_charge && !picked && !cap)
+		sc->up_inactive_steal += nr_reclaimed;
+#endif
 
 	/*
 	 * If dirty folios are scanned that are not queued for IO, it
@@ -2124,6 +2332,13 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 	return nr_reclaimed;
 }
 
+static unsigned long shrink_inactive_list(unsigned long n, struct lruvec *lv,
+		struct scan_control *sc, enum lru_list lru, struct folio **picked,
+		unsigned int *pageout)
+{
+	return __shrink_inactive_list(n, lv, sc, lru, picked, pageout, NULL);
+}
+
 /*
  * shrink_active_list() moves folios from the active LRU to the inactive LRU.
  *
@@ -2144,8 +2359,11 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
 static void shrink_active_list(unsigned long nr_to_scan,
 			       struct lruvec *lruvec,
 			       struct scan_control *sc,
-			       enum lru_list lru)
+			       enum lru_list lru, struct folio **picked,
+			       unsigned int *aged)
 {
+	u64 isolated_mask = 0;
+	unsigned int slot;
 	unsigned long nr_taken;
 	unsigned long nr_scanned;
 	vm_flags_t vm_flags;
@@ -2157,12 +2375,28 @@ static void shrink_active_list(unsigned long nr_to_scan,
 	bool file = is_file_lru(lru);
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
 
+	if (picked && WARN_ON_ONCE(nr_to_scan > 64))
+		return;
+
 	lru_add_drain();
 
 	spin_lock_irq(&lruvec->lru_lock);
 
-	nr_taken = isolate_lru_folios(nr_to_scan, lruvec, &l_hold,
-				     &nr_scanned, sc, lru);
+	if (picked) {
+		nr_taken = 0;
+		nr_scanned = nr_to_scan;
+		for (slot = 0; slot < nr_to_scan; slot++) {
+			if (up_classic_isolate(picked[slot], lruvec, sc, &l_hold, lru)) {
+				isolated_mask |= BIT_ULL(slot);
+				nr_taken++;
+			}
+		}
+		trace_mm_vmscan_lru_isolate(sc->reclaim_idx, sc->order,
+					    nr_scanned, nr_scanned, 0, nr_taken, lru);
+	} else {
+		nr_taken = isolate_lru_folios(nr_to_scan, lruvec, &l_hold,
+					     &nr_scanned, sc, lru);
+	}
 
 	__mod_node_page_state(pgdat, NR_ISOLATED_ANON + file, nr_taken);
 
@@ -2172,6 +2406,14 @@ static void shrink_active_list(unsigned long nr_to_scan,
 
 	spin_unlock_irq(&lruvec->lru_lock);
 
+	if (picked) {
+		for (slot = 0; slot < nr_to_scan; slot++) {
+			if (isolated_mask & BIT_ULL(slot)) {
+				folio_put(picked[slot]);
+				picked[slot] = NULL;
+			}
+		}
+	}
 	while (!list_empty(&l_hold)) {
 		struct folio *folio;
 
@@ -2223,6 +2465,8 @@ static void shrink_active_list(unsigned long nr_to_scan,
 
 	nr_activate = move_folios_to_lru(lruvec, &l_active);
 	nr_deactivate = move_folios_to_lru(lruvec, &l_inactive);
+	if (aged)
+		*aged = nr_deactivate;
 
 	__count_vm_events(PGDEACTIVATE, nr_deactivate);
 	count_memcg_events(lruvec_memcg(lruvec), PGDEACTIVATE, nr_deactivate);
@@ -2292,18 +2536,37 @@ unsigned long reclaim_pages(struct list_head *folio_list)
 	return nr_reclaimed;
 }
 
+#if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
+static bool ub_consume(struct lruvec *lv, struct scan_control *sc,
+		       enum lru_list lru, unsigned long nr_to_scan, unsigned long *reclaimed);
+#endif
+
 static unsigned long shrink_list(enum lru_list lru, unsigned long nr_to_scan,
 				 struct lruvec *lruvec, struct scan_control *sc)
 {
 	if (is_active_lru(lru)) {
-		if (sc->may_deactivate & (1 << is_file_lru(lru)))
-			shrink_active_list(nr_to_scan, lruvec, sc, lru);
-		else
+		if (sc->may_deactivate & (1 << is_file_lru(lru))) {
+#if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
+			unsigned long reclaimed;
+
+			if (ub_consume(lruvec, sc, lru, nr_to_scan, &reclaimed))
+				return 0;
+#endif
+			shrink_active_list(nr_to_scan, lruvec, sc, lru, NULL, NULL);
+		} else
 			sc->skipped_deactivate = 1;
 		return 0;
 	}
 
-	return shrink_inactive_list(nr_to_scan, lruvec, sc, lru, NULL);
+#if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
+	if (lru == LRU_INACTIVE_FILE || lru == LRU_INACTIVE_ANON) {
+		unsigned long reclaimed;
+
+		if (ub_consume(lruvec, sc, lru, nr_to_scan, &reclaimed))
+			return reclaimed;
+	}
+#endif
+	return shrink_inactive_list(nr_to_scan, lruvec, sc, lru, NULL, NULL);
 }
 
 /*
@@ -2570,8 +2833,8 @@ static unsigned long apply_proportional_protection(struct mem_cgroup *memcg,
  * nr[0] = anon inactive folios to scan; nr[1] = anon active folios to scan
  * nr[2] = file inactive folios to scan; nr[3] = file active folios to scan
  */
-static void get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
-			   unsigned long *nr)
+static bool get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
+					unsigned long *nr, unsigned long *caps)
 {
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
@@ -2646,6 +2909,8 @@ out:
 		lruvec_size = lruvec_lru_size(lruvec, lru, sc->reclaim_idx);
 		scan = apply_proportional_protection(memcg, sc, lruvec_size);
 		scan >>= sc->priority;
+		if (!is_active_lru(lru))
+			caps[file] = min(scan, lruvec_size);
 
 		/*
 		 * If the cgroup's already been deleted, make sure to
@@ -2684,6 +2949,8 @@ out:
 
 		nr[lru] = scan;
 	}
+	/* Distinguish a rounded zero from a zero pressure weight. */
+	return scan_balance == SCAN_FRACT && fraction[0] && fraction[1];
 }
 
 /*
@@ -4237,6 +4504,8 @@ static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
  *                          rmap/PT walk feedback
  ******************************************************************************/
 
+#include "upager_lru_flow.inc"
+
 /*
  * This function exploits spatial locality when shrink_folio_list() walks the
  * rmap. It scans the adjacent PTEs of a young PTE and promotes hot pages. If
@@ -4257,6 +4526,7 @@ bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 	unsigned long addr = pvmw->address;
 	struct vm_area_struct *vma = pvmw->vma;
 	struct folio *folio = pfn_folio(pvmw->pfn);
+	struct folio *subject = folio;
 	struct mem_cgroup *memcg = folio_memcg(folio);
 	struct pglist_data *pgdat = folio_pgdat(folio);
 	struct lruvec *lruvec = mem_cgroup_lruvec(memcg, pgdat);
@@ -4268,14 +4538,14 @@ bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 	VM_WARN_ON_ONCE_FOLIO(folio_test_lru(folio), folio);
 
 	if (!ptep_clear_young_notify(vma, addr, pte))
-		return false;
+		return up_flow_return(lruvec, subject, UF_COLD, false, 0);
 
 	if (spin_is_contended(pvmw->ptl))
-		return true;
+		return up_flow_return(lruvec, subject, UF_CONTENDED, true, 0);
 
 	/* exclude special VMAs containing anon pages from COW */
 	if (vma->vm_flags & VM_SPECIAL)
-		return true;
+		return up_flow_return(lruvec, subject, UF_SPECIAL, true, 0);
 
 	/* avoid taking the LRU lock under the PTL when possible */
 	walk = current->reclaim_state ? current->reclaim_state->mm_walk : NULL;
@@ -4284,7 +4554,7 @@ bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 	end = min(addr | ~PMD_MASK, vma->vm_end - 1) + 1;
 
 	if (end - start == PAGE_SIZE)
-		return true;
+		return up_flow_return(lruvec, subject, UF_SINGLE, true, 0);
 
 	if (end - start > MIN_LRU_BATCH * PAGE_SIZE) {
 		if (addr - start < MIN_LRU_BATCH * PAGE_SIZE / 2)
@@ -4337,7 +4607,7 @@ bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 	if (mm_state && suitable_to_scan(i, young))
 		update_bloom_filter(mm_state, max_seq, pvmw->pmd);
 
-	return true;
+	return up_flow_return(lruvec, subject, UF_WALK, true, young - 1);
 }
 
 /******************************************************************************
@@ -4552,14 +4822,17 @@ static bool isolate_folio(struct lruvec *lruvec, struct folio *folio, struct sca
 		set_mask_bits(&folio->flags.f, LRU_REFS_MASK, 0);
 
 	success = lru_gen_del_folio(lruvec, folio, true);
+	up_flow_return(lruvec, folio, success ? UF_ISOLATE : UF_FAILED, success, 0);
 	VM_WARN_ON_ONCE_FOLIO(!success, folio);
 
 	return true;
 }
 
+#include "upager_scan.inc"
+
 static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 		       struct scan_control *sc, int type, int tier,
-		       struct list_head *list)
+		       struct list_head *list, struct up_scan_path *path)
 {
 	int i;
 	int gen;
@@ -4597,9 +4870,11 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 
 			scanned += delta;
 
-			if (sort_folio(lruvec, folio, sc, tier))
+			if (sort_folio(lruvec, folio, sc, tier)) {
+				if (path)
+					path->sorted_folios++;
 				sorted += delta;
-			else if (isolate_folio(lruvec, folio, sc)) {
+			} else if (isolate_folio(lruvec, folio, sc)) {
 				list_add(&folio->lru, list);
 				isolated += delta;
 			} else {
@@ -4621,6 +4896,16 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 			break;
 	}
 
+	/* Each consumed iteration calls sort_folio() once. Only false
+	 * returns reach isolate_folio(). Count folios separately from pages,
+	 * accumulating both attempts if the first type made no progress.
+	 */
+	if (path) {
+		path->sort_calls += scan_batch - remaining;
+		path->sorted += sorted;
+		path->isolated += isolated;
+		path->skipped += skipped;
+	}
 	item = PGSCAN_KSWAPD + reclaimer_offset(sc);
 	if (!cgroup_reclaim(sc)) {
 		__count_vm_events(item, isolated);
@@ -4682,18 +4967,27 @@ static int get_type_to_scan(struct lruvec *lruvec, int swappiness)
 
 static int isolate_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 			  struct scan_control *sc, int swappiness,
-			  int *type_scanned, struct list_head *list)
+			  int *type_scanned, struct list_head *list,
+			  struct up_scan_path *path)
 {
 	int i;
 	int type = get_type_to_scan(lruvec, swappiness);
 
+	if (path)
+		path->type = type;
 	for_each_evictable_type(i, swappiness) {
 		int scanned;
 		int tier = get_tier_idx(lruvec, type);
 
+		if (path) {
+			if (path->tier < 0)
+				path->tier = tier;
+			else
+				path->tier2 = tier;
+		}
 		*type_scanned = type;
 
-		scanned = scan_folios(nr_to_scan, lruvec, sc, type, tier, list);
+		scanned = scan_folios(nr_to_scan, lruvec, sc, type, tier, list, path);
 		if (scanned)
 			return scanned;
 
@@ -4704,9 +4998,13 @@ static int isolate_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 }
 
 #include "upager_lab.inc"
+#include "upager_batch.inc"
+#ifdef CONFIG_MEMCG
+#include "upager_preselect.inc"
+#endif
 
 static int evict_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
-			struct scan_control *sc, int swappiness)
+			struct scan_control *sc, int swappiness, struct up_scan_path *path)
 {
 	int type;
 	int scanned;
@@ -4719,24 +5017,33 @@ static int evict_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 	struct reclaim_stat stat;
 	struct lru_gen_mm_walk *walk;
 	bool skip_retry = false;
-	bool user_selected;
+	bool user_selected, advanced, forced;
 	unsigned long selected_pfn = 0;
 	struct lru_gen_folio *lrugen = &lruvec->lrugen;
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
 
 	scanned = up_choose(lruvec, sc, swappiness, &type, &list);
+	if (path)
+		path->chosen = scanned;
 	user_selected = scanned > 0;
 	if (user_selected)
 		selected_pfn = folio_pfn(list_first_entry(&list, struct folio, lru));
 	spin_lock_irq(&lruvec->lru_lock);
 
 	if (!user_selected)
-		scanned = isolate_folios(nr_to_scan, lruvec, sc, swappiness, &type, &list);
+		scanned = isolate_folios(nr_to_scan, lruvec, sc, swappiness, &type,
+					 &list, path);
 
-	scanned += try_to_inc_min_seq(lruvec, swappiness);
-
-	if (evictable_min_seq(lrugen->min_seq, swappiness) + MIN_NR_GENS > lrugen->max_seq)
+	advanced = try_to_inc_min_seq(lruvec, swappiness);
+	forced = evictable_min_seq(lrugen->min_seq, swappiness) + MIN_NR_GENS > lrugen->max_seq;
+	if (path) {
+		path->raw = scanned;
+		path->advanced = advanced;
+		path->forced = forced;
+	}
+	scanned += advanced;
+	if (forced)
 		scanned = 0;
 
 	spin_unlock_irq(&lruvec->lru_lock);
@@ -4839,30 +5146,43 @@ static bool should_run_aging(struct lruvec *lruvec, unsigned long max_seq,
  * 1. Defer try_to_inc_max_seq() to workqueues to reduce latency for memcg
  *    reclaim.
  */
-static long get_nr_to_scan(struct lruvec *lruvec, struct scan_control *sc, int swappiness)
+static long get_nr_to_scan(struct lruvec *lruvec, struct scan_control *sc, int swappiness,
+			   struct up_scan_path *path)
 {
 	bool success;
 	unsigned long nr_to_scan;
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 	DEFINE_MAX_SEQ(lruvec);
 
-	if (mem_cgroup_below_min(sc->target_mem_cgroup, memcg))
+	if (mem_cgroup_below_min(sc->target_mem_cgroup, memcg)) {
+		if (path)
+			path->reason = "min";
 		return -1;
+	}
 
 	success = should_run_aging(lruvec, max_seq, swappiness, &nr_to_scan);
 
 	/* try to scrape all its memory if this memcg was deleted */
-	if (nr_to_scan && !mem_cgroup_online(memcg))
+	if (nr_to_scan && !mem_cgroup_online(memcg)) {
+		if (path)
+			path->reason = "offline";
 		return nr_to_scan;
+	}
 
 	nr_to_scan = apply_proportional_protection(memcg, sc, nr_to_scan);
 
 	/* try to get away with not aging at the default priority */
-	if (!success || sc->priority == DEF_PRIORITY)
+	if (!success || sc->priority == DEF_PRIORITY) {
+		if (path)
+			path->reason = "shift";
 		return nr_to_scan >> sc->priority;
+	}
 
 	/* stop scanning this lruvec as it's low on cold folios */
-	return try_to_inc_max_seq(lruvec, max_seq, swappiness, false) ? -1 : 0;
+	success = try_to_inc_max_seq(lruvec, max_seq, swappiness, false);
+	if (path)
+		path->reason = success ? "aged" : "stalled";
+	return success ? -1 : 0;
 }
 
 static bool should_abort_scan(struct lruvec *lruvec, struct scan_control *sc)
@@ -4896,28 +5216,57 @@ static bool should_abort_scan(struct lruvec *lruvec, struct scan_control *sc)
 	return true;
 }
 
-static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
+static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc,
+				 const char *caller)
 {
 	long nr_to_scan;
 	unsigned long scanned = 0;
 	int swappiness = get_swappiness(lruvec, sc);
+	struct up_scan_path *path = NULL;
+	bool rotate;
 
 	while (true) {
-		int delta;
+		int delta = 0;
+		const char *stop = NULL;
+#ifdef CONFIG_UPAGER_MGLRU
+		unsigned long before = 0;
 
-		nr_to_scan = get_nr_to_scan(lruvec, sc, swappiness);
-		if (nr_to_scan <= 0)
-			break;
+		if (static_branch_unlikely(&up_scan_enabled)) {
+			before = sc->nr_reclaimed;
+			if (up_scan_detailed)
+				path = up_scan_begin(caller, swappiness);
+		}
+#endif
 
-		delta = evict_folios(nr_to_scan, lruvec, sc, swappiness);
-		if (!delta)
-			break;
+		nr_to_scan = get_nr_to_scan(lruvec, sc, swappiness, path);
+		ub_path(sc->max_charge, "route=native budget=%ld priority=%d swappiness=%d",
+			nr_to_scan, sc->priority, swappiness);
+		if (nr_to_scan <= 0) {
+			stop = "nonpositive";
+		} else {
+			delta = evict_folios(nr_to_scan, lruvec, sc, swappiness, path);
+			ub_path(sc->max_charge, "route=native_scan delta=%d reclaimed=%lu",
+				delta, sc->nr_reclaimed);
+			scanned += delta;
+			if (!delta)
+				stop = "no_progress";
+			else if (scanned >= nr_to_scan)
+				stop = "budget";
+			else {
+				bool abort = should_abort_scan(lruvec, sc);
 
-		scanned += delta;
-		if (scanned >= nr_to_scan)
-			break;
-
-		if (should_abort_scan(lruvec, sc))
+				if (path)
+					path->abort = abort;
+				if (abort)
+					stop = "abort";
+			}
+		}
+#ifdef CONFIG_UPAGER_MGLRU
+		if (static_branch_unlikely(&up_scan_enabled))
+			up_scan_publish(lruvec, sc, nr_to_scan, delta, scanned,
+					before, stop, path);
+#endif
+		if (stop)
 			break;
 
 		cond_resched();
@@ -4931,7 +5280,12 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 		wakeup_flusher_threads(WB_REASON_VMSCAN);
 
 	/* whether this lruvec should be rotated */
-	return nr_to_scan < 0;
+	rotate = nr_to_scan < 0;
+#ifdef CONFIG_UPAGER_MGLRU
+	if (path)
+		up_scan_return(path, rotate);
+#endif
+	return rotate;
 }
 
 static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
@@ -4954,7 +5308,7 @@ static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
 		memcg_memory_event(memcg, MEMCG_LOW);
 	}
 
-	success = try_to_shrink_lruvec(lruvec, sc);
+	success = try_to_shrink_lruvec(lruvec, sc, __func__);
 
 	shrink_slab(sc->gfp_mask, pgdat->node_id, memcg, sc->priority);
 
@@ -5058,7 +5412,7 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 
 	set_mm_walk(NULL, sc->proactive);
 
-	if (try_to_shrink_lruvec(lruvec, sc))
+	if (try_to_shrink_lruvec(lruvec, sc, __func__))
 		lru_gen_rotate_memcg(lruvec, MEMCG_LRU_YOUNG);
 
 	clear_mm_walk();
@@ -5156,6 +5510,7 @@ static bool fill_evictable(struct lruvec *lruvec)
 
 			lruvec_del_folio(lruvec, folio);
 			success = lru_gen_add_folio(lruvec, folio, false);
+			up_flow_return(lruvec, folio, success ? UF_FILL : UF_FAILED, success, 0);
 			VM_WARN_ON_ONCE(!success);
 
 			if (!--remaining)
@@ -5184,6 +5539,7 @@ static bool drain_evictable(struct lruvec *lruvec)
 			VM_WARN_ON_ONCE_FOLIO(folio_zonenum(folio) != zone, folio);
 
 			success = lru_gen_del_folio(lruvec, folio, false);
+			up_flow_return(lruvec, folio, success ? UF_DRAIN : UF_FAILED, success, 0);
 			VM_WARN_ON_ONCE(!success);
 			lruvec_add_folio(lruvec, folio);
 
@@ -5531,7 +5887,7 @@ static int run_eviction(struct lruvec *lruvec, unsigned long seq, struct scan_co
 			return 0;
 
 		if (!evict_folios(nr_to_reclaim - sc->nr_reclaimed, lruvec, sc,
-				  swappiness))
+				  swappiness, NULL))
 			return 0;
 
 		cond_resched();
@@ -5772,9 +6128,22 @@ static int __init init_lru_gen(void)
 	if (sysfs_create_group(mm_kobj, &lru_gen_attr_group))
 		pr_err("lru_gen: failed to create sysfs group\n");
 
+#ifdef CONFIG_MEMCG
+	debugfs_create_file("upager_preselect", 0600, NULL, NULL, &ub_ticket_ops);
+	debugfs_create_file("upager_policy", 0600, NULL, NULL, &ub_bind_ops);
+	debugfs_create_file("upager_bulk", 0600, NULL, NULL, &ub_bulk_ops);
+	debugfs_create_file("upager_background", 0600, NULL, NULL, &ub_background_ops);
+#endif
+	debugfs_create_file("upager_batch", 0600, NULL, NULL, &ub_daemon_ops);
+	debugfs_create_file("upager_batch_writer", 0400, NULL, NULL, &ub_writer_ops);
 	debugfs_create_file("upager_request", 0400, NULL, NULL, &up_request_fops);
 	debugfs_create_file("upager_reply", 0200, NULL, NULL, &up_reply_fops);
 	debugfs_create_file("upager_stats", 0400, NULL, NULL, &up_stats_fops);
+#ifdef CONFIG_UPAGER_MGLRU
+	debugfs_create_file("upager_scan", 0400, NULL, NULL, &up_scan_fops);
+	if (static_branch_unlikely(&up_flow_enabled))
+		debugfs_create_file("upager_lru_flow", 0400, NULL, NULL, &up_flow_fops);
+#endif
 	debugfs_create_file_aux_num("lru_gen", 0644, NULL, NULL, false,
 				    &lru_gen_rw_fops);
 	debugfs_create_file_aux_num("lru_gen_full", 0444, NULL, NULL, true,
@@ -5806,7 +6175,14 @@ static void lru_gen_shrink_node(struct pglist_data *pgdat, struct scan_control *
 static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 {
 	unsigned long nr[NR_LRU_LISTS];
-	unsigned long targets[NR_LRU_LISTS];
+#ifdef CONFIG_UPAGER_MGLRU
+	struct ub_ring_scan bg = { .nr = nr };
+#endif
+	unsigned long targets[NR_LRU_LISTS], caps[ANON_AND_FILE];
+	bool weighted;
+#if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
+	struct ub_ticket *mixed = NULL;
+#endif
 	unsigned long nr_to_scan;
 	enum lru_list lru;
 	unsigned long nr_reclaimed = 0;
@@ -5819,7 +6195,33 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 		return;
 	}
 
-	get_scan_count(lruvec, sc, nr);
+#ifdef CONFIG_UPAGER_MGLRU
+	/* A user batch chooses its own positions before the native scan.
+	 * Only actual frees count toward this invocation's reclaim goal.
+	 */
+	if (sc->max_charge && !READ_ONCE(ub_live) && !lru_gen_enabled() &&
+	    sc->nr_reclaimed < nr_to_reclaim) {
+		unsigned long progress = ub_ring_reclaim(lruvec, sc, NULL,
+							 nr_to_reclaim - sc->nr_reclaimed);
+
+		ub_path(true, "route=direct prior=%lu goal=%lu freed=%lu satisfied=%u",
+			sc->nr_reclaimed, nr_to_reclaim, progress,
+			progress >= nr_to_reclaim - sc->nr_reclaimed);
+		if (progress) {
+			sc->nr_reclaimed += progress;
+			if (sc->nr_reclaimed >= nr_to_reclaim)
+				return;
+			nr_to_reclaim -= sc->nr_reclaimed;
+		}
+	}
+#endif
+	weighted = get_scan_count(lruvec, sc, nr, caps);
+#if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
+	if (READ_ONCE(ub_live))
+		mixed = ub_mix_take(lruvec, sc, nr, caps, weighted);
+#else
+	(void)weighted;
+#endif
 #ifdef CONFIG_LRU_GEN
 	if (nr[LRU_INACTIVE_ANON] && up_classic_scope(lruvec, sc)) {
 		unsigned long nr_chosen = up_classic_reclaim(lruvec, sc);
@@ -5834,6 +6236,14 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 
 	/* Record the original scan target for proportional adjustments later */
 	memcpy(targets, nr, sizeof(nr));
+#ifdef CONFIG_UPAGER_MGLRU
+	/* Use only the scan budget left by memcg protection and balancing.
+	 * The original targets above retain the user's scans in the ratio.
+	 */
+	if (current_is_kswapd() && !mixed && !READ_ONCE(ub_live) &&
+	    !lru_gen_enabled() && (nr[LRU_INACTIVE_FILE] || nr[LRU_INACTIVE_ANON]))
+		nr_reclaimed += ub_ring_reclaim(lruvec, sc, &bg, 0);
+#endif
 
 	/*
 	 * Global reclaiming within direct reclaim at DEF_PRIORITY is a normal
@@ -5860,6 +6270,30 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 				nr_to_scan = min(nr[lru], SWAP_CLUSTER_MAX);
 				nr[lru] -= nr_to_scan;
 
+#ifdef CONFIG_UPAGER_MGLRU
+				nr_to_scan = ub_ring_scan_left(&bg, lru, nr_to_scan);
+				if (!nr_to_scan)
+					continue;
+#endif
+#if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
+				if (mixed && mixed->quota && is_active_lru(lru) &&
+				    (sc->may_deactivate & (1 << is_file_lru(lru))) &&
+				    (is_file_lru(lru) ? mixed->quota->age : mixed->quota->age_anon)) {
+					ub_quota_age(mixed, lruvec, sc, lru, nr_to_scan, NULL);
+					continue;
+				}
+				if (mixed && !is_active_lru(lru)) {
+					if (mixed->quota) {
+						nr_reclaimed += ub_quota_run(mixed, lruvec, sc,
+									     lru, nr_to_scan);
+						continue;
+					}
+					nr_reclaimed += ub_mix_run(mixed, lruvec, sc, lru, nr_to_scan);
+					if (is_file_lru(lru))
+						mixed = NULL;
+					continue;
+				}
+#endif
 				nr_reclaimed += shrink_list(lru, nr_to_scan,
 							    lruvec, sc);
 			}
@@ -5920,6 +6354,10 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 		nr[lru] -= min(nr[lru], nr_scanned);
 	}
 	blk_finish_plug(&plug);
+#if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
+	if (mixed && mixed->quota)
+		ub_quota_finish(mixed, false);
+#endif
 	sc->nr_reclaimed += nr_reclaimed;
 
 	/*
@@ -5927,9 +6365,18 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	 * rebalance the anon lru active/inactive ratio.
 	 */
 	if (can_age_anon_pages(lruvec, sc) &&
-	    inactive_is_low(lruvec, LRU_INACTIVE_ANON))
+	    inactive_is_low(lruvec, LRU_INACTIVE_ANON)) {
+#if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
+		unsigned long ignored;
+
+		if (weighted && READ_ONCE(ub_live) && ub_quota_rebalance(lruvec, sc, false))
+			return;
+		if (ub_consume(lruvec, sc, LRU_ACTIVE_ANON, SWAP_CLUSTER_MAX, &ignored))
+			return;
+#endif
 		shrink_active_list(SWAP_CLUSTER_MAX, lruvec,
-				   sc, LRU_ACTIVE_ANON);
+				   sc, LRU_ACTIVE_ANON, NULL, NULL);
+	}
 }
 
 /* Use reclaim/compaction for costly allocs or under memory pressure */
@@ -6713,6 +7160,7 @@ unsigned long try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
 		.may_unmap = 1,
 		.may_swap = !!(reclaim_options & MEMCG_RECLAIM_MAY_SWAP),
 		.proactive = !!(reclaim_options & MEMCG_RECLAIM_PROACTIVE),
+		.max_charge = !!(reclaim_options & MEMCG_RECLAIM_MAX_CHARGE),
 	};
 	/*
 	 * Traverse the ZONELIST_FALLBACK zonelist of the current node to put
@@ -6727,10 +7175,24 @@ unsigned long try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
 
 	nr_reclaimed = do_try_to_free_pages(zonelist, &sc);
 
+	ub_path(sc.max_charge, "route=charge request=%lu goal=%lu returned=%lu",
+		nr_pages, sc.nr_to_reclaim, nr_reclaimed);
 	memalloc_noreclaim_restore(noreclaim_flag);
 	trace_mm_vmscan_memcg_reclaim_end(nr_reclaimed);
 	set_task_reclaim_state(current, NULL);
 
+#ifdef CONFIG_UPAGER_MGLRU
+	if (static_branch_unlikely(&upager_trace_max) && sc.max_charge) {
+		static atomic_t remaining = ATOMIC_INIT(16);
+		int left = atomic_dec_if_positive(&remaining);
+
+		if (left >= 0)
+			pr_info("UP_CHARGE inactive sample=%d tid=%d cgid=%llu scan=%lu steal=%lu reclaimed=%lu returned=%lu\n",
+				16 - left, current->pid, cgroup_id(memcg->css.cgroup),
+				sc.up_inactive_scan, sc.up_inactive_steal,
+				sc.nr_reclaimed, nr_reclaimed);
+	}
+#endif
 	return nr_reclaimed;
 }
 #else
@@ -6764,8 +7226,14 @@ static void kswapd_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 	memcg = mem_cgroup_iter(NULL, NULL, NULL);
 	do {
 		lruvec = mem_cgroup_lruvec(memcg, pgdat);
+#if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
+		if (READ_ONCE(ub_live) && ub_quota_rebalance(lruvec, sc, true)) {
+			memcg = mem_cgroup_iter(NULL, memcg, NULL);
+			continue;
+		}
+#endif
 		shrink_active_list(SWAP_CLUSTER_MAX, lruvec,
-				   sc, LRU_ACTIVE_ANON);
+				   sc, LRU_ACTIVE_ANON, NULL, NULL);
 		memcg = mem_cgroup_iter(NULL, memcg, NULL);
 	} while (memcg);
 }
@@ -7829,6 +8297,11 @@ int user_proactive_reclaim(char *buf,
 			return -EINVAL;
 		}
 	}
+
+#if defined(CONFIG_LRU_GEN) && defined(CONFIG_MEMCG)
+	if (memcg && READ_ONCE(ub_writer) == current)
+		return ub_reclaim(memcg, nr_to_reclaim, swappiness);
+#endif
 
 	while (nr_reclaimed < nr_to_reclaim) {
 		/* Will converge on zero, but reclaim enforces a minimum */
