@@ -11,7 +11,11 @@ identified hot pages in TCG. The [three-minute test](review/qemu-pebs-minute.md)
 checks page identity and byte offsets as the guest switches hot pages every minute.
 Its standalone runner records private raw perf windows for offline replay,
 including event attributes, clock conversion and QEMU reverse lookups.
-The full run writes a [page-by-page heatmap](review/qemu-pebs-minute.svg).
+Run `run-access-minute.sh strict` for a three-minute recording and a
+[page-by-page heatmap](review/qemu-pebs-minute-strict.svg). This requires
+all eight active pages in each window, rejects multiplexed counters and
+checks every test-page hit against the inner clock bounds. Replay with
+`check_minute.py --strict minute RUN`.
 Use `check_minute.py --require-all-hot minute RUN` to require a sample
 from each of the eight active pages in every window.
 The [timed file reclaim test](review/pebs-minute-reclaim.md) repeats that

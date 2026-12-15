@@ -1,6 +1,25 @@
 # TCG 每分鐘切換熱頁的位址驗證
 
-2026-12-15。兩次獨立開機，每次在同一個 QEMU TCG 客體內依序切換 A → B → A。**18 個取樣窗各自命中當時全部 8 個熱頁。冷頁誤中與頁內位移錯誤均為零。** 此測試針對[主機 Linux PEBS 到客體實體位址的換算](qemu-host-pebs.md)，沒有施加回收壓力。
+2026-12-15。四次獨立開機，每次在同一個 QEMU TCG 客體內依序切換 A → B → A。**36 個取樣窗各自命中當時全部 8 個熱頁。872 筆測試頁命中的頁號與位移全對，冷頁誤中為零。** 此測試針對[主機 Linux PEBS 到客體實體位址的換算](qemu-host-pebs.md)，沒有施加回收壓力。
+
+## 一次指令檢查每分鐘的熱區
+
+設定好下方的環境後，執行 [run-access-minute.sh](../source/run-access-minute.sh) 的 `strict` 模式。程式用主機 Linux 的 PEBS 取樣 QEMU vCPU 執行緒，減去本次 RAM 映射的實際起點，再以 QEMU 逐筆反查。2 GiB 是 RAM 大小。受查線性區間為 `1 MiB ≤ GPA < 2 GiB`。
+
+![第四次開機的九個取樣窗，A 區亮三列、B 區亮三列、再切回 A 區](qemu-pebs-minute-strict.svg)
+
+| 開機 | 核心 | A，0–60 秒 | B，60–120 秒 | A，120–180 秒 | 受查 RAM 內反查吻合 | 測試頁命中 |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| 1 | `485eb802b` | 25、23、24 | 25、24、23 | 26、23、25 | 249 | 218 |
+| 2 | `485eb802b` | 24、23、24 | 24、23、22 | 25、25、23 | 247 | 213 |
+| 3 | `96d6ad561` | 23、26、24 | 26、24、24 | 23、23、24 | 245 | 217 |
+| 4 | `96d6ad561` | 25、25、27 | 25、25、25 | 23、23、26 | 260 | 224 |
+
+第四輪由 `386ffea11` 的嚴格模式直接執行，前三輪用同一版驗證器重播。表內每分鐘的三個數字依次是第 10、30、50 秒附近的命中筆數。最後一次切換發生在第 60.000297638 和 120.000315024 秒，總長 180.002435822 秒。第三分鐘 A 區每頁的讀取位置比第一分鐘多 34 bytes。
+
+四輪共 12,391 筆主機樣本，1,001 筆在受查 RAM 內，其中 129 筆落在另外的頁面。六筆樣本落在啟停的內外時間界線之間，五筆在受查範圍外，一筆在其他 RAM 頁，均未命中測試頁。沒有多工窗。四輪的 576 格均逐格與原始資料核對。每份實錄另做兩個反例，分別將計數器執行時間縮短一個單位、將第一窗時間移到啟用邊界。維持命中數並更新雜湊後，八組皆遭嚴格模式拒絕。
+
+這能驗證已取樣的測試頁，無法推論所有客體存取或客體原生 PEBS。相同新版核心另有[匿名和檔案頁的實際回收驗證](swap-file.md)。第四輪 `minute.perf` 的 SHA-256 為 `2e3b2055338f0edce5b51985e5154dbf541f5557fee36232b2fa26fd73524f25`。
 
 ## 每個取樣窗都要看到全部熱頁
 
@@ -170,9 +189,9 @@ src="$PWD/experiments/mglru-userspace/source"
 export KERNEL BUSYBOX QEMU
 python3 -B "$src/test_minute.py"
 cd "$(mktemp -d)"
-"$src/run-access-minute.sh" minute | tee summary.log
+"$src/run-access-minute.sh" strict | tee summary.log
 run=$(head -1 summary.log)
-python3 -B "$src/check_minute.py" --require-all-hot minute "$run"
+python3 -B "$src/check_minute.py" --strict minute "$run"
 printf '%s\n' "$run/hot-pages.svg"
 ```
 
