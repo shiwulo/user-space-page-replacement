@@ -3,21 +3,38 @@ from check_mix import PAGE, STATE, VM, baseline, tagged
 from check_quota_daemon import verify_daemon
 from check_repeat import check, fields
 
-MODES = ("qd-proactive-guard", "qd-proactive-half")
+MODES = ("qd-proactive-guard", "qd-proactive-half", "qd-proactive-n0", "qd-proactive-n1")
 CG = ("max oom oom_kill pgscan pgsteal pgscan_proactive pgsteal_proactive "
       "pgscan_direct pgsteal_direct pgscan_kswapd pgsteal_kswapd pgrefill pgdeactivate")
 NAMES = ("anon", "file", "active", "active_anon")
 REQUEST = 2 * 1024**2
 
 
+def placement(take, nid, point, state):
+    remaining = set(range(4))
+    keys = ("inactive_anon", "inactive_file", "active_file", "active_anon")
+    for _ in keys:
+        row = fields(take("MIX_NODE "), "point class nid local remote")
+        k = row["class"]
+        check(k in remaining and row["point"] == point and row["nid"] == nid and
+              row["remote"] == 0 and row["local"] == state[keys[k]] > 0, row)
+        remaining.remove(k)
+
+
 def verify_proactive(take, suite):
     check(suite in MODES, suite)
     guard = suite == MODES[0]
     a, v0 = baseline(take, True)
+    node = int(suite[-1]) if suite in MODES[2:] else None
+    if node is not None:
+        placement(take, node, 0, a)
+        check(take("MIX_NODE_GUARDS ") == f"MIX_NODE_GUARDS nid={node} rejected=5", suite)
     c0 = tagged(take, "MIX_PRO_CG point=0", CG)
     write = fields(take("MIX_PRO_WRITE "), "bytes swappiness written errno elapsed_ns")
     check(write["bytes"] == REQUEST and write["swappiness"] == 100 and write["errno"] == 0 and
           write["written"] == len(f"{REQUEST} swappiness=100") and write["elapsed_ns"] > 0, write)
+    if node is not None:
+        check(take("QD_NODE ") == f"QD_NODE nid={node}", suite)
     gens = verify_daemon(take, "tail-half" if guard else "proactive-half")
     check(len(gens) == 2, suite)
     idle, g = gens
@@ -27,6 +44,8 @@ def verify_proactive(take, suite):
     c1 = tagged(take, "MIX_PRO_CG point=1", CG)
     z = tagged(take, "MIX_STATE phase=after", STATE)
     v1 = tagged(take, "MIX_VM phase=after", VM)
+    if node is not None:
+        placement(take, node, 1, z)
     check(take("MIX_READ ") == "MIX_READ data_ok=1 oom=0 killed=0", suite)
     check(take("END ") == f"END {suite} 0", suite)
 

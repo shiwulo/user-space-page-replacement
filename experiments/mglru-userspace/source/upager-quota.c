@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <linux/upager_batch.h>
 #include <poll.h>
 #include <signal.h>
@@ -359,7 +360,7 @@ static int retire(int fd, struct up_quota_result *q, unsigned *waits)
 	return retire_cmd(fd, UP_PRE_QUOTA_RETIRE, q, waits);
 }
 
-static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single)
+static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, int nid)
 {
 	static const char *const reasons[] = {"timer", "stop", "pri"};
 	uint64_t gen = 0, last = 0, retries = 0;
@@ -382,7 +383,9 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single)
 		int64_t start = now_ms();
 		if (start < 0)
 			return errno;
-		int fd = ioctl(ctl, p == PROACTIVE_HALF ? UP_PRE_BIND_PROACTIVE :
+		struct up_node_bind node = { .cgfd = cg, .nid = nid };
+		int fd = nid >= 0 ? ioctl(ctl, UP_PRE_BIND_NODE, &node) :
+			 ioctl(ctl, p == PROACTIVE_HALF ? UP_PRE_BIND_PROACTIVE :
 			       p == BG_WIDE ? UP_PRE_BIND_BG_WIDE :
 			       p == BG_HALF ? UP_PRE_BIND_BG_TAIL :
 			       p >= TAIL_FULL ? UP_PRE_BIND_TAIL :
@@ -420,6 +423,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single)
 			break;
 		}
 		last = q[r.offers - 1].seq;
+		if (!gen && nid >= 0)
+			printf("QD_NODE nid=%d\n", nid);
 		staged(++gen, q, r, p);
 		rc = wait_event(ep, sig, start + 1400, &why);
 		int err = p == PROACTIVE_HALF ? retire_cmd(fd, UP_PRE_PROACTIVE_RETIRE, &result, &waits) :
@@ -460,25 +465,50 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single)
 	return ferror(stdout) ? EIO : 0;
 }
 
+static int parse_node(const char *s)
+{
+	int n = 0;
+
+	if (!*s || (*s == '0' && s[1]))
+		return -1;
+	for (; *s; s++) {
+		if (*s < '0' || *s > '9')
+			return -1;
+		int digit = *s - '0';
+
+		if (n > (INT_MAX - digit) / 10)
+			return -1;
+		n = 10 * n + digit;
+	}
+	return n;
+}
+
 int main(int argc, char **argv)
 {
 	const char *path = NULL, *name = NULL;
-	int single = argc == 6 && !strcmp(argv[5], "--single-wave");
+	int single = (argc == 6 || argc == 8) && !strcmp(argv[argc - 1], "--single-wave");
+	int nid = -1, i;
 	enum policy p;
 
-	for (int i = 1; i + 1 < argc; i += 2) {
+	for (i = 1; i + 1 < argc - single; i += 2) {
 		if (!strcmp(argv[i], "--cgroup") && !path)
 			path = argv[i + 1];
 		else if (!strcmp(argv[i], "--policy") && !name)
 			name = argv[i + 1];
-		else
+		else if (!strcmp(argv[i], "--node") && nid < 0) {
+			nid = parse_node(argv[i + 1]);
+			if (nid < 0)
+				break;
+		} else {
 			break;
+		}
 	}
 	for (p = ANON; p < POLICY_COUNT && name && strcmp(name, policies[p]); p++)
 		;
-	if (argc != 5 + single || !path || !name || p >= POLICY_COUNT) {
+	if (i != argc - single || !path || !name || p >= POLICY_COUNT ||
+	    (nid >= 0 && p != PROACTIVE_HALF)) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half [--single-wave]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half [--node N (proactive-half only)] [--single-wave]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -496,7 +526,7 @@ int main(int argc, char **argv)
 		goto fail;
 	int rc = watch(ep, sig, EPOLLIN);
 	if (!rc)
-		rc = serve(ctl, cg, ep, sig, p, single);
+		rc = serve(ctl, cg, ep, sig, p, single, nid);
 	close(ctl);
 	close(cg);
 	close(ep);

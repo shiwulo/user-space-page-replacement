@@ -1643,3 +1643,29 @@ UP_PRE_BIND_BUDGET 在 EARLY 的同一格式允許每個非零原始額度 B 提
 - qd-proactive-half 符合序列 `189a6950401fdde25a9ca69e06f444447fccc613766b38a15b04a001726c0dba`
 - qd-proactive-half 符合序列 `9dd9a3214d3d7cd270876270608f9c63765301e79d80f2e3b40c7dffcb66f842`
 - small 符合序列 `8efa3361434338290ec21b7d65e000932f03a4bbdc4c08c34a9cd40ba6109a83`
+
+### 指定 NUMA 節點的主動回收（141–143）
+
+另建 NUMA 版核心，啟用 NUMA、X86_64_ACPI_NUMA、ACPI_NUMA，停用 NUMA_BALANCING。兩個 512 MiB 節點，CPU 0、1 分別對應 N0、N1。專用主動票接受 cgroup fd 及明確節點，快照選該節點，迴圈及尾段同時檢查節點和 memcg。兩節點下拒絕未指定、超範圍、離線、非零保留欄及無工作頁的節點。
+
+各節點三次啟動，逐次核對前後四類 LRU 的 memory.numa_stat 本地數量與整組一致，遠端均零。每次 38 列，匿名送出 180，檔案實收 532，活躍檔案降級 398、匿名 894。沒有帳外掃描、實收或降級，讀回成功。另用 NUMA 核心單節點開機一次，原核心另七次共十五案。這項測量每次只在一個節點生成工作頁，尚未驗證另一個節點同時有候選或遷移。
+
+- 141 映像 SHA-256 `bf963ca2e0aa11e6c9d30c8a8e72d77ed5e0ca29f3dbbd4c3b9f7c9a86dd24cb`
+- qd-proactive-n0 符合序列 `3262687c3262e9bdda6d602f04cc2270b6d031ddd5a8bda72e21f383f92940f5`
+- qd-proactive-n1 符合序列 `165330e94a6cbe1ad9da6b25cc1afc00a76e76bdd678c750e96ade1535493433`
+
+- 142 映像 SHA-256 `bf963ca2e0aa11e6c9d30c8a8e72d77ed5e0ca29f3dbbd4c3b9f7c9a86dd24cb`
+- qd-proactive-half 符合序列 `fa236d7d4513d674496d1eed25e73f730a3037401df1297971ff21e8100dbd80`
+- qd-proactive-n0 符合序列 `1f6c3d1ad2bb8df17001acbdf570181b44e45d0aac4dc106703188db5fd563d8`
+- qd-proactive-n0 符合序列 `49e72bce489c5a12e7e77bafd0a417ddd4bcaa2d504240fffb265e9d92b26188`
+- qd-proactive-n1 符合序列 `11b913b2a7d1a8cfc8b986fe7965f421fb953aaf38475f94b6af3956e631fbc3`
+- qd-proactive-n1 符合序列 `72a3708c252a92dfd91105825c50bc2898cbe393330f6bde428f994d3612cb22`
+
+- 143 映像 SHA-256 `5dcceced9df664933a17de0ac92f5f17c0dcb769cecb54caec741925d499ef82`
+- kswapd-bg-wide 符合序列 `fe6f173897473c7cc8717dc36ce7510f817d415538086a9fb214f7c79697b206`
+- kswapd-direct-guard 符合序列 `cb646e58baba9aac1653076525271244965bd138d2153884ee6238e1f860c2d9`
+- qd-bg-guard 符合序列 `e4fb50e71f4ccc4c484f6f69be42983ee664698b2ad38417ec3bfb4d9f9f2c24`
+- qd-burst-tail-half 符合序列 `60e38b7ddc47398e17601bb7b1b2b6cee2223bb1eb36083f1a9d05ff7e4a4287`
+- qd-proactive-guard 符合序列 `476fe82eb78d29ff2cedbbe203eb2d344e009df58b600bb7c5a0474b95fb8925`
+- qd-proactive-half 符合序列 `d081d4b2015852beb3825e0b22baca98232ce50b09699508c561467855bef9bf`
+- small 符合序列 `0f077a0924d09676fbe63061ed18b068a09eb7a489e8e162668ba628910d3566`

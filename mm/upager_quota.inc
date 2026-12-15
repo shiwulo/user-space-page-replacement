@@ -309,7 +309,8 @@ static noinline bool ub_quota_tail(struct lruvec *lv, struct scan_control *sc,
 	if (!t || t->background != !!current_is_kswapd() ||
 	    !t->committed || !t->quota || !t->quota->tail ||
 	    t->quota->proactive != !!sc->proactive ||
-	    t->memcg != memcg || css_is_dying(&memcg->css) || t->retired ||
+	    t->memcg != memcg || t->nid != lruvec_pgdat(lv)->node_id ||
+	    css_is_dying(&memcg->css) || t->retired ||
 	    t->expired || time_after_eq(jiffies, t->deadline))
 		goto skip;
 	q = t->quota;

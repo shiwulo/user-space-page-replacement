@@ -44,6 +44,8 @@ static int proactive_wave(int guard, pid_t daemon, int pm, unsigned char *anon,
 	check(z.scan == a.scan && z.steal == a.steal && z.bg == a.bg &&
 	      z.present + z.swapped == anon_pages && z.swap == z.swapped * PAGE &&
 	      z.in == a.in, "proactive window");
+	if (target_node >= 0)
+		node_placement(target_node, 1);
 	signal_fd(resume);
 	check(join(child), "proactive readback");
 	check(!counter(CG "memory.events", "oom") && !counter(CG "memory.events", "oom_kill"),

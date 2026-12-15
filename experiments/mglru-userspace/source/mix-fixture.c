@@ -7,6 +7,7 @@
 
 enum { COLD = 3072, COLD_LEN = COLD * PAGE, DROP = 128 * PAGE };
 
+static int target_node = -1;
 static unsigned anon_pages = COLD;
 
 static unsigned long value(const char *path)
@@ -38,7 +39,7 @@ static __attribute__((noinline)) void load_data(unsigned char *anon, unsigned ch
 				      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 
 	CPU_ZERO(&cpus);
-	CPU_SET(1, &cpus);
+	CPU_SET(target_node < 0 ? 1 : target_node, &cpus);
 	check(!sched_setaffinity(0, sizeof(cpus), &cpus), "pin");
 	check(scratch != MAP_FAILED, "scratch");
 	prepare_stack();
@@ -204,6 +205,7 @@ static void wait_idle(void)
 #include "quota-test.h"
 #include "quota-guest.h"
 #include "quota-zone.h"
+#include "quota-node.h"
 #include "quota-proactive.h"
 
 int main(int argc, char **argv)
@@ -221,7 +223,9 @@ int main(int argc, char **argv)
 	int reverse = argc == 2 && !strcmp(argv[1], "kswapd-direct-guard");
 	int background = reverse || bg_wide || (argc == 2 && !strcmp(argv[1], "kswapd-tail-half"));
 	int pro_guard = argc == 2 && !strcmp(argv[1], "qd-proactive-guard");
-	int proactive = pro_guard || (argc == 2 && !strcmp(argv[1], "qd-proactive-half"));
+	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-n0") || !strcmp(argv[1], "qd-proactive-n1")))
+		target_node = argv[1][strlen(argv[1]) - 1] - '0';
+	int proactive = target_node >= 0 || pro_guard || (argc == 2 && !strcmp(argv[1], "qd-proactive-half"));
 	int bg_guard = argc == 2 && !strcmp(argv[1], "qd-bg-guard");
 	int quad = proactive || bg_guard || background || stall || restart || long_tail || (argc == 2 && (!strcmp(argv[1], "qd-burst-tail-full") ||
 				 !strcmp(argv[1], "qd-burst-tail-half") ||
@@ -320,6 +324,10 @@ int main(int argc, char **argv)
 	check(a.present == anon_pages && !a.swapped && !a.swap && !a.cache && a.disk == PAGES &&
 	      a.aa == (anon_pages - COLD) * PAGE && a.ia == COLD_LEN && a.af == LEN - COLD_LEN && a.fi == COLD_LEN &&
 	      a.bytes > DROP, "baseline");
+	if (target_node >= 0) {
+		node_placement(target_node, 0);
+		node_guards(ctl, cg, target_node);
+	}
 	if (bg_guard)
 		bg_guards(ctl, cg);
 	if (restart)

@@ -211,4 +211,11 @@ struct up_proactive_result {
 	__u32 proactive[4];
 };
 #define UP_PRE_PROACTIVE_RETIRE _IOR(0xb7, 39, struct up_proactive_result)
+/* One explicit memory node and memcg for the proactive route only. */
+struct up_node_bind {
+	__s32 cgfd;
+	__u32 nid;
+	__u32 reserved[2];
+};
+#define UP_PRE_BIND_NODE _IOW(0xb7, 40, struct up_node_bind)
 #endif

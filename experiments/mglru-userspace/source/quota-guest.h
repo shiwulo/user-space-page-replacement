@@ -38,6 +38,11 @@ static pid_t start_quota(const char *policy, int single)
 	check(daemon >= 0, "start daemon");
 	if (!daemon) {
 		check(dup2(log, STDOUT_FILENO) == STDOUT_FILENO, "daemon output");
+		if (target_node >= 0) {
+			execl("/bin/upager-quota", "upager-quota", "--cgroup", CG,
+			      "--policy", policy, "--node", target_node ? "1" : "0", "--single-wave", NULL);
+			_exit(127);
+		}
 		execl("/bin/upager-quota", "upager-quota", "--cgroup", CG,
 		      "--policy", policy, single ? "--single-wave" : NULL, NULL);
 		_exit(127);
