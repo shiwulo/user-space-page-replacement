@@ -181,7 +181,7 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     previous_file = set()
@@ -372,6 +372,9 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             check(take("QD_RATIO ") == f"QD_RATIO gen={gen} percent={percent}", percent)
         if volume:
             check(take("QD_VOLUME ") == f"QD_VOLUME gen={gen} percent={volume}", volume)
+        if lanes:
+            lane = fields(take("QD_LANE "), "gen slot")
+            check(lane["gen"] == gen and lane["slot"] in (0, 1), lane)
         if meter:
             exhausted = fields(take("QD_EXHAUST "), "gen passes tails anon file active active_anon")
             check(exhausted.pop("gen") == gen and not any(exhausted.values()), exhausted)
@@ -398,7 +401,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                          rf"count={UINT} overflow=0", line)
         check(m and int(m[2]) <= 2000 and int(m[3]) <= (128 if long_direct else 96 if policy in LOG else 64), line)
         entry = dict(gen=gen, reason=m[1], waits=int(m[2]), count=int(m[3]), overflow=0,
-                     first_seq=first, seq_anon=a, seq_file=f, anon_fifo=selected, rows=[], aging=[], aging_anon=[], pageout=0)
+                     slot=lane['slot'] if lanes else None, first_seq=first, seq_anon=a, seq_file=f, anon_fifo=selected, rows=[], aging=[], aging_anon=[], pageout=0)
         if policy in JOINT:
             entry["saved"] = extreme
             entry["retained"] = skipped

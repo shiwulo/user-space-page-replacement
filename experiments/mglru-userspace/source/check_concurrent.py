@@ -138,7 +138,8 @@ def verify_concurrent(take, suite):
     retain = suite in ("qd-direct-retain0", "qd-direct-retain1")
     no_extra = suite in ("qd-direct-noextra0", "qd-direct-noextra1")
     miss_probe = no_extra or suite in ("qd-direct-miss0", "qd-direct-miss1")
-    meter = suite in ("qd-direct-meter0", "qd-direct-meter1")
+    lanes = suite in ("qd-direct-lanes0", "qd-direct-lanes1")
+    meter = lanes or suite in ("qd-direct-meter0", "qd-direct-meter1")
     delta_file = meter or miss_probe or suite in ("qd-direct-delta0", "qd-direct-delta1")
     sample_file = delta_file or suite in ("qd-direct-allpte0", "qd-direct-allpte1")
     sample = sample_file or suite in ("qd-direct-sample0", "qd-direct-sample1")
@@ -213,7 +214,7 @@ def verify_concurrent(take, suite):
         check(d["side"] == side and d["pages"] == 8192 and
               d["swapped"] == z["swapped"] - a["swapped"] > 0 and
               d["absent"] == a["resident"] - z["resident"] > 0, d)
-    seq, used = [], []
+    seq, used, slots = [], [], []
     for side in range(2):
         check(take("MIX_SCOPE_LOG ") == f"MIX_SCOPE_LOG side={side}", suite)
         check(take("QD_SCOPE ") == "QD_SCOPE nid=0", suite)
@@ -221,12 +222,14 @@ def verify_concurrent(take, suite):
         if direct:
             policy = "tail-full" if not ratio and side == high else "tail-half"
         gens = verify_daemon(take, policy, timed=timed, audit_file=audit, long_direct=direct_retry or suite[:-1] == "qd-direct-long",
-                             high=high if adaptive else None, shift=shift, auto_volume=auto_scan, auto_age=auto_age, mapped=mapped, region=region, protect=protect, recent=2 if retain else int(recent), observe=observe, reserve=reserve and not no_extra, trace_try=trace_try and not no_extra, sample=sample, sample_file=sample_file, delta_file=delta_file, meter=meter,
+                             high=high if adaptive else None, shift=shift, auto_volume=auto_scan, auto_age=auto_age, mapped=mapped, region=region, protect=protect, recent=2 if retain else int(recent), observe=observe, reserve=reserve and not no_extra, trace_try=trace_try and not no_extra, sample=sample, sample_file=sample_file, delta_file=delta_file, meter=meter, lanes=lanes,
                              percent=(25 if side == high or volume else 12) if ratio and not adaptive else 0,
                              volume=(100 if side == high else 75) if volume else 0,
                              stride=side if side in absent else None, bitmap="both" if both else bitmap)
         check(len(gens) == 2 + shift, suite)
         live = gens[-1]
+        if lanes:
+            slots.append(live["slot"])
         for idle in gens[:-1]:
             check(idle["reason"] == "timer" and not idle["count"] and not idle["tail"]["calls"]
                   and all(idle[k]["queued"] == 1536 for k in NAMES), suite)
@@ -279,6 +282,9 @@ def verify_concurrent(take, suite):
         count, joint = intersections(*clusters)
         check(joint <= ns, joint)
         print(f"{suite} cluster_intersections={count} cluster_overlap_ns={joint}")
+    if lanes:
+        check(sorted(slots) == [0, 1], slots)
+        print(suite, "live lock slots", slots)
     seq.sort()
     check(all(a + 16 <= b for a, b in zip(seq, seq[1:])), seq)
     if ratio and not volume:

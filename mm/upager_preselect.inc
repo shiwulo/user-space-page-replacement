@@ -67,7 +67,7 @@ struct ub_ticket {
 	struct mem_cgroup *memcg;
 	unsigned int windows, head, index_readers;
 	int nid;
-	bool explicit_node, direct_try;
+	bool explicit_node, direct_try, secondary;
 	struct up_direct_tries tries;
 	struct ub_try_meter *meter;
 	enum ub_scope scope;
@@ -91,66 +91,103 @@ static bool ub_complete(const struct ub_ticket *t)
 	       (!c || c->second.taken == c->second.direct);
 }
 
+/* Registration and control always take both in this order. The second
+ * direct ticket can reserve and finish under its own lock. Either lock
+ * stabilizes registry pointers and the lane assigned at commit.
+ */
 static DEFINE_SPINLOCK(ub_ticket_lock);
+static DEFINE_SPINLOCK(ub_peer_lock);
+
+static void ub_registry_lock(void)
+{
+	spin_lock(&ub_ticket_lock);
+	spin_lock(&ub_peer_lock);
+}
+
+static bool ub_registry_trylock(void)
+{
+	if (!spin_trylock(&ub_ticket_lock))
+		return false;
+	if (spin_trylock(&ub_peer_lock))
+		return true;
+	spin_unlock(&ub_ticket_lock);
+	return false;
+}
+
+static void ub_registry_unlock(void)
+{
+	spin_unlock(&ub_peer_lock);
+	spin_unlock(&ub_ticket_lock);
+}
+
+static spinlock_t *ub_lane(const struct ub_ticket *t)
+{
+	return t->secondary ? &ub_peer_lock : &ub_ticket_lock;
+}
+
 static DEFINE_MUTEX(ub_build_lock);
 static struct ub_ticket *ub_live, *ub_next, *ub_peer;
 static unsigned int ub_count;
 
 /* The two live tickets can name distinct lruvecs. These keys are hints
  * only, never dereferenced. A stale match can only buy extra trylocks.
- * All ticket and route checks still run under ub_ticket_lock.
+ * Lookup rechecks the lane before reading mutable ticket state.
  */
 static unsigned long ub_try_keys[2];
+
+static spinlock_t *ub_route_lock(struct lruvec *lv)
+{
+	return READ_ONCE(ub_try_keys[1]) == (unsigned long)lv ? &ub_peer_lock : &ub_ticket_lock;
+}
+
 static struct ub_try_meter __rcu *ub_meters[2];
 
 /* Account against the matching target at exhaustion. The hint at the
  * start of the attempts may belong to an earlier generation. No ticket
  * pointer, folio or memcg reference is borrowed from the RCU object.
  */
-static void ub_try_exhausted(struct lruvec *lv, struct scan_control *sc, const unsigned long *nr)
+static void ub_try_exhausted(spinlock_t *lock, struct lruvec *lv,
+			     struct scan_control *sc, const unsigned long *nr)
 {
-	int i;
+	struct ub_try_meter *m;
 
 	rcu_read_lock();
-	for (i = 0; i < ARRAY_SIZE(ub_meters); i++) {
-		struct ub_try_meter *m = rcu_dereference(ub_meters[i]);
-
-		if (!m || m->key != (unsigned long)lv)
-			continue;
-		if (!nr) {
-			atomic64_inc(&m->tails);
-			break;
-		}
-		atomic64_inc(&m->passes);
-		atomic64_add(nr[LRU_INACTIVE_ANON], &m->anon);
-		atomic64_add(nr[LRU_INACTIVE_FILE], &m->file);
-		if (sc->may_deactivate & DEACTIVATE_FILE)
-			atomic64_add(nr[LRU_ACTIVE_FILE], &m->active);
-		if (sc->may_deactivate & DEACTIVATE_ANON)
-			atomic64_add(nr[LRU_ACTIVE_ANON], &m->active_anon);
-		break;
+	m = rcu_dereference(ub_meters[lock == &ub_peer_lock]);
+	if (!m || m->key != (unsigned long)lv)
+		goto out;
+	if (!nr) {
+		atomic64_inc(&m->tails);
+		goto out;
 	}
+	atomic64_inc(&m->passes);
+	atomic64_add(nr[LRU_INACTIVE_ANON], &m->anon);
+	atomic64_add(nr[LRU_INACTIVE_FILE], &m->file);
+	if (sc->may_deactivate & DEACTIVATE_FILE)
+		atomic64_add(nr[LRU_ACTIVE_FILE], &m->active);
+	if (sc->may_deactivate & DEACTIVATE_ANON)
+		atomic64_add(nr[LRU_ACTIVE_ANON], &m->active_anon);
+out:
 	rcu_read_unlock();
 }
 
 static void ub_try_hint(struct ub_ticket *t, bool enable)
 {
-	unsigned long key;
-	int i;
+	unsigned int slot;
 
-	lockdep_assert_held(&ub_ticket_lock);
 	if (!t->direct_try)
 		return;
-	key = (unsigned long)mem_cgroup_lruvec(t->memcg, NODE_DATA(t->nid));
-	for (i = 0; i < ARRAY_SIZE(ub_try_keys); i++)
-		if (ub_try_keys[i] == (enable ? 0 : key)) {
-			if (enable)
-				t->meter->key = key;
-			rcu_assign_pointer(ub_meters[i], enable ? t->meter : NULL);
-			WRITE_ONCE(ub_try_keys[i], enable ? key : 0);
-			return;
-		}
+	if (enable) {
+		lockdep_assert_held(&ub_ticket_lock);
+		lockdep_assert_held(&ub_peer_lock);
+		t->secondary = !!ub_try_keys[0];
+		t->meter->key = (unsigned long)mem_cgroup_lruvec(t->memcg, NODE_DATA(t->nid));
+	}
+	lockdep_assert_held(ub_lane(t));
+	slot = t->secondary;
+	rcu_assign_pointer(ub_meters[slot], enable ? t->meter : NULL);
+	WRITE_ONCE(ub_try_keys[slot], enable ? t->meter->key : 0);
 }
+
 static atomic64_t ub_file_busy = ATOMIC64_INIT(0);
 
 /* Explicit node tickets with compatible routes may share the global two-ticket limit.
@@ -160,6 +197,7 @@ static atomic64_t ub_file_busy = ATOMIC64_INIT(0);
 static bool ub_can_bind(struct ub_ticket *parent, struct mem_cgroup *target, int nid, enum ub_scope scope)
 {
 	lockdep_assert_held(&ub_ticket_lock);
+	lockdep_assert_held(&ub_peer_lock);
 	if (ub_peer || ub_next)
 		return false;
 	if (parent || nid == NUMA_NO_NODE || !ub_count)
@@ -172,18 +210,21 @@ static bool ub_can_bind(struct ub_ticket *parent, struct mem_cgroup *target, int
 	return ub_live->memcg == target && ub_live->nid != nid;
 }
 
-static struct ub_ticket *ub_for_node(struct lruvec *lv)
+static struct ub_ticket *ub_for_node(struct lruvec *lv, spinlock_t *lock)
 {
-	lockdep_assert_held(&ub_ticket_lock);
-	if (ub_peer && ub_peer->nid == lruvec_pgdat(lv)->node_id &&
-	    ub_peer->memcg == lruvec_memcg(lv))
-		return ub_peer;
-	return ub_live;
+	struct ub_ticket *t;
+
+	lockdep_assert_held(lock);
+	t = ub_peer && ub_peer->nid == lruvec_pgdat(lv)->node_id &&
+	    ub_peer->memcg == lruvec_memcg(lv) ? ub_peer : ub_live;
+	/* A lockless hint can change while trying to reserve. */
+	return t && ub_lane(t) == lock ? t : NULL;
 }
 
 static void ub_advance(struct ub_ticket *t)
 {
 	lockdep_assert_held(&ub_ticket_lock);
+	lockdep_assert_held(&ub_peer_lock);
 	if (ub_live == t) {
 		WRITE_ONCE(ub_live, ub_peer ? ub_peer : ub_next);
 		ub_peer = NULL;
@@ -218,14 +259,14 @@ static void ub_ticket_put(struct kref *ref)
 
 	/* Count even closed tickets while reclaim still holds references. */
 	if (t->counted) {
-		spin_lock(&ub_ticket_lock);
+		ub_registry_lock();
 		ub_count--;
 		/* A discarded standby frees its slot at the last put. */
 		if (t->from_chain && ub_live && ub_cache_ready(ub_live)) {
 			parent = ub_live;
 			kref_get(&parent->refs);
 		}
-		spin_unlock(&ub_ticket_lock);
+		ub_registry_unlock();
 	}
 	mem_cgroup_put(t->memcg);
 	if (t->quota) {
@@ -303,7 +344,7 @@ static long ub_writer_window(unsigned int cmd, unsigned long arg)
 	return copy_to_user((void __user *)arg, &out.base, sizeof(out.base)) ? -EFAULT : 0;
 }
 
-static bool ub_retry_reservation(struct lruvec *lv, struct scan_control *sc, const unsigned long *nr)
+static bool ub_retry_reservation(spinlock_t *lock, struct lruvec *lv, struct scan_control *sc, const unsigned long *nr)
 {
 	struct ub_writer_probe *p;
 	struct up_writer_busy *s;
@@ -320,8 +361,8 @@ static bool ub_retry_reservation(struct lruvec *lv, struct scan_control *sc, con
 
 		for (i = 0; i < 4; i++) {
 			cpu_relax();
-			if (spin_trylock(&ub_ticket_lock)) {
-				struct ub_ticket *t = ub_for_node(lv);
+			if (spin_trylock(lock)) {
+				struct ub_ticket *t = ub_for_node(lv, lock);
 
 				put_cpu_ptr(&ub_writer_probes);
 				/* A hint can outlive its ticket. Never transfer a retry
@@ -331,7 +372,7 @@ static bool ub_retry_reservation(struct lruvec *lv, struct scan_control *sc, con
 				    t->expired || time_after_eq(jiffies, t->deadline) ||
 				    t->memcg != sc->target_mem_cgroup ||
 				    t->nid != lruvec_pgdat(lv)->node_id || t->quota->closing) {
-					spin_unlock(&ub_ticket_lock);
+					spin_unlock(lock);
 					return false;
 				}
 				if (nr)
@@ -341,7 +382,7 @@ static bool ub_retry_reservation(struct lruvec *lv, struct scan_control *sc, con
 				return true;
 			}
 		}
-		ub_try_exhausted(lv, sc, nr);
+		ub_try_exhausted(lock, lv, sc, nr);
 	}
 	if (ub_writer_owner(p) && p->direct == !sc->proactive) {
 		if (p->retry) {
@@ -358,7 +399,7 @@ static bool ub_retry_reservation(struct lruvec *lv, struct scan_control *sc, con
 			for (i = 0; i < limit; i++) {
 				if (i)
 					cpu_relax();
-				if (spin_trylock(&ub_ticket_lock)) {
+				if (spin_trylock(lock)) {
 					if (p->burst)
 						p->data.acquired[i]++;
 					put_cpu_ptr(&ub_writer_probes);
@@ -394,12 +435,12 @@ static void ub_expire(struct work_struct *work)
 	struct ub_ticket *t = container_of(to_delayed_work(work), struct ub_ticket, expiry);
 	unsigned int i, n, start, second = 0, off = 0;
 
-	spin_lock(&ub_ticket_lock);
+	ub_registry_lock();
 	t->expired = true;
 	if (t->quota && t->committed) {
 		bool release = ub_quota_detach(t);
 
-		spin_unlock(&ub_ticket_lock);
+		ub_registry_unlock();
 		if (release)
 			ub_quota_release(t);
 		return;
@@ -418,7 +459,7 @@ static void ub_expire(struct work_struct *work)
 	t->head += n;
 	WRITE_ONCE(t->stats.queued, 0);
 	t->stats.dropped += n;
-	spin_unlock(&ub_ticket_lock);
+	ub_registry_unlock();
 	wake_up_interruptible_poll(&t->notifications, EPOLLPRI);
 	for (i = 0; i < second; i++)
 		folio_put(t->pages[off + i]);
@@ -432,9 +473,9 @@ static int ub_ticket_close(struct inode *inode, struct file *file)
 
 	if (!t)
 		return 0;
-	spin_lock(&ub_ticket_lock);
+	ub_registry_lock();
 	ub_advance(t);
-	spin_unlock(&ub_ticket_lock);
+	ub_registry_unlock();
 	cancel_delayed_work_sync(&t->expiry);
 	ub_expire(&t->expiry.work);
 	kref_put(&t->refs, ub_ticket_put);
@@ -579,9 +620,9 @@ next_class:
 		rc = -EAGAIN;
 		goto out;
 	}
-	spin_lock(&ub_ticket_lock);
+	ub_registry_lock();
 	if (css_is_dying(&t->memcg->css)) {
-		spin_unlock(&ub_ticket_lock);
+		ub_registry_unlock();
 		rc = -ENODEV;
 		goto out;
 	}
@@ -589,7 +630,7 @@ next_class:
 	    (parent && (parent->chain || parent->background) &&
 	     (parent->retired || parent->expired || time_after_eq(jiffies, parent->deadline))) ||
 	    ub_serial > U64_MAX - windows) {
-		spin_unlock(&ub_ticket_lock);
+		ub_registry_unlock();
 		goto out;
 	}
 	for (i = 0; i < windows; i++) {
@@ -608,7 +649,7 @@ next_class:
 		ub_peer = t;
 	else
 		WRITE_ONCE(ub_live, t);
-	spin_unlock(&ub_ticket_lock);
+	ub_registry_unlock();
 	schedule_delayed_work(&t->expiry, 2 * HZ);
 	return 0;
 out:
@@ -627,12 +668,12 @@ static int ub_create(struct file *file, unsigned int windows, bool background,
 
 	if (!mutex_trylock(&ub_build_lock))
 		return -EBUSY;
-	spin_lock(&ub_ticket_lock);
+	ub_registry_lock();
 	if (!ub_can_bind(parent, target, nid, scope) ||
 	    (parent && (!parent->committed || parent->retired || parent->background != background ||
 	     (background && (parent->expired || time_after_eq(jiffies, parent->deadline))) ||
 	     (parent->chain && (lru != LRU_INACTIVE_ANON || !ub_cache_ready(parent)))))) {
-		spin_unlock(&ub_ticket_lock);
+		ub_registry_unlock();
 		goto out;
 	}
 	if (parent) {
@@ -643,7 +684,7 @@ static int ub_create(struct file *file, unsigned int windows, bool background,
 			end = parent->stats.selected;
 		}
 	}
-	spin_unlock(&ub_ticket_lock);
+	ub_registry_unlock();
 	if (parent) {
 		/* The ioctl holds the parent file. Snapshot bounds under lock,
 		 * then hash stable addresses without dereferencing. Consumption
@@ -924,7 +965,7 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 	 * can release the folios but cannot free the array while this file
 	 * is held. Never dereference a pointer until commit succeeds.
 	 */
-	spin_lock(&ub_ticket_lock);
+	ub_registry_lock();
 	if (t->writing || t->committed || t->expired || time_after_eq(jiffies, t->deadline) ||
 	    css_is_dying(&t->memcg->css))
 		goto fail;
@@ -935,7 +976,7 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 	}
 	t->writing = true;
 	source = t->pages;
-	spin_unlock(&ub_ticket_lock);
+	ub_registry_unlock();
 	for (i = 0; i < t->windows; i++) {
 		for (j = 0; j < t->offer[i].count; j++) {
 			unsigned int slot = i * UP_BATCH_MAX + j;
@@ -952,7 +993,7 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 			}
 		}
 	}
-	spin_lock(&ub_ticket_lock);
+	ub_registry_lock();
 	t->writing = false;
 	/* Each mask has already been bounded by its individual limit. */
 	if (t->quota && (paired ? (!first || first == keep) : span ? !keep :
@@ -1008,7 +1049,7 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 	ub_try_hint(t, true);
 	if (empty_table)
 		release = ub_quota_detach(t);
-	spin_unlock(&ub_ticket_lock);
+	ub_registry_unlock();
 	if (release)
 		ub_quota_release(t);
 	if (!keep)
@@ -1023,12 +1064,12 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 	return n;
 
 invalid:
-	spin_lock(&ub_ticket_lock);
+	ub_registry_lock();
 	if (!t->committed && !t->expired && time_before(jiffies, t->deadline) &&
 	    !css_is_dying(&t->memcg->css))
 		rc = -EINVAL;
 fail:
-	spin_unlock(&ub_ticket_lock);
+	ub_registry_unlock();
 free:
 	kvfree(picks);
 	kvfree(r);
@@ -1098,13 +1139,13 @@ static long ub_indices(struct ub_ticket *t, void __user *arg, unsigned int cmd)
 	}
 	n = min_t(unsigned int, ARRAY_SIZE(refs), t->offer[out->window].count - out->start);
 	base = out->window * UP_BATCH_MAX + out->start;
-	spin_lock(&ub_ticket_lock);
+	ub_registry_lock();
 	if (t->committed || t->expired || time_after_eq(jiffies, t->deadline)) {
-		spin_unlock(&ub_ticket_lock);
+		ub_registry_unlock();
 		goto put;
 	}
 	if (t->writing || t->index_readers == UINT_MAX) {
-		spin_unlock(&ub_ticket_lock);
+		ub_registry_unlock();
 		rc = -EAGAIN;
 		goto put;
 	}
@@ -1113,7 +1154,7 @@ static long ub_indices(struct ub_ticket *t, void __user *arg, unsigned int cmd)
 		refs[i] = t->pages[base + i];
 		folio_get(refs[i]);
 	}
-	spin_unlock(&ub_ticket_lock);
+	ub_registry_unlock();
 	if (cmd == UP_PRE_REGION_INDICES || cmd == UP_PRE_REGION_YOUNG || cmd == UP_PRE_FILE_YOUNG) {
 		rc = ub_region_offsets(file, refs, n, out->index, cmd != UP_PRE_REGION_INDICES,
 				       cmd == UP_PRE_FILE_YOUNG);
@@ -1139,11 +1180,11 @@ static long ub_indices(struct ub_ticket *t, void __user *arg, unsigned int cmd)
 drop:
 	for (i = 0; i < n; i++)
 		folio_put(refs[i]);
-	spin_lock(&ub_ticket_lock);
+	ub_registry_lock();
 	t->index_readers--;
 	if (!rc && (t->committed || t->expired || time_after_eq(jiffies, t->deadline)))
 		rc = -ESTALE;
-	spin_unlock(&ub_ticket_lock);
+	ub_registry_unlock();
 	out->count = n;
 	if (!rc && copy_to_user(arg, out, sizeof(*out)))
 		rc = -EFAULT;
@@ -1162,15 +1203,27 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 	struct up_pre_stats stats;
 	bool notify = false, complete;
 
+	if (cmd == UP_PRE_DIRECT_LANE) {
+		unsigned int lane;
+
+		if (!t->direct_try)
+			return -EOPNOTSUPP;
+		ub_registry_lock();
+		lane = t->committed ? t->secondary : 2;
+		ub_registry_unlock();
+		if (lane > 1)
+			return -EAGAIN;
+		return put_user(lane, (u32 __user *)arg);
+	}
 	if (cmd == UP_PRE_DIRECT_MISSES) {
 		struct ub_try_meter *m = t->meter;
 		struct up_direct_misses out;
 
 		if (!m)
 			return -EOPNOTSUPP;
-		spin_lock(&ub_ticket_lock);
+		ub_registry_lock();
 		complete = t->retired && t->quota->released;
-		spin_unlock(&ub_ticket_lock);
+		ub_registry_unlock();
 		if (!complete)
 			return -EAGAIN;
 		/* Only this retired-fd query waits for pre-detach samplers. */
@@ -1186,9 +1239,9 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 	if (cmd == UP_PRE_DIRECT_TRIES) {
 		if (!t->direct_try)
 			return -EOPNOTSUPP;
-		spin_lock(&ub_ticket_lock);
+		ub_registry_lock();
 		complete = t->retired && t->quota->released;
-		spin_unlock(&ub_ticket_lock);
+		ub_registry_unlock();
 		if (!complete)
 			return -EAGAIN;
 		return copy_to_user((void __user *)arg, &t->tries, sizeof(t->tries)) ? -EFAULT : 0;
@@ -1207,9 +1260,9 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 
 		if (!q || !q->file_cap)
 			return -EOPNOTSUPP;
-		spin_lock(&ub_ticket_lock);
+		ub_registry_lock();
 		complete = t->retired && q->released;
-		spin_unlock(&ub_ticket_lock);
+		ub_registry_unlock();
 		if (!complete)
 			return -EAGAIN;
 		return copy_to_user((void __user *)arg, &q->paths, sizeof(q->paths)) ? -EFAULT : 0;
@@ -1225,9 +1278,9 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 		    (cmd == UP_PRE_REUSE_AUDIT && !q->reuse->audit) ||
 		    (cmd == UP_PRE_ORDER_MISSES && !q->reuse->misses))
 			return -EOPNOTSUPP;
-		spin_lock(&ub_ticket_lock);
+		ub_registry_lock();
 		complete = t->retired && q->released;
-		spin_unlock(&ub_ticket_lock);
+		ub_registry_unlock();
 		if (!complete)
 			return -EAGAIN;
 		if (cmd == UP_PRE_RETRY_PAIRS)
@@ -1258,9 +1311,9 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 
 		if (cmd != UP_PRE_MIX_RETIRE)
 			return -EOPNOTSUPP;
-		spin_lock(&ub_ticket_lock);
+		ub_registry_lock();
 		if (!t->committed) {
-			spin_unlock(&ub_ticket_lock);
+			ub_registry_unlock();
 			return -EINVAL;
 		}
 		if (!t->retired) {
@@ -1274,7 +1327,7 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 		}
 		ready = ub_complete(t);
 		out = t->mix;
-		spin_unlock(&ub_ticket_lock);
+		ub_registry_unlock();
 		if (!ready)
 			return -EAGAIN;
 		wake_up_interruptible_poll(&t->notifications, EPOLLPRI);
@@ -1285,13 +1338,13 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 
 		if (!t->from_chain)
 			return -EOPNOTSUPP;
-		spin_lock(&ub_ticket_lock);
+		ub_registry_lock();
 		if (!t->retired || !ub_complete(t)) {
-			spin_unlock(&ub_ticket_lock);
+			ub_registry_unlock();
 			return -EAGAIN;
 		}
 		transfer = t->transfer;
-		spin_unlock(&ub_ticket_lock);
+		ub_registry_unlock();
 		return copy_to_user((void __user *)arg, &transfer, sizeof(transfer)) ? -EFAULT : 0;
 	}
 	if (cmd == UP_PRE_REMAINING) {
@@ -1308,9 +1361,9 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 
 		if (!c)
 			return -EOPNOTSUPP;
-		spin_lock(&ub_ticket_lock);
+		ub_registry_lock();
 		if (!t->retired || !ub_complete(t)) {
-			spin_unlock(&ub_ticket_lock);
+			ub_registry_unlock();
 			return -EAGAIN;
 		}
 		out.second = c->second;
@@ -1318,19 +1371,19 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 		out.second.dropped = c->expired_at_retire;
 		out.authorized = c->authorized;
 		out.cancelled = c->authorized - c->second.selected;
-		spin_unlock(&ub_ticket_lock);
+		ub_registry_unlock();
 		return copy_to_user((void __user *)arg, &out, sizeof(out)) ? -EFAULT : 0;
 	}
 	if (cmd == UP_PRE_PAGEOUT || cmd == UP_PRE_AGED) {
 		u32 submitted;
 
-		spin_lock(&ub_ticket_lock);
+		ub_registry_lock();
 		if (!t->retired || !ub_complete(t)) {
-			spin_unlock(&ub_ticket_lock);
+			ub_registry_unlock();
 			return -EAGAIN;
 		}
 		submitted = cmd == UP_PRE_AGED ? t->aged : t->pageout;
-		spin_unlock(&ub_ticket_lock);
+		ub_registry_unlock();
 		return put_user(submitted, (u32 __user *)arg);
 	}
 	if (cmd == UP_PRE_NEXT || cmd == UP_PRE_CACHE_NEXT || cmd == UP_PRE_BG_NEXT)
@@ -1341,7 +1394,7 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 		return ub_indices(t, (void __user *)arg, cmd);
 	if (cmd != UP_PRE_STATS && cmd != UP_PRE_RETIRE)
 		return -ENOTTY;
-	spin_lock(&ub_ticket_lock);
+	ub_registry_lock();
 	/* Stop admission under the same lock that charges taken. Completion
 	 * charges direct or kswapd only after all shrink results are final.
 	 * Expiry can still release references while the caller retries.
@@ -1350,7 +1403,7 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 		bool past_deadline = time_after_eq(jiffies, t->deadline);
 
 		if (!t->committed) {
-			spin_unlock(&ub_ticket_lock);
+			ub_registry_unlock();
 			return -EINVAL;
 		}
 		notify = true;
@@ -1379,7 +1432,7 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 		stats.queued = t->unused;
 		stats.dropped = t->expired_at_retire;
 	}
-	spin_unlock(&ub_ticket_lock);
+	ub_registry_unlock();
 	if (notify)
 		wake_up_interruptible_poll(&t->notifications, EPOLLPRI);
 	if (cmd == UP_PRE_RETIRE && !complete)
@@ -1415,7 +1468,7 @@ static __poll_t ub_ticket_poll(struct file *file, poll_table *wait)
 	__poll_t mask = 0;
 
 	poll_wait(file, &t->notifications, wait);
-	spin_lock(&ub_ticket_lock);
+	ub_registry_lock();
 	if (t->retired || (t->mixed && t->stats.taken) || (t->quota && (t->quota->running || t->quota->closing))) {
 		if (ub_complete(t))
 			mask = EPOLLPRI;
@@ -1427,7 +1480,7 @@ static __poll_t ub_ticket_poll(struct file *file, poll_table *wait)
 		mask = EPOLLPRI;
 	if (ub_cache_ready(t))
 		mask |= EPOLLIN | EPOLLRDNORM;
-	spin_unlock(&ub_ticket_lock);
+	ub_registry_unlock();
 	return mask;
 }
 
@@ -1772,7 +1825,7 @@ static noinline bool ub_consume(struct lruvec *lv, struct scan_control *sc,
 	     !(sc->gfp_mask & __GFP_IO) || sc->target_mem_cgroup != lruvec_memcg(lv) ||
 	     mem_cgroup_get_nr_swap_pages(lruvec_memcg(lv)) <= 0))
 		return false;
-	if (!spin_trylock(&ub_ticket_lock)) {
+	if (!ub_registry_trylock()) {
 		if (lru == LRU_INACTIVE_FILE && !current_is_kswapd() && cgroup_reclaim(sc))
 			atomic64_inc(&ub_file_busy);
 		return false;
@@ -1822,7 +1875,7 @@ static noinline bool ub_consume(struct lruvec *lv, struct scan_control *sc,
 		if (c)
 			c->aging = true;
 	}
-	spin_unlock(&ub_ticket_lock);
+	ub_registry_unlock();
 
 	if (c && !second) {
 		for (i = 0; i < n; i++) {
@@ -1848,7 +1901,7 @@ static noinline bool ub_consume(struct lruvec *lv, struct scan_control *sc,
 		got = 0;
 		pageout = 0;
 	}
-	spin_lock(&ub_ticket_lock);
+	ub_registry_lock();
 	if (c && !second) {
 		/* Partial aging cannot identify which slots were rotated. */
 		if (aged == n && isolated == n && ub_live == t && !t->retired &&
@@ -1875,7 +1928,7 @@ static noinline bool ub_consume(struct lruvec *lv, struct scan_control *sc,
 	if (t->retired)
 		notify = ub_complete(t);
 	ready = ub_cache_ready(t);
-	spin_unlock(&ub_ticket_lock);
+	ub_registry_unlock();
 	if (notify || ready)
 		wake_up_interruptible_poll(&t->notifications,
 					   (notify ? EPOLLPRI : 0) | (ready ? EPOLLIN | EPOLLRDNORM : 0));
@@ -1887,7 +1940,7 @@ static noinline bool ub_consume(struct lruvec *lv, struct scan_control *sc,
 	*reclaimed = got;
 	return true;
 skip:
-	spin_unlock(&ub_ticket_lock);
+	ub_registry_unlock();
 	return false;
 }
 
@@ -1904,6 +1957,7 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 	unsigned int total, anon, file, i;
 	struct ub_ticket *t;
 	struct up_pre_mix *m;
+	spinlock_t *lock = ub_route_lock(lv);
 	bool age_only = !a && !f;
 	bool route = ub_mix_route(lv, sc, memcg);
 	bool trim = !fractional && current_is_kswapd() && sc->cache_trim_mode &&
@@ -1930,9 +1984,9 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 		reason = UP_BG_STOP_PERMISSION;
 	else if (mem_cgroup_get_nr_swap_pages(memcg) < (long)max(a + f, 1UL))
 		reason = UP_BG_STOP_SWAP;
-	if (!spin_trylock(&ub_ticket_lock) && !ub_retry_reservation(lv, sc, nr))
+	if (!spin_trylock(lock) && !ub_retry_reservation(lock, lv, sc, nr))
 		return NULL;
-	t = ub_for_node(lv);
+	t = ub_for_node(lv, lock);
 	if (!t || (!t->mixed && !t->quota) || !t->committed || !t->stats.queued ||
 	    t->memcg != memcg || t->nid != lruvec_pgdat(lv)->node_id ||
 	    css_is_dying(&memcg->css) || t->retired ||
@@ -1986,12 +2040,12 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 			    (t->background && t->quota->quad && t->windows == UP_COMPACT_WINDOWS)))
 				ub_bg_record_stop(t->quota, reason, sc, nr, caps);
 			kref_get(&t->refs);
-			spin_unlock(&ub_ticket_lock);
+			spin_unlock(lock);
 			ub_quota_release(t);
 			kref_put(&t->refs, ub_ticket_put);
 			return NULL;
 		}
-		spin_unlock(&ub_ticket_lock);
+		spin_unlock(lock);
 		return t;
 	}
 	if (reason || !a || !f || a + f < 4 || a + f > SWAP_CLUSTER_MAX)
@@ -2016,7 +2070,7 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 	t->stats.taken = total;
 	t->head = t->stats.selected;
 	WRITE_ONCE(t->stats.queued, 0);
-	spin_unlock(&ub_ticket_lock);
+	spin_unlock(lock);
 
 	/* The reservation owns the entire array. Drop both unused tails
 	 * before scanning to avoid interfering with later native reclaim.
@@ -2029,7 +2083,7 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 	nr[LRU_INACTIVE_FILE] = file;
 	return t;
 skip:
-	spin_unlock(&ub_ticket_lock);
+	spin_unlock(lock);
 	return NULL;
 }
 
@@ -2052,13 +2106,13 @@ static noinline unsigned long ub_mix_run(struct ub_ticket *t, struct lruvec *lv,
 	/* A fatal signal while throttled can return a synthetic cluster. */
 	if (!isolated)
 		got = 0;
-	spin_lock(&ub_ticket_lock);
+	ub_registry_lock();
 	s->isolated = isolated;
 	s->reclaimed = got;
 	s->direct = n;
 	t->mix.pageout += pageout;
 	t->stats.direct += n;
-	spin_unlock(&ub_ticket_lock);
+	ub_registry_unlock();
 	if (file) {
 		wake_up_interruptible_poll(&t->notifications, EPOLLPRI);
 		kref_put(&t->refs, ub_ticket_put);

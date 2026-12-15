@@ -1340,7 +1340,13 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			next = start + 50;
 			continue;
 		}
-		if (try_report == 2) {
+		unsigned lane = 2;
+		if (try_report == 3 &&
+		    (ioctl(fd, UP_PRE_DIRECT_LANE, &lane) != -1 || errno != EAGAIN)) {
+			close(fd);
+			return EPROTO;
+		}
+		if (try_report >= 2) {
 			struct up_direct_misses early;
 
 			if (ioctl(fd, UP_PRE_DIRECT_MISSES, &early) != -1 || errno != EAGAIN) {
@@ -1442,6 +1448,10 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 				return rc;
 			break;
 		}
+		if (try_report == 3 && (ioctl(fd, UP_PRE_DIRECT_LANE, &lane) || lane > 1)) {
+			close(fd);
+			return EPROTO;
+		}
 		last = q[r.offers - 1].seq;
 		if (!gen && nid >= 0)
 			printf("QD_%s nid=%d\n", scope ? "SCOPE" : "NODE", nid);
@@ -1525,7 +1535,15 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			else if (memcmp(&stop, &repeat, sizeof(stop)))
 				err = EPROTO;
 		}
-		if (!err && try_report == 2) {
+		if (!err && try_report == 3) {
+			unsigned after;
+
+			if (ioctl(fd, UP_PRE_DIRECT_LANE, &after) || after != lane)
+				err = EPROTO;
+			else
+				printf("QD_LANE gen=%" PRIu64 " slot=%u\n", gen, lane);
+		}
+		if (!err && try_report >= 2) {
 			struct up_direct_misses a, b;
 
 			if (ioctl(fd, UP_PRE_DIRECT_MISSES, &a) || ioctl(fd, UP_PRE_DIRECT_MISSES, &b))
@@ -1681,8 +1699,8 @@ int main(int argc, char **argv)
 		} else if (!strcmp(argv[i], "--sample-young") && !sample_young && !strcmp(argv[i+1], "1")) {
 			sample_young = 1;
 		} else if (!strcmp(argv[i], "--try-report") && !try_report &&
-			   (!strcmp(argv[i+1], "1") || !strcmp(argv[i+1], "both"))) {
-			try_report = !strcmp(argv[i+1], "both") ? 2 : 1;
+			   (!strcmp(argv[i+1], "1") || !strcmp(argv[i+1], "both") || !strcmp(argv[i+1], "lane"))) {
+			try_report = !strcmp(argv[i+1], "lane") ? 3 : !strcmp(argv[i+1], "both") ? 2 : 1;
 		} else if (!strcmp(argv[i], "--lock-tries") && !lock_tries && !strcmp(argv[i+1], "4")) {
 			lock_tries = 4;
 		} else if (!strcmp(argv[i], "--region-fd") && region_fd < 0) {

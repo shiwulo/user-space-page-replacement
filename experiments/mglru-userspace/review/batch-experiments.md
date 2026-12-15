@@ -3159,3 +3159,25 @@ audit_file_prefix.py 另外列出配置差額，不會放寬完整檢查。六�
 - 324 映像 SHA-256 `b28825d398cc89f2ec536493999086d9ef15d037a717f3967e89a925ac6b8b79`
 - kswapd-bg-lfu-two-mirror 符合序列 `4f550a42c7da4edf9368b276ef4ee2cb1fe6268926a65815015565bf63db203b`
 - kswapd-bg-lru-two-mirror 符合序列 `0e520ebeac1b3a7d929869ab4b2aa2aeb1ac60fb348a210efcb2b945a72559a7`
+
+### P10 第 325–327 組　兄弟票券分鎖
+
+控制操作依序取得主鎖和第二把鎖。兩張命令 87 票同時存活時，第二張提交者可獨立預留與完成，槽位在提交時固定。過期或退役撤銷提示。取鎖後先重驗槽位才讀取可變票券狀態。詳見 [PTE 選頁與重跑說明](pte-policy.md)。
+
+325 初版兩個按票計數窗與一個熱度差集窗均過。326 限制耗盡計數只查實際嘗試的鎖槽，命令 93 讀回兩側末代分別為 1、0。兩個方向均過，兩窗未見額外取鎖取得或耗盡，共拒絕 28 個變體。另一個按票計數窗過。共用主鎖且無重試的對照失敗，側 0 有 7 個取用前綴外缺頁，掃描、降級差額 12、49。這個對照同時改變重試與探針，無法單獨歸因。327 單節點背景兩政策與小型九案回歸過。
+
+- 325 映像 SHA-256 `6096d4eecbb3ac52b49be137f00d36ba5df82b54e280afc3d29189f96b79aa5c`
+- qd-direct-delta1 符合序列 `6c0b9276f1afa52602d961df543236a8ca9ca05c4175c173f511261efc0cece6`
+- qd-direct-meter0 符合序列 `a6b0c76b970a6e7fd0ce5ee65a8b3955078ad265c7cddc5f9b3e88283ac99dfe`
+- qd-direct-meter1 符合序列 `bd04ec1e44e70e1ebdfc7e49dd9116cf4ab8e2697c5c4a4979d2214f2d15e3f4`
+
+- 326 映像 SHA-256 `e8c6c4e91e60599d03395fc020400e710b9004d9bef1c9b37ee695031e99c406`
+- qd-direct-lanes0 符合序列 `a579ce5a5d36e9f979ba76e6fce695e43be5896d291546bd9e3f83c66b969e34`
+- qd-direct-lanes1 符合序列 `79e9ad58e9e9a7f933151efaad82c33d4b18e1c6faab5f95d6708ee3834d25c3`
+- qd-direct-meter1 符合序列 `f6221c3fd7c48c6b67ea596466fd78b079be8df1a257a3584c649637116f689e`
+- qd-direct-noextra0 失敗序列 `9c3062b12712a4c174430329dbaf93c4842f3fd74e1f7ae1ceab41e44fb27a90`
+
+- 327 映像 SHA-256 `d61ecaddb77126f7e824a4747599149fab15891f4e83155aa74e8acb7e09920e`
+- kswapd-bg-lfu-two-mirror 符合序列 `c84ae48f7d81b757fa1b806b821009b58ad1f23415865a04fd4fb991e7101dc0`
+- kswapd-bg-lru-two-mirror 符合序列 `4100574f7ae6b2b5b868b468071f5919f55da86c114836ffe15582259aee2165`
+- small 符合序列 `6758f45cc027f7625e87ed35702620bde1d809e5b81eb99e5ded3a116e68fcf9`

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* A quota ticket has a single owner per shrink_lruvec invocation. The
  * owner pins both queues, including unused tails, until the block plug
- * finishes. All ownership transitions occur under ub_ticket_lock.
+ * finishes. Ownership transitions take the ticket's lane lock.
  */
 /* Freeze the reason when termination is requested, but report completion
  * only after the final reference has been put. Exactly one thread owns
@@ -11,7 +11,7 @@ static bool ub_quota_detach(struct ub_ticket *t)
 {
 	struct ub_quota *q = t->quota;
 
-	lockdep_assert_held(&ub_ticket_lock);
+	lockdep_assert_held(ub_lane(t));
 	if (!q->closing) {
 		ub_try_hint(t, false);
 		q->closing = true;
@@ -40,7 +40,7 @@ static void ub_reuse_mark(u64 map[][UP_BATCH_WORDS], unsigned int slot)
 }
 
 /* Only the final owner can examine the unused FIFO. Do not hold
- * ub_ticket_lock while examining a folio or dropping its reference.
+ * either registry lock while examining a folio or dropping its reference.
  */
 static void ub_audit_hold(struct ub_reuse *u, unsigned int i)
 {
@@ -76,7 +76,7 @@ static void ub_quota_release(struct ub_ticket *t)
 			folio_put(q->reuse->held[i]);
 		}
 	}
-	spin_lock(&ub_ticket_lock);
+	ub_registry_lock();
 	if (q->late) {
 		if (q->reuse)
 			ub_quota_drop(&q->reuse->info.retry);
@@ -87,7 +87,7 @@ static void ub_quota_release(struct ub_ticket *t)
 	}
 	q->releasing = false;
 	q->released = true;
-	spin_unlock(&ub_ticket_lock);
+	ub_registry_unlock();
 	wake_up_interruptible_poll(&t->notifications, EPOLLPRI);
 }
 
@@ -127,13 +127,13 @@ static long ub_bg_read_stop(struct ub_ticket *t, unsigned long arg)
 
 	if (!q || (!q->paired && !q->file_only && !q->deep && !(t->background && q->quad && t->windows == UP_COMPACT_WINDOWS)))
 		return -EOPNOTSUPP;
-	spin_lock(&ub_ticket_lock);
+	ub_registry_lock();
 	if (!t->retired || !q->released) {
-		spin_unlock(&ub_ticket_lock);
+		ub_registry_unlock();
 		return -EAGAIN;
 	}
 	s = q->stop;
-	spin_unlock(&ub_ticket_lock);
+	ub_registry_unlock();
 
 	/* The immutable reply lives until the last file/ticket reference.
 	 * Resolve requested amounts here, not in the reclaim path.
@@ -166,9 +166,9 @@ static long ub_quota_retire(struct ub_ticket *t, unsigned int cmd, unsigned long
 		    q->tail ? UP_PRE_TAIL_RETIRE : q->quad ? UP_PRE_QUAD_RETIRE :
 		    t->windows == UP_TRI_WINDOWS ? UP_PRE_TRI_RETIRE : UP_PRE_QUOTA_RETIRE))
 		return -EOPNOTSUPP;
-	spin_lock(&ub_ticket_lock);
+	ub_registry_lock();
 	if (!t->committed) {
-		spin_unlock(&ub_ticket_lock);
+		ub_registry_unlock();
 		return -EINVAL;
 	}
 	if (!t->retired) {
@@ -177,7 +177,7 @@ static long ub_quota_retire(struct ub_ticket *t, unsigned int cmd, unsigned long
 	}
 	release = ub_quota_detach(t);
 	ready = q->released;
-	spin_unlock(&ub_ticket_lock);
+	ub_registry_unlock();
 	if (release)
 		ub_quota_release(t);
 	else if (!ready)
@@ -264,7 +264,7 @@ static enum up_bg_stop_reason ub_quota_take(struct ub_ticket *t, struct scan_con
 	unsigned int max_budget = q->paired || q->deep || q->file_only ? 2048 : q->extended ? 1024 : 512;
 	unsigned int a, f;
 
-	lockdep_assert_held(&ub_ticket_lock);
+	lockdep_assert_held(ub_lane(t));
 	if (b > max_budget)
 		return UP_BG_STOP_BUDGET;
 	a = q->file_only || (q->paired && !nr[LRU_INACTIVE_ANON]) ? 0 : q->anon[b];
@@ -577,6 +577,7 @@ static void ub_quota_finish(struct ub_ticket *t, bool tail)
 	struct up_quota_result *r = &q->result.quad.tri.base;
 	bool release;
 	unsigned int left;
+	spinlock_t *lock = ub_lane(t);
 
 	/* The scan owner still holds the ticket reference and exclusive
 	 * access to the result until running clears. A concurrent detach
@@ -593,14 +594,14 @@ static void ub_quota_finish(struct ub_ticket *t, bool tail)
 	}
 	left = r->anon.queued + ub_retry_left(q) + r->file.queued +
 	       q->result.quad.tri.active.queued + q->result.quad.active_anon.queued;
-	spin_lock(&ub_ticket_lock);
+	spin_lock(lock);
 	q->running = false;
 	t->stats.queued = left;
 	release = (q->closing || !t->stats.queued ||
 		   (!q->paired && ((!q->file_only && !r->anon.queued) || !r->file.queued)) ||
 		   (q->age && !q->result.quad.tri.active.queued) ||
 		   (q->age_anon && !q->result.quad.active_anon.queued)) && ub_quota_detach(t);
-	spin_unlock(&ub_ticket_lock);
+	spin_unlock(lock);
 	if (release)
 		ub_quota_release(t);
 	kref_put(&t->refs, ub_ticket_put);
@@ -617,14 +618,16 @@ static noinline bool ub_quota_tail(struct lruvec *lv, struct scan_control *sc,
 	struct ub_quota *q;
 	unsigned int n;
 
+	spinlock_t *lock = ub_route_lock(lv);
+
 	BUILD_BUG_ON(SWAP_CLUSTER_MAX > 512);
 	if (!weighted || !ub_mix_route(lv, sc, memcg) || !sc->may_swap ||
 	    !sc->may_unmap || !sc->may_writepage || !(sc->gfp_mask & __GFP_IO) ||
 	    mem_cgroup_get_nr_swap_pages(memcg) <= 0)
 		return false;
-	if (!spin_trylock(&ub_ticket_lock) && !ub_retry_reservation(lv, sc, NULL))
+	if (!spin_trylock(lock) && !ub_retry_reservation(lock, lv, sc, NULL))
 		return false;
-	t = ub_for_node(lv);
+	t = ub_for_node(lv, lock);
 	if (!t || t->background != !!current_is_kswapd() ||
 	    !t->committed || !t->quota || !t->quota->tail || t->quota->trim ||
 	    t->quota->proactive != !!sc->proactive ||
@@ -649,12 +652,12 @@ static noinline bool ub_quota_tail(struct lruvec *lv, struct scan_control *sc,
 	q->result.calls++;
 	q->result.tail.before += SWAP_CLUSTER_MAX;
 	q->result.tail.assigned += n;
-	spin_unlock(&ub_ticket_lock);
+	spin_unlock(lock);
 
 	ub_quota_age(t, lv, sc, LRU_ACTIVE_ANON, n, true);
 	ub_quota_finish(t, true);
 	return true;
 skip:
-	spin_unlock(&ub_ticket_lock);
+	spin_unlock(lock);
 	return false;
 }

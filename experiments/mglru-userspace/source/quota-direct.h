@@ -62,6 +62,11 @@ static void volume_guards(int ctl, int cg)
 	check(fd >= 0 && read(fd, q, sizeof(q)) == sizeof(q), "volume offer");
 	if (meter_try) {
 		struct up_direct_misses misses;
+		unsigned lane;
+
+		if (show_lane)
+			check(ioctl(fd, UP_PRE_DIRECT_LANE, &lane) == -1 && errno == EOPNOTSUPP,
+			      "ordinary ticket lane");
 
 		check(ioctl(fd, UP_PRE_DIRECT_MISSES, &misses) == -1 && errno == EOPNOTSUPP,
 		      "no meter on ordinary ticket");

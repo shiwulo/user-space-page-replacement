@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Replay a passing dual-lock stream and require contradictory records to fail."""
+import contextlib
+import io
+from pathlib import Path
+import re
+import sys
+
+from check_batch_run import verify
+
+
+class Stream:
+    def __init__(self, raw):
+        self.raw = raw
+
+    def read_text(self, errors=None):
+        return self.raw
+
+
+def damaged(raw):
+    slots = re.findall(r"^QD_LANE gen=4 slot=([01])$", raw, re.M)
+    if sorted(slots) != ["0", "1"]:
+        raise ValueError("expected two live slots")
+    line = f"QD_LANE gen=4 slot={slots[0]}"
+    for replacement in ("", line + "\n" + line, "QD_LANE gen=4 slot=2",
+                        f"QD_LANE gen=4 slot={slots[1]}", f"QD_LANE gen=3 slot={slots[0]}"):
+        yield raw.replace(line, replacement, 1)
+    for key in ("passes", "tails", "anon", "file", "active", "active_anon"):
+        yield re.sub(rf"(?m)^(QD_EXHAUST gen=4 .*?\b{key}=)0\b", r"\g<1>1", raw, count=1)
+    for prefix in ("QD_YOUNG gen=4 window=0 start=0 mask=",
+                   "QD_EXCLUDE gen=4 byte=0 bits=", "QD_ACQUIRED gen=4 depth="):
+        yield re.sub(rf"(?m)^({prefix})([a-f0-9])",
+                     lambda m: m[1] + format(int(m[2], 16) ^ 1, "x"), raw, count=1)
+
+
+def replay(path):
+    raw = path.read_text()
+    suite = re.search(r"(?m)^START (qd-direct-lanes[01])$", raw)[1]
+    with contextlib.redirect_stdout(io.StringIO()):
+        verify(Stream(raw), suite)
+        count = 0
+        for bad in damaged(raw):
+            if bad == raw:
+                raise ValueError("mutation failed")
+            try:
+                verify(Stream(bad), suite)
+            except ValueError:
+                count += 1
+            else:
+                raise ValueError("accepted contradiction")
+    print(suite, "rejected", count)
+
+
+if __name__ == "__main__":
+    replay(Path(sys.argv[1]))
