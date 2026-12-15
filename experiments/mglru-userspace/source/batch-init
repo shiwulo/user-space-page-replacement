@@ -11,6 +11,11 @@ $b mount -t cgroup2 none /sys/fs/cgroup
 echo +memory >/sys/fs/cgroup/cgroup.subtree_control
 $b mkswap /dev/vda
 $b swapon /dev/vda
+if [ -f /access-path ]; then
+    read -r access_boot </proc/sys/kernel/random/boot_id
+    echo UP_PATH_BOOT "$access_boot"
+    trap '{ echo UP_PATH_BOOT "$access_boot"; $b dmesg -s 262144 && echo UP_ACCESS_END; } >/dev/ttyS2 || true; $b poweroff -f' EXIT
+fi
 if [ -f /access-scan ]; then
     mode=
     for arg in $($b cat /proc/cmdline); do

@@ -32,6 +32,17 @@ if [[ $suite == mglru-file-cold0 || $suite == mglru-file-cold1 ]]; then
         "$src/upager-mglrud.c" "$src/upager_mglru.c" -o "root/bin/upager-mglrud"
 fi
 scan_arg=
+case "${UPAGER_ACCESS_PATH:-0}" in
+    0) ;;
+    1)
+        [[ $suite == access-tie-cold[01] && ${UPAGER_HOST_ACCEL:-} == tcg &&
+           ( ${UPAGER_ACCESS_FEED:-} == host-protect || ${UPAGER_ACCESS_FEED:-} == host-shadow ) ]] ||
+            { echo "access path needs a tagged TCG tie run" >&2; exit 2; }
+        scan_arg=" upager_reclaim_trace=1"
+        touch root/access-path
+        ;;
+    *) echo "invalid UPAGER_ACCESS_PATH" >&2; exit 2 ;;
+esac
 if [[ $suite == access-scan-* ]]; then
     scan_arg=" upager_scan=${suite#access-scan-}"
     pages=8192
@@ -183,11 +194,16 @@ timeout -k 5 120 "${launcher[@]}" "${QEMU:-qemu-system-x86_64}" \
 sha256sum serial.raw > manifest.after
 if [[ ${feed:-} == host-* ]]; then
     sha256sum qemu-ram.json host-perf.log >>manifest.after
+    if [[ ${UPAGER_ACCESS_PATH:-0} == 1 ]]; then
+        sha256sum access.dump >>manifest.after
+    fi
 fi
 if [[ $suite == access-* ]]; then
     sha256sum qemu-cpu.txt >> manifest.after
 fi
-if [[ $suite == access-scan-path ]]; then
+if [[ ${UPAGER_ACCESS_PATH:-0} == 1 ]]; then
+    exec python3 -B "$src/check_access_matrix.py" --path-case "$suite" .
+elif [[ $suite == access-scan-path ]]; then
     exec python3 -B "$src/check_native_path.py" "$suite" serial.raw
 elif [[ $suite == access-scan-* ]]; then
     exec python3 -B "$src/check_native_scan.py" "$suite" serial.raw

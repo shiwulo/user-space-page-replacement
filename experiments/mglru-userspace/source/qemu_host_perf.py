@@ -225,6 +225,11 @@ def main(argv, run_session=session):
     argv[argv.index("-serial") + 1] = "file:" + serial.name
     argv += ["-name", "guest=upager,debug-threads=on", "-qmp", "stdio",
              "-chardev", "socket,id=perf,path=perf.sock,server=off", "-serial", "chardev:perf"]
+    if os.getenv("UPAGER_ACCESS_PATH") == "1":
+        # The perf socket owns ttyS1. Keep the private kernel log on ttyS2.
+        dump = Path("access.dump")
+        dump.touch(mode=0o600, exist_ok=False)
+        argv += ["-serial", "file:" + dump.name]
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
         server.bind("perf.sock")
         server.listen(1)

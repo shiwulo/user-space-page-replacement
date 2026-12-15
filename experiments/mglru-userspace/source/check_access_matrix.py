@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0
-"""Compare four isolated pressure boots with independent seeded replay."""
+"""Replay seeded pressure runs and optionally check same-boot kernel returns."""
 import argparse
 from hashlib import sha256
 from pathlib import Path
@@ -8,6 +8,7 @@ import re
 import sys
 
 from check_access import TAGGED, host_evidence, require, ties, transcript
+from check_access_path import verify_dump
 
 
 def digest(run, name, manifest="manifest.before"):
@@ -18,7 +19,7 @@ def digest(run, name, manifest="manifest.before"):
     return actual
 
 
-def check_case(run, mode, expected_feed=None):
+def check_case(run, mode, expected_feed=None, boots=None):
     common = tuple(digest(run, name) for name in (
         "bzImage", "root/init", "root/bin/mglru-ringd-fixture", "root/bin/upager-ringd",
         "root/bin/busybox", "data.raw"))
@@ -45,6 +46,14 @@ def check_case(run, mode, expected_feed=None):
     if (run / "qemu-memory.txt").exists() or feed == "host-linux" or feed in TAGGED:
         common += (digest(run, "qemu-memory.txt"),)
     waves = ties(lines, mode, int(seed), feed)
+    if boots is not None:
+        require(feed in TAGGED, "path check requires tagged host feed")
+        digest(run, "access.dump", "manifest.after")
+        boot = verify_dump((run / "serial.raw").read_text("ascii").splitlines(),
+                           (run / "access.dump").read_text("ascii").splitlines())
+        require(boot not in boots, "reused boot")
+        boots.add(boot)
+        print("kernel_path=verified first_stacks=4 claims=3,4 charge_returned=32,32")
     times = [int(line.split("pressure_ns=")[1]) for line in lines
              if line.startswith("ACCESS_PRESSURE ")]
     print(f"{mode} seed={int(seed)} nominations=32,32 isolated=32,32 reclaimed=32,32 "
@@ -65,10 +74,11 @@ def check_effect(shadow, protected, first):
     return hits
 
 
-def compare_protection(runs):
+def compare_protection(runs, require_path=False):
     """Pair the same load and seed, reverse the regions, then change seed."""
     require(len(runs) == 6, "expected three shadow/protect pairs")
-    cases = [check_case(run, f"access-tie-cold{int(i in (2, 3))}", TAGGED[i % 2])
+    boots = set() if require_path else None
+    cases = [check_case(run, f"access-tie-cold{int(i in (2, 3))}", TAGGED[i % 2], boots)
              for i, run in enumerate(runs)]
     common, serial, seeds, waves = zip(*cases)
     require(len(set(common)) == 1 and len(set(serial)) == len(runs),
@@ -103,12 +113,22 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--protection", action="store_true",
                         help="three shadow/protect pairs for cold0, cold1, cold0 reseeded")
+    parser.add_argument("--require-path", action="store_true",
+                        help="require a distinct kernel dump for every protection boot")
+    parser.add_argument("--path-case", choices=("access-tie-cold0", "access-tie-cold1"),
+                        help="verify one tagged boot with its kernel dump")
     parser.add_argument("runs", nargs="+", type=Path, help="default order is cold0, repeat, reseed, cold1")
     try:
         args = parser.parse_args()
-        if args.protection:
-            compare_protection(args.runs)
+        if args.path_case:
+            require(not args.protection and len(args.runs) == 1, "one tagged boot required")
+            run = args.runs[0]
+            feed = (run / "root/access-feed").read_text("ascii").strip()
+            check_case(run, args.path_case, feed, set())
+        elif args.protection:
+            compare_protection(args.runs, args.require_path)
         else:
+            require(not args.require_path, "use --require-path with --protection")
             compare(args.runs)
     except (ValueError, OSError) as exc:
         sys.exit(f"matrix verification failed: {exc}")
