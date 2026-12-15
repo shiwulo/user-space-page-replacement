@@ -92,7 +92,7 @@ static long ub_region_flush(struct ub_region *r, bool reset, unsigned long arg,
 	if (!mapped)
 		return -ESTALE;
 	mm = smp_load_acquire(&r->mm);
-	if (!mm || !mmget_not_zero(mm))
+	if (!mm || !r->end || !mmget_not_zero(mm))
 		return -ESTALE;
 	mutex_lock(&r->lock);
 	mmap_read_lock(mm);
@@ -137,7 +137,7 @@ static long ub_region_set(struct file *file, unsigned int cmd, unsigned long arg
 
 #ifdef CONFIG_UPAGER_MGLRU
 	if (cmd == UP_PRE_MGLRU_ENABLE || cmd == UP_PRE_MGLRU_ENABLE_ANON ||
-	    cmd == UP_PRE_MGLRU_EPOCH ||
+	    cmd == UP_PRE_MGLRU_ENABLE_FILE || cmd == UP_PRE_MGLRU_EPOCH ||
 	    cmd == UP_PRE_MGLRU_REVOKE || cmd == UP_PRE_MGLRU_APPLY ||
 	    cmd == UP_PRE_MGLRU_RESULT || cmd == UP_PRE_MGLRU_RING)
 		return ub_mglru_ioctl(file, cmd, arg);
@@ -282,7 +282,7 @@ static int ub_region_offsets(struct file *file, struct folio **refs, unsigned in
 	unsigned int i;
 	int rc = -EAGAIN;
 
-	if (!mm || (disk && !mapped) || !mmget_not_zero(mm))
+	if (!mm || !r->end || (disk && !mapped) || !mmget_not_zero(mm))
 		return -ESTALE;
 	if (!mmap_read_trylock(mm))
 		goto put;

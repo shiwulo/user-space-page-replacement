@@ -130,37 +130,76 @@ static void ub_mglru_close(struct ub_region *r)
 	}
 }
 
+/* A read-only shared mmap of an O_RDONLY fd retains VM_MAYSHARE, but
+ * mmap clears VM_SHARED. Do not accept a private mapping or a partial
+ * last page. Revalidate the filesystem and bounds on every observation
+ * and at consumption, in addition to the per-folio identity checks.
+ */
+static bool ub_regular_mapping(struct vm_area_struct *vma, unsigned long start,
+			       unsigned long end)
+{
+	struct inode *inode;
+	pgoff_t first;
+	u64 pages;
+
+	if (!vma || vma->vm_end < end || !vma->vm_file ||
+	    !(vma->vm_flags & VM_READ) || !(vma->vm_flags & VM_MAYSHARE) ||
+	    (vma->vm_flags & (VM_WRITE | VM_MAYWRITE | VM_SPECIAL | VM_HUGETLB)) ||
+	    (vma->vm_file->f_mode & FMODE_WRITE))
+		return false;
+	inode = file_inode(vma->vm_file);
+	if (!S_ISREG(inode->i_mode) || !sb_rdonly(inode->i_sb) || IS_DAX(inode) ||
+	    vma->vm_file->f_mapping != inode->i_mapping)
+		return false;
+	first = linear_page_index(vma, start);
+	pages = i_size_read(inode) >> PAGE_SHIFT;
+	return first < pages && ((end - start) >> PAGE_SHIFT) <= pages - first;
+}
+
 static bool ub_mglru_ranges(struct ub_region *r, struct vm_area_struct **vmas)
 {
 	mmap_assert_locked(r->mm);
-	vmas[0] = vma_lookup(r->mm, r->start);
+	vmas[0] = r->end ? vma_lookup(r->mm, r->start) : NULL;
 	vmas[1] = NULL;
-	if (!ub_private_range(vmas[0], r->end))
+	if (r->end && !ub_private_range(vmas[0], r->end))
 		return false;
 	if (!r->mapping_file)
-		return true;
+		return r->end != 0;
 	vmas[1] = vma_lookup(r->mm, r->file_start);
-	return ub_read_mapping(vmas[1], r->file_end) &&
-	       vmas[1]->vm_file == r->mapping_file &&
+	if (r->end ? !ub_read_mapping(vmas[1], r->file_end) :
+	    !ub_regular_mapping(vmas[1], r->file_start, r->file_end))
+		return false;
+	return vmas[1]->vm_file == r->mapping_file &&
 	       linear_page_index(vmas[1], r->file_start) == r->file_index;
 }
 
 /* Registration begins at ENABLE. Older SET operations do not authorize
  * per-offset observations, nor do they confer identity across a remap.
  */
-static long ub_mglru_enable(struct ub_region *r, unsigned int nid, bool anon_only)
+static long ub_mglru_enable(struct ub_region *r, unsigned int nid, bool anon_only,
+			    const struct up_mglru_file *reg)
 {
 	struct mm_struct *mm = current->mm;
 	struct vm_area_struct *vmas[2];
 	struct ub_mglru_scope *s;
+	unsigned long end = 0;
 	int rc;
 
 	if (nid >= MAX_NUMNODES || !node_state(nid, N_MEMORY))
 		return -EINVAL;
-	if (!mm || mm != r->mm)
+	if (!mm)
 		return -EXDEV;
-	if (anon_only != !r->mapping_file)
+	if (reg) {
+		if (r->mm)
+			return -EBUSY;
+		if (!reg->pages || reg->pages > UP_MGLRU_PAGES ||
+		    reg->start > ULONG_MAX || !PAGE_ALIGNED(reg->start) ||
+		    check_add_overflow((unsigned long)reg->start,
+				       (unsigned long)reg->pages << PAGE_SHIFT, &end))
+			return -EINVAL;
+	} else if (mm != r->mm || anon_only != !r->mapping_file) {
 		return -EXDEV;
+	}
 	if (r->mglru)
 		return READ_ONCE(r->mglru->stale) ? -ESTALE : -EBUSY;
 	if (r->allow_epoch)
@@ -181,12 +220,36 @@ static long ub_mglru_enable(struct ub_region *r, unsigned int nid, bool anon_onl
 	rc = mmap_write_lock_killable(mm);
 	if (rc)
 		goto fail;
-	if (!ub_mglru_ranges(r, vmas))
-		rc = -EXDEV;
-	else
+	if (reg) {
+		struct vm_area_struct *vma = vma_lookup(mm, reg->start);
+
+		if (!ub_regular_mapping(vma, reg->start, end)) {
+			rc = -EINVAL;
+			goto unlock;
+		}
+		/* Notifier callbacks need immutable bounds before registration.
+		 * Publish references to lockless readers only after success.
+		 */
+		r->file_start = reg->start;
+		r->file_end = end;
+		r->file_index = linear_page_index(vma, reg->start);
 		rc = __mmu_notifier_register(&s->notifier, mm);
+		if (rc) {
+			r->file_start = r->file_end = 0;
+			r->file_index = 0;
+			goto unlock;
+		}
+		mmgrab(mm);
+		smp_store_release(&r->mm, mm);
+		smp_store_release(&r->mapping_file, get_file(vma->vm_file));
+	} else if (!ub_mglru_ranges(r, vmas)) {
+		rc = -EXDEV;
+	} else {
+		rc = __mmu_notifier_register(&s->notifier, mm);
+	}
 	if (!rc)
 		r->mglru = s;
+unlock:
 	mmap_write_unlock(mm);
 	if (!rc)
 		return 0;
@@ -359,9 +422,16 @@ static int ub_mglru_sample(struct ub_mglru_scope *s, struct ub_ring_image *out)
 	s->ready = 0;
 	bitmap_zero(s->eligible, 2 * UP_MGLRU_PAGES);
 	out->seq = ++s->seq;
-	for (unsigned int type = 0; type < ARRAY_SIZE(vmas) && vmas[type]; type++) {
+	for (unsigned int type = 0; type < ARRAY_SIZE(vmas); type++) {
 		unsigned long end = type ? r->file_end : r->end;
 
+		if (!vmas[type]) {
+			if (out->pages[type]) {
+				rc = -ESTALE;
+				break;
+			}
+			continue;
+		}
 		walk.file = type;
 		walk.out = out->state[type];
 		walk.phys = out->phys[type];
@@ -612,6 +682,7 @@ static long ub_mglru_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 {
 	struct ub_region *r = file->private_data;
 	struct up_mglru_query query;
+	struct up_mglru_file reg;
 	struct up_mglru_apply req;
 	struct up_mglru_result result;
 	struct up_mglru_epoch *out = NULL;
@@ -634,12 +705,17 @@ static long ub_mglru_ioctl(struct file *file, unsigned int cmd, unsigned long ar
 	} else if (cmd == UP_PRE_MGLRU_APPLY) {
 		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
 			return -EFAULT;
+	} else if (cmd == UP_PRE_MGLRU_ENABLE_FILE) {
+		if (copy_from_user(&reg, (void __user *)arg, sizeof(reg)))
+			return -EFAULT;
 	} else if (enable && get_user(nid, (u32 __user *)arg)) {
 		return -EFAULT;
 	}
 	mutex_lock(&r->lock);
-	if (enable) {
-		rc = ub_mglru_enable(r, nid, cmd == UP_PRE_MGLRU_ENABLE_ANON);
+	if (cmd == UP_PRE_MGLRU_ENABLE_FILE) {
+		rc = ub_mglru_enable(r, reg.nid, false, &reg);
+	} else if (enable) {
+		rc = ub_mglru_enable(r, nid, cmd == UP_PRE_MGLRU_ENABLE_ANON, NULL);
 	} else if (!r->mglru) {
 		rc = -EACCES;
 	} else if (cmd == UP_PRE_MGLRU_RING) {

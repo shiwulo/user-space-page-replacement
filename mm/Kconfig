@@ -1404,7 +1404,8 @@ config UPAGER_MGLRU
 	help
 	  Let a privileged owner opt in to accessed-bit sampling on a
 	  bounded anonymous range and optionally a second read-only
-	  block mapping. A separate opt-in allows a privileged
+	  block mapping, or on a read-only regular file range alone
+	  on a read-only filesystem. A separate opt-in allows a privileged
 	  consumer to correlate eligible physical page addresses with
 	  samples through a shared ring. Unmapping a registered range revokes
 	  access. Userspace manages generations and eviction policy.

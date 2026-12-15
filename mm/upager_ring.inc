@@ -10,7 +10,7 @@ static struct ub_ring_image *ub_ring_alloc_image(const struct ub_region *r)
 	struct ub_ring_image *img;
 	size_t n, words;
 
-	if (!anon || anon > UP_MGLRU_PAGES || file > UP_MGLRU_PAGES)
+	if ((!anon && !file) || anon > UP_MGLRU_PAGES || file > UP_MGLRU_PAGES)
 		return NULL;
 	n = anon + file;
 	/* Store both address rows first to keep every u64 aligned, even
@@ -22,11 +22,13 @@ static struct ub_ring_image *ub_ring_alloc_image(const struct ub_region *r)
 		return NULL;
 	img->pages[0] = anon;
 	img->pages[1] = file;
-	img->phys[0] = img->storage;
-	img->state[0] = (u16 *)(img->storage + n);
+	if (anon) {
+		img->phys[0] = img->storage;
+		img->state[0] = (u16 *)(img->storage + n);
+	}
 	if (file) {
-		img->phys[1] = img->phys[0] + anon;
-		img->state[1] = img->state[0] + anon;
+		img->phys[1] = img->storage + anon;
+		img->state[1] = (u16 *)(img->storage + n) + anon;
 	}
 	return img;
 }

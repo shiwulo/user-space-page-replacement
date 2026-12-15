@@ -1129,9 +1129,9 @@ static void ub_ring_test_anon(struct kunit *test)
 	r->end = addr + PAGE_SIZE;
 	r->file_start = r->file_end = 0;
 	f->scope.nid = numa_node_id();
-	KUNIT_EXPECT_EQ(test, ub_mglru_enable(r, f->scope.nid, false), -EXDEV);
+	KUNIT_EXPECT_EQ(test, ub_mglru_enable(r, f->scope.nid, false, NULL), -EXDEV);
 	r->mapping_file = &f->file;
-	KUNIT_EXPECT_EQ(test, ub_mglru_enable(r, f->scope.nid, true), -EXDEV);
+	KUNIT_EXPECT_EQ(test, ub_mglru_enable(r, f->scope.nid, true, NULL), -EXDEV);
 	r->mapping_file = NULL;
 	KUNIT_ASSERT_EQ(test, ub_ring_test_resize(b), 0);
 	/* Publish BEGIN and ADD at the end, then END in slot zero. */
@@ -1178,7 +1178,8 @@ static void ub_ring_test_anon(struct kunit *test)
 static void ub_ring_test_packed(struct kunit *test)
 {
 	static const u32 lengths[][2] = {
-		{ 1, 0 }, { 3, 14 }, { 256, 256 }, { UP_MGLRU_PAGES, UP_MGLRU_PAGES },
+		{ 1, 0 }, { 0, 17 }, { 0, UP_MGLRU_PAGES }, { 3, 14 },
+		{ 256, 256 }, { UP_MGLRU_PAGES, UP_MGLRU_PAGES },
 	};
 	struct ub_ring_fixture *f = test->priv;
 	struct ub_region *r = &f->region;
@@ -1199,8 +1200,13 @@ static void ub_ring_test_packed(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, get_vm_area_size(area), PAGE_ALIGN(bytes));
 		KUNIT_EXPECT_EQ(test, img->pages[0], anon);
 		KUNIT_EXPECT_EQ(test, img->pages[1], file);
-		img->phys[0][anon - 1] = 17;
-		img->state[0][anon - 1] = 42;
+		if (anon) {
+			img->phys[0][anon - 1] = 17;
+			img->state[0][anon - 1] = 42;
+		} else {
+			KUNIT_EXPECT_PTR_EQ(test, img->phys[0], NULL);
+			KUNIT_EXPECT_PTR_EQ(test, img->state[0], NULL);
+		}
 		if (file) {
 			KUNIT_EXPECT_TRUE(test, IS_ALIGNED((unsigned long)img->phys[1], sizeof(u64)));
 			img->phys[1][0] = 18;
@@ -1215,8 +1221,10 @@ static void ub_ring_test_packed(struct kunit *test)
 			KUNIT_EXPECT_PTR_EQ(test, img->phys[1], NULL);
 			KUNIT_EXPECT_PTR_EQ(test, img->state[1], NULL);
 		}
-		KUNIT_EXPECT_EQ(test, ub_image_phys(img, anon - 1), 17ULL);
-		KUNIT_EXPECT_EQ(test, img->state[0][anon - 1], 42U);
+		if (anon) {
+			KUNIT_EXPECT_EQ(test, ub_image_phys(img, anon - 1), 17ULL);
+			KUNIT_EXPECT_EQ(test, img->state[0][anon - 1], 42U);
+		}
 		if (anon < UP_MGLRU_PAGES)
 			KUNIT_EXPECT_EQ(test, ub_image_phys(img, anon), 0ULL);
 		KUNIT_EXPECT_EQ(test, ub_image_phys(img, UP_MGLRU_PAGES + file), 0ULL);

@@ -618,6 +618,16 @@ struct up_mglru_query {
  * this scope, even after revocation. Use a fresh fd for both ranges.
  */
 #define UP_PRE_MGLRU_ENABLE_ANON _IOW(0xb7, 123, __u32)
+/* Atomic opt-in on an empty region fd for an existing shared, read-only
+ * range of a regular file on a read-only filesystem. Only whole pages
+ * within i_size are allowed. No anonymous row, file slots still start
+ * at UP_MGLRU_PAGES. A failure leaves the region unbound.
+ */
+struct up_mglru_file {
+	__aligned_u64 start;
+	__u32 pages, nid;
+};
+#define UP_PRE_MGLRU_ENABLE_FILE _IOW(0xb7, 127, struct up_mglru_file)
 #define UP_PRE_MGLRU_EPOCH _IOW(0xb7, 110, struct up_mglru_query)
 #define UP_PRE_MGLRU_REVOKE _IO(0xb7, 111) /* owner, terminal for MGLRU */
 
