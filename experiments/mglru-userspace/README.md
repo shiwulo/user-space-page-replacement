@@ -45,3 +45,34 @@ directory using the absolute path to `source/run-batch-guest.sh` with
 `mglru-ringd-cold0` or `mglru-ringd-cold1` as the argument. Each invocation
 creates fresh data and swap images in its own temporary run directory.
 The two cases reverse which half of the file is repeatedly read.
+
+## Prepare paired benchmark configurations
+
+Keep the validation images above. Use fresh output directories for timings.
+Set `stock` to the absolute path of an unmodified Linux 7.0.14 tree. Run the
+following in the experimental tree. This disables lock debugging and ftrace
+in both builds. Kconfig still selects different symbols in the two trees.
+
+```sh
+exp=experiments/mglru-userspace
+base=$(mktemp -d)
+for variant in native experimental; do
+    out="$base/$variant"
+    mkdir "$out"
+    scripts/kconfig/merge_config.sh -m -O "$out" \
+        "$exp/guest-m1-schema.config" "$exp/guest-ring.config" "$exp/guest-bench.config"
+    tree=$PWD
+    if test "$variant" = native; then
+        tree=$stock
+        scripts/config --file "$out/.config" --set-str LOCALVERSION "-vanilla-comparison" \
+            -u UPAGER_MGLRU
+    fi
+    make -C "$tree" O="$out" olddefconfig
+    make -C "$tree" O="$out" -j8 bzImage
+done
+scripts/diffconfig "$base/native/.config" "$base/experimental/.config"
+```
+
+Check the active MGLRU setting in every guest. The native control keeps
+kernel MGLRU enabled. For an additional control, boot the experimental
+image with kernel MGLRU enabled and leave the shared ring closed.

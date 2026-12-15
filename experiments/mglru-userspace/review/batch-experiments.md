@@ -4151,3 +4151,19 @@ UP_PRE_MGLRU_ENABLE_ANON 允許擁有者只登記私有匿名區間。原本的 
 - mglru-ring 符合序列 `be50760bc2d0b23e78a47b6d2d68b3b531423f4e9da4722718aeed2f9b7152de`
 - mglru-ringd-cold0 符合序列 `25b8da535b4b1d94657bcacf1f97768509a0bd7777c19f2b9cbf7819a4b54220`
 - mglru-ringd-cold1 符合序列 `020ea4dbe4dca1525957d9268ba1cf9e3256c419701c84f6c536c3d217ca09af`
+
+### 448–450 · 成對測試的映像開機檢查
+
+另建兩份定時測量用的核心。保留原偵錯設定，另用 guest-bench.config 同時關閉兩邊的鎖偵錯及 ftrace。自基底與片段重新產生的兩份設定逐一比對原建置設定，位元組相同。兩邊同為 GCC 15.2.0、HZ 250、兩個 vCPU 和 768 MiB。原生樹為未修改 Linux 7.0.14，實驗樹含發行版差異和自訂介面。設定差異包含 MMU notifier、interval tree、ACPI 平台設定及編譯器選項，日後須加入實驗樹保留核心 MGLRU 的對照。
+
+第 448 組使用原生樹，第 449 組使用實驗樹，兩者開機時均維持核心 MGLRU 0x0007，執行相同的探測程式。兩邊精確事件都無法開啟，各有兩個軟體樣本，沒有可用的資料位址。此處未執行頁面置換效能比較。
+
+- 448 映像 SHA-256 `cfe8f5eaa338770b1b181f4d55c3aa3457752d9861801c2861c521b6ad6ee3b4`，符合序列 `634319bd208407751872ce4e4d84547f8bf420d8524741575e09e99020f0075d`
+- 449 映像 SHA-256 `b1e36028481554c5cc523b3ca4adb76c707cacbf16140e0412c06ac2bcbc62a1`，符合序列 `456c53f883529cc1d37c888a9cb520ecca7bf5cc3a67420c6218cec6a35474a3`
+
+第 450 組在第 449 組映像關閉核心 MGLRU，開啟使用者空間政策。共享環、兩方向獨立程序各一次均符合原本的核對條件。
+
+- 450 映像 SHA-256 `b1e36028481554c5cc523b3ca4adb76c707cacbf16140e0412c06ac2bcbc62a1`
+- mglru-ring 符合序列 `23cd00eac37ca004ed27d488dae3b7ba5d680cb908fa83d55dd4a8075923a654`
+- mglru-ringd-cold0 符合序列 `5764376852a2289bc5b8b0773c3912c7f6f9ba8a5dec4eb0fcb1834906a85ddb`
+- mglru-ringd-cold1 符合序列 `5ae4b953217d8fdf58fcb076e2d53dcedd431395bb4e378d2765742d212367fb`
