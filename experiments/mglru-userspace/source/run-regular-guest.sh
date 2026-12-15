@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0
+# Use an empty, disposable KVM guest with the experimental ring and ext4.
+set -euo pipefail
+umask 077
+src=$(cd "$(dirname "$0")" && pwd)
+mode=${1:-}
+seed=${UPAGER_TIE_SEED:-12345}
+[[ $# == 1 && ( $mode == regular-scope || $mode == regular-cold[01] ) ]] || exit 2
+[[ $seed =~ ^(0|[1-9][0-9]{0,9})$ && $seed -le 4294967295 ]] || exit 2
+run=$(mktemp -d "$PWD/regular-run.XXXXXXXX")
+echo "$run"
+cd "$run"
+mkdir -p root/{bin,dev,proc,sys,mnt} volume include/linux
+cp "${KERNEL:?set KERNEL to a bzImage with CONFIG_EXT4_FS=y}" bzImage
+cp "${BUSYBOX:?set BUSYBOX to a static busybox}" root/bin/busybox
+cp "$src/../../../include/uapi/linux/upager_batch.h" include/linux/
+cp "$src/regular-init" root/init
+chmod 700 root/init
+printf '%s %s\n' "$mode" "$seed" >root/run-case
+cc=("${CC:-gcc}" -std=gnu11 -O2 -Wall -Wextra -Werror -static -Iinclude)
+if [[ $mode == regular-scope ]]; then
+    "${cc[@]}" "$src/regular-scope.c" "$src/upager_ring.c" -o root/bin/regular-scope
+else
+    "${cc[@]}" "$src/mglru-ringd-fixture.c" -o root/bin/mglru-ringd-fixture
+    "${cc[@]}" "$src/upager-ringd.c" "$src/upager_ring.c" "$src/upager_mglru.c" \
+        -o root/bin/upager-ringd
+fi
+python3 - <<'PY'
+with open("volume/pages.bin", "xb") as f:
+    f.write(bytes(1 + (i // 4096 * 13 + i // 251) % 251 for i in range(258 * 4096)))
+PY
+truncate -s 16M data.raw
+"${MKFS_EXT4:-mkfs.ext4}" -q -F -b 4096 -O ^has_journal -d volume data.raw
+truncate -s 256M swap.raw
+(cd root && find . -print0 | cpio --null -o -H newc --quiet | gzip -1 >../initrd.gz)
+sha256sum bzImage initrd.gz root/init root/run-case root/bin/* data.raw volume/pages.bin >manifest.before
+: >kernel.dump
+timeout -k 5 90 "${QEMU:-qemu-system-x86_64}" \
+    -machine q35,accel=kvm -cpu host -smp 2,maxcpus=2 -m 768M \
+    -nographic -monitor none -nic none -nodefaults -no-reboot \
+    -kernel bzImage -initrd initrd.gz -serial stdio -serial file:kernel.dump \
+    -drive file=swap.raw,if=virtio,format=raw,cache=none \
+    -drive file=data.raw,if=virtio,format=raw,readonly=on \
+    -append 'console=ttyS0 rdinit=/init loglevel=3 upager_lab_driver=1 upager_pressure_guest=1 transparent_hugepage=never oops=panic panic=1 upager_reclaim_trace=1' \
+    </dev/null >serial.raw 2>qemu.err
+sha256sum serial.raw kernel.dump >manifest.after
+exec python3 -B "$src/check_regular.py" .

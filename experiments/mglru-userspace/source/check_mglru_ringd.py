@@ -22,7 +22,7 @@ READY_EXPECTED = (
 
 SAMPLE_RE = re.compile(
     r"MGLRU_RINGD_SAMPLE status=ok errno=0 sample=(\d+) epoch=(\d+) nid=0 "
-    r"full=([01]) anon_pages=256 file_pages=256 anon_present=256 "
+    r"full=([01]) anon_pages=(?:256|0) file_pages=256 anon_present=(?:256|0) "
     r"file_present=(\d+) young=(\d+) invalidated=0 tracked=(\d+) gap=0 "
     r"aged=([01]) max_seq=(\d+) min_anon=(\d+) min_file=(\d+) nr_gens=(\d+) "
     r"picks=(\d+) slots=([0-9,-]+) upm=([a-z_]+)"
@@ -121,12 +121,14 @@ def _parse_cold_file_slots(slots_str, expected_count, cold_start, prior_evicted)
     return indices, mask
 
 
-def verify_mglru_ringd(take, mode):
+def verify_mglru_ringd(take, mode, *, regular=False):
     _check(mode in ("mglru-ringd-cold0", "mglru-ringd-cold1"), mode)
     cold1 = mode == "mglru-ringd-cold1"
     cold_start = HALF_PAGES if cold1 else 0
     expected_cold_mask = COLD1_MASK if cold1 else COLD0_MASK
     expected_hot_mask = COLD0_MASK if cold1 else COLD1_MASK
+    anon = 0 if regular else TEST_PAGES
+    suffix = " regular_file=1 file_bytes=1056768 offset=4096 dontfork=1" if regular else ""
 
     ready_line = take("MGLRU_RINGD_READY ")
     _check_no_addr_leak(ready_line)
@@ -138,7 +140,7 @@ def verify_mglru_ringd(take, mode):
         setup_line
         == (
             f"MGLRU_RINGD_SETUP mode={mode} pages=256 half=128 waves=2 batch=32 "
-            "owner_cg=pagerlab daemon_cg=root stdin_devnull=1 owner_ring_closed=1"
+            "owner_cg=pagerlab daemon_cg=root stdin_devnull=1 owner_ring_closed=1" + suffix
         ),
         setup_line,
     )
@@ -189,8 +191,9 @@ def verify_mglru_ringd(take, mode):
 
                 _check(full == (1 if total_samples == 1 else 0), line)
                 _check(
-                    file_present == expected_file_present
-                    and tracked == TEST_PAGES + expected_file_present,
+                    f" anon_pages={anon} file_pages=256 anon_present={anon} " in line
+                    and file_present == expected_file_present
+                    and tracked == anon + expected_file_present,
                     line,
                 )
                 _check(

@@ -31,8 +31,8 @@ def stack(lines, expected):
     require(all(name in it for name in expected), "missing ordered frames")
 
 
-def verify_dump(serial, dump):
-    """Only for a single tagged workload, two unambiguous waves and no other claims."""
+def dump_boot(serial, dump):
+    """Match the two console streams before examining any reclaim events."""
     boot = [line for line in serial if "UP_PATH_BOOT" in line]
     require(len(boot) == 1 and BOOT.fullmatch(boot[0]) and dump[:1] == boot and
             sum("UP_PATH_BOOT" in line for line in dump) == 1, "guest boot mismatch")
@@ -46,6 +46,12 @@ def verify_dump(serial, dump):
     command = [line for line in dump if line.startswith("Kernel command line:")]
     require(len(command) == 1 and [x for x in command[0].split() if x.startswith(
         "upager_reclaim_trace=")] == ["upager_reclaim_trace=1"], "trace not enabled")
+    return boot[0]
+
+
+def verify_dump(serial, dump):
+    """Only for a single workload, two unambiguous waves and no other claims."""
+    boot = dump_boot(serial, dump)
     done = [DONE_RE.fullmatch(x) for x in serial if x.startswith("MGLRU_RINGD_DONE")]
     require(len(done) == 2 and all(done), "missing DONE")
     positions = [i for i, x in enumerate(dump) if "UP_PATH " in x]
@@ -72,4 +78,4 @@ def verify_dump(serial, dump):
             stack(dump[a + 1:b], STACKS[i])
         else:
             require(not any("Call Trace:" in x for x in dump[a + 1:b]), "extra stack")
-    return boot[0]
+    return boot

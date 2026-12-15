@@ -247,8 +247,10 @@ def tagged_window(lines, ordered, seq, feed, first, previous=0):
     return previous
 
 
-def ties(lines, mode, seed, feed=""):
-    require(mode in ("access-tie-cold0", "access-tie-cold1"), "invalid tie direction")
+def ties(lines, mode, seed, feed="", *, regular=False):
+    prefix = "regular-" if regular else "access-tie-"
+    require(mode in (prefix + "cold0", prefix + "cold1"), "invalid tie direction")
+    require(not (regular and feed), "regular-file replay requires PTE-only samples")
     require(0 <= seed < 1 << 32, "seed range")
     start = SLOT + (128 if mode.endswith("1") else 0)
     candidates = set(range(start, start + 128))
@@ -277,7 +279,8 @@ def ties(lines, mode, seed, feed=""):
             reason, data = feed_record(row, feed, seq)
             setup.append((reason, data["errno"]))
             ordered.append(row)
-        fresh, young = (512, 512) if seq == 1 else (0, 128)
+        initial = 256 if regular else 512
+        fresh, young = (initial, initial) if seq == 1 else (0, 128)
         available = 0 if seq == 1 else len(candidates)
         if seq in (2, 3):
             available -= len(protected)
@@ -333,7 +336,7 @@ def ties(lines, mode, seed, feed=""):
             return line.replace(mode, inner)
         return line
 
-    verify_mglru_ringd(take, inner)
+    verify_mglru_ringd(take, inner, regular=regular)
     require(current == 2 and next(it, None) is None, "trailing/missing records")
     return waves
 

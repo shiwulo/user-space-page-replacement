@@ -6,8 +6,9 @@
  *
  * Process and cgroup separation:
  * - Root supervisor parent (0::/) manages memory.{max,swap.max,current,events,stat}.
- * - Non-root workload owner (0::/pagerlab) faults 256 anon + 256 clean file
- *   pages, enables MGLRU, opens ring_fd, forks a separate daemon process that
+ * - Non-root workload owner (0::/pagerlab) faults 256 clean file pages and,
+ *   unless UPAGER_REGULAR_FILE=1, 256 anonymous pages. It enables MGLRU,
+ *   opens ring_fd, forks a separate daemon process that
  *   moves to root cgroup (0::/) and execs /bin/upager-ringd with stdin=/dev/null
  *   and --ring-fd 3 (immune to fd 3 collisions), and closes owner's ring_fd
  *   before upager-ringd starts.
@@ -23,7 +24,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
-#include <linux/upager_batch.h>
+#include <linux/magic.h>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
@@ -35,10 +36,14 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/select.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "upager_file.h"
 
 #define CG "/sys/fs/cgroup/pagerlab/"
 #define ROOT_CG "/sys/fs/cgroup/"
@@ -48,6 +53,7 @@ enum {
 	TEST_PAGES = 256,
 	HALF_PAGES = 128,
 	TEST_LEN = TEST_PAGES * PAGE,
+	REGULAR_BYTES = TEST_LEN + 2 * PAGE,
 	PRESSURE_PAGES = 1024,
 	PRESSURE_LEN = PRESSURE_PAGES * PAGE,
 	HEADROOM_PAGES = 16,
@@ -415,6 +421,11 @@ static struct bm256 resident_bm(unsigned char *area)
 	return b;
 }
 
+static struct bm256 anon_resident(unsigned char *anon)
+{
+	return anon ? resident_bm(anon) : (struct bm256){ 0 };
+}
+
 static unsigned char *alloc_guarded_anon(size_t len, void **guard_base, size_t *guard_len)
 {
 	size_t total = len + 2 * (size_t)PAGE;
@@ -437,6 +448,19 @@ static unsigned char *map_file_slice(int disk, off_t off, size_t len)
 
 	check_owner(p != MAP_FAILED && !madvise(p, len, MADV_RANDOM), "file mmap");
 	return p;
+}
+
+static int open_regular_file(void)
+{
+	struct stat st;
+	struct statfs fs;
+	int fd = open("/mnt/pages.bin", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+
+	check_owner(fd >= 0 && !fstat(fd, &st) && !fstatfs(fd, &fs), "open pages.bin");
+	if (!S_ISREG(st.st_mode) || st.st_size != REGULAR_BYTES ||
+	    fs.f_type != EXT4_SUPER_MAGIC || !(fs.f_flags & ST_RDONLY))
+		fail_verify("expected a 258-page regular file on read-only ext4");
+	return fd;
 }
 
 /* The workload is the daemon's parent. Keep its two registered ranges off
@@ -472,13 +496,14 @@ static int create_bound_region(int ctl, unsigned char *anon, unsigned char *file
 	return rfd;
 }
 
-static void touch_hot_file(unsigned char *file, unsigned hot_start)
+static void touch_hot_file(unsigned char *file, unsigned hot_start, size_t file_offset)
 {
 	__asm__ volatile("" ::: "memory");
 	for (unsigned i = hot_start; i < hot_start + HALF_PAGES; i++) {
 		size_t off = (size_t)i * PAGE;
 
-		check_owner(((volatile unsigned char *)file)[off] == tag(off), "touch hot file");
+		check_owner(((volatile unsigned char *)file)[off] == tag(file_offset + off),
+			    "touch hot file");
 	}
 	__asm__ volatile("" ::: "memory");
 }
@@ -807,57 +832,76 @@ static void spawn_ringd_daemon(int *ring_fd_inout, struct line_reader *lr_out)
 	lr_init(lr_out, from_daemon[0]);
 }
 
-static int run_owner_child(const char *mode, int cold1, int to_parent, int from_parent)
+static int run_owner_child(const char *mode, int cold1, int to_parent, int from_parent,
+			   bool regular)
 {
 	unsigned cold_start = cold1 ? HALF_PAGES : 0;
 	unsigned hot_start = cold1 ? 0 : HALF_PAGES;
+	unsigned anon_count = regular ? 0 : TEST_PAGES;
+	size_t file_offset = regular ? PAGE : 0;
 	struct bm256 cold_mask = bm_half(cold1);
 	struct bm256 hot_mask = bm_not(&cold_mask);
 	struct bm256 full_bm = bm_all();
 
 	cpu_set_t cpus;
-	unsigned char *scratch = mmap(NULL, PAGE, PROT_READ | PROT_WRITE,
-				      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	unsigned char *scratch = NULL;
 
-	check_owner(scratch != MAP_FAILED, "scratch");
 	CPU_ZERO(&cpus);
 	CPU_SET(0, &cpus);
 	check_owner(!sched_setaffinity(0, sizeof(cpus), &cpus), "pin cpu0");
-	*(volatile unsigned char *)scratch = 1;
+	if (!regular) {
+		scratch = mmap(NULL, PAGE, PROT_READ | PROT_WRITE,
+			       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		check_owner(scratch != MAP_FAILED, "scratch");
+		*(volatile unsigned char *)scratch = 1;
+	}
 
 	/* Owner enters non-root pagerlab cgroup before touching working set. */
 	control_owner(CG "cgroup.procs", "0");
 
-	int ctl = open("/sys/kernel/debug/upager_policy", O_RDWR | O_CLOEXEC);
-	int disk = open("/dev/vdb", O_RDONLY | O_CLOEXEC);
+	int ctl = -1, rfd = -1, ring_fd;
+	int disk = regular ? open_regular_file() : open("/dev/vdb", O_RDONLY | O_CLOEXEC);
 
-	check_owner(ctl >= 0 && disk >= 0, "open devices");
-
+	check_owner(disk >= 0, "open file source");
 	void *anon_guard = NULL, *press_guard = NULL;
 	size_t anon_guard_len = 0, press_guard_len = 0;
-	unsigned char *anon = alloc_guarded_anon(TEST_LEN, &anon_guard, &anon_guard_len);
-	unsigned char *file = map_file_slice(disk, 0, TEST_LEN);
+	unsigned char *anon = regular ? NULL :
+		alloc_guarded_anon(TEST_LEN, &anon_guard, &anon_guard_len);
+	unsigned char *file = map_file_slice(disk, file_offset, TEST_LEN);
+
+	/* Keep the owner's PTEs unique even during the fork/exec handshake. */
+	if (regular)
+		check_owner(!madvise(file, TEST_LEN, MADV_DONTFORK), "file MADV_DONTFORK");
 	/* Pre-map anonymous pressure buffer untouched so faults only charge pages. */
 	unsigned char *pressure = alloc_guarded_anon(PRESSURE_LEN, &press_guard, &press_guard_len);
 
 	for (size_t i = 0; i < TEST_LEN; i++) {
-		anon[i] = tag(i);
-		check_owner(((volatile unsigned char *)file)[i] == tag(i), "initial file touch");
+		if (anon)
+			anon[i] = tag(i);
+		check_owner(((volatile unsigned char *)file)[i] == tag(file_offset + i),
+			    "initial file touch");
 	}
-	struct bm256 init_anon = resident_bm(anon);
+	struct bm256 init_anon = anon_resident(anon);
 	struct bm256 init_file = resident_bm(file);
 
-	check_owner(bm_eq(&init_anon, &full_bm) && bm_eq(&init_file, &full_bm),
+	check_owner(bm_popcount(&init_anon) == anon_count && bm_eq(&init_file, &full_bm),
 		    "initial working set resident");
-	check_owner(!madvise(scratch, PAGE, MADV_COLD), "drain lru batch");
+	/* MADV_COLD drains the local LRU batch even on an untouched pressure
+	 * page. The file-only case needs no extra anonymous allocation.
+	 */
+	check_owner(!madvise(regular ? pressure : scratch, PAGE, MADV_COLD), "drain lru batch");
 
-	int rfd = create_bound_region(ctl, anon, file, TEST_PAGES);
-	uint32_t nid = 0;
+	if (regular) {
+		ring_fd = upager_file_ring(file, TEST_PAGES, 0);
+	} else {
+		uint32_t nid = 0;
 
-	check_owner(!ioctl(rfd, UP_PRE_MGLRU_ENABLE, &nid), "mglru enable");
-
-	int ring_fd = ioctl(rfd, UP_PRE_MGLRU_RING, 0);
-
+		ctl = open("/sys/kernel/debug/upager_policy", O_RDWR | O_CLOEXEC);
+		check_owner(ctl >= 0, "open upager_policy");
+		rfd = create_bound_region(ctl, anon, file, TEST_PAGES);
+		check_owner(!ioctl(rfd, UP_PRE_MGLRU_ENABLE, &nid), "mglru enable");
+		ring_fd = ioctl(rfd, UP_PRE_MGLRU_RING, 0);
+	}
 	check_owner(ring_fd >= 0, "open ring_fd");
 
 	struct line_reader lr;
@@ -887,12 +931,16 @@ static int run_owner_child(const char *mode, int cold1, int to_parent, int from_
 	int owner_ring_closed = (ring_fd == -1) ? 1 : 0;
 
 	printf("MGLRU_RINGD_SETUP mode=%s pages=%u half=%u waves=%u batch=%u "
-	       "owner_cg=%s daemon_cg=%s stdin_devnull=1 owner_ring_closed=%d\n",
+	       "owner_cg=%s daemon_cg=%s stdin_devnull=1 owner_ring_closed=%d",
 	       mode, (unsigned)TEST_PAGES, (unsigned)HALF_PAGES, (unsigned)WAVES,
 	       (unsigned)UP_MGLRU_BATCH,
 	       owner_cg_ok ? "pagerlab" : "bad",
 	       daemon_cg_ok ? "root" : "bad",
 	       owner_ring_closed);
+	if (regular)
+		printf(" regular_file=1 file_bytes=%u offset=%zu dontfork=1",
+		       (unsigned)REGULAR_BYTES, file_offset);
+	putchar('\n');
 	fflush(stdout);
 	if (!owner_cg_ok || !daemon_cg_ok || !owner_ring_closed)
 		fail_verify("process/cgroup/ring_fd separation check failed");
@@ -973,7 +1021,7 @@ static int run_owner_child(const char *mode, int cold1, int to_parent, int from_
 					touch_alias(disk, file, cold_start, sample_idx);
 
 				for (unsigned pass = 0; pass < passes; pass++)
-					touch_hot_file(file, hot_start);
+					touch_hot_file(file, hot_start, file_offset);
 				hot_touches++;
 
 				total_samples++;
@@ -985,8 +1033,8 @@ static int run_owner_child(const char *mode, int cold1, int to_parent, int from_
 				last_epoch = epoch;
 
 				if (nid_v != 0 || full != (total_samples == 1 ? 1U : 0U) ||
-				    anon_pages != TEST_PAGES || file_pages != TEST_PAGES ||
-				    anon_pres != TEST_PAGES || file_pres != expected_file_present ||
+				    anon_pages != anon_count || file_pages != TEST_PAGES ||
+				    anon_pres != anon_count || file_pres != expected_file_present ||
 				    inval != 0 || tracked != anon_pres + file_pres ||
 				    gap != 0 || aged > 1)
 					fail_verify("SAMPLE inventory/accounting mismatch");
@@ -999,7 +1047,7 @@ static int run_owner_child(const char *mode, int cold1, int to_parent, int from_
 					max_nr_gens = nr_gens;
 
 				if (total_samples == 1) {
-					if (young == 0 || picks != 0 ||
+					if (young == 0 || (regular && young != TEST_PAGES) || picks != 0 ||
 					    strcmp(slots_str, "-") != 0 ||
 					    strcmp(upm, "warmup") != 0)
 						fail_verify("SAMPLE 1 warmup fields mismatch");
@@ -1066,12 +1114,12 @@ static int run_owner_child(const char *mode, int cold1, int to_parent, int from_
 		/* Verify ARM alone caused zero synchronous eviction before memory.max. */
 		struct bm256 expected_before = bm_andnot(&full_bm, &total_evicted_bm);
 		struct bm256 file_before = resident_bm(file);
-		struct bm256 anon_before = resident_bm(anon);
+		struct bm256 anon_before = anon_resident(anon);
 		struct bm256 pre_arm_diff = bm_andnot(&expected_before, &file_before);
 		unsigned pre_arm_evicted = bm_popcount(&pre_arm_diff);
 
 		check_owner(bm_eq(&file_before, &expected_before) &&
-			    bm_eq(&anon_before, &full_bm),
+			    bm_eq(&anon_before, &init_anon),
 			    "pre-pressure residency before memory.max");
 
 		/* Handshake with root parent to apply memory.max slightly above current. */
@@ -1121,7 +1169,7 @@ static int run_owner_child(const char *mode, int cold1, int to_parent, int from_
 			    "read cg_snapshot from parent");
 
 		struct bm256 file_after = resident_bm(file);
-		struct bm256 anon_after = resident_bm(anon);
+		struct bm256 anon_after = anon_resident(anon);
 
 		if (getenv("UPAGER_TIE_SEED"))
 			printf("ACCESS_PRESSURE wave=%u pressure_ns=%" PRIu64 "\n", w + 1, pressure_ns);
@@ -1292,10 +1340,10 @@ static int run_owner_child(const char *mode, int cold1, int to_parent, int from_
 
 	/* Verify final pre-readback residency across both waves before refaulting. */
 	struct bm256 pre_rb_file = resident_bm(file);
-	struct bm256 pre_rb_anon = resident_bm(anon);
+	struct bm256 pre_rb_anon = anon_resident(anon);
 	struct bm256 expected_final_file = bm_andnot(&full_bm, &total_evicted_bm);
 	int final_res_ok = bm_eq(&pre_rb_file, &expected_final_file) &&
-			   bm_eq(&pre_rb_anon, &full_bm);
+			   bm_eq(&pre_rb_anon, &init_anon);
 
 	struct bm256 overlap_bm = bm_and(&wave_evicted_bm[0], &wave_evicted_bm[1]);
 	int waves_disjoint = bm_is_zero(&overlap_bm) ? 1 : 0;
@@ -1314,7 +1362,7 @@ static int run_owner_child(const char *mode, int cold1, int to_parent, int from_
 
 				if (bm_test(&lost, p))
 					check_owner(((volatile unsigned char *)file)[off] ==
-						    tag(off), "refault data");
+						    tag(file_offset + off), "refault data");
 			}
 			uint64_t elapsed = now_ns() - start;
 			struct bm256 after = resident_bm(file);
@@ -1332,7 +1380,7 @@ static int run_owner_child(const char *mode, int cold1, int to_parent, int from_
 	int data_ok = 1;
 
 	for (size_t i = 0; i < TEST_LEN; i++) {
-		if (anon[i] != tag(i) || file[i] != tag(i)) {
+		if ((anon && anon[i] != tag(i)) || file[i] != tag(file_offset + i)) {
 			data_ok = 0;
 			break;
 		}
@@ -1346,18 +1394,16 @@ static int run_owner_child(const char *mode, int cold1, int to_parent, int from_
 		}
 	}
 	struct bm256 post_file = resident_bm(file);
-	struct bm256 post_anon = resident_bm(anon);
-	int post_resident = bm_eq(&post_file, &full_bm) && bm_eq(&post_anon, &full_bm);
+	struct bm256 post_anon = anon_resident(anon);
+	int post_resident = bm_eq(&post_file, &full_bm) && bm_eq(&post_anon, &init_anon);
 
 	struct bm256 total_cold_bm = bm_and(&total_evicted_bm, &cold_mask);
 	struct bm256 total_hot_bm = bm_and(&total_evicted_bm, &hot_mask);
 	unsigned total_evicted_cnt = bm_popcount(&total_evicted_bm);
 	unsigned total_cold_cnt = bm_popcount(&total_cold_bm);
 	unsigned total_hot_cnt = bm_popcount(&total_hot_bm);
-	unsigned total_anon_cnt = bm_popcount(&(struct bm256){
-		.w = { full_bm.w[0] & ~pre_rb_anon.w[0], full_bm.w[1] & ~pre_rb_anon.w[1],
-		       full_bm.w[2] & ~pre_rb_anon.w[2], full_bm.w[3] & ~pre_rb_anon.w[3] }
-	});
+	struct bm256 lost_anon = bm_andnot(&init_anon, &pre_rb_anon);
+	unsigned total_anon_cnt = bm_popcount(&lost_anon);
 
 	char cold_hex[65], hot_hex[65], tot_ev_hex[65];
 
@@ -1403,13 +1449,17 @@ static int run_owner_child(const char *mode, int cold1, int to_parent, int from_
 		 data_ok && pressure_ok && post_resident &&
 		 last_oom == 0 && last_oom_kill == 0;
 
-	close(rfd);
+	if (rfd >= 0)
+		close(rfd);
 	munmap(file, TEST_LEN);
-	munmap(anon_guard, anon_guard_len);
+	if (anon_guard)
+		munmap(anon_guard, anon_guard_len);
 	munmap(press_guard, press_guard_len);
-	munmap(scratch, PAGE);
+	if (scratch)
+		munmap(scratch, PAGE);
 	close(disk);
-	close(ctl);
+	if (ctl >= 0)
+		close(ctl);
 
 	if (!ok) {
 		fprintf(stderr, "mglru-ringd-fixture FAIL: summary/exit verification mismatch\n");
@@ -1430,6 +1480,18 @@ int main(int argc, char **argv)
 
 	const char *mode = argv[1];
 	int cold1 = !strcmp(mode, "mglru-ringd-cold1");
+	const char *variant = getenv("UPAGER_REGULAR_FILE");
+	const char *seed = getenv("UPAGER_TIE_SEED");
+	bool regular = variant && !strcmp(variant, "1");
+
+	if (variant && strcmp(variant, "0") && !regular) {
+		fprintf(stderr, "UPAGER_REGULAR_FILE must be 0 or 1\n");
+		return 2;
+	}
+	if (regular && (!seed || !*seed || getenv("UPAGER_ACCESS_FEED"))) {
+		fprintf(stderr, "regular file requires UPAGER_TIE_SEED and no UPAGER_ACCESS_FEED\n");
+		return 2;
+	}
 
 	/* Root supervisor parent stays in 0::/ to manage cgroup limits and stats. */
 	int c2p[2], p2c[2];
@@ -1448,7 +1510,7 @@ int main(int argc, char **argv)
 	if (!child) {
 		close(c2p[0]);
 		close(p2c[1]);
-		_exit(run_owner_child(mode, cold1, c2p[1], p2c[0]));
+		_exit(run_owner_child(mode, cold1, c2p[1], p2c[0], regular));
 	}
 	close(c2p[1]);
 	close(p2c[0]);
