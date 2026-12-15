@@ -22,7 +22,7 @@
 
 | ID | 前置 | 負責 | 完成條件與現況 |
 |---|---|---|---|
-| I1 | — | 整合端 | [公開版指紋](i1-fingerprints.md)已核對。[G7/G8 候選](candidate-inventory.md)已核對九處文字與定義符號。待確認正式端點、loader、runner 與開機身分。缺件先補，保存回退映像。待整合證據 |
+| I1 | — | 整合端 | [公開版指紋](i1-fingerprints.md)已核對。[G7/G8 候選](candidate-inventory.md)已核對九處文字與定義符號。[物件與連結檢查](candidate-objects.md)核對 24 組分支，另 21 組仍缺獨立符號。待確認正式端點、loader、runner 與開機身分。缺件先補，保存回退映像。待整合證據 |
 | I2 | I1 | 整合端 | 凍結 commit、patch、config、vmlinux、映像及工具 SHA，固定 CPU 與開機身分。建置改變要重做受影響項目 |
 | A0 | I2 | 整合端 | [候選映像診斷](a0/README.md)完成 81 欄與 18 次 perf 開啟核對。最終映像待 I2 固定後重取。
 | A1P | C3,A0 | 整合端、agy | [root 診斷](diagnostic-findings.md)兩個 vCPU 各見 58 次 ID 1，仍缺完整對照。清冊與同建置物件、語意邊及寬探逐一對帳，交代未解析項和正式 fixture，不跨窗補證 |
@@ -56,7 +56,7 @@ D1–D4 是後續 /dev/upager 提案，不追加至 M1 門檻。各批次依證�
 
 ## 獨立 userspace 策略原型
 
-在 [userspace-policy 的 P1–P10 工作計畫](https://github.com/shiwulo/user-space-page-replacement/blob/12e5a0e1b883294b80ad64236c2690f1b5e0df52/experiments/mglru-userspace/review/work-plan.md) 分別追蹤批次排序、active 降級、相鄰兩輪身分對應、匿名與檔案比例及壓力前預選。每次 guest 測量的適用範圍、失敗窗與摘要指紋收錄於[批次實驗紀錄](https://github.com/shiwulo/user-space-page-replacement/blob/12e5a0e1b883294b80ad64236c2690f1b5e0df52/experiments/mglru-userspace/review/batch-experiments.md)。
+在 [userspace-policy 的 P1–P10 工作計畫](https://github.com/shiwulo/user-space-page-replacement/blob/7c932fc2d5682b74c368eed02939281ad8d1b70c/experiments/mglru-userspace/review/work-plan.md) 分別追蹤批次排序、active 降級、相鄰兩輪身分對應、匿名與檔案比例及壓力前預選。每次 guest 測量的適用範圍、失敗窗與摘要指紋收錄於[批次實驗紀錄](https://github.com/shiwulo/user-space-page-replacement/blob/7c932fc2d5682b74c368eed02939281ad8d1b70c/experiments/mglru-userspace/review/batch-experiments.md)。
 
 截至該版本，非 root cgroup 的指定 writer 可讓 daemon 選匿名與乾淨檔案基頁。單節點、MGLRU 關閉的獨立 guest 另外測了降低 memory.max、配置觸頂及 kswapd 的乾淨檔案頁預選，逐頁對照偏移與駐留。清單用完時仍由核心維持進展。一般系統壓力、長時間運作、多節點、髒頁與大頁的替換政策仍待驗證。
 
@@ -69,5 +69,7 @@ D1–D4 是後續 /dev/upager 提案，不追加至 M1 門檻。各批次依證�
 檔案頁高頻查詢的三組對照中，讀完整統計各有 24、25、38 次取鎖失敗，改讀剩餘數量後三次均為零。另跑八個一般持續施壓窗，預選實收皆與直接實收一致。相同映像的背景提名仍有六窗中兩窗只實收 976 頁，低於 1024 頁門檻。外部背景 daemon 正常窗 9/10 達標，匿名頁提前交接版本的背景回歸另有一窗只回收 976 頁。
 
 匿名頁提前交接十窗均在父清單尚餘 243 或 251 頁時提交後繼清單，靠父票退役推進。九窗無原生實收，一窗原生實收 32 頁。背景雙窗兩組各有 3/4 通過，低進展與單票耗盡均有失敗。混合頁單次改配已核對 3/3 轉為 1/5 及 4/2，其餘掃描仍由核心決定。
+
+背景預選兩票各自獨立時，六窗逐頁位置吻合，五窗達進展門檻。常駐 daemon 兩張清單重複施壓後，兩窗皆達標的開機次數在預設組為 2/4，固定 PCP 組為 3/4。其餘開機各有低進展或 367 頁原生實收，詳見批次實驗紀錄。
 
 這些結果不修改 M0–M4 門檻。正式 B 仍未驗收，不把獨立映像結果拼入正式測量。

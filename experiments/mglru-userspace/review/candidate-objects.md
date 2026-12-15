@@ -1,0 +1,36 @@
+# G7/G8 候選的編譯後路徑
+
+這份索引補充[候選指紋](candidate-inventory.md)與[原始呼叫清冊](M0-call-inventory-review.md)。依清單固定的候選版重算 12 個指紋，核對 84 個 Git 搜尋命中的來源檔與工作樹內容。檢視建置子目錄 1294 個物件，其中 16 個含相關符號，皆列入 vmlinux.a。另有一個 vDSO 註記物件經 nm 報告無符號。
+
+## 物件與連結結果
+
+[inventory_scope.py](inventory_scope.py) 列出 45 組待查的來源與目標。每一組都限定物件，保留編譯器產生的函式變體。同一來源鏈可能同時檢查經 helper 和直接抵達下游的分支，故這些數字不能當作執行覆蓋率。24 組物件檔分支在連結後的 vmlinux 都能再找到，包含 23 個 call 和 1 個 jmp。後者從 try_to_free_mem_cgroup_pages 轉到帶 context 的版本。靜態跳轉本身不能證明當次回收走了這條路。
+
+| 路徑 | 物件與連結後均吻合 | 缺呼叫端獨立符號 | 缺目標獨立符號 |
+|---|---:|---:|---:|
+| memory.reclaim | 2 | 0 | 0 |
+| memory.max 與 charge | 2 | 0 | 0 |
+| memory.high | 2 | 0 | 0 |
+| 配置慢路徑 | 1 | 2 | 0 |
+| kswapd | 2 | 1 | 1 |
+| node reclaim | 0 | 2 | 1 |
+| 共用回收 | 5 | 2 | 2 |
+| 原生 MGLRU 與 debugfs | 3 | 5 | 2 |
+| 行程與群組生命週期 | 5 | 0 | 0 |
+| rmap | 1 | 0 | 0 |
+| workingset | 0 | 0 | 2 |
+| classic | 1 | 0 | 1 |
+
+若兩端都缺符號，優先記為缺呼叫端。候選設定未啟用 NUMA，開啟 MEMCG、SWAP、DEBUG_FS 和 LRU_GEN。來源中有 inline 宣告的 26 個名稱仍須查實際生成程式碼。尚無法從缺少獨立符號區分內聯、條件編譯、折疊或移除。尤其 shadow/refault 和 node 路徑仍未解決。5 個指定資料表回呼各有唯一重定位候選，分屬 memory.high、memory.max、memory.reclaim、memcg 離線與 debugfs 寫入，仍缺型別布局、註冊及執行證據。
+
+## 重跑與邊界
+
+在受控目錄保存輸出。工具使用 Python 3、Git、GNU nm、ar 及 objdump。執行前後均重算候選清單，另對選取的物件檔在反組譯前後重算指紋。這些物件沒有全部列在原清單中，仍缺完整建置重現證據。
+
+```sh
+umask 077
+python3 -B -m unittest test_inventory
+python3 -B check_inventory.py "$candidate" > inventory.json
+```
+
+跨物件分支要求有重定位、來源物件中的未定義符號與封存中唯一的外部定義。連結後另要求名稱唯一、長度非零、指令位於來源函式範圍、操作碼相同且目標名稱與入口位址相符。linked 記錄相對偏移，並未逐位元組比對整個函式。間接跳轉、動態修補及執行當時的路徑仍須核對。索引不含開機證明，不能替代 A1P 寬探或正式 B。
