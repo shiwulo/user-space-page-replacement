@@ -28,7 +28,36 @@ def numbers(line):
     return result
 
 
-def trace(lines, *, pending_controls=False):
+def reconcile_pairs(events):
+    pending = pair = None
+    last = 0
+    result = []
+    for tag, e in events:
+        if tag == "up_ask_once":
+            require(pending and pair is None and
+                    set(e) == {"write_id", "req_id", "epoch", "pure_start_ns", "end_ns"} and
+                    (e["write_id"], e["req_id"], e["epoch"]) == pending and
+                    last <= e["pure_start_ns"] <= e["end_ns"], "wait endpoints")
+            pair = e["end_ns"] - e["pure_start_ns"]
+            last = e["end_ns"]
+            continue
+        if tag in ("victim_req_submit", "victim_req_complete", "classic_userspace_isolate"):
+            key = e["write_id"], e["req_id"], e["slot_epoch"]
+            if tag == "victim_req_submit":
+                require(pending is None and last <= e["round_deadline_ns"] - NOMINAL, "wait order")
+                last = e["round_deadline_ns"] - NOMINAL
+                pending = key
+            else:
+                require(pending == key and pair is not None, "wait identity")
+                if tag == "victim_req_complete":
+                    require(pair == e["wait_ns"], "wait duration")
+                    pending = pair = None
+        result.append((tag, e))
+    require(pending is None, "unterminated wait")
+    return result
+
+
+def trace(lines, *, pending_controls=False, timestamps=False):
     cpus = Counter()
     for c in (0, 1):
         start = lines.index(f"R0_CPU {c}") + 1
@@ -48,6 +77,10 @@ def trace(lines, *, pending_controls=False):
         if not line.strip() or line.startswith("#"):
             continue
         m = re.fullmatch(r".+\[00([01])\]\s+\S+\s+[0-9.]+: (\w+): (.+)", line)
+        if timestamps and m and m[2] == "up_ask_once" and m[3].startswith("UP_WAIT_PAIR "):
+            captured[int(m[1])] += 1
+            events.append((m[2], numbers(m[3].removeprefix("UP_WAIT_PAIR "))))
+            continue
         require(m and m[2] in TAGS, "unknown trace record")
         captured[int(m[1])] += 1
         f = numbers(m[3])
@@ -58,7 +91,7 @@ def trace(lines, *, pending_controls=False):
     require(header.split() == ["#", "entries-in-buffer/entries-written:",
             f"{len(events)}/{len(events)}", "#P:2"], "trace header")
     require(captured == cpus and events, "per-CPU count")
-    return events
+    return reconcile_pairs(events) if timestamps else events
 
 
 def write(events, wid, *, allow_stale=False):
@@ -123,7 +156,7 @@ def write(events, wid, *, allow_stale=False):
     return dict(id=wid, wait_ns=total, chosen=chosen, native=native), done, drops
 
 
-def _inspect(data):
+def _inspect(data, timestamps):
     lines = data.decode("utf-8").splitlines()
     require(not any(re.search(r"WARNING:|BUG:|Oops:|Kernel panic", l) for l in lines), "kernel")
     markers = [l for l in lines if l.startswith("R0_")]
@@ -142,7 +175,9 @@ def _inspect(data):
             require(one.startswith(prefix), tag)
             return numbers(one[len(prefix):])
         wait, ledger, verify = (row(k) for k in ("WAIT", "LEDGER", "VERIFY"))
-        events = trace(part)
+        events = trace(part, timestamps=timestamps)
+        if timestamps:
+            counts["wait_pairs"] += sum(k == "victim_req_complete" for k, _ in events)
         counts["events"] += len(events)
         ids = [e["write_id"] for k, e in events if k == TAGS[0]]
         require(ids and [e["write_id"] for _, e in events] == sorted(e["write_id"] for _, e in events)
@@ -201,14 +236,16 @@ def _inspect(data):
                 over_bound=[i["id"] for i in report if i["wait_ns"] > BOUND])
 
 
-def inspect(data):
+def inspect(data, *, timestamps=False):
     try:
-        return _inspect(data)
+        return _inspect(data, timestamps)
     except (IndexError, KeyError, TypeError) as exc:
         raise ValueError("incomplete record") from exc
 
 
 if __name__ == "__main__":
-    result = inspect(Path(sys.argv[1]).read_bytes())
+    ts = sys.argv[1:2] == ["--timestamps"]
+    path, = sys.argv[1 + ts:]
+    result = inspect(Path(path).read_bytes(), timestamps=ts)
     print(json.dumps(result))
     sys.exit(int(bool(result["over_bound"])))

@@ -51,7 +51,7 @@ def pair_records(events, pairs, field, bad):
     return clean
 
 
-def inspect(data):
+def inspect(data, *, timestamps=False):
     lines = data.decode().splitlines()
     require(not any(re.search(r"WARNING:|BUG:|Oops:|Kernel panic", l) for l in lines), "kernel")
     markers = [l for l in lines if l.startswith("R0_")]
@@ -74,7 +74,7 @@ def inspect(data):
 
         (wait,), (ledger,), (v,), (pending,) = (rows(t) for t in ("WAIT", "LEDGER", "VERIFY", "PENDING"))
         pairs = rows("PAIR")
-        events = pair_records(trace(part, pending_controls=True), pairs, field, mode == "bad")
+        events = pair_records(trace(part, pending_controls=True, timestamps=timestamps), pairs, field, mode == "bad")
         ids = [e["write_id"] for k, e in events if k == TAGS[0]]
         require(1 <= len(ids) <= 4 and ids == list(range(last+1, last+len(ids)+1)), case)
         last = ids[-1]
@@ -111,9 +111,12 @@ def inspect(data):
         totals.update(writes=len(ids), matched=terms[1], invalid_slot=terms[2],
                       stale=terms[3], reclaimed=chosen)
         totals[field] += n
+    if timestamps:
+        totals["wait_pairs"] = totals["req"] + totals["epoch"]
     return dict(totals, peak_ns=peak)
 
 
 if __name__ == "__main__":
-    for arg in sys.argv[1:]:
-        print(inspect(Path(arg).read_bytes()))
+    ts = sys.argv[1:2] == ["--timestamps"]
+    for arg in sys.argv[1 + ts:]:
+        print(inspect(Path(arg).read_bytes(), timestamps=ts))
