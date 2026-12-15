@@ -777,6 +777,19 @@ struct up_ring_run_replace {
  * unmet reclaim demand can lead to native scanning.
  */
 #define UP_RING_REPLACE_TRIM _IOW(0xb7, 132, struct up_ring_run_replace)
+/* Optional sampling boundary after a full REPLACE_RUN, with at least
+ * two commands pending. Input the accepted cursor and seq. Output bits
+ * identify eligible file slots with a clear young bit at REFRESH, a set
+ * bit at PEEK_RUN, and a successful test-and-clear here.
+ * No slot in the accepted run is touched. Once per cursor, including a
+ * failed copyout. A later PEEK_RUN must independently establish coldness.
+ */
+struct up_ring_run_cool {
+	__u32 index, batches;
+	__aligned_u64 seq;
+	__aligned_u64 marked[UP_MGLRU_PAGES / 64];
+};
+#define UP_RING_COOL_RUN _IOWR(0xb7, 133, struct up_ring_run_cool)
 /* After ARM_SWAP or ARM_BG_SWAP succeeds and before refreshing, DRAIN
  * accepts one SQ command with the same seq and a nonempty ordered subset
  * of submitted but unreclaimed logical slots. The first valid request

@@ -29,24 +29,29 @@ static int ub_ring_revisable(struct ub_ring *b, u64 seq, u32 index, u32 batches)
 /* Unlike REFRESH this lookup leaves the old batch fully usable. Hold no
  * reference beyond the PTE lock, even briefly during a competing claim.
  */
-static bool ub_ring_cold(struct vm_area_struct *vma, unsigned long addr, u64 phys)
+static void ub_ring_peek_page(struct ub_ring *b, struct vm_area_struct *vma,
+			      unsigned long addr, unsigned int i)
 {
 	spinlock_t *ptl;
 	pte_t *ptep, pte;
 	struct page *page;
-	bool cold = false;
 
 	ptep = ub_ring_trylock_pte(vma->vm_mm, addr, &ptl);
 	if (!ptep)
-		return false;
+		return;
 	pte = ptep_get(ptep);
-	if (pte_present(pte) && !pte_young(pte) && !pte_dirty(pte) && !pte_write(pte)) {
-		page = vm_normal_page(vma, addr, pte);
-		cold = page && page_to_phys(page) == phys &&
-		       !folio_test_large(page_folio(page)) && !folio_test_anon(page_folio(page));
-	}
+	if (!pte_present(pte) || pte_dirty(pte) || pte_write(pte))
+		goto out;
+	page = vm_normal_page(vma, addr, pte);
+	if (!page || page_to_phys(page) != b->last->phys[1][i] ||
+	    folio_test_large(page_folio(page)) || folio_test_anon(page_folio(page)))
+		goto out;
+	if (pte_young(pte))
+		__set_bit(i, b->peek_young);
+	else
+		b->peek.cold[i / 64] |= BIT_ULL(i % 64);
+out:
 	pte_unmap_unlock(ptep, ptl);
-	return cold;
 }
 
 /* run.cmd is written only by producers under the region mutex. Claims
@@ -97,12 +102,12 @@ static int ub_ring_peek_at(struct ub_ring *b, u64 seq, u32 index, u32 batches,
 		goto unlock;
 
 	memset(&b->peek, 0, sizeof(b->peek));
+	bitmap_zero(b->peek_young, UP_MGLRU_PAGES);
 	for (i = 0; i < b->last->pages[1]; i++) {
 		unsigned long addr = r->file_start + ((unsigned long)i << PAGE_SHIFT);
 
-		if (test_bit(UP_MGLRU_PAGES + i, s->eligible) &&
-		    ub_ring_cold(vmas[1], addr, b->last->phys[1][i]))
-			b->peek.cold[i / 64] |= BIT_ULL(i % 64);
+		if (test_bit(UP_MGLRU_PAGES + i, s->eligible))
+			ub_ring_peek_page(b, vmas[1], addr, i);
 	}
 	ub_ring_exclude_prefix(b, index);
 	spin_lock_irqsave(&s->change_lock, flags);
@@ -125,6 +130,7 @@ put:
 		return -EFAULT;
 	}
 	b->replaced = false;
+	b->coolable = false;
 	return 0;
 }
 
@@ -192,6 +198,7 @@ static int ub_ring_replace_at(struct ub_ring *b, const struct up_mglru_apply *re
 		j->req = *req;
 		ub_ring_prepare(b);
 		b->replaced = true;
+		b->coolable = batches && !trim;
 	}
 	spin_unlock_irqrestore(&s->change_lock, flags);
 	spin_unlock(&ub_job_lock);
@@ -211,4 +218,128 @@ static int ub_ring_replace_run(struct ub_ring *b, const struct up_ring_run_repla
 		       (UP_RING_FILE_RUN_MAX - r->batches) * sizeof(r->cmd[0])))
 		return -EINVAL;
 	return ub_ring_replace_at(b, r->cmd + r->index, r->index, r->batches, trim);
+}
+
+static int ub_ring_cool_check(struct ub_ring *b, const struct up_ring_run_cool *q)
+{
+	struct ub_mglru_scope *s = b->scope;
+	unsigned long flags;
+	int rc;
+
+	lockdep_assert_held(&s->region->lock);
+	if (q->batches > UP_RING_FILE_RUN_MAX || q->index >= q->batches ||
+	    q->batches - q->index < 2)
+		return -EINVAL;
+	spin_lock_irqsave(&s->change_lock, flags);
+	rc = ub_ring_revisable(b, q->seq, q->index, q->batches);
+	spin_unlock_irqrestore(&s->change_lock, flags);
+	if (rc)
+		return rc;
+	if (!b->replaced || q->seq != b->peek.seq || q->index != b->peek_index ||
+	    q->batches != b->peek_batches)
+		return -ESTALE;
+	if (!b->coolable)
+		return -EALREADY;
+	for (u32 i = q->index; i < q->batches; i++)
+		if (b->job->run.cmd[i].count != UP_MGLRU_BATCH)
+			return -EINVAL;
+	return 0;
+}
+
+/* The receipt excludes all accepted pending nominations. Also remove the
+ * consumed prefix, even skipped resident pages. Only reconsider pages that
+ * were eligible and not young at REFRESH, then explicitly young at PEEK.
+ * A contended PTE lock supplies neither a hot nor a cold observation.
+ */
+static void ub_ring_cool_candidates(struct ub_ring *b, struct up_ring_run_cool *q)
+{
+	struct ub_mglru_scope *s = b->scope;
+	unsigned int i, n;
+
+	lockdep_assert_held(&s->region->lock);
+	for_each_set_bit(i, b->peek_young, b->last->pages[1])
+		if (test_bit(UP_MGLRU_PAGES + i, s->eligible) &&
+		    !(b->last->state[1][i] & UP_MGLRU_YOUNG))
+			q->marked[i / 64] |= BIT_ULL(i % 64);
+	for (n = 0; n < q->batches; n++) {
+		const struct up_mglru_apply *req = &b->job->run.cmd[n];
+
+		for (i = 0; i < req->count; i++) {
+			unsigned int idx = req->slot[i] - UP_MGLRU_PAGES;
+
+			q->marked[idx / 64] &= ~BIT_ULL(idx % 64);
+		}
+	}
+}
+
+static bool ub_ring_mark_young(struct ub_ring *b, struct vm_area_struct *vma, unsigned int i)
+{
+	struct ub_mglru_scope *s = b->scope;
+	struct ub_region *r = s->region;
+	unsigned long addr = r->file_start + ((unsigned long)i << PAGE_SHIFT);
+	struct folio *f;
+	struct page *page;
+	spinlock_t *ptl;
+	pte_t *ptep, pte;
+	bool marked = false;
+
+	ptep = ub_ring_trylock_pte(vma->vm_mm, addr, &ptl);
+	if (!ptep)
+		return false;
+	pte = ptep_get(ptep);
+	if (!pte_present(pte) || !pte_young(pte) || pte_dirty(pte) || pte_write(pte))
+		goto out;
+	page = vm_normal_page(vma, addr, pte);
+	if (!page || page_to_phys(page) != b->last->phys[1][i])
+		goto out;
+	f = page_folio(page);
+	if (folio_test_large(f) || folio_test_anon(f) || !folio_trylock(f))
+		goto out;
+	if (folio_mapping(f) == r->mapping_file->f_mapping && f->index == r->file_index + i &&
+	    folio_memcg(f) == s->memcg && folio_nid(f) == s->nid && folio_mapcount(f) == 1 &&
+	    !folio_test_dirty(f) && !folio_test_writeback(f) && folio_evictable(f) &&
+	    folio_test_lru(f) && !folio_test_unevictable(f) && !folio_maybe_dma_pinned(f))
+		marked = ptep_test_and_clear_young(vma, addr, ptep);
+	folio_unlock(f);
+out:
+	pte_unmap_unlock(ptep, ptl);
+	return marked;
+}
+
+/* No change to the armed run or its expiry. The page-table observation
+ * cannot be undone if a claim wins or copyout fails. Never publish such a
+ * sample. A subsequent PEEK and the claim each recheck the actual PTE.
+ */
+static int ub_ring_cool_run(struct ub_ring *b, struct up_ring_run_cool *q)
+{
+	struct ub_region *r = b->scope->region;
+	struct vm_area_struct *vmas[2];
+	struct mm_struct *mm = r->mm;
+	int rc = ub_ring_cool_check(b, q);
+
+	if (rc)
+		return rc;
+	b->coolable = false;
+	if (!mmget_not_zero(mm))
+		return -ESTALE;
+	rc = -EAGAIN;
+	if (!mmap_read_trylock(mm))
+		goto put;
+	rc = -ESTALE;
+	if (!ub_mglru_ranges(r, vmas) || !vmas[1])
+		goto unlock;
+	ub_ring_cool_candidates(b, q);
+	for (unsigned int i = 0; i < b->last->pages[1]; i++)
+		if ((q->marked[i / 64] & BIT_ULL(i % 64)) &&
+		    !ub_ring_mark_young(b, vmas[1], i))
+			q->marked[i / 64] &= ~BIT_ULL(i % 64);
+	flush_tlb_range(vmas[1], r->file_start, r->file_end);
+	spin_lock_irq(&b->scope->change_lock);
+	rc = ub_ring_revisable(b, q->seq, q->index, q->batches);
+	spin_unlock_irq(&b->scope->change_lock);
+unlock:
+	mmap_read_unlock(mm);
+put:
+	mmput(mm);
+	return rc;
 }

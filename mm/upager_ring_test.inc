@@ -1752,7 +1752,114 @@ static void ub_ring_test_trim_late(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, f->ring.cq->event[1].done.count, 32U);
 }
 
+static int ub_test_cool(struct ub_ring_fixture *f, struct up_ring_run_cool *q)
+{
+	int rc;
+
+	mutex_lock(&f->region.lock);
+	rc = ub_ring_cool_run(&f->ring, q);
+	mutex_unlock(&f->region.lock);
+	return rc;
+}
+
+static void ub_ring_test_cool_set(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct up_ring_run_cool *q = kunit_kzalloc(test, sizeof(*q), GFP_KERNEL);
+	struct up_ring_run_replace r;
+	struct ub_ring *b = &f->ring;
+
+	KUNIT_ASSERT_NOT_NULL(test, q);
+	ub_full_test_arm(test);
+	ub_suffix_claim(test);
+	ub_suffix_view(test, &r);
+	q->index = r.index;
+	q->batches = r.batches;
+	q->seq = 42;
+	KUNIT_EXPECT_EQ(test, ub_test_cool(f, q), -ESTALE);
+	KUNIT_ASSERT_EQ(test, ub_suffix_submit(f, &r), 0);
+	/* The prefix, current nominations and initially young slots must
+	 * never be marked. Slot 129 had no PEEK observation and slot 131
+	 * was observed cold. Neither can start a new observation window.
+	 */
+	mutex_lock(&f->region.lock);
+	memset(b->peek.cold, 0, sizeof(b->peek.cold));
+	b->peek.cold[2] = BIT_ULL(3);
+	bitmap_set(b->peek_young, 0, 129);
+	__set_bit(130, b->peek_young);
+	__set_bit(132, b->peek_young);
+	__set_bit(UP_MGLRU_PAGES + 128, f->scope.eligible);
+	__set_bit(UP_MGLRU_PAGES + 129, f->scope.eligible);
+	__set_bit(UP_MGLRU_PAGES + 130, f->scope.eligible);
+	__set_bit(UP_MGLRU_PAGES + 131, f->scope.eligible);
+	b->last->state[1][130] = UP_MGLRU_YOUNG;
+	__clear_bit(2 * UP_MGLRU_PAGES - 1, f->scope.eligible);
+	ub_ring_cool_candidates(b, q);
+	mutex_unlock(&f->region.lock);
+	KUNIT_EXPECT_EQ(test, q->marked[2], BIT_ULL(0));
+	q->marked[2] = 0;
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(q->marked, 0, sizeof(q->marked)), NULL);
+	/* Zero mm_users prevents a walk. A failed attempt cannot remark. */
+	KUNIT_EXPECT_EQ(test, ub_test_cool(f, q), -ESTALE);
+	KUNIT_EXPECT_EQ(test, ub_test_cool(f, q), -EALREADY);
+	KUNIT_ASSERT_EQ(test, ub_ring_cancel(b), 0);
+	KUNIT_EXPECT_EQ(test, ub_test_cool(f, q), -ENOENT);
+}
+
+static void ub_ring_test_cool_cursor(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct up_ring_run_cool *q = kunit_kzalloc(test, sizeof(*q), GFP_KERNEL);
+	struct up_ring_run_replace r;
+
+	KUNIT_ASSERT_NOT_NULL(test, q);
+	q->batches = 4;
+	q->seq = 42;
+	ub_full_test_arm(test);
+	ub_suffix_view(test, &r);
+	KUNIT_ASSERT_EQ(test, ub_suffix_submit(f, &r), 0);
+	q->index = 3;
+	KUNIT_EXPECT_EQ(test, ub_test_cool(f, q), -EINVAL);
+	q->index = 0;
+	q->seq++;
+	KUNIT_EXPECT_EQ(test, ub_test_cool(f, q), -ESTALE);
+	q->seq--;
+	ub_run_test_claim(test);
+	KUNIT_EXPECT_EQ(test, ub_test_cool(f, q), -EBUSY);
+	ub_ring_complete(&f->ring, 0);
+	KUNIT_EXPECT_EQ(test, ub_test_cool(f, q), -ESTALE);
+	q->index++;
+	KUNIT_EXPECT_EQ(test, ub_test_cool(f, q), -ESTALE);
+	ub_suffix_view(test, &r);
+	KUNIT_ASSERT_EQ(test, ub_suffix_submit(f, &r), 0);
+	f->job.expires = jiffies;
+	KUNIT_EXPECT_EQ(test, ub_test_cool(f, q), -ETIMEDOUT);
+	flush_delayed_work(&f->ring.timeout);
+	KUNIT_EXPECT_EQ(test, ub_test_cool(f, q), -ENOENT);
+}
+
+static void ub_ring_test_cool_trim(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct up_ring_run_cool *q = kunit_kzalloc(test, sizeof(*q), GFP_KERNEL);
+	struct up_ring_run_replace r;
+
+	KUNIT_ASSERT_NOT_NULL(test, q);
+	q->batches = 4;
+	q->seq = 42;
+	ub_full_test_arm(test);
+	ub_suffix_view(test, &r);
+	r.cmd[3].slot[--r.cmd[3].count] = 0;
+	KUNIT_ASSERT_EQ(test, ub_test_trim(f, &r), 0);
+	KUNIT_EXPECT_EQ(test, ub_test_cool(f, q), -EALREADY);
+	KUNIT_ASSERT_EQ(test, ub_ring_cancel(&f->ring), 0);
+	KUNIT_EXPECT_EQ(test, f->ring.cq->event[1].done.count, 31U);
+}
+
 static struct kunit_case ub_ring_test_cases[] = {
+	KUNIT_CASE(ub_ring_test_cool_set),
+	KUNIT_CASE(ub_ring_test_cool_cursor),
+	KUNIT_CASE(ub_ring_test_cool_trim),
 	KUNIT_CASE(ub_ring_test_trim_abort),
 	KUNIT_CASE(ub_ring_test_trim_last),
 	KUNIT_CASE(ub_ring_test_trim_late),
