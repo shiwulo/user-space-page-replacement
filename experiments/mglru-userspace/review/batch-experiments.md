@@ -3580,3 +3580,16 @@ qd-direct-inherit0、1 與 377 相同的 256 頁壓力和 75% 首票備選量。
 - qd-direct-fitmid0 符合序列 `ed508517b099f7d557c6ba9009af47c5fcff0d047dacb86c84d250532817e980`
 - qd-direct-fixedhigh1 失敗序列 `86775698512986e37c90fc9e5e1b64fb31c0055d906c5d77d24d12d8a3588d95`
 - qd-direct-fixedlow0 符合序列 `705f68abdf3c7c0bb976983b8966a4fbd261c874aa764739faee2ad8e06e29ea`
+
+### 381 · 反向校準與共用客體設定
+
+反轉 380 的五個案例。192、256、384 頁目標超額仍為 3、0、4 頁。固定 80% 低壓通過，超額 77 頁。高壓超額 156 頁且第三代讀回檔案 2056 與 2064 出現主要缺頁，保留失敗。兩組固定高壓結果作為後續覆蓋率對照。
+
+將主機啟動與驗證的允許清單移到 batch_suites.py，逐一比對原 382 個名稱、磁碟、CPU、節點設定和 168 個併發案例的分派，確認一致。客體依主機放入的案例標記選擇 mix、quota 和 qd 案例。117 項測試通過，包含鏡像、錯誤名稱及配置核對，另有 Bash 與 sh 語法檢查。此次新開機僅涵蓋上述五個案例。
+
+- 381 映像 SHA-256 `8880f6d7fbebc869a20c03bbc8e4c99e31efd4b9d31d6ddf5e7c5efa3a136e63`
+- qd-direct-fithigh0 符合序列 `5ef60bf0b3043849672d3916d46784f7e83ade2b2abf4bb02edad8ea3e76e180`
+- qd-direct-fitlow1 符合序列 `b0596661957169937d64db8790eebefa05c682ee440085d00f571aa84a3e4df6`
+- qd-direct-fitmid1 符合序列 `318a19a529eaac15439c74503efd90bac5cea56ed2da4a8674a22f70c40999cd`
+- qd-direct-fixedhigh0 失敗序列 `7fad53a4c58183422196943f972fe6520b0ed91ae424f6b135d71cf1c7a7dcf4`
+- qd-direct-fixedlow1 符合序列 `7d86f3c62aa6e441050ce42a479ba82ca384c71291197a330cb5a0e86b2b5e16`
