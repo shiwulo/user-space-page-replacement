@@ -2540,3 +2540,22 @@ bg-lfu-two 與 bg-lru-two 依既有規則在所有檔案候選中先後選出兩
 - 240 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
 - kswapd-bg-lfu-two-warm 符合序列 `f410f7fbfc49d986e8f68b317fa54571663539e645b56b6bfcb67f12a5da76ec`
 - kswapd-bg-lru-two-warm 符合序列 `e362253e907f6007b2f9fb8fa22eac1166624e5c683e2520e57cf5959c1f38d1`
+
+### P9 daemon 依排名重讀（241–242）
+
+兩頁政策新增 --warm-best，限附帶 --mapping 與 --history 的兩代測試。第二代寫入成功後，由 daemon 依最高分候選與系統頁大小換算位置，檢查乘法範圍後做三次單位元組 pread。測試控制程序只記錄前後磁碟計數，沒有替 daemon 指定位置或讀取資料。驗證器獨立重算第一名、兩個保留位置、其餘提名、駐留及四頁探測。讀回是一般使用者空間 I/O，在其他情境可能等待，亦不保證頁面升級。
+
+241 四次僅一次全過。兩次檔案結果正確，但匿名二取分別有 854 與 17 頁仍在寫回。另一次在壓力觸發前已有回收。四次均保留。通過窗沒有二取。
+242 交換順序重跑四次均全過，三次二取實收 639 頁，一次實收 914 頁。LFU 均自行重讀 4608，LRU 均自行重讀 5632，裝置未新增讀取。兩組合計八次五次全過。
+
+- 241 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
+- kswapd-bg-lfu-two-auto 失敗序列 `bea273bb0472ccff790356303f9470b08ea1a0f44f5cb5f20d772666a1ff7ad5`
+- kswapd-bg-lfu-two-auto 符合序列 `faa05bba6be0cacabd139a2f7af27899c292635f0a86f7da43908589566886f9`
+- kswapd-bg-lru-two-auto 失敗序列 `bcf525a0bd562723202378feeec72af59052b24a699c372a197554444c429e39`
+- kswapd-bg-lru-two-auto 失敗序列 `9c56511ad7d096c9bbb69bf5ef2db98983b1a609648f9f2e41bba7e190392857`
+
+- 242 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
+- kswapd-bg-lfu-two-auto 符合序列 `8c0dbece22e683ceaa593958573b968db505e29ecd6173d61c315d1fe6944c59`
+- kswapd-bg-lfu-two-auto 符合序列 `86df44c95bdc5b4dea3597ce780faa308aa580fec7f80d5d7fb461a056ebece8`
+- kswapd-bg-lru-two-auto 符合序列 `7f42e03bc098bb0e00f135a136948fd2ebf13d13e9c946f9f71fb6070e630fe1`
+- kswapd-bg-lru-two-auto 符合序列 `841efcc9ff421c18e19f929f75b1c9edb727de0ae0e8d2b98c8ea77a78493d07`

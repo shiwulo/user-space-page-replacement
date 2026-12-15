@@ -422,9 +422,11 @@ int main(int argc, char **argv)
 	if (argc == 2)
 		prefix = history_guard || !strcmp(argv[1], "kswapd-bg-lfu-live") ? 2 :
 			 !strcmp(argv[1], "kswapd-bg-lru-live") ? 1 : 0;
+	automatic_warm = argc == 2 && (!strcmp(argv[1], "kswapd-bg-lfu-two-auto") ||
+				       !strcmp(argv[1], "kswapd-bg-lru-two-auto"));
 	int warm = argc == 2 && (!strcmp(argv[1], "kswapd-bg-lfu-two-warm") ||
 				 !strcmp(argv[1], "kswapd-bg-lru-two-warm"));
-	int two = argc == 2 && (warm || !strcmp(argv[1], "kswapd-bg-lfu-two") ||
+	int two = argc == 2 && (warm || automatic_warm || !strcmp(argv[1], "kswapd-bg-lfu-two") ||
 				!strcmp(argv[1], "kswapd-bg-lru-two"));
 	if (two) {
 		const unsigned reads[] = {4096, 4608, 4096, 4608, 5120, 5632};
@@ -433,7 +435,7 @@ int main(int argc, char **argv)
 	}
 	int flip = argc == 2 && (!strcmp(argv[1], "kswapd-bg-lfu-flip") ||
 				 !strcmp(argv[1], "kswapd-bg-lru-flip"));
-	int lfu = argc == 2 && (prefix == 2 || !strcmp(argv[1], "kswapd-bg-lfu-two-warm") || !strcmp(argv[1], "kswapd-bg-lfu-two") || !strcmp(argv[1], "kswapd-bg-lfu") ||
+	int lfu = argc == 2 && (prefix == 2 || !strcmp(argv[1], "kswapd-bg-lfu-two-auto") || !strcmp(argv[1], "kswapd-bg-lfu-two-warm") || !strcmp(argv[1], "kswapd-bg-lfu-two") || !strcmp(argv[1], "kswapd-bg-lfu") ||
 			       !strcmp(argv[1], "kswapd-bg-lfu-flip"));
 	history_run = two || prefix || flip || lfu || (argc == 2 && !strcmp(argv[1], "kswapd-bg-lru"));
 	if (flip)
@@ -441,7 +443,7 @@ int main(int argc, char **argv)
 			trace_pages[j] = trace_pages[j] == 4096 ? 5120 : 4096;
 	int probe_low = argc == 2 && !strcmp(argv[1], "kswapd-bg-probe-low");
 	int probe_high = argc == 2 && !strcmp(argv[1], "kswapd-bg-probe-high");
-	const char *one = warm ? (lfu ? "bg-lfu-two" : "bg-lru-two") : history_guard ? "bg-lfu-live" : (prefix || two) ? argv[1] + 7 : history_run ? (lfu ? "bg-lfu" : "bg-lru") : probe_low || (argc == 2 && !strcmp(argv[1], "kswapd-bg-keep-low-one")) ?
+	const char *one = (warm || automatic_warm) ? (lfu ? "bg-lfu-two" : "bg-lru-two") : history_guard ? "bg-lfu-live" : (prefix || two) ? argv[1] + 7 : history_run ? (lfu ? "bg-lfu" : "bg-lru") : probe_low || (argc == 2 && !strcmp(argv[1], "kswapd-bg-keep-low-one")) ?
 			  "bg-keep-low" : probe_high || (argc == 2 && !strcmp(argv[1], "kswapd-bg-keep-high-one")) ?
 			  "bg-keep-high" : NULL;
 	int positions = argc == 2 && (one || !strcmp(argv[1], "kswapd-bg-keep-low") ||
@@ -699,9 +701,19 @@ int main(int argc, char **argv)
 			check(!unlink("/quota.log"), "clear retired log");
 			if (history_guard)
 				history_guards(span);
+			struct read_totals initial = {};
+			if (automatic_warm)
+				initial = read_disk_totals();
 			pid_t follow = prefix ? start_live(span, ready[0], resume[1]) :
 				start_quota(span ? span : file_only ? "bg-file" : trim ? "bg-trim" : carry ? "bg-compact-stop" : "bg-compact", 1);
 
+			if (automatic_warm) {
+				struct read_totals after = read_disk_totals();
+
+				check(after.ios == initial.ios && after.sectors == initial.sectors, "daemon cache hit");
+				printf("MIX_AUTO ios=%lu sectors=%lu\n", after.ios - initial.ios,
+				       after.sectors - initial.sectors);
+			}
 			if (warm) {
 				unsigned index = lfu ? 4608 : 5632;
 				unsigned off = index * PAGE;

@@ -124,6 +124,37 @@ class TestQuotaDaemon(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_text(first + refusal, policy)
 
+    def test_warm_choice(self):
+        from check_quota_daemon import verify_daemon
+
+        for policy, best, other in zip(TWO, (1120, 3114), (123, 2117)):
+            log = self.logs[policy]
+
+            def replay(text):
+                rows = iter(text.splitlines())
+
+                def take(prefix):
+                    line = next(rows, "")
+                    if not line.startswith(prefix):
+                        raise ValueError(line)
+                    return line
+
+                verify_daemon(take, policy, warm=True)
+                self.assertIsNone(next(rows, None))
+
+            entry = f"QD_WARM gen=2 index={best} reads=3"
+            marker = "QD_PICK gen=2 name=anon window=0 "
+            self.assertIn(marker, log)
+            full = log.replace(marker, entry + "\n" + marker, 1)
+            replay(full)
+            for bad in ("", entry.replace("gen=2", "gen=1"),
+                        entry.replace("reads=3", "reads=2"),
+                        entry.replace(str(best), str(other))):
+                with self.subTest(policy=policy, bad=bad), self.assertRaises(ValueError):
+                    replay(full.replace(entry, bad))
+            with self.assertRaises(ValueError):
+                verify_text(full, policy)
+
     def test_joint(self):
         for p in JOINT:
             log = self.logs[p]

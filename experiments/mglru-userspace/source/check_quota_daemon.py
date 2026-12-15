@@ -156,7 +156,7 @@ def retained(ids, policy, history):
     return max(ids, key=lambda v: (history.count(v) if policy.startswith("bg-lfu") else 0, last.get(v, -1)))
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     result = []
@@ -233,6 +233,9 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                 check(remaining, "second retention candidate")
                 skipped.add(retained(remaining, policy, history))
             omitted = [divmod(ids.index(x), 512) for x in skipped]
+            if warm and gen == 2:
+                check(policy in TWO and line == f"QD_WARM gen=2 index={extreme} reads=3", line)
+                line = take("QD_PICK ")
         selected = []
         sizes = []
         if span or pair:

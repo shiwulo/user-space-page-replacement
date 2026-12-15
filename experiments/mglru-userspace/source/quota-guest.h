@@ -3,6 +3,7 @@
 #include <signal.h>
 
 static char quota_history[256];
+static int automatic_warm;
 static int feed[2] = {-1, -1};
 
 static unsigned wait_records(const char *prefix, unsigned minimum)
@@ -56,7 +57,8 @@ static pid_t launch_at(const char *policy, int single, int nid, const char *path
 		if (!strcmp(policy, "bg-lfu") || !strcmp(policy, "bg-lru") ||
 		    !strcmp(policy, "bg-lfu-two") || !strcmp(policy, "bg-lru-two")) {
 			execl("/bin/upager-quota", "upager-quota", "--cgroup", group, "--policy", policy,
-			      "--mapping", "/dev/vdb", "--history", quota_history, "--single-wave", NULL);
+			      "--mapping", "/dev/vdb", "--history", quota_history,
+			      automatic_warm ? "--warm-best" : "--single-wave", NULL);
 			_exit(127);
 		}
 		if (!strcmp(policy, "bg-span-first") || !strcmp(policy, "bg-span-last") ||

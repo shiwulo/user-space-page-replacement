@@ -12,6 +12,7 @@
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 #include "upager_select_batch.h"
@@ -786,7 +787,7 @@ static void refresh_log(uint64_t gen, uint64_t errors[3])
 
 /* Preserve the highest ranked page(s). Frequency ties use the last access, unseen pages
  * tie in offer order. The mapping defines the coordinate system. */
-static void keep_best(const struct up_batch_offer *offers, const struct reply *r,
+static uint64_t keep_best(const struct up_batch_offer *offers, const struct reply *r,
 			const uint64_t ids[UP_SPAN_WINDOWS][512], enum policy p)
 {
 	unsigned best = 0, slot = 0, score = 0;
@@ -809,15 +810,49 @@ static void keep_best(const struct up_batch_offer *offers, const struct reply *r
 		}
 	if (found)
 		r->masks[r->windows + best].mask[slot / 64] &= ~(UINT64_C(1) << (slot % 64));
+	return found ? ids[best][slot] : UINT64_MAX;
 }
 
-static void keep_offset(const struct up_batch_offer *offers, const struct reply *r,
+static uint64_t keep_offset(const struct up_batch_offer *offers, const struct reply *r,
 			const uint64_t ids[UP_SPAN_WINDOWS][512], enum policy p)
 {
 	r->masks[r->windows].mask[0] |= 1;
-	keep_best(offers, r, ids, p);
+	uint64_t best = keep_best(offers, r, ids, p);
+
 	if (two_mode(p))
 		keep_best(offers, r, ids, p);
+	return best;
+}
+
+static int warm_best;
+
+/* Optional bounded reads on the supplied mapping. No waiting in reclaim. */
+static int read_best(int disk, uint64_t index)
+{
+	long page = sysconf(_SC_PAGESIZE);
+	int rc = 0;
+
+	if (page <= 0 || index > INT64_MAX / (uint64_t)page)
+		return EOVERFLOW;
+	void *scratch = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+	if (scratch == MAP_FAILED)
+		return errno;
+	for (unsigned i = 0; i < 3; i++) {
+		ssize_t n = pread(disk, scratch, 1, (off_t)(index * page));
+
+		if (n != 1) {
+			rc = n < 0 ? errno : EIO;
+			break;
+		}
+	}
+	if (!rc && madvise(scratch, page, MADV_COLD))
+		rc = errno;
+	if (munmap(scratch, page) && !rc)
+		rc = errno;
+	if (!rc)
+		printf("QD_WARM gen=2 index=%" PRIu64 " reads=3\n", index);
+	return rc;
 }
 
 static int log_offsets(const struct up_batch_offer *offers, const struct reply *reply,
@@ -840,7 +875,7 @@ static int log_offsets(const struct up_batch_offer *offers, const struct reply *
 
 /* Resolve indices while the offers are live. Nothing is printed on failure. */
 static int file_offsets(int fd, int disk, const struct up_batch_offer *offers,
-			const struct reply *reply, uint64_t gen, enum policy p)
+			const struct reply *reply, uint64_t gen, enum policy p, uint64_t *best)
 {
 	uint64_t ids[UP_SPAN_WINDOWS][512];
 	unsigned base = joint_mode(p) ? UP_LONG_ANON_WINDOWS : 0;
@@ -863,7 +898,7 @@ static int file_offsets(int fd, int disk, const struct up_batch_offer *offers,
 		}
 	}
 	if (joint_mode(p))
-		keep_offset(offers, reply, ids, p);
+		*best = keep_offset(offers, reply, ids, p);
 	if (history_mode(p))
 		report_history(gen);
 	return log_offsets(offers, reply, gen, ids);
@@ -906,6 +941,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		struct up_batch_offer q[16];
 		union wire_reply buf;
 		struct reply r = reply_for(&buf, p);
+		uint64_t best = UINT64_MAX;
 		size_t bytes = r.offers * sizeof(*q);
 		struct up_proactive_result result = {};
 		struct up_bg_log_result log = {};
@@ -985,7 +1021,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			}
 		}
 		if (!rc && disk >= 0)
-			rc = file_offsets(fd, disk, q, &r, gen + 1, p);
+			rc = file_offsets(fd, disk, q, &r, gen + 1, p, &best);
 		if (!rc && conserve_file)
 			for (unsigned b = 4; b <= 512; b++)
 				buf.alt.alt_file[b] = (b + 4) / 5;
@@ -997,6 +1033,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			n = write(fd, &buf, r.size);
 			if (n < 0 || (size_t)n != r.size)
 				rc = n < 0 ? errno : EPROTO;
+			else if (warm_best && gen == 1)
+				rc = read_best(disk, best);
 		}
 		if (rc || why == STOP) {
 			if (close(fd) && !rc)
@@ -1124,7 +1162,8 @@ static int parse_node(const char *s)
 int main(int argc, char **argv)
 {
 	const char *path = NULL, *name = NULL, *mapping = NULL, *events = NULL;
-	int single = (argc == 6 || argc == 8 || argc == 10 || argc == 12) && !strcmp(argv[argc - 1], "--single-wave");
+	warm_best = argc == 10 && !strcmp(argv[9], "--warm-best");
+	int single = warm_best || ((argc == 6 || argc == 8 || argc == 10 || argc == 12) && !strcmp(argv[argc - 1], "--single-wave"));
 	int nid = -1, scope = 0, i;
 	enum policy p;
 
@@ -1162,12 +1201,12 @@ int main(int argc, char **argv)
 	}
 	for (p = ANON; p < POLICY_COUNT && name && strcmp(name, policies[p]); p++)
 		;
-	if ((history_fd >= 0) != live_mode(p) || !!events != history_mode(p) || (events && parse_history(events)) ||
+	if ((warm_best && !two_mode(p)) || (history_fd >= 0) != live_mode(p) || !!events != history_mode(p) || (events && parse_history(events)) ||
 	    !!mapping != (joint_mode(p) || p == BG_SPAN_FIRST || p == BG_SPAN_LAST) ||
 	    (refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only)] [--mapping PATH (file retention)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only)] [--mapping PATH (file retention)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);
