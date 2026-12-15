@@ -402,6 +402,17 @@ struct up_order_misses {
 };
 #define UP_PRE_ORDER_MISSES _IOR(0xb7, 64, struct up_order_misses)
 
+/* Ordered ticket with monotonic cluster samples in saved FIFO order.
+ * First pass return and retry entry bracket the interval outside reclaim.
+ * Unused entries are zero. Neither sample signals completion of swap I/O.
+ */
+struct up_retry_stamps {
+	__aligned_u64 ns[UP_REUSE_MAX];
+};
+#define UP_PRE_BIND_BG_CLOCK _IOW(0xb7, 65, __s32)
+#define UP_PRE_SAVED_NS _IOR(0xb7, 66, struct up_retry_stamps)
+#define UP_PRE_RETRY_NS _IOR(0xb7, 67, struct up_retry_stamps)
+
 
 struct up_bg_compact_reply {
 	struct up_batch_reply masks[UP_COMPACT_WINDOWS];

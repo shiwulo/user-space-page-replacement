@@ -2559,3 +2559,22 @@ bg-lfu-two 與 bg-lru-two 依既有規則在所有檔案候選中先後選出兩
 - kswapd-bg-lfu-two-auto 符合序列 `86df44c95bdc5b4dea3597ce780faa308aa580fec7f80d5d7fb461a056ebece8`
 - kswapd-bg-lru-two-auto 符合序列 `7f42e03bc098bb0e00f135a136948fd2ebf13d13e9c946f9f71fb6070e630fe1`
 - kswapd-bg-lru-two-auto 符合序列 `841efcc9ff421c18e19f929f75b1c9edb727de0ae0e8d2b98c8ea77a78493d07`
+
+### P9 匿名再提名的時間與寫回（243–244）
+
+命令 65 選用有時間樣本的排序票。只在這種票額外配置兩組各 1024 個單調時鐘讀數，共 16 KiB。第一組在初次回收批次返回後記錄實際保留的再提名頁，另一組在再取批次進入回收函式前記錄。索引依保存順序，同一批次共用時間。命令 66、67 在退役且釋放完成後才可讀。--retry-clock 要求提交前讀取回報 EAGAIN，退役後各讀兩次逐位元組相符，且未使用位置皆零。重播核對連續區段、數量、時間和原始頁槽的對應，與隔離時的寫回遮罩交叉比對。這是兩次處理間隔，無法確定個別頁面的 I/O 完成時間。
+
+243 兩窗通過，一窗無二取，另一窗 914 頁皆回收，間隔 9.08–12.01 ms。244 四個計時窗兩窗通過，一窗無二取，另一窗 914 頁皆回收，間隔 8.91–11.54 ms。兩個拒收窗分別取 946、915 頁。前者自保存序號 348 到 945 共 598 頁仍在寫回，間隔 9.59–11.92 ms。後者序號 742 到 914 共 173 頁仍在寫回，間隔 8.78–9.24 ms。序號從零起算。跨窗時間範圍重疊，沒有可據以保證寫回完成的固定延遲。
+244 同映像的未計時兩頁對照亦因寫回拒收，944 個二取位置中序號 351–741 共 391 個仍在寫回，之後還有實收。原排序守衛對照通過。只檢查首尾無法排除中間的寫回。
+
+- 243 映像 SHA-256 `02709fe74f938ff47ccba4ae5b44f7a908ff878255e4ecec37e452aefbf2b4cf`
+- kswapd-bg-lfu-two-time 符合序列 `2eba4bc070a93ba8e7ca510f843f6a8fffe5473385655112a4530738dcab5532`
+- kswapd-bg-lru-two-time 符合序列 `57631d778ef7c125395a6f2eded8beb6083dd92fac8db5afd9d486ea855fc7c6`
+
+- 244 映像 SHA-256 `02709fe74f938ff47ccba4ae5b44f7a908ff878255e4ecec37e452aefbf2b4cf`
+- kswapd-bg-lfu-two-auto 失敗序列 `a43aa6c1c6cfbee36d77506884264ccb8d961b0b506145acb7362109e2f1718d`
+- kswapd-bg-lfu-two-time 符合序列 `7ee6c1ec78611aa556d099e3ce68cb1b4300be6f974cd96d65646c1e6738bac2`
+- kswapd-bg-lfu-two-time 符合序列 `2b2f452355a351d18c313ccdebe445c2909c0cff31ca48d9971fde980a06d600`
+- kswapd-bg-lru-two-time 失敗序列 `4575513f0c4a94626ea8536582572d5717356cf05deab4927215b0af4bbf5c9e`
+- kswapd-bg-lru-two-time 失敗序列 `6224512ae0afbf6c41932241a3a1921d6cbe9f48e8b09bb51f4e265177deb4ca`
+- kswapd-bg-orderguard 符合序列 `f47db19e79dbe9c0c223dd41ec28a6d197920733fb86b636a36ebc6860dbbe1e`

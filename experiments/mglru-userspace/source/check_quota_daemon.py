@@ -156,7 +156,7 @@ def retained(ids, policy, history):
     return max(ids, key=lambda v: (history.count(v) if policy.startswith("bg-lfu") else 0, last.get(v, -1)))
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     result = []
@@ -406,7 +406,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                 conserve = entry["stop"]["left_file"] < entry["stop"]["left_anon"]
         if policy in WATCH:
             from check_reuse import read_misses
-            read_misses(take, entry)
+            read_misses(take, entry, clocked)
         if policy == "bg-reuse-audit":
             from check_reuse import read_audit
             read_audit(take, entry)

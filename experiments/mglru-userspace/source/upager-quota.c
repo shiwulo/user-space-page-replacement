@@ -824,7 +824,54 @@ static uint64_t keep_offset(const struct up_batch_offer *offers, const struct re
 	return best;
 }
 
-static int warm_best;
+static int warm_best, retry_clock;
+
+static int read_stamps(int fd, struct up_retry_stamps stamps[2], int early)
+{
+	const unsigned long cmds[] = {UP_PRE_SAVED_NS, UP_PRE_RETRY_NS};
+	struct up_retry_stamps again;
+
+	for (unsigned i = 0; i < 2; i++) {
+		int rc = ioctl(fd, cmds[i], &stamps[i]);
+
+		if (early) {
+			if (rc != -1 || errno != EAGAIN)
+				return EPROTO;
+			continue;
+		}
+		if (rc || ioctl(fd, cmds[i], &again))
+			return errno;
+		if (memcmp(&stamps[i], &again, sizeof(again)))
+			return EPROTO;
+	}
+	return 0;
+}
+
+static int report_stamps(uint64_t gen, const struct up_retry_stamps stamps[2],
+			 const struct up_pre_stats *retry)
+{
+	for (unsigned k = 0; k < 2; k++) {
+		const __u64 *v = stamps[k].ns;
+		unsigned size = k ? retry->taken : retry->selected;
+
+		if (size > UP_REUSE_MAX)
+			return EPROTO;
+		printf("QD_CLOCK gen=%" PRIu64 " pass=%u count=%u\n", gen, k, size);
+		for (unsigned j = 0; j < UP_REUSE_MAX; j++) {
+			if (!!v[j] != (j < size))
+				return EPROTO;
+			if (j < size && (!j || v[j-1] != v[j])) {
+				unsigned end = j + 1;
+
+				while (end < size && v[end] == v[j])
+					end++;
+				printf("QD_STAMP gen=%" PRIu64 " pass=%u start=%u count=%u ns=%llu\n",
+				       gen, k, j, end - j, v[j]);
+			}
+		}
+	}
+	return ferror(stdout) ? EIO : 0;
+}
 
 /* Optional bounded reads on the supplied mapping. No waiting in reclaim. */
 static int read_best(int disk, uint64_t index)
@@ -948,6 +995,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		struct up_reuse_info reuse = {};
 		struct up_reuse_audit audit = {};
 		struct up_order_misses misses = {};
+		struct up_retry_stamps stamps[2];
 		unsigned waits = 0;
 		int rc = wait_event(ep, sig, next, &why);
 
@@ -961,6 +1009,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		struct up_node_bind node = { .cgfd = cg, .nid = nid };
 		int fd = nid >= 0 ? ioctl(ctl, scope == 2 ? UP_PRE_BIND_TIMED : scope ? UP_PRE_BIND_SCOPE : UP_PRE_BIND_NODE, &node) :
 			 ioctl(ctl, proactive_mode(p) ? UP_PRE_BIND_PROACTIVE :
+			       retry_clock ? UP_PRE_BIND_BG_CLOCK :
 			       order_mode(p) ? UP_PRE_BIND_BG_ORDER :
 			       p == BG_REUSE_AUDIT ? UP_PRE_BIND_BG_AUDIT :
 			       reuse_mode(p) ? UP_PRE_BIND_BG_REUSE :
@@ -993,6 +1042,10 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			retries++;
 			next = start + 50;
 			continue;
+		}
+		if (retry_clock && read_stamps(fd, stamps, 1)) {
+			close(fd);
+			return EPROTO;
 		}
 		if (scope == 2) {
 			struct up_scope_times early;
@@ -1066,6 +1119,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			else if (memcmp(&reuse, &again, sizeof(reuse)))
 				err = EPROTO;
 		}
+		if (!err && retry_clock)
+			err = read_stamps(fd, stamps, 0);
 		if (!err && watch_mode(p)) {
 			struct up_order_misses again;
 
@@ -1112,6 +1167,11 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			report_audit(gen, &audit);
 		if (watch_mode(p))
 			report_misses(gen, &misses);
+		if (retry_clock) {
+			rc = report_stamps(gen, stamps, &reuse.retry);
+			if (rc)
+				return rc;
+		}
 		/* Carry the relative shortage across idle generations. */
 		if (refresh && why == PRI)
 			conserve_file = stop.left[1] < stop.left[0];
@@ -1162,6 +1222,8 @@ static int parse_node(const char *s)
 int main(int argc, char **argv)
 {
 	const char *path = NULL, *name = NULL, *mapping = NULL, *events = NULL;
+	retry_clock = argc > 1 && !strcmp(argv[argc - 1], "--retry-clock");
+	argc -= retry_clock;
 	warm_best = argc == 10 && !strcmp(argv[9], "--warm-best");
 	int single = warm_best || ((argc == 6 || argc == 8 || argc == 10 || argc == 12) && !strcmp(argv[argc - 1], "--single-wave"));
 	int nid = -1, scope = 0, i;
@@ -1201,12 +1263,12 @@ int main(int argc, char **argv)
 	}
 	for (p = ANON; p < POLICY_COUNT && name && strcmp(name, policies[p]); p++)
 		;
-	if ((warm_best && !two_mode(p)) || (history_fd >= 0) != live_mode(p) || !!events != history_mode(p) || (events && parse_history(events)) ||
+	if ((retry_clock && !watch_mode(p)) || (warm_best && !two_mode(p)) || (history_fd >= 0) != live_mode(p) || !!events != history_mode(p) || (events && parse_history(events)) ||
 	    !!mapping != (joint_mode(p) || p == BG_SPAN_FIRST || p == BG_SPAN_LAST) ||
 	    (refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only)] [--mapping PATH (file retention)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only)] [--mapping PATH (file retention)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)] [--retry-clock]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

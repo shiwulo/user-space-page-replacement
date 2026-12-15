@@ -322,6 +322,7 @@ static void ub_reuse_record(struct ub_reuse *u, unsigned int offset, struct foli
 {
 	struct up_reuse_info *info = &u->info;
 	struct ub_capture *c = &u->cap;
+	u64 end = u->stamps && !c->retry && c->allow ? ktime_get_ns() : 0;
 	unsigned int i;
 
 	for (i = 0; i < c->count; i++) {
@@ -357,6 +358,8 @@ static void ub_reuse_record(struct ub_reuse *u, unsigned int offset, struct foli
 			u->held[j] = c->saved[i];
 			u->entries[j] = c->entry[i];
 			u->origin[j] = slot;
+			if (u->stamps)
+				u->stamps[0].ns[j] = end;
 		}
 	}
 }
@@ -412,6 +415,12 @@ static noinline unsigned long ub_quota_cluster(struct ub_ticket *t, struct lruve
 				 BIT_ULL(slot % 64))
 				cap->allow |= BIT(i);
 		}
+	}
+	if (retry && u->stamps) {
+		u64 start = ktime_get_ns();
+
+		for (i = 0; i < n; i++)
+			u->stamps[1].ns[offset + i] = start;
 	}
 	got = __shrink_inactive_list(n, lv, sc, lru, pages, &pageout, cap);
 	if (u)

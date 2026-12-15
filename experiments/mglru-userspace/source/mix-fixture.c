@@ -422,7 +422,9 @@ int main(int argc, char **argv)
 	if (argc == 2)
 		prefix = history_guard || !strcmp(argv[1], "kswapd-bg-lfu-live") ? 2 :
 			 !strcmp(argv[1], "kswapd-bg-lru-live") ? 1 : 0;
-	automatic_warm = argc == 2 && (!strcmp(argv[1], "kswapd-bg-lfu-two-auto") ||
+	sample_retries = argc == 2 && (!strcmp(argv[1], "kswapd-bg-lfu-two-time") ||
+				       !strcmp(argv[1], "kswapd-bg-lru-two-time"));
+	automatic_warm = argc == 2 && (sample_retries || !strcmp(argv[1], "kswapd-bg-lfu-two-auto") ||
 				       !strcmp(argv[1], "kswapd-bg-lru-two-auto"));
 	int warm = argc == 2 && (!strcmp(argv[1], "kswapd-bg-lfu-two-warm") ||
 				 !strcmp(argv[1], "kswapd-bg-lru-two-warm"));
@@ -435,7 +437,7 @@ int main(int argc, char **argv)
 	}
 	int flip = argc == 2 && (!strcmp(argv[1], "kswapd-bg-lfu-flip") ||
 				 !strcmp(argv[1], "kswapd-bg-lru-flip"));
-	int lfu = argc == 2 && (prefix == 2 || !strcmp(argv[1], "kswapd-bg-lfu-two-auto") || !strcmp(argv[1], "kswapd-bg-lfu-two-warm") || !strcmp(argv[1], "kswapd-bg-lfu-two") || !strcmp(argv[1], "kswapd-bg-lfu") ||
+	int lfu = argc == 2 && (prefix == 2 || !strcmp(argv[1], "kswapd-bg-lfu-two-time") || !strcmp(argv[1], "kswapd-bg-lfu-two-auto") || !strcmp(argv[1], "kswapd-bg-lfu-two-warm") || !strcmp(argv[1], "kswapd-bg-lfu-two") || !strcmp(argv[1], "kswapd-bg-lfu") ||
 			       !strcmp(argv[1], "kswapd-bg-lfu-flip"));
 	history_run = two || prefix || flip || lfu || (argc == 2 && !strcmp(argv[1], "kswapd-bg-lru"));
 	if (flip)

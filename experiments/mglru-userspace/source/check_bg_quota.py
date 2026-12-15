@@ -61,7 +61,8 @@ def verify_bg(take, suite):
     probe = suite in ("kswapd-bg-probe-low", "kswapd-bg-probe-high")
     flip = suite in ("kswapd-bg-lfu-flip", "kswapd-bg-lru-flip")
     history_guard = suite == "kswapd-bg-historyguard"
-    auto = suite in ("kswapd-bg-lfu-two-auto", "kswapd-bg-lru-two-auto")
+    clocked = suite in ("kswapd-bg-lfu-two-time", "kswapd-bg-lru-two-time")
+    auto = clocked or suite in ("kswapd-bg-lfu-two-auto", "kswapd-bg-lru-two-auto")
     warm = auto or suite in ("kswapd-bg-lfu-two-warm", "kswapd-bg-lru-two-warm")
     recorded = warm or history_guard or flip or suite[7:] in HISTORY
     one = recorded or probe or suite in ("kswapd-bg-keep-low-one", "kswapd-bg-keep-high-one")
@@ -161,7 +162,7 @@ def verify_bg(take, suite):
             timing = fields(take("MIX_RESUME "), "finished end")
             check(0 < start < timing["finished"] < start + 1_400_000_000 and
                   timing["end"] >= timing["finished"] + 2_200_000_000, timing)
-        fresh = verify_daemon(take, policy if span else "bg-file" if files else "bg-trim" if trim else "bg-compact", stop=carry, warm=auto)
+        fresh = verify_daemon(take, policy if span else "bg-file" if files else "bg-trim" if trim else "bg-compact", stop=carry, warm=auto, clocked=clocked)
         check(len(fresh) == 2, suite)
         retired_live = not expiry and policy in LONG and fresh[1]["reason"] == "stop"
         reason = "pri" if carry and not retired_live else "stop"

@@ -20,13 +20,38 @@ def read_masks(take, label, gen, keys):
     return bits
 
 
-def read_misses(take, g):
+def read_misses(take, g, clocked=False):
     bits = read_masks(take, "QD_MISS", g["gen"], "busy mapped writeback dirty stale other")
     skipped = g.pop("skipped")
     check(set.union(*bits.values()) == skipped and
           sum(map(len, bits.values())) == len(skipped) == g["reuse"]["taken"] - g["reuse"]["isolated"],
           "isolation slot partition")
     g["misses"] = {k: len(v) for k, v in bits.items()}
+    if clocked:
+        read_stamps(take, g, bits["writeback"])
+
+
+def read_stamps(take, g, writeback):
+    vectors = []
+    for k, count in enumerate((g["reuse"]["selected"], g["reuse"]["taken"])):
+        line = take("QD_CLOCK ")
+        check(line == f"QD_CLOCK gen={g['gen']} pass={k} count={count}" and count <= 1024, line)
+        times = []
+        while len(times) < count:
+            rec = fields(take("QD_STAMP "), "gen pass start count ns")
+            check(rec["gen"] == g["gen"] and rec["pass"] == k and rec["start"] == len(times)
+                  and 0 < rec["count"] <= count - len(times)
+                  and 0 < rec["ns"] < 2**64 and (not times or times[-1] < rec["ns"]), rec)
+            times.extend([rec["ns"]] * rec["count"])
+        vectors.append(times)
+    saved, attempted = vectors
+    check(not attempted or (saved and saved[-1] <= attempted[0]), "retry chronology")
+    origin = g.pop("saved_fifo")
+    check(len(origin) == len(saved) and len(attempted) <= len(saved), "retry dimensions")
+    for label, test in (("writeback", True), ("other", False)):
+        gaps = [ns - saved[i] for i, ns in enumerate(attempted) if (origin[i] in writeback) == test]
+        if gaps:
+            print("retry interval ns", label, len(gaps), min(gaps), max(gaps))
 
 
 def read_audit(take, g):
@@ -76,6 +101,7 @@ def read_reuse(take, g, policy):
     check(bits["reclaimed"] <= bits["isolated"] <= bits["consumed"] <= bits["saved"]
           <= bits["sent"] & bits["allow"], "reuse ancestry")
     saved = [i for i in order if i in bits["saved"]]
+    g["saved_fifo"] = saved
     check(bits["consumed"] == set(saved[:t["taken"]]), "reuse FIFO")
     check(t["selected"] == len(saved) == a["selected"] - 3584 and
           t["taken"] == len(bits["consumed"]) == a["taken"] - first == t["kswapd"] and
