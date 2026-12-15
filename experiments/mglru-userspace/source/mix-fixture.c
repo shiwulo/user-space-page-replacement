@@ -22,6 +22,8 @@ struct live_reader {
 };
 static struct live_reader *readers;
 static uint64_t stamp_ns(void);
+static unsigned restart_pages;
+static const char *restart_percent = "80";
 static int tune_start, inherit_heat, heat_pipe[2] = {-1,-1}, trim_initial, resume_pool, restart_pool, rebind_pool, survive, split_nodes, track_actions, rise_file, track_file, late_ref, tight_history, extend_history, second_wave, renewal, four_cpus, use_adaptive, normal_policy, choice_mode, cap_control, watch_pool, during, dense, pool_mode, revisit, keep_window, verify_restore, rearm, flush_epoch, renew, epoch_fd = -1, reset_refs, single_try, show_lane, meter_try, no_extra, miss_probe, delta_file, sample_file, sample_anon, trace_try, reserve_try, plain_writer, cool_anon, retain_anon, observe_anon, recent_anon, protect_anon, use_region, region_fds[2] = {-1, -1}, region_launch = -1;
 static unsigned anon_pages = COLD;
 static int refresh_bg, remap_reuse, history_run;
@@ -614,8 +616,25 @@ int main(int argc, char **argv)
 				    !strcmp(argv[1], "qd-direct-flush1"));
 	rebind_pool = argc == 2 && (!strcmp(argv[1], "qd-direct-rebind0") ||
 				    !strcmp(argv[1], "qd-direct-rebind1"));
-	tune_start = argc == 2 && (!strcmp(argv[1], "qd-direct-tune0") ||
-				    !strcmp(argv[1], "qd-direct-tune1"));
+	/* Fixed before boot from a separate calibration or the 80% control. */
+	static const struct {
+		const char *left, *right;
+		unsigned pages;
+		const char *percent;
+	} goals[] = {
+		{ "qd-direct-fitlow0", "qd-direct-fitlow1", 192, "56" },
+		{ "qd-direct-fithigh0", "qd-direct-fithigh1", 384, "56" },
+		{ "qd-direct-fixedlow0", "qd-direct-fixedlow1", 192, "80" },
+		{ "qd-direct-fixedhigh0", "qd-direct-fixedhigh1", 384, "80" },
+		{ "qd-direct-fitmid0", "qd-direct-fitmid1", 256, "76" },
+	};
+	for (unsigned i = 0; argc == 2 && i < sizeof(goals)/sizeof(goals[0]); i++)
+		if (!strcmp(argv[1], goals[i].left) || !strcmp(argv[1], goals[i].right)) {
+			restart_pages = goals[i].pages;
+			restart_percent = goals[i].percent;
+		}
+	tune_start = restart_pages || (argc == 2 && (!strcmp(argv[1], "qd-direct-tune0") ||
+				    !strcmp(argv[1], "qd-direct-tune1")));
 	inherit_heat = tune_start || (argc == 2 && (!strcmp(argv[1], "qd-direct-inherit0") ||
 				      !strcmp(argv[1], "qd-direct-inherit1")));
 	trim_initial = inherit_heat || (argc == 2 && (!strcmp(argv[1], "qd-direct-initial0") ||

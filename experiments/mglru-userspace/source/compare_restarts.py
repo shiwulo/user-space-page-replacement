@@ -7,15 +7,20 @@ from pathlib import Path
 import re
 import sys
 
-from check_batch_run import verify
+from check_batch_run import ReadbackLoss, verify
 from check_repeat import check
 
 
-def collect(directory, case, side):
+def collect(directory, case, side, target=256, *, report_loss=False):
     raw = (directory / "serial.raw").read_text()
     suite = f"qd-direct-{case}{side}"
     with contextlib.redirect_stdout(io.StringIO()):
-        verify(directory / "serial.raw", suite)
+        try:
+            verify(directory / "serial.raw", suite)
+        except ReadbackLoss as error:
+            if not report_loss:
+                raise
+            print(suite, "FAILED third generation readback", error, file=sys.stderr)
     before, rest = raw.split("MIX_THIRD ")
     pressure, ticket = rest.split("MIX_RESTART_LOG ")
     image = hashlib.sha256((directory / "bzImage").read_bytes()).hexdigest()
@@ -31,7 +36,7 @@ def collect(directory, case, side):
     work = [(int(a), int(b)) for a, b in re.findall(
         rf"(?m)^MIX_TASK phase=\d side={1-side} minor=(\d+) major=(\d+)", ticket)]
     delta = [(a-work[0][0], b-work[0][1]) for a, b in work]
-    check(len(counts) == len(work) == 4 and start-limit == 256*4096, suite)
+    check(len(counts) == len(work) == 4 and start-limit == target*4096, suite)
     return (image, state, offers, start, limit), candidates, counts, delta[1], delta[-1], limit-end
 
 

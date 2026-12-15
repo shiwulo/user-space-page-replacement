@@ -101,7 +101,7 @@ static pid_t launch_at(const char *policy, int single, int nid, const char *path
 				      (track_actions ? "promote" : "promote-test") : "1",
 				      track_actions ? "--file-actions" : NULL, "1",
 				      pass ? (load ? "--load-heat" : "--save-heat") : NULL, heat,
-				      load && tune_start ? "--start-percent" : NULL, "80", NULL);
+				      load && tune_start ? "--start-percent" : NULL, restart_percent, NULL);
 				_exit(127);
 			}
 			execl("/bin/upager-quota", "upager-quota", "--cgroup", group, "--policy", policy,

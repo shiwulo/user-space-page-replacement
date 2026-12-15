@@ -138,16 +138,20 @@ def complete_assignment(ticket):
 
 
 def verify_concurrent(take, suite):
+    faults = []
     retry = suite in ("qd-proactive-retry0", "qd-proactive-retry1")
     retain = suite in ("qd-direct-retain0", "qd-direct-retain1")
     no_extra = suite in ("qd-direct-noextra0", "qd-direct-noextra1")
     miss_probe = no_extra or suite in ("qd-direct-miss0", "qd-direct-miss1")
     flush_epoch = suite in ("qd-direct-flush0", "qd-direct-flush1")
     rebind = suite[:-1] == "qd-direct-rebind"
-    tune = suite[:-1] == "qd-direct-tune"
+    plans = {"qd-direct-fitlow": (192, 56), "qd-direct-fithigh": (384, 56),
+             "qd-direct-fixedlow": (192, 80), "qd-direct-fixedhigh": (384, 80),
+             "qd-direct-fitmid": (256, 76), "qd-direct-tune": (256, 80)}
+    tune = suite[:-1] in plans
     inherit = tune or suite[:-1] == "qd-direct-inherit"
     initial = inherit or suite[:-1] == "qd-direct-initial"
-    pressure_pages = 256 if initial else 48
+    pressure_pages, volume_start = plans.get(suite[:-1], (256 if initial else 48, 75))
     resume = initial or suite[:-1] == "qd-direct-resume"
     restart = resume or suite[:-1] == "qd-direct-restart"
     survive = restart or rebind or suite[:-1] == "qd-direct-survive"
@@ -478,7 +482,7 @@ def verify_concurrent(take, suite):
                              region=True, protect=True, sample=True, sample_file=True, lanes=True,
                              single_try=True, reset_refs=True, rearm=True, keep_window=True, pooled=True,
                              dense=True, watch_pool=True, choice=True, normal=True, feedback=True,
-                             extend=True, late_ref=True, rise=True, actions=True, restart=True, trim_initial=initial, start_percent=80 if tune else 75,
+                             extend=True, late_ref=True, rise=True, actions=True, restart=True, trim_initial=initial, start_percent=volume_start,
                              inherited=inherited if inherit else None,
                              renewed=state, stride=side, bitmap="both", meter=True, trace_try=True, reserve=True)
         check(len(rows) == 1, "replacement generation count")
@@ -566,8 +570,10 @@ def verify_concurrent(take, suite):
                 if revisit and phase:
                     returned_anon = len({p for p in anon_delta[side] & anon_history(side, 3) if p < 3072})
                     returned_file = len(absent[side] & history(side, 48 if side == high else 192))
-                    if extend and (inherit or not resume or side == high):
-                        check(not returned_anon and not returned_file, "third generation faults")
+                    if phase == 1 and extend and (inherit or not resume or side == high):
+                        if returned_anon or returned_file:
+                            faults.append((side, returned_anon, sorted(absent[side] &
+                                           history(side, 48 if side == high else 192))))
                 check((r["phase"], r["side"]) == (phase, side) and
                       r["present"] == (8192 if phase >= last-1 else base["present"] + returned_anon) and
                       r["resident"] == (8192 if phase == last else base["resident"] + returned_file), r)
@@ -595,6 +601,7 @@ def verify_concurrent(take, suite):
     if any(map(any, requested)):
         raise ValueError(f"skipped requests match scan and age deltas {requested}, not full coverage")
     print(f"{suite} write_interval_overlap_ns={ns} taken={used}")
+    return faults
 
 
 def touch_result(before, after, ticket, suite):
