@@ -8,7 +8,8 @@ from check_quota import ROW, NAMES, split
 from check_repeat import fields, check
 
 LIVE = ("bg-lfu-live", "bg-lru-live")
-HISTORY = ("bg-lfu", "bg-lru") + LIVE
+TWO = ("bg-lfu-two", "bg-lru-two")
+HISTORY = ("bg-lfu", "bg-lru") + LIVE + TWO
 JOINT = ("bg-keep-low", "bg-keep-high") + HISTORY
 WATCH = ("bg-watch-cache", "bg-watch-write", "bg-watch-split") + JOINT
 ORDER = ("bg-order-cache", "bg-order-write") + WATCH
@@ -112,7 +113,8 @@ def pick(line, gen, name, window=None, limit=384, size=512, omit=None):
     if omit is None:
         check(m[3] == cold_mask(m[2], int(m[1]), start, limit), line)
     else:
-        bits = ((1 << size) - 1) ^ (1 << omit)
+        slots = [omit] if isinstance(omit, int) else omit
+        bits = ((1 << size) - 1) ^ sum(1 << pos for pos in slots)
         check(m[3] == "".join(f"{bits >> i & U64:016x}" for i in range(0, 512, 64)), line)
     mask = sum(int(m[3][j:j+16], 16) << (4*j) for j in range(0, 128, 16))
     return int(m[1]), [int(f, 16) for i, f in enumerate(m[2]) if mask >> i & 1]
@@ -225,7 +227,12 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             ids = [v for _, _, chunk in indices for v in chunk]
             check(ids, "missing mixed offsets")
             extreme = retained(ids, policy, history)
-            omitted = divmod(ids.index(extreme), 512)
+            skipped = {extreme}
+            if policy in TWO:
+                remaining = [x for x in ids if x != extreme]
+                check(remaining, "second retention candidate")
+                skipped.add(retained(remaining, policy, history))
+            omitted = [divmod(ids.index(x), 512) for x in skipped]
         selected = []
         sizes = []
         if span or pair:
@@ -247,15 +254,14 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             sizes.append(size)
             omit = None
             if policy in JOINT and name == "file":
-                if window == omitted[0]:
-                    omit = omitted[1]
-                    check(omit < size, "file omission")
+                omit = [pos for w, pos in omitted if w == window]
+                check(all(pos < size for pos in omit), "file omission")
             elif (policy == KEEP[0] and slot == 0) or (pair and name == "file" and window == 0):
                 omit = 0
             if policy == KEEP[1] and slot == width - 1:
                 omit = size - 1
             if omit is not None:
-                capacity -= 1
+                capacity -= 1 if isinstance(omit, int) else len(omit)
             seq, flags = pick(line, gen, name, window if width > 1 else None, limit, size, omit)
             if slot == 0:
                 a = seq
@@ -296,6 +302,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                      first_seq=first, seq_anon=a, seq_file=f, anon_fifo=selected, rows=[], aging=[], aging_anon=[], pageout=0)
         if policy in JOINT:
             entry["saved"] = extreme
+            entry["retained"] = skipped
             entry["history"] = history
         if policy in ORDER:
             entry["order"] = order
@@ -308,7 +315,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                     seq, j, ids = indices.pop(0)
                     check((seq, j, len(ids)) == (first+win, start, min(32, size-start)), "offset span")
                     entry["offsets"].extend(ids)
-            check(not indices and len(set(entry["offsets"])) == capacity + 1 and
+            check(not indices and len(set(entry["offsets"])) == capacity + (2 if policy in TWO else 1) and
                   max(entry["offsets"]) <= U64, "offset identity")
         if refresh:
             entry["retry"] = retry

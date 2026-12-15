@@ -199,6 +199,8 @@ static void pair_sample(enum policy policy, unsigned gen)
 				close(f[1]);
 				assert(update_history(f[0]) == EINVAL);
 				close(f[0]);
+			} else if (two_mode(policy)) {
+				assert(!parse_history("123,1120,123,1120,2117,3114"));
 			} else {
 				assert(!parse_history("123,1120,123,123,1120"));
 			}
@@ -209,7 +211,7 @@ static void pair_sample(enum policy policy, unsigned gen)
 	}
 	staged(gen, q, r, policy);
 	z->anon.selected = 512 * r.windows;
-	z->file.selected = 2559 + count;
+	z->file.selected = 2559 + count - two_mode(policy);
 	if (gen == 2 || (gen == 3 && !reuse_mode(policy))) {
 		z->count = gen == 2 ? (policy >= BG_LOG ? 96 : 64) : 3;
 		for (unsigned i = 0; i < z->count; i++) {

@@ -422,17 +422,26 @@ int main(int argc, char **argv)
 	if (argc == 2)
 		prefix = history_guard || !strcmp(argv[1], "kswapd-bg-lfu-live") ? 2 :
 			 !strcmp(argv[1], "kswapd-bg-lru-live") ? 1 : 0;
+	int warm = argc == 2 && (!strcmp(argv[1], "kswapd-bg-lfu-two-warm") ||
+				 !strcmp(argv[1], "kswapd-bg-lru-two-warm"));
+	int two = argc == 2 && (warm || !strcmp(argv[1], "kswapd-bg-lfu-two") ||
+				!strcmp(argv[1], "kswapd-bg-lru-two"));
+	if (two) {
+		const unsigned reads[] = {4096, 4608, 4096, 4608, 5120, 5632};
+
+		memcpy(trace_pages, reads, sizeof(trace_pages));
+	}
 	int flip = argc == 2 && (!strcmp(argv[1], "kswapd-bg-lfu-flip") ||
 				 !strcmp(argv[1], "kswapd-bg-lru-flip"));
-	int lfu = argc == 2 && (prefix == 2 || !strcmp(argv[1], "kswapd-bg-lfu") ||
+	int lfu = argc == 2 && (prefix == 2 || !strcmp(argv[1], "kswapd-bg-lfu-two-warm") || !strcmp(argv[1], "kswapd-bg-lfu-two") || !strcmp(argv[1], "kswapd-bg-lfu") ||
 			       !strcmp(argv[1], "kswapd-bg-lfu-flip"));
-	history_run = prefix || flip || lfu || (argc == 2 && !strcmp(argv[1], "kswapd-bg-lru"));
+	history_run = two || prefix || flip || lfu || (argc == 2 && !strcmp(argv[1], "kswapd-bg-lru"));
 	if (flip)
 		for (unsigned j = 0; j < sizeof(trace_pages) / sizeof(*trace_pages); j++)
 			trace_pages[j] = trace_pages[j] == 4096 ? 5120 : 4096;
 	int probe_low = argc == 2 && !strcmp(argv[1], "kswapd-bg-probe-low");
 	int probe_high = argc == 2 && !strcmp(argv[1], "kswapd-bg-probe-high");
-	const char *one = history_guard ? "bg-lfu-live" : prefix ? argv[1] + 7 : history_run ? (lfu ? "bg-lfu" : "bg-lru") : probe_low || (argc == 2 && !strcmp(argv[1], "kswapd-bg-keep-low-one")) ?
+	const char *one = warm ? (lfu ? "bg-lfu-two" : "bg-lru-two") : history_guard ? "bg-lfu-live" : (prefix || two) ? argv[1] + 7 : history_run ? (lfu ? "bg-lfu" : "bg-lru") : probe_low || (argc == 2 && !strcmp(argv[1], "kswapd-bg-keep-low-one")) ?
 			  "bg-keep-low" : probe_high || (argc == 2 && !strcmp(argv[1], "kswapd-bg-keep-high-one")) ?
 			  "bg-keep-high" : NULL;
 	int positions = argc == 2 && (one || !strcmp(argv[1], "kswapd-bg-keep-low") ||
@@ -693,6 +702,24 @@ int main(int argc, char **argv)
 			pid_t follow = prefix ? start_live(span, ready[0], resume[1]) :
 				start_quota(span ? span : file_only ? "bg-file" : trim ? "bg-trim" : carry ? "bg-compact-stop" : "bg-compact", 1);
 
+			if (warm) {
+				unsigned index = lfu ? 4608 : 5632;
+				unsigned off = index * PAGE;
+				unsigned char *scratch = mmap(NULL, PAGE, PROT_READ | PROT_WRITE,
+							      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+				struct read_totals before = read_disk_totals();
+
+				check(scratch != MAP_FAILED, "warm buffer");
+				for (unsigned i = 0; i < 3; i++)
+					check(pread(disk, scratch, 1, off) == 1 && *scratch == tag(off), "warm best");
+				check(!madvise(scratch, PAGE, MADV_COLD) && !munmap(scratch, PAGE), "drain warm");
+				struct read_totals after = read_disk_totals();
+
+				check(after.ios == before.ios && after.sectors == before.sectors, "cached warm");
+				printf("MIX_WARM index=%u reads=3 ios=%lu sectors=%lu active=%lu inactive=%lu\n",
+				       index, after.ios - before.ios, after.sectors - before.sectors,
+				       counter(CG "memory.stat", "active_file"), counter(CG "memory.stat", "inactive_file"));
+			}
 			if (prefix)
 				printf("MIX_HISTORY ids=%s\n", quota_history);
 			printf("MIX_COMPACT large_errno=%d\n", EAGAIN);
@@ -756,7 +783,7 @@ int main(int argc, char **argv)
 			      end.disk == z.disk && end.bg == z.bg, "refill disturbed workload");
 		}
 		if (probe_low || probe_high || history_run)
-			probe_extremes(file, probe_low || (lfu != flip), history_run);
+			probe_extremes(file, probe_low || (lfu != flip), history_run, two);
 		signal_fd(resume[1]);
 		check(join(child), "background readback");
 		if (fixed) {

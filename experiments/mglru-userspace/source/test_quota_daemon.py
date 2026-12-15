@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 import unittest
 
-from check_quota_daemon import HISTORY, LIVE, JOINT, KEEP, SPAN, POLICIES, PLANS, WIDE, TRI, verify_text
+from check_quota_daemon import HISTORY, LIVE, TWO, JOINT, KEEP, SPAN, POLICIES, PLANS, WIDE, TRI, verify_text
 
 
 class TestQuotaDaemon(unittest.TestCase):
@@ -130,11 +130,14 @@ class TestQuotaDaemon(unittest.TestCase):
             records = verify_text(log, p)
             for r, n in zip(records, (2561, 2893, 3071, 3072)):
                 self.assertEqual(r["offsets"], [(i*997+123) % 8192 for i in range(n)])
-                self.assertEqual(r["file"]["selected"], n - 1)
-            modes = LIVE if p in LIVE else HISTORY[:2] if p in HISTORY else JOINT[:2]
+                self.assertEqual(r["file"]["selected"], n - 1 - (p in TWO))
+            modes = TWO if p in TWO else LIVE if p in LIVE else HISTORY[:2] if p in HISTORY else JOINT[:2]
             other = modes[1] if p == modes[0] else modes[0]
             if p in HISTORY:
                 for i, record in enumerate(records):
+                    if p in TWO:
+                        self.assertEqual(record["retained"], {123, 1120} if p == TWO[0] else {2117, 3114})
+                        continue
                     choose_first = p.startswith("bg-lfu") ^ (p in LIVE and i == 0)
                     self.assertEqual(record["saved"], 123 if choose_first else 1120)
                 with self.assertRaises(ValueError):

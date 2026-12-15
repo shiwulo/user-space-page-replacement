@@ -20,7 +20,7 @@ class Probe(unittest.TestCase):
             def verify(arm=saved):
                 rows = iter(records)
                 read_probes(lambda prefix: prefix + " ".join(f"{k}={v}" for k, v in next(rows).items()),
-                            ids, arm)
+                            ids, {arm})
 
             verify()
             with self.assertRaises(ValueError):

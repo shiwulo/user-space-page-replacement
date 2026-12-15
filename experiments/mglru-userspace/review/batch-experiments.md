@@ -2524,3 +2524,19 @@ upager-policyd 的 skip-hot 搭配 --mapping PATH --bitmap PATH，可另加 --pr
 - 238 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
 - policyd-cycle-even 符合序列 `72a829cb6d5f883742ec7e0eeb1aa5e9f271b8e95486671e5751e53ba2aa87d4`
 - policyd-cycle-odd 符合序列 `a4ae4495d01d97fe1e3c2325035963e00b5101e15feaabccf25274dd5af2344f`
+
+### P9 背景混合票保留兩頁（239–240）
+
+bg-lfu-two 與 bg-lru-two 依既有規則在所有檔案候選中先後選出兩個不同位置。讀取序列為 4096、4608、4096、4608、5120、5632。LFU 保留前兩頁，LRU 保留後兩頁。重播逐窗核對遮罩並依固定頁號順序檢查兩次命中與兩次各 4 KiB 的裝置讀取。
+
+239 兩窗都在消費完提名的 2891 頁後再要求一個檔案頁，拒絕原因 11。原生接手後只餘一個非活躍檔案頁，兩窗均拒收。
+
+240 由控制程序在第二代提交後，對預計排名第一的頁做三次單位元組 pread，核對內容與裝置統計。兩窗都無新增讀取。重讀後的即時計量尚無變化，結算時活躍檔案頁數增加一頁，非活躍檔案頁餘一頁。四頁探測均符合預期，兩窗通過。不從總量判斷特定頁的活躍標記。此對照包含額外讀取行為，僅靠遮罩的兩窗皆未成功。
+
+- 239 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
+- kswapd-bg-lfu-two 失敗序列 `92f61edbfc62a3d444960267d3985c74a1a5812c4cc1d6ca4229c64ae19d142b`
+- kswapd-bg-lru-two 失敗序列 `cdd873fc5d1d64913fe9697b7bb742c91288ab340964fec4e6ee0a06dbc985cd`
+
+- 240 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
+- kswapd-bg-lfu-two-warm 符合序列 `f410f7fbfc49d986e8f68b317fa54571663539e645b56b6bfcb67f12a5da76ec`
+- kswapd-bg-lru-two-warm 符合序列 `e362253e907f6007b2f9fb8fa22eac1166624e5c683e2520e57cf5959c1f38d1`

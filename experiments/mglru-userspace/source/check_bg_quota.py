@@ -1,6 +1,6 @@
 """Attribute one global reclaim wave to the target and its single working ticket."""
 from check_mix import PAGE, STATE, VM, tagged
-from check_quota_daemon import HISTORY, LIVE, JOINT, KEEP, LOG, LONG, PAIRED, verify_daemon
+from check_quota_daemon import HISTORY, LIVE, TWO, JOINT, KEEP, LOG, LONG, PAIRED, verify_daemon
 from check_repeat import check, fields
 
 
@@ -40,11 +40,11 @@ def expired_reuse(t, c2, z, final):
     print("expired retry", retry)
 
 
-def read_probes(take, ids, saved):
+def read_probes(take, ids, saved, two=False):
     previous = None
-    for idx in (min(ids), max(ids)):
+    for idx in (sorted(set(ids)) if two else (min(ids), max(ids))):
         m = fields(take("MIX_PROBE "), "index hit ios0 ios1 sectors0 sectors1")
-        hit = int(idx == saved)
+        hit = int(idx in saved)
         check((m["index"], m["hit"]) == (idx, hit) and
               m["ios1"] - m["ios0"] == 1 - hit and
               m["sectors1"] - m["sectors0"] == (1 - hit) * (PAGE // 512), m)
@@ -61,17 +61,19 @@ def verify_bg(take, suite):
     probe = suite in ("kswapd-bg-probe-low", "kswapd-bg-probe-high")
     flip = suite in ("kswapd-bg-lfu-flip", "kswapd-bg-lru-flip")
     history_guard = suite == "kswapd-bg-historyguard"
-    recorded = history_guard or flip or suite[7:] in HISTORY
+    warm = suite in ("kswapd-bg-lfu-two-warm", "kswapd-bg-lru-two-warm")
+    recorded = warm or history_guard or flip or suite[7:] in HISTORY
     one = recorded or probe or suite in ("kswapd-bg-keep-low-one", "kswapd-bg-keep-high-one")
     policy = "bg-reuse-audit" if audit else "bg-reuse-new" if expiry else suite[7:]
     if history_guard:
         policy = "bg-lfu-live"
-    elif flip:
+    elif flip or warm:
         policy = policy[:-5]
     elif probe:
         policy = policy.replace("probe", "keep")
     elif one and not recorded:
         policy = policy[:-4]
+    two = policy in TWO
     keep = policy in KEEP + JOINT
     paired = policy in PAIRED
     span = paired or suite.startswith("kswapd-bg-span")
@@ -113,6 +115,8 @@ def verify_bg(take, suite):
                   f"MIX_SPAN final={n} index={n-1} queued=1", suite)
         if recorded:
             events = [5120, 4096, 5120, 5120, 5120, 4096] if flip else [4096, 5120, 4096, 4096, 4096, 5120]
+            if two:
+                events = [4096, 4608, 4096, 4608, 5120, 5632]
             trace = "MIX_HISTORY ids=" + ",".join(map(str, events))
             if policy not in LIVE:
                 check(take("MIX_HISTORY ") == trace, suite)
@@ -121,6 +125,12 @@ def verify_bg(take, suite):
             check(knob["before"] > 0 and knob["active"] == 0, knob)
         if keep:
             before = resident(take, 0)
+        if warm:
+            warmup = fields(take("MIX_WARM "), "index reads ios sectors active inactive")
+            index = 4608 if policy == TWO[0] else 5632
+            check(warmup["index"] == index and warmup["reads"] == 3 and
+                  not warmup["ios"] and not warmup["sectors"], warmup)
+            print("warm", warmup)
         guard_seq = g["seq_anon"] + 16
         if history_guard:
             for i, error in enumerate((11, 22, 22)):
@@ -162,7 +172,7 @@ def verify_bg(take, suite):
             if paired:
                 expected[0] = 3584 if policy in LONG else 2560
             if paired or keep:
-                expected[1] -= 1
+                expected[1] -= 2 if two else 1
             check(fresh[1]["file"]["selected"] == expected[1], suite)
         for t in fresh[:1] if carry else fresh:
             check(not t["count"] and not t["tail"]["calls"] and
@@ -185,24 +195,30 @@ def verify_bg(take, suite):
                 check(take("MIX_CLUSTER ") == f"MIX_CLUSTER active=0 restored={knob['before']}", suite)
             ids = fresh[1]["offsets"]
             if policy in JOINT:
-                saved = fresh[1]["saved"]
+                saved = fresh[1]["retained"]
                 if recorded:
                     lfu = policy.startswith("bg-lfu")
                     initial = events
                     if policy in LIVE:
                         initial = events[:2 if lfu else 1]
-                        check(fresh[0]["saved"] != saved, suite)
+                        check(fresh[0]["retained"] != saved, suite)
                     check([t["history"] for t in fresh] == [initial, events], suite)
                     check(all(set(events) <= set(t["offsets"]) for t in fresh), suite)
-                    check(saved == (events[0] if lfu else events[-1]), suite)
+                    if two:
+                        check(saved == set(events[:2] if lfu else events[-2:]), suite)
+                    else:
+                        check(saved == {events[0] if lfu else events[-1]}, suite)
             else:
-                saved = ids[0 if suite.endswith("-first") else -1]
+                saved = {ids[0 if suite.endswith("-first") else -1]}
             check(len(before) == z["resident"] and len(after) == final["resident"], suite)
             check(all(set(u["offsets"]) <= before for u in fresh), suite)
-            check(after == (before - set(ids)) | {saved} and final["inactive_file"] == PAGE, saved)
+            if warm:
+                check(final["active_file"] == z["active_file"] + PAGE and
+                      warmup["index"] == fresh[1]["saved"], warmup)
+            check(after == (before - set(ids)) | saved and final["inactive_file"] == (len(saved) - int(warm)) * PAGE, saved)
             check(fresh[1]["file"]["queued"] == 0 and (paired or not fresh[1]["stop"]["reason"]), suite)
             if probe or recorded:
-                read_probes(take, events if recorded else ids, saved)
+                read_probes(take, events if recorded else ids, saved, two)
             print("kept offset", saved, "first", ids[0], "last", ids[-1], "removed", len(before-after))
         if carry:
             t = fresh[1]
@@ -225,7 +241,7 @@ def verify_bg(take, suite):
                     check(taken[0] > 0 and taken[2:] == [0, 0] and
                           t["anon"]["selected"] == expected[0] + t.get("reuse", {}).get("selected", 0), taken)
                     check(taken[1] == expected[1] == z["resident"] - final["resident"], taken)
-                    check(final["inactive_file"] == PAGE and t["file"]["queued"] == 0, final)
+                    check(final["inactive_file"] == (2 if two and not warm else 1) * PAGE and t["file"]["queued"] == 0, final)
                     split = next((i for i, r in enumerate(rows) if r["taken_anon"]), 0)
                     check(split and all(r["taken_file"] for r in rows[:split]) and
                           all(r["taken_anon"] for r in rows[split:]), split)

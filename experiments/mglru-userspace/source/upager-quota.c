@@ -19,12 +19,12 @@
 enum policy {
 	ANON, FILE_FIRST, BALANCED, PLAN_ANON, PLAN_FILE, PLAN_BALANCED, PLAN_ONLY,
 	WIDE_ANON, WIDE_FILE, WIDE_BALANCED, TRI_FULL, TRI_HALF, TRI_EARLY, TRI_LIGHT, TRI_TRIM, TRI_SLIM,
-	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, BG_WIDE, PROACTIVE_HALF, BG_DEEP, PROACTIVE_AA_FULL, PROACTIVE_AA_75, BG_RESERVE, BG_ALT, BG_COMPACT, BG_TRIM, BG_FILE, BG_SPAN, BG_SPAN_HALF, BG_SPAN_CAP, BG_SPAN_FIRST, BG_SPAN_LAST, BG_PAIR, BG_LONG, BG_LOG, BG_REUSE, BG_REUSE_ZERO, BG_REUSE_NEW, BG_REUSE_AUDIT, BG_ORDER_CACHE, BG_ORDER_WRITE, BG_WATCH_CACHE, BG_WATCH_WRITE, BG_WATCH_SPLIT, BG_KEEP_LOW, BG_KEEP_HIGH, BG_LFU, BG_LRU, BG_LFU_LIVE, BG_LRU_LIVE, POLICY_COUNT
+	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, BG_WIDE, PROACTIVE_HALF, BG_DEEP, PROACTIVE_AA_FULL, PROACTIVE_AA_75, BG_RESERVE, BG_ALT, BG_COMPACT, BG_TRIM, BG_FILE, BG_SPAN, BG_SPAN_HALF, BG_SPAN_CAP, BG_SPAN_FIRST, BG_SPAN_LAST, BG_PAIR, BG_LONG, BG_LOG, BG_REUSE, BG_REUSE_ZERO, BG_REUSE_NEW, BG_REUSE_AUDIT, BG_ORDER_CACHE, BG_ORDER_WRITE, BG_WATCH_CACHE, BG_WATCH_WRITE, BG_WATCH_SPLIT, BG_KEEP_LOW, BG_KEEP_HIGH, BG_LFU, BG_LRU, BG_LFU_LIVE, BG_LRU_LIVE, BG_LFU_TWO, BG_LRU_TWO, POLICY_COUNT
 };
 static const char *const policies[] = {
 	"anon", "file", "balanced", "plan-anon", "plan-file", "plan-balanced", "plan-only",
 	"wide-anon", "wide-file", "wide-balanced", "tri-full", "tri-half", "tri-early", "tri-light", "tri-trim", "tri-slim",
-	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75", "bg-reserve", "bg-alt", "bg-compact", "bg-trim", "bg-file", "bg-span", "bg-span-half", "bg-span-cap", "bg-span-first", "bg-span-last", "bg-pair", "bg-long", "bg-log", "bg-reuse", "bg-reuse-zero", "bg-reuse-new", "bg-reuse-audit", "bg-order-cache", "bg-order-write", "bg-watch-cache", "bg-watch-write", "bg-watch-split", "bg-keep-low", "bg-keep-high", "bg-lfu", "bg-lru", "bg-lfu-live", "bg-lru-live"
+	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75", "bg-reserve", "bg-alt", "bg-compact", "bg-trim", "bg-file", "bg-span", "bg-span-half", "bg-span-cap", "bg-span-first", "bg-span-last", "bg-pair", "bg-long", "bg-log", "bg-reuse", "bg-reuse-zero", "bg-reuse-new", "bg-reuse-audit", "bg-order-cache", "bg-order-write", "bg-watch-cache", "bg-watch-write", "bg-watch-split", "bg-keep-low", "bg-keep-high", "bg-lfu", "bg-lru", "bg-lfu-live", "bg-lru-live", "bg-lfu-two", "bg-lru-two"
 };
 static const char *const names[] = {"anon", "file", "active", "active_anon"};
 
@@ -121,9 +121,14 @@ static int update_history(int fd)
 	return append_history(line, history_len);
 }
 
+static int two_mode(enum policy p)
+{
+	return p == BG_LFU_TWO || p == BG_LRU_TWO;
+}
+
 static int history_mode(enum policy p)
 {
-	return p == BG_LFU || p == BG_LRU || live_mode(p);
+	return p == BG_LFU || p == BG_LRU || live_mode(p) || two_mode(p);
 }
 
 static unsigned history_score(uint64_t index, enum policy p)
@@ -135,7 +140,7 @@ static unsigned history_score(uint64_t index, enum policy p)
 			count++;
 			last = i + 1;
 		}
-	return (p == BG_LFU || p == BG_LFU_LIVE ? count * 33 : 0) + last;
+	return (p == BG_LFU || p == BG_LFU_LIVE || p == BG_LFU_TWO ? count * 33 : 0) + last;
 }
 
 static void report_history(uint64_t gen)
@@ -779,27 +784,40 @@ static void refresh_log(uint64_t gen, uint64_t errors[3])
 	errors[0] = errors[1] = errors[2] = 0;
 }
 
-/* Preserve one page. Frequency ties use the last access, unseen pages
+/* Preserve the highest ranked page(s). Frequency ties use the last access, unseen pages
  * tie in offer order. The mapping defines the coordinate system. */
-static void keep_offset(const struct up_batch_offer *offers, const struct reply *r,
+static void keep_best(const struct up_batch_offer *offers, const struct reply *r,
 			const uint64_t ids[UP_SPAN_WINDOWS][512], enum policy p)
 {
 	unsigned best = 0, slot = 0, score = 0;
+	int found = 0;
 
 	for (unsigned w = 0; w < UP_SPAN_WINDOWS; w++)
 		for (unsigned i = 0; i < offers[r->windows + w].count; i++) {
 			unsigned rank = history_mode(p) ? history_score(ids[w][i], p) : 0;
 
-			if (history_mode(p) ? rank > score :
+			if (!(r->masks[r->windows + w].mask[i / 64] & (UINT64_C(1) << (i % 64))))
+				continue;
+			if (!found || (history_mode(p) ? rank > score :
 			    p == BG_KEEP_LOW ? ids[w][i] < ids[best][slot] :
-					       ids[w][i] > ids[best][slot]) {
+					       ids[w][i] > ids[best][slot])) {
+				found = 1;
 				best = w;
 				slot = i;
 				score = rank;
 			}
 		}
+	if (found)
+		r->masks[r->windows + best].mask[slot / 64] &= ~(UINT64_C(1) << (slot % 64));
+}
+
+static void keep_offset(const struct up_batch_offer *offers, const struct reply *r,
+			const uint64_t ids[UP_SPAN_WINDOWS][512], enum policy p)
+{
 	r->masks[r->windows].mask[0] |= 1;
-	r->masks[r->windows + best].mask[slot / 64] &= ~(UINT64_C(1) << (slot % 64));
+	keep_best(offers, r, ids, p);
+	if (two_mode(p))
+		keep_best(offers, r, ids, p);
 }
 
 static int log_offsets(const struct up_batch_offer *offers, const struct reply *reply,
@@ -1149,7 +1167,7 @@ int main(int argc, char **argv)
 	    (refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only)] [--mapping PATH (file retention)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only)] [--mapping PATH (file retention)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

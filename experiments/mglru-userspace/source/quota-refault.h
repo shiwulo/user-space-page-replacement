@@ -15,7 +15,7 @@ static struct read_totals read_disk_totals(void)
 	return t;
 }
 
-static void probe_extremes(unsigned char *file, int low, int recorded)
+static void probe_extremes(unsigned char *file, int low, int recorded, int two)
 {
 	unsigned bound[2] = { PAGES, 0 };
 	const char prefix[] = "QD_INDEX gen=2 ";
@@ -51,10 +51,11 @@ static void probe_extremes(unsigned char *file, int low, int recorded)
 		bound[1] = 5120;
 	}
 	/* Fixed read order across both arms. Only the retention choice changes. */
-	for (unsigned i = 0; i < 2; i++) {
-		unsigned off = bound[i] * PAGE;
+	for (unsigned i = 0; i < (two ? 4 : 2); i++) {
+		unsigned index = two ? 4096 + i * 512 : bound[i];
+		unsigned off = index * PAGE;
 		unsigned char vec = 0;
-		int hit = (i == 0) == low;
+		int hit = (i < (two ? 2 : 1)) == low;
 
 		check(!mincore(file + off, PAGE, &vec) && (vec & 1) == hit, "pre-probe residency");
 		struct read_totals a = read_disk_totals();
@@ -64,7 +65,7 @@ static void probe_extremes(unsigned char *file, int low, int recorded)
 		struct read_totals b = read_disk_totals();
 
 		printf("MIX_PROBE index=%u hit=%u ios0=%lu ios1=%lu sectors0=%lu sectors1=%lu\n",
-		       bound[i], hit, a.ios, b.ios, a.sectors, b.sectors);
+		       index, hit, a.ios, b.ios, a.sectors, b.sectors);
 		check(b.ios == a.ios + !hit && b.sectors == a.sectors + (hit ? 0 : PAGE / 512),
 		      "probe read accounting");
 		check(!mincore(file + off, PAGE, &vec) && (vec & 1), "post-probe residency");

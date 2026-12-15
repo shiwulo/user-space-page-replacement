@@ -53,7 +53,8 @@ static pid_t launch_at(const char *policy, int single, int nid, const char *path
 			      "--history-fd", arg, "--single-wave", NULL);
 			_exit(127);
 		}
-		if (!strcmp(policy, "bg-lfu") || !strcmp(policy, "bg-lru")) {
+		if (!strcmp(policy, "bg-lfu") || !strcmp(policy, "bg-lru") ||
+		    !strcmp(policy, "bg-lfu-two") || !strcmp(policy, "bg-lru-two")) {
 			execl("/bin/upager-quota", "upager-quota", "--cgroup", group, "--policy", policy,
 			      "--mapping", "/dev/vdb", "--history", quota_history, "--single-wave", NULL);
 			_exit(127);
