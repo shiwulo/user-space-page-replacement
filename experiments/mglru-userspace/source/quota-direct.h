@@ -301,6 +301,8 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 			usleep(150000);
 		region_launch = region_fds[i];
 		if (restart_pool && i != full) {
+			if (inherit_heat)
+				check(!pipe2(heat_pipe, O_CLOEXEC | O_NONBLOCK), "heat pipe");
 			follow.saved_region = fcntl(region_launch, F_DUPFD_CLOEXEC, 3);
 			check(follow.saved_region >= 0, "preserve authorized region");
 		}
@@ -324,6 +326,8 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 				      mode >= SCOPE_DIRECT_BITMAP && (both_readers || i == full) ? "--direct-bitmap" :
 				      mode == SCOPE_DIRECT_STRIDE && i == full ? "--direct-stride" :
 				      mode >= SCOPE_DIRECT_AUDIT ? "--direct-audit" : "--direct-scope");
+		if (inherit_heat && i != full)
+			check(!close(heat_pipe[1]), "close heat writer");
 		if (renew && !rearm)
 			check(!close(epoch_fd), "parent close epoch");
 		if (use_region)

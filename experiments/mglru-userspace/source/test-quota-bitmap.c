@@ -46,6 +46,51 @@ int mock_indices(int fd, unsigned long cmd, ...)
 	return 0;
 }
 
+static void test_heat(void)
+{
+	int p[2];
+
+	memset(previous_anon, 0, sizeof(previous_anon));
+	memset(older_anon, 0, sizeof(older_anon));
+	memset(previous_file, 0, sizeof(previous_file));
+	memset(older_file, 0, sizeof(older_file));
+	memset(young_masks, 0, sizeof(young_masks));
+	memset(exclusions, 0, sizeof(exclusions));
+	save_heat = 3;
+	region_ids[0][0] = 8191;
+	for (unsigned i = 0; i < 4; i++) {
+		exclusions[2047] = 1U << i;
+		young_masks[0][0] = i == 1;
+		remember_window();
+	}
+	assert(last_three.file[2047] == 14 && last_three.anon[1023] == 128);
+	save_heat = -1;
+	for (unsigned i = 0; i < 7; i++) {
+		assert(!pipe2(p, O_CLOEXEC | O_NONBLOCK));
+		assert(valid_pipe_end(p[1], O_WRONLY) && !valid_pipe_end(p[0], O_WRONLY));
+		if (i == 0)
+			assert(write(p[1], "x", 1) == 1);
+		else if (i == 1) {
+			last_three.version = 2;
+			assert(write(p[1], &last_three, sizeof(last_three)) == sizeof(last_three));
+		} else {
+			assert(!transfer_heat(p[1], 0, 1, 997));
+			if (i == 2)
+				assert(write(p[1], "x", 1) == 1);
+		}
+		if (i != 3)
+			assert(!close(p[1]));
+		use_older = 0;
+		assert(transfer_heat(p[0], 1, i == 4 ? 0 : 1, i == 5 ? 998 : 997) ==
+		       (i == 6 ? 0 : EINVAL));
+		assert(use_older == (i == 6));
+		assert(!close(p[0]));
+		if (i == 3)
+			assert(!close(p[1]));
+	}
+	assert(older_file[2047] == 14 && older_anon[1023] == 128);
+}
+
 int main(void)
 {
 	struct up_batch_offer q[16] = {};
@@ -230,5 +275,6 @@ int main(void)
 	assert(r.masks[0].mask[7] == (UINT64_C(3) << 62));
 	assert(!close(fd) && !unlink(name));
 	assert(read_exclusions(name) == ENOENT);
+	test_heat();
 	return 0;
 }

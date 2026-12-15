@@ -179,7 +179,7 @@ static void pair_sample(enum policy policy, unsigned gen)
 				unsigned prior = history_len;
 
 				assert(!pipe2(f, O_NONBLOCK | O_CLOEXEC));
-				assert(valid_pipe(f[0]) && !valid_pipe(f[1]));
+				assert(valid_pipe_end(f[0], O_RDONLY) && !valid_pipe_end(f[1], O_RDONLY));
 				assert(update_history(f[0]) == EAGAIN);
 				assert(write(f[1], "1,2", 3) == 3 && update_history(f[0]) == EINVAL);
 				assert(write(f[1], "1\0\n", 3) == 3 && update_history(f[0]) == EINVAL);

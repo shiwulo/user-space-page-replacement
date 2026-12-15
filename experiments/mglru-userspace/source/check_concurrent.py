@@ -144,7 +144,8 @@ def verify_concurrent(take, suite):
     miss_probe = no_extra or suite in ("qd-direct-miss0", "qd-direct-miss1")
     flush_epoch = suite in ("qd-direct-flush0", "qd-direct-flush1")
     rebind = suite[:-1] == "qd-direct-rebind"
-    initial = suite[:-1] == "qd-direct-initial"
+    inherit = suite[:-1] == "qd-direct-inherit"
+    initial = inherit or suite[:-1] == "qd-direct-initial"
     pressure_pages = 256 if initial else 48
     resume = initial or suite[:-1] == "qd-direct-resume"
     restart = resume or suite[:-1] == "qd-direct-restart"
@@ -336,6 +337,8 @@ def verify_concurrent(take, suite):
         final_absent = read_transitions(take, side, "ABSENT", 0)
         check(third_touch["side"] == side and third_touch["stride"] == 0 and third_touch["reads"] == 48 and
               third_touch["lost"] == len(final_absent & history(side, 48)), third_touch)
+        if inherit:
+            check(not third_touch["lost"], "recent file losses after heat transfer")
         v3, final = snapshot(take, 4, direct=True, charge=True, nodes=True)
         check(final[high] == end[high], "peer changed during replacement pressure")
     seq, used, slots = [], [], []
@@ -353,6 +356,8 @@ def verify_concurrent(take, suite):
                              volume=(100 if side == high else 75) if volume else 0,
                              stride=side if side in absent else None, bitmap="both" if both else bitmap)
         check(len(gens) == 2 + shift + renewal, suite)
+        if inherit and side != high:
+            inherited = tuple(set.union(*(g["heat"][k] for g in gens[-3:])) for k in range(2))
         seq.extend(g["seq_anon"] for g in gens)
         if renewal:
             next_ticket = gens.pop()
@@ -473,6 +478,7 @@ def verify_concurrent(take, suite):
                              single_try=True, reset_refs=True, rearm=True, keep_window=True, pooled=True,
                              dense=True, watch_pool=True, choice=True, normal=True, feedback=True,
                              extend=True, late_ref=True, rise=True, actions=True, restart=True, trim_initial=initial,
+                             inherited=inherited if inherit else None,
                              renewed=state, stride=side, bitmap="both", meter=True, trace_try=True, reserve=True)
         check(len(rows) == 1, "replacement generation count")
         r = rows[0]
@@ -559,7 +565,7 @@ def verify_concurrent(take, suite):
                 if revisit and phase:
                     returned_anon = len({p for p in anon_delta[side] & anon_history(side, 3) if p < 3072})
                     returned_file = len(absent[side] & history(side, 48 if side == high else 192))
-                    if extend and not (resume and side != high):
+                    if extend and (inherit or not resume or side == high):
                         check(not returned_anon and not returned_file, "third generation faults")
                 check((r["phase"], r["side"]) == (phase, side) and
                       r["present"] == (8192 if phase >= last-1 else base["present"] + returned_anon) and

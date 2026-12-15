@@ -75,7 +75,16 @@ static pid_t launch_at(const char *policy, int single, int nid, const char *path
 			check(!fcntl(region_launch, F_SETFD, 0), "inherit region");
 			snprintf(arg, sizeof(arg), "%d", region_launch);
 			if (sample_file) {
-				char epoch[24];
+				char epoch[24], heat[24];
+				int load = !strcmp(selector, "--volume-start");
+				int pass = inherit_heat && nid != touch_side;
+
+				if (pass) {
+					int fd = heat_pipe[!load];
+
+					check(!fcntl(fd, F_SETFD, 0), "inherit heat pipe");
+					snprintf(heat, sizeof(heat), "%d", fd);
+				}
 
 				if (renew && !rearm) {
 					check(!fcntl(epoch_fd, F_SETFD, 0), "inherit worker epoch");
@@ -90,7 +99,8 @@ static pid_t launch_at(const char *policy, int single, int nid, const char *path
 				      extend_history ? "feedback-history" : second_wave ? "feedback" : use_adaptive ? "adaptive" : normal_policy ? "file-first" : "1",
 				      late_ref ? "--file-refs" : NULL, rise_file ?
 				      (track_actions ? "promote" : "promote-test") : "1",
-				      track_actions ? "--file-actions" : NULL, "1", NULL);
+				      track_actions ? "--file-actions" : NULL, "1",
+				      pass ? (load ? "--load-heat" : "--save-heat") : NULL, heat, NULL);
 				_exit(127);
 			}
 			execl("/bin/upager-quota", "upager-quota", "--cgroup", group, "--policy", policy,

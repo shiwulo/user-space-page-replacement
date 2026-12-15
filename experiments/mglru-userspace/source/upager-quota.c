@@ -103,13 +103,13 @@ static int live_mode(enum policy p)
 	return p == BG_LFU_LIVE || p == BG_LRU_LIVE;
 }
 
-static int valid_pipe(int fd)
+static int valid_pipe_end(int fd, int mode)
 {
 	struct stat st;
 	int flags = fcntl(fd, F_GETFL);
 
 	return fd > 2 && flags >= 0 && (flags & O_NONBLOCK) &&
-	       (flags & O_ACCMODE) == O_RDONLY && !fstat(fd, &st) && S_ISFIFO(st.st_mode);
+	       (flags & O_ACCMODE) == mode && !fstat(fd, &st) && S_ISFIFO(st.st_mode);
 }
 
 /* One atomic line before the second decision. Never wait for a producer. */
@@ -1146,9 +1146,48 @@ static int anon_bank = -1, recent_bank, observe_bank, retain_bank;
 static unsigned char previous_anon[1024], older_anon[1024];
 static unsigned char exclusions[4096];
 
+/* A private, single-use pipe between sequential owners of the same region.
+ * Only mapping offsets cross the handoff. Never import a kernel ticket.
+ */
+static int save_heat = -1, load_heat = -1;
+struct heat_sample {
+	uint32_t version, node;
+	uint64_t group;
+	unsigned char file[2048], anon[1024];
+};
+_Static_assert(sizeof(struct heat_sample) <= PIPE_BUF, "atomic heat transfer");
+static struct heat_sample last_three;
+
+static int transfer_heat(int fd, int load, int nid, uint64_t group)
+{
+	struct heat_sample data;
+	unsigned char extra;
+
+	if (load) {
+		if (read(fd, &data, sizeof(data)) != sizeof(data) ||
+		    read(fd, &extra, 1) != 0 || data.version != 1 ||
+		    data.node != (unsigned)nid || data.group != group)
+			return EINVAL;
+		memcpy(older_file, data.file, sizeof(older_file));
+		memcpy(older_anon, data.anon, sizeof(older_anon));
+		use_older = 1;
+	} else {
+		last_three.version = 1;
+		last_three.node = nid;
+		last_three.group = group;
+		if (write(fd, &last_three, sizeof(last_three)) != sizeof(last_three))
+			return EIO;
+	}
+	return 0;
+}
+
 /* Keep observations by mapping offset, independent of ticket order. */
 static void remember_window(void)
 {
+	if (save_heat >= 0) {
+		memcpy(last_three.file, older_file, sizeof(older_file));
+		memcpy(last_three.anon, older_anon, sizeof(older_anon));
+	}
 	memcpy(older_file, previous_file, sizeof(older_file));
 	memcpy(older_anon, previous_anon, sizeof(older_anon));
 	memcpy(previous_file, exclusions, sizeof(previous_file));
@@ -1160,6 +1199,12 @@ static void remember_window(void)
 			if (young_masks[k][j/64] & (UINT64_C(1) << (j%64)))
 				previous_anon[page/8] |= 1U << (page%8);
 		}
+	if (save_heat >= 0) {
+		for (unsigned i = 0; i < sizeof(previous_file); i++)
+			last_three.file[i] |= previous_file[i] | older_file[i];
+		for (unsigned i = 0; i < sizeof(previous_anon); i++)
+			last_three.anon[i] |= previous_anon[i] | older_anon[i];
+	}
 }
 
 /* The oldest observations are a preference. Fill any shortfall
@@ -1372,7 +1417,12 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 	unsigned prior_marked = 0, prior_reclaimed = 0;
 	int64_t next = 0;
 	enum event why;
+	struct stat group = {};
 
+	if ((save_heat >= 0 || load_heat >= 0) && fstat(cg, &group))
+		return errno;
+	if (load_heat >= 0 && transfer_heat(load_heat, 1, nid, group.st_ino))
+		return EINVAL;
 	for (;;) {
 		struct up_batch_offer q[16];
 		union wire_reply buf;
@@ -1891,6 +1941,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			next += 50;
 		}
 	}
+	if (save_heat >= 0 && (!gen || transfer_heat(save_heat, 0, nid, group.st_ino)))
+		return EIO;
 	if (refresh)
 		refresh_log(0, errors);
 	printf("QD_STOP staged=%" PRIu64 " retired=%" PRIu64 " retries=%" PRIu64 "\n",
@@ -1933,7 +1985,7 @@ int main(int argc, char **argv)
 			path = argv[i + 1];
 		else if (!strcmp(argv[i], "--history-fd") && history_fd < 0) {
 			history_fd = parse_node(argv[i + 1]);
-			if (!valid_pipe(history_fd))
+			if (!valid_pipe_end(history_fd, O_RDONLY))
 				break;
 		} else if (!strcmp(argv[i], "--history") && !events)
 			events = argv[i + 1];
@@ -1984,6 +2036,14 @@ int main(int argc, char **argv)
 			range_epoch = pooled ? 2 : argv[i+1][0] - '0';
 		} else if (!strcmp(argv[i], "--flush-epoch") && !flush_epoch && !strcmp(argv[i+1], "1")) {
 			flush_epoch = 1;
+		} else if (!strcmp(argv[i], "--save-heat") && save_heat < 0) {
+			save_heat = parse_node(argv[i+1]);
+			if (!valid_pipe_end(save_heat, O_WRONLY))
+				return 2;
+		} else if (!strcmp(argv[i], "--load-heat") && load_heat < 0) {
+			load_heat = parse_node(argv[i+1]);
+			if (!valid_pipe_end(load_heat, O_RDONLY))
+				return 2;
 		} else if (!strcmp(argv[i], "--epoch-fd") && epoch_fd < 0) {
 			epoch_fd = parse_node(argv[i+1]);
 			if (!valid_epoch_fd(epoch_fd))
@@ -2038,6 +2098,9 @@ int main(int argc, char **argv)
 			break;
 		}
 	}
+	if ((save_heat >= 0 && (!pool_policy || strcmp(pool_policy, "feedback-history"))) ||
+	    (load_heat >= 0 && (!pool_policy || strcmp(pool_policy, "feedback-start"))))
+		return 2;
 	if (file_refs > 1 && (!pool_policy || (strcmp(pool_policy, "feedback") &&
 					       strcmp(pool_policy, "feedback-history") &&
 					       strcmp(pool_policy, "feedback-start"))))
@@ -2071,7 +2134,7 @@ int main(int argc, char **argv)
 	    (refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (scope >= 3 ? (p != TAIL_HALF && p != TAIL_FULL) : nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only) | --direct-scope N | --direct-audit N | --direct-long N (requires bitmap) (tail policies only)] [--mapping PATH (file retention)] [--region-fd FD (requires mapped)] [--sample-file 1 --sample-young 1 --lock-tries 0 --range-epoch 2 --pool-policy adaptive|file-first|feedback|feedback-history|feedback-start] [--file-refs 1|promote (promote requires feedback, feedback-history or feedback-start)] [--file-actions 1 (requires file-refs)] [--anon-bank or --recent-bank 0|1 (requires region fd and 4096-byte bitmap)] [--age auto|mapped (requires tail-half and automatic scan)] [--scan-percent 50..100|auto (auto requires --anon-percent auto)] [--anon-percent auto|1..99 (direct-long only)] [--avoid-every N | --avoid-bitmap PATH (direct audit)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)] [--retry-clock | --retry-pair | --retry-mirror]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only) | --direct-scope N | --direct-audit N | --direct-long N (requires bitmap) (tail policies only)] [--mapping PATH (file retention)] [--region-fd FD (requires mapped)] [--sample-file 1 --sample-young 1 --lock-tries 0 --range-epoch 2 --pool-policy adaptive|file-first|feedback|feedback-history|feedback-start] [--save-heat FD | --load-heat FD] [--file-refs 1|promote (promote requires feedback, feedback-history or feedback-start)] [--file-actions 1 (requires file-refs)] [--anon-bank or --recent-bank 0|1 (requires region fd and 4096-byte bitmap)] [--age auto|mapped (requires tail-half and automatic scan)] [--scan-percent 50..100|auto (auto requires --anon-percent auto)] [--anon-percent auto|1..99 (direct-long only)] [--avoid-every N | --avoid-bitmap PATH (direct audit)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)] [--retry-clock | --retry-pair | --retry-mirror]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

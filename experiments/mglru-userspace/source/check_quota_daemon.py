@@ -181,7 +181,7 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False, single_try=False, reset_refs=False, renew=False, flush_epoch=False, rearm=False, keep_window=False, pooled=False, dense=False, watch_pool=False, choice=False, normal=False, feedback=False, extend=False, tight=False, late_ref=False, rise=False, actions=False, restart=False, renewed=None, trim_initial=False):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False, single_try=False, reset_refs=False, renew=False, flush_epoch=False, rearm=False, keep_window=False, pooled=False, dense=False, watch_pool=False, choice=False, normal=False, feedback=False, extend=False, tight=False, late_ref=False, rise=False, actions=False, restart=False, renewed=None, trim_initial=False, inherited=None):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     older_file, older_anon = set(), set()
@@ -210,6 +210,8 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
         check(high in (0, 1) and stride in (0, 1) and long_direct and bitmap == "both", high)
     conserve = False
     retries = 0
+    if inherited:
+        older_file, older_anon = inherited
     while True:
         line = take("QD_")
         if refresh:
@@ -378,7 +380,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             if extend:
                 last_file, last_anon = prior_file.copy(), prior_anon.copy()
             fifo = read_stride(take, gen, stride, stride_masks, bitmap, phase_high if high is not None else None, mapped, protect and not sample, sample_file, delta_file, previous_file, prior_file, dense, renewed if restart or gen == 5 else None,
-                               older_file if extend and prev else None)
+                               older_file if extend and (prev or (inherited and gen == 1)) else None)
             if mapped:
                 fifo, marked, active_fifo = fifo
             elif high is not None:
@@ -386,7 +388,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
         if region:
             from check_stride import read_region
             anon_queues = read_region(take, gen, region_masks, stride if protect else None, recent, observe, sample, reset_refs, prior_anon, pooled, dense, renewed if restart or gen == 5 else None,
-                                      older_anon if extend and prev else None, tight)
+                                      older_anon if extend and (prev or (inherited and gen == 1)) else None, tight)
             if extend:
                 older_file, older_anon = last_file, last_anon
         if pooled and gen == 1:
@@ -404,7 +406,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
         if high is not None:
             check(take("QD_HEAT ") == f"QD_HEAT gen={gen} marked={marked}", marked)
             if extend:
-                check(take("QD_EXTEND ") == f"QD_EXTEND gen={gen} extra={int(bool(prev))}", gen)
+                check(take("QD_EXTEND ") == f"QD_EXTEND gen={gen} extra={int(bool(prev or (inherited and gen == 1)))}", gen)
             if feedback:
                 check(take("QD_FEEDBACK ") ==
                       f"QD_FEEDBACK gen={gen} prior_marked={prior_marked} prior_file={prev}", gen)
@@ -587,6 +589,8 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                 check(refs == dict(gen=gen, locked=0, indeterminate=0, positive=expected)
                       and entry["paths"]["referenced"] == entry["paths"]["kept"] == expected,
                       refs)
+        if extend:
+            entry["heat"] = prior_file.copy(), prior_anon.copy()
         result.append(entry)
 
 
