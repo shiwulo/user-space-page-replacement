@@ -12,8 +12,8 @@
  * - Reconstructs struct up_mglru_epoch across full and delta REFRESH batches,
  *   and maintains an O(1) page-aligned physical-address -> relative slot table
  *   solely for currently ELIGIBLE slots (never logs or prints PA/PFN/VA).
- * - Supports both synchronous UP_RING_ENTER and asynchronous one-shot
- *   UP_RING_ARM / UP_RING_CANCEL for owner memory.max charge reclaim.
+ * - Supports synchronous UP_RING_ENTER / UP_RING_DRAIN and asynchronous
+ *   one-shot UP_RING_ARM / UP_RING_ARM_SWAP / UP_RING_ARM_BG / UP_RING_CANCEL.
  */
 #ifndef UPAGER_RING_H
 #define UPAGER_RING_H
@@ -39,6 +39,9 @@ struct up_ring_ops {
 	int (*arm)(void *priv);
 	int (*cancel)(void *priv);
 	void *priv;
+	int (*arm_swap)(void *priv);
+	int (*arm_bg)(void *priv);
+	int (*drain)(void *priv);
 };
 
 struct up_ring_stats {
@@ -48,6 +51,7 @@ struct up_ring_stats {
 	uint64_t enters, done_ok, done_err;
 	uint64_t empty_wakeups, overflows, revokes, proto_errors;
 	uint64_t arms, cancels, armed_busy_rejects;
+	uint64_t arm_swaps, arm_bgs, drains;
 };
 
 struct up_ring_client;
@@ -132,6 +136,32 @@ int up_ring_apply(struct up_ring_client *r, const struct up_mglru_apply *req,
  * armed (only poll_armed / cancel are allowed until DONE is consumed).
  * On failure, cleans up the unconsumed SQ entry via RESYNC and returns -errno. */
 int up_ring_arm(struct up_ring_client *r, const struct up_mglru_apply *req);
+
+/* Stage one homogeneous anon-only up_mglru_apply (slots 0..8191) into SQ and
+ * issue UP_RING_ARM_SWAP(0) for owner memory.max anonymous swap reclaim.
+ * Unlocks a one-shot UP_RING_DRAIN window when DONE completes with status == 0
+ * and (DONE.pageout & ~DONE.reclaimed) != 0. */
+int up_ring_arm_swap(struct up_ring_client *r, const struct up_mglru_apply *req);
+
+/* Stage one homogeneous file-only up_mglru_apply (slots 8192..16383) into SQ
+ * and issue UP_RING_ARM_BG(0) for background kswapd inactive-file reclaim. */
+int up_ring_arm_bg(struct up_ring_client *r, const struct up_mglru_apply *req);
+
+/* True right after an UP_RING_ARM_SWAP batch completes with DONE.status == 0
+ * and (DONE.pageout & ~DONE.reclaimed) != 0, before any REFRESH, RESYNC,
+ * ENTER, ARM*, DRAIN or REVOKE. */
+bool up_ring_can_drain(const struct up_ring_client *r);
+
+/* Consume one staged SQ command via UP_RING_DRAIN(0) and read its UP_RING_DONE
+ * (same synchronous protocol as up_ring_enter(); DONE.status == -ESTALE is a
+ * valid non-revoke outcome). */
+int up_ring_drain_enter(struct up_ring_client *r, struct up_mglru_result *res_out,
+			int *done_status_out);
+
+/* Convenience wrapper: validate homogeneous anon request (slots 0..8191),
+ * stage one command into SQ, and execute up_ring_drain_enter(). */
+int up_ring_drain(struct up_ring_client *r, const struct up_mglru_apply *req,
+		  struct up_mglru_result *res_out, int *done_status_out);
 
 /* Non-blocking check for UP_RING_DONE while armed (never calls REFRESH).
  * - If DONE is in CQ: consumes it, clears armed state, sets *got_done_out=true,

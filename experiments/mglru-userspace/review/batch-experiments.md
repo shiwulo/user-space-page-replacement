@@ -4372,3 +4372,13 @@ UP_PRE_MGLRU_ENABLE_ANON 允許擁有者只登記私有匿名區間。原本的 
 - 488 映像 SHA-256 `20b77fb7473c86aa23492112f4f6b9174e87f5d21b4cdc6b607a499676ca2331`
 - mglru-ringd-cold0 符合序列 `85c6c915c87ac15ee218b55f8a4f6f054d334716159e1e741641c627d4ccd8ce`
 - mglru-ringd-cold1 符合序列 `71e4dfa089d63529b7f84d9fae34b318aa76f09e5d9a0cb61fb76578a1f5370f`
+
+### 491 · 常駐程序的匿名交換、再提名與背景模式
+
+AGY-60 增加 --mode anon 與 --mode bg，預設仍為檔案配額回收。匿名模式可用 --drain-ms 指定寫出後的再次提名時點。以第二次實際送出的順序解析實收位圖，等待期間不刷新清單。背景模式只選未標為 active 的合格檔案頁。
+
+一般編譯及 ASan／UBSan 各通過環函式庫 3,143 項、常駐程序 503 項、舊版政策程序 425 項與世代模型 22,630 項。另通過 126 個 Python 測試、三個非法參數與三個實際描述符邊界對照。第 491 組用新程式重跑原有兩方向，兩次各實收 64 個冷檔案頁。這次只在線上驗證預設模式。兩個新模式的離線事件由測試模型產生，仍須先跑實際匿名配額或背景壓力才能判斷效果。
+
+- 491 映像 SHA-256 `0149bbe9610e2684fa0b6e5007eebbbe8121567e326d2a35a50fd47c71aab153`
+- mglru-ringd-cold0 符合序列 `0dba5aaea90e7effad6716d35e43dd884be5ccd4a071d74aa339efd1081c43c0`
+- mglru-ringd-cold1 符合序列 `cf7c150d3068f1d5ef52136ed70a2fb5ff86f82ae871d8e6006c5aaf1ad4e1b4`

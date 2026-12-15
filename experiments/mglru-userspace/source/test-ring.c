@@ -39,10 +39,17 @@ struct fake_kernel {
 	bool has_last;
 	uint32_t next_isolated, next_pageout, next_reclaimed, next_recent;
 	int force_apply_rc;
-	/* ARM / CANCEL job model */
+	/* ARM / ARM_SWAP / ARM_BG / CANCEL / DRAIN job model */
 	int job_phase;		/* 0 = IDLE, 1 = ARMED, 2 = RUNNING */
+	int job_flavor;		/* 0 = NONE, 1 = ARM, 2 = ARM_SWAP, 3 = ARM_BG */
 	struct up_mglru_apply armed_req;
 	int force_arm_rc;
+	bool drain_avail, drain_expired;
+	uint64_t drain_seq, drain_ring_gen;
+	bool drain_slot_ok[UP_MGLRU_PAGES];
+	bool swapcache_clean[UP_MGLRU_PAGES];
+	bool swapcache_isolated[UP_MGLRU_PAGES];
+	bool swapcache_recent[UP_MGLRU_PAGES];
 };
 
 static void fk_wake(struct fake_kernel *k)
@@ -86,6 +93,7 @@ static int fk_do_refresh(struct fake_kernel *k, uint32_t free_slots, bool full)
 	struct up_ring_event *e;
 
 	full |= !k->has_last;
+	k->drain_avail = false;
 	k->seq++;
 	if (free_slots < 2U)
 		return fk_overflow(k);
@@ -163,6 +171,7 @@ static int fk_resync_op(void *priv)
 	if (used)
 		return -EBUSY;
 	k->ready = 0;
+	k->drain_avail = false;
 	__atomic_store_n(&k->cq->sq_head, sq_tail, __ATOMIC_RELEASE);
 	return fk_do_refresh(k, UP_RING_CQ_SIZE, true);
 }
@@ -207,8 +216,10 @@ static int fk_enter_op(void *priv)
 			}
 		}
 	}
-	if (!rc)
+	if (!rc) {
 		k->ready = 0;
+		k->drain_avail = false;
+	}
 
 	e = fk_ev(k, tail, req.seq, UP_RING_DONE);
 	e->done.status = rc;
@@ -282,9 +293,8 @@ static void fk_free(struct fake_kernel *k)
 	free(k->sq);
 }
 
-static int fk_arm_op(void *priv)
+static int fk_arm_common_op(struct fake_kernel *k, int flavor)
 {
-	struct fake_kernel *k = priv;
 	uint32_t cq_head = __atomic_load_n(&k->sq->cq_head, __ATOMIC_ACQUIRE);
 	uint32_t sq_tail = __atomic_load_n(&k->sq->tail, __ATOMIC_ACQUIRE);
 	uint32_t used = k->cq->tail - cq_head;
@@ -311,33 +321,159 @@ static int fk_arm_op(void *priv)
 	if (k->ring_gen != k->generation || !k->ready || req.seq != k->ready)
 		return -ESTALE;
 	for (i = 0; i < req.count; i++) {
-		if (req.slot[i] < UP_MGLRU_PAGES)
+		if (req.slot[i] >= UPR_SLOTS)
+			return -EINVAL;
+		if (flavor == 2 ? (req.slot[i] >= UP_MGLRU_PAGES) :
+				  (req.slot[i] < UP_MGLRU_PAGES))
 			return -EOPNOTSUPP;
 	}
+	k->drain_avail = false;
 	k->armed_req = req;
 	k->ready = 0;
 	k->job_phase = 1;
+	k->job_flavor = flavor;
 	__atomic_store_n(&k->cq->sq_head, head + 1U, __ATOMIC_RELEASE);
 	return 0;
 }
 
+static int fk_arm_op(void *priv)
+{
+	return fk_arm_common_op(priv, 1);
+}
+
+static int fk_arm_swap_op(void *priv)
+{
+	return fk_arm_common_op(priv, 2);
+}
+
+static int fk_arm_bg_op(void *priv)
+{
+	return fk_arm_common_op(priv, 3);
+}
+
 static void fk_complete_job(struct fake_kernel *k, int status)
 {
-	uint32_t tail = k->cq->tail;
+	uint32_t tail = k->cq->tail, i;
 	struct up_ring_event *e = fk_ev(k, tail, k->armed_req.seq, UP_RING_DONE);
 	uint32_t valid = k->armed_req.count == 32U ? ~0U : ((1U << k->armed_req.count) - 1U);
+	int flavor = k->job_flavor;
+
+	k->drain_avail = false;
+	memset(k->drain_slot_ok, 0, sizeof(k->drain_slot_ok));
 
 	e->done.status = status;
 	e->done.count = k->armed_req.count;
 	if (!status) {
+		uint32_t po_unrec;
+
 		e->done.isolated = k->next_isolated & valid;
 		e->done.pageout = k->next_pageout & e->done.isolated;
 		e->done.reclaimed = k->next_reclaimed & e->done.isolated;
 		e->done.recent = k->next_recent & valid & ~(e->done.reclaimed | e->done.pageout);
+		po_unrec = e->done.pageout & ~e->done.reclaimed;
+		if (flavor == 2 && po_unrec != 0) {
+			k->drain_avail = true;
+			k->drain_expired = false;
+			k->drain_seq = k->armed_req.seq;
+			k->drain_ring_gen = k->generation;
+			for (i = 0; i < k->armed_req.count; i++) {
+				if ((po_unrec & (1U << i)) &&
+				    k->armed_req.slot[i] < UP_MGLRU_PAGES)
+					k->drain_slot_ok[k->armed_req.slot[i]] = true;
+			}
+		}
 	}
 	k->job_phase = 0;
+	k->job_flavor = 0;
 	__atomic_store_n(&k->cq->tail, tail + 1U, __ATOMIC_RELEASE);
 	fk_wake(k);
+}
+
+static int fk_drain_op(void *priv)
+{
+	struct fake_kernel *k = priv;
+	uint32_t cq_head = __atomic_load_n(&k->sq->cq_head, __ATOMIC_ACQUIRE);
+	uint32_t sq_tail = __atomic_load_n(&k->sq->tail, __ATOMIC_ACQUIRE);
+	uint32_t used = k->cq->tail - cq_head;
+	uint32_t posted = sq_tail - k->cq->sq_head;
+	uint32_t free_slots, head = k->cq->sq_head, tail = k->cq->tail, i, j;
+	struct up_mglru_apply req;
+	struct up_ring_event *e;
+	int rc = 0;
+
+	if (k->revoked)
+		return -ESTALE;
+	if (k->job_phase != 0)
+		return -EBUSY;
+	if (used > UP_RING_CQ_SIZE || posted > UP_RING_SQ_SIZE)
+		return -EINVAL;
+	if (k->cq->flags & UP_RING_OVERFLOW)
+		return -ENOSPC;
+	if (!posted)
+		return -EAGAIN;
+	free_slots = UP_RING_CQ_SIZE - used;
+	if (!free_slots)
+		return fk_overflow(k);
+
+	req = k->sq->cmd[head & (UP_RING_SQ_SIZE - 1U)];
+	if (req.reserved != 0 || req.count < 1U || req.count > UP_MGLRU_BATCH) {
+		rc = -EINVAL;
+	} else if (!k->drain_avail || k->drain_expired ||
+		   k->generation != k->drain_ring_gen || req.seq != k->drain_seq) {
+		rc = -ESTALE;
+	} else {
+		for (i = 0; i < req.count; i++) {
+			uint16_t s = req.slot[i];
+
+			if (s >= UP_MGLRU_PAGES || !k->drain_slot_ok[s]) {
+				rc = -EINVAL;
+				break;
+			}
+			for (j = 0; j < i; j++) {
+				if (req.slot[j] == s) {
+					rc = -EINVAL;
+					break;
+				}
+			}
+			if (rc)
+				break;
+		}
+		for (i = req.count; !rc && i < UP_MGLRU_BATCH; i++) {
+			if (req.slot[i] != 0)
+				rc = -EINVAL;
+		}
+	}
+
+	e = fk_ev(k, tail, req.seq, UP_RING_DONE);
+	e->done.status = rc;
+	e->done.count = req.count <= UP_MGLRU_BATCH ? req.count : UP_MGLRU_BATCH;
+	if (!rc) {
+		/* First valid DRAIN consumes the entire one-shot opportunity,
+		 * even if pages are still busy, and replies in DRAIN slot order. */
+		k->drain_avail = false;
+		for (i = 0; i < req.count; i++) {
+			uint16_t s = req.slot[i];
+			uint32_t bit = 1U << i;
+
+			if (k->swapcache_clean[s]) {
+				e->done.isolated |= bit;
+				e->done.reclaimed |= bit;
+				k->swapcache_clean[s] = false;
+			} else if (k->swapcache_isolated[s]) {
+				e->done.isolated |= bit;
+				if (k->swapcache_recent[s])
+					e->done.recent |= bit;
+			} else if (k->swapcache_recent[s]) {
+				e->done.recent |= bit;
+			}
+		}
+		e->done.pageout = 0;	/* DRAIN issues no I/O */
+	}
+
+	__atomic_store_n(&k->cq->sq_head, head + 1U, __ATOMIC_RELEASE);
+	__atomic_store_n(&k->cq->tail, tail + 1U, __ATOMIC_RELEASE);
+	fk_wake(k);
+	return 0;
 }
 
 static int fk_cancel_op(void *priv)
@@ -364,6 +500,9 @@ static struct up_ring_client *fk_client(struct fake_kernel *k)
 		.arm = fk_arm_op,
 		.cancel = fk_cancel_op,
 		.priv = k,
+		.arm_swap = fk_arm_swap_op,
+		.arm_bg = fk_arm_bg_op,
+		.drain = fk_drain_op,
 	};
 	int err = -1;
 	struct up_ring_client *r = up_ring_open_custom(k->pfd[0], k->cq, k->sq, &ops, &err);
@@ -1018,6 +1157,156 @@ static void test_armed_revoke_cancel_and_running_ebusy(void)
 	free(ep);
 }
 
+static void test_arm_swap_bg_and_drain(void)
+{
+	struct fake_kernel k;
+	struct up_ring_client *r;
+	struct up_mglru_epoch *ep = calloc(1, sizeof(*ep));
+	struct up_mglru_apply req, dreq;
+	struct up_mglru_result res, dres;
+	bool got_done = false;
+	int status = 0, i;
+
+	fk_init(&k);
+	for (i = 0; i < 8; i++) {
+		k.live_state[0][i] = UP_MGLRU_PRESENT | UP_MGLRU_ELIGIBLE | UP_MGLRU_DIRTY;
+		k.live_pa[i] = synth_pa((uint32_t)(50 + i));
+		k.live_state[1][i] = UP_MGLRU_PRESENT | UP_MGLRU_ELIGIBLE;
+		k.live_pa[UP_MGLRU_PAGES + i] = synth_pa((uint32_t)(150 + i));
+	}
+	r = fk_client(&k);
+	CHECK(up_ring_refresh(r, ep) == 0);
+	CHECK(!up_ring_can_drain(r));
+
+	/* Class enforcement on ARM_SWAP (anon only) and ARM_BG (file only). */
+	memset(&req, 0, sizeof(req));
+	req.seq = ep->seq;
+	req.count = 1;
+	req.slot[0] = UP_MGLRU_PAGES;
+	CHECK(up_ring_arm_swap(r, &req) == -EOPNOTSUPP && !up_ring_is_armed(r));
+	CHECK(up_ring_drain(r, &req, &dres, &status) == -EOPNOTSUPP);
+
+	req.slot[0] = 0;
+	CHECK(up_ring_arm_bg(r, &req) == -EOPNOTSUPP && !up_ring_is_armed(r));
+
+	/* ARM_BG lifecycle: file slots accepted, completes without opening DRAIN window. */
+	req.count = 2;
+	req.slot[0] = UP_MGLRU_PAGES + 1;
+	req.slot[1] = UP_MGLRU_PAGES + 3;
+	CHECK(up_ring_arm_bg(r, &req) == 0 && up_ring_is_armed(r));
+	CHECK(up_ring_get_stats(r)->arm_bgs == 1);
+	k.next_isolated = 0x3U;
+	k.next_pageout = 0x2U;
+	k.next_reclaimed = 0x1U;
+	k.next_recent = 0;
+	fk_complete_job(&k, 0);
+	CHECK(up_ring_poll_armed(r, &res, &status, &got_done) == 0 && got_done);
+	CHECK(status == 0 && res.reclaimed == 0x1U && !up_ring_can_drain(r));
+
+	/* ARM_SWAP + DRAIN subset in caller-chosen slot order (not original bit order!). */
+	CHECK(up_ring_refresh(r, ep) == 0);
+	memset(&req, 0, sizeof(req));
+	req.seq = ep->seq;
+	req.count = 5;
+	req.slot[0] = 1;	/* bit 0: reclaimed immediately in charge */
+	req.slot[1] = 2;	/* bit 1: pageout & ~reclaimed (still busy under writeback) */
+	req.slot[2] = 4;	/* bit 2: pageout & ~reclaimed (writeback finished -> clean!) */
+	req.slot[3] = 5;	/* bit 3: not paged out (recent) */
+	req.slot[4] = 7;	/* bit 4: pageout & ~reclaimed (writeback finished -> clean!) */
+	CHECK(up_ring_arm_swap(r, &req) == 0 && up_ring_is_armed(r));
+	CHECK(up_ring_get_stats(r)->arm_swaps == 1);
+	/* DRAIN forbidden while armed (-EBUSY). */
+	memset(&dreq, 0, sizeof(dreq));
+	dreq.seq = ep->seq;
+	dreq.count = 1;
+	dreq.slot[0] = 4;
+	CHECK(up_ring_drain(r, &dreq, &dres, &status) == -EBUSY);
+
+	k.next_isolated = 0x1fU;
+	k.next_pageout = 0x17U;		/* bits 0, 1, 2, 4 */
+	k.next_reclaimed = 0x01U;	/* bit 0 (slot 1) reclaimed in charge */
+	k.next_recent = 0x08U;		/* bit 3 (slot 5) recent */
+	fk_complete_job(&k, 0);
+	CHECK(up_ring_poll_armed(r, &res, &status, &got_done) == 0 && got_done);
+	CHECK(status == 0 && res.pageout == 0x17U && res.reclaimed == 0x01U);
+	CHECK(up_ring_can_drain(r));
+
+	/* Already-reclaimed slot 1 or non-pageout slot 5 rejected by DRAIN with -EINVAL. */
+	memset(&dreq, 0, sizeof(dreq));
+	dreq.seq = ep->seq;
+	dreq.count = 1;
+	dreq.slot[0] = 1;
+	CHECK(up_ring_drain(r, &dreq, &dres, &status) == 0 && status == -EINVAL);
+	dreq.slot[0] = 5;
+	CHECK(up_ring_drain(r, &dreq, &dres, &status) == 0 && status == -EINVAL);
+
+	/* Mark slots 4 and 7 clean in swapcache, slot 2 still busy, and nominate
+	 * subset [7, 2, 4] in CUSTOM order (different from ARM_SWAP bit order!). */
+	k.swapcache_clean[4] = true;
+	k.swapcache_clean[7] = true;
+	k.swapcache_clean[2] = false;
+	k.swapcache_isolated[2] = false;
+	memset(&dreq, 0, sizeof(dreq));
+	dreq.seq = ep->seq;
+	dreq.count = 3;
+	dreq.slot[0] = 7;	/* DRAIN bit 0 -> clean -> reclaimed! */
+	dreq.slot[1] = 2;	/* DRAIN bit 1 -> busy  -> not isolated/reclaimed! */
+	dreq.slot[2] = 4;	/* DRAIN bit 2 -> clean -> reclaimed! */
+	status = -999;
+	CHECK(up_ring_drain(r, &dreq, &dres, &status) == 0);
+	CHECK(status == 0 && dres.seq == ep->seq && dres.count == 3);
+	CHECK(dres.pageout == 0 && dres.isolated == 0x5U && dres.reclaimed == 0x5U);
+	CHECK(!up_ring_can_drain(r));
+	CHECK(up_ring_get_stats(r)->drains == 3);
+
+	/* Second DRAIN on same epoch is illegal -> DONE.status == -ESTALE (non-revoke!). */
+	dreq.count = 1;
+	dreq.slot[0] = 2;
+	dreq.slot[1] = 0;
+	dreq.slot[2] = 0;
+	CHECK(up_ring_drain(r, &dreq, &dres, &status) == 0 && status == -ESTALE);
+	CHECK(!up_ring_is_revoked(r));
+
+	/* DRAIN invalidated by REFRESH before DRAIN -> DONE.status == -ESTALE. */
+	CHECK(up_ring_refresh(r, ep) == 0);
+	req.seq = ep->seq;
+	CHECK(up_ring_arm_swap(r, &req) == 0);
+	fk_complete_job(&k, 0);
+	CHECK(up_ring_poll_armed(r, &res, &status, &got_done) == 0 && got_done);
+	CHECK(up_ring_can_drain(r));
+	CHECK(up_ring_refresh(r, NULL) == 0);
+	CHECK(!up_ring_can_drain(r));
+	dreq.seq = res.seq;
+	dreq.count = 1;
+	dreq.slot[0] = 4;
+	CHECK(up_ring_drain(r, &dreq, &dres, &status) == 0 && status == -ESTALE);
+
+	/* DRAIN invalidated early by extra mapping generation change or 10s expiry. */
+	CHECK(up_ring_refresh(r, ep) == 0);
+	req.seq = ep->seq;
+	CHECK(up_ring_arm_swap(r, &req) == 0);
+	fk_complete_job(&k, 0);
+	CHECK(up_ring_poll_armed(r, &res, &status, &got_done) == 0 && got_done);
+	CHECK(up_ring_can_drain(r));
+	k.generation++;		/* mapping invalidation before DRAIN */
+	dreq.seq = ep->seq;
+	CHECK(up_ring_drain(r, &dreq, &dres, &status) == 0 && status == -ESTALE);
+	CHECK(!up_ring_is_revoked(r));
+
+	CHECK(up_ring_refresh(r, ep) == 0);
+	req.seq = ep->seq;
+	CHECK(up_ring_arm_swap(r, &req) == 0);
+	fk_complete_job(&k, 0);
+	CHECK(up_ring_poll_armed(r, &res, &status, &got_done) == 0 && got_done);
+	k.drain_expired = true;	/* >10s window expiry */
+	dreq.seq = ep->seq;
+	CHECK(up_ring_drain(r, &dreq, &dres, &status) == 0 && status == -ESTALE);
+
+	up_ring_close(r);
+	fk_free(&k);
+	free(ep);
+}
+
 int main(void)
 {
 	test_initial_full_and_delta_epoch();
@@ -1028,6 +1317,7 @@ int main(void)
 	test_timer_loop_and_pa_stress();
 	test_arm_cancel_and_attach();
 	test_armed_revoke_cancel_and_running_ebusy();
+	test_arm_swap_bg_and_drain();
 	printf("test-ring: %d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }

@@ -20,9 +20,17 @@ struct pa_map {
 	int32_t slot[PAMAP_SIZE];	/* -1 = empty */
 };
 
+enum up_arm_flavor {
+	UPR_ARM_NONE = 0,
+	UPR_ARM_FILE = 1,
+	UPR_ARM_SWAP = 2,
+	UPR_ARM_BG = 3,
+};
+
 struct up_ring_client {
 	int fd;
-	bool owns_fd, owns_mmap, have_epoch, revoked, last_full, armed;
+	bool owns_fd, owns_mmap, have_epoch, revoked, last_full, armed, can_drain;
+	enum up_arm_flavor arm_flavor;
 	size_t page_sz, cq_map_len, sq_map_len;
 	const struct up_ring_cq *cq;
 	struct up_ring_sq *sq;
@@ -152,6 +160,27 @@ static int call_arm(struct up_ring_client *r)
 	return ioctl(r->fd, UP_RING_ARM, 0UL) < 0 ? neg_errno() : 0;
 }
 
+static int call_arm_swap(struct up_ring_client *r)
+{
+	if (r->custom_ops && r->ops.arm_swap)
+		return r->ops.arm_swap(r->ops.priv);
+	return ioctl(r->fd, UP_RING_ARM_SWAP, 0UL) < 0 ? neg_errno() : 0;
+}
+
+static int call_arm_bg(struct up_ring_client *r)
+{
+	if (r->custom_ops && r->ops.arm_bg)
+		return r->ops.arm_bg(r->ops.priv);
+	return ioctl(r->fd, UP_RING_ARM_BG, 0UL) < 0 ? neg_errno() : 0;
+}
+
+static int call_drain(struct up_ring_client *r)
+{
+	if (r->custom_ops && r->ops.drain)
+		return r->ops.drain(r->ops.priv);
+	return ioctl(r->fd, UP_RING_DRAIN, 0UL) < 0 ? neg_errno() : 0;
+}
+
 static int call_cancel(struct up_ring_client *r)
 {
 	if (r->custom_ops && r->ops.cancel)
@@ -209,6 +238,7 @@ static int guard_not_armed(struct up_ring_client *r)
 
 static void mark_revoked(struct up_ring_client *r)
 {
+	r->can_drain = false;
 	if (!r->revoked) {
 		r->revoked = true;
 		r->st.revokes++;
@@ -371,6 +401,7 @@ static int consume_one_batch(struct up_ring_client *r, uint32_t cq_tail)
 	store_rel_u32(&r->sq->cq_head, r->cq_head);
 	r->have_epoch = true;
 	r->last_full = full;
+	r->can_drain = false;
 	return 0;
 }
 
@@ -621,6 +652,11 @@ bool up_ring_last_batch_full(const struct up_ring_client *r)
 	return r ? r->last_full : false;
 }
 
+bool up_ring_can_drain(const struct up_ring_client *r)
+{
+	return r && !r->revoked && !r->armed && r->can_drain;
+}
+
 int up_ring_resync(struct up_ring_client *r, struct up_mglru_epoch *epoch_out)
 {
 	uint32_t cq_tail, sq_head;
@@ -634,6 +670,7 @@ int up_ring_resync(struct up_ring_client *r, struct up_mglru_epoch *epoch_out)
 		return rc;
 	if (r->revoked)
 		return -ESTALE;
+	r->can_drain = false;
 	rc = check_ring_bounds(r, &cq_tail, &sq_head);
 	if (rc)
 		return rc;
@@ -683,6 +720,7 @@ int up_ring_refresh(struct up_ring_client *r, struct up_mglru_epoch *epoch_out)
 		return rc;
 	if (r->revoked)
 		return -ESTALE;
+	r->can_drain = false;
 	rc = check_ring_bounds(r, NULL, NULL);
 	if (rc)
 		return rc;
@@ -855,8 +893,29 @@ int up_ring_sq_enqueue(struct up_ring_client *r, const struct up_mglru_apply *re
 	return 0;
 }
 
-int up_ring_enter(struct up_ring_client *r, struct up_mglru_result *res_out,
-		  int *done_status_out)
+static int validate_apply_class(const struct up_mglru_apply *req, bool want_anon)
+{
+	uint32_t i;
+
+	if (!req || req->reserved != 0 ||
+	    req->count < 1U || req->count > UP_MGLRU_BATCH)
+		return -EINVAL;
+	for (i = 0; i < req->count; i++) {
+		if (req->slot[i] >= UPR_SLOTS)
+			return -EINVAL;
+		if (want_anon ? (req->slot[i] >= UP_MGLRU_PAGES) :
+				(req->slot[i] < UP_MGLRU_PAGES))
+			return -EOPNOTSUPP;
+	}
+	for (; i < UP_MGLRU_BATCH; i++) {
+		if (req->slot[i] != 0)
+			return -EINVAL;
+	}
+	return 0;
+}
+
+static int enter_common(struct up_ring_client *r, bool is_drain,
+			struct up_mglru_result *res_out, int *done_status_out)
 {
 	uint32_t sq_head_before, cq_tail, sq_head_after;
 	int rc;
@@ -868,6 +927,7 @@ int up_ring_enter(struct up_ring_client *r, struct up_mglru_result *res_out,
 		return rc;
 	if (r->revoked)
 		return -ESTALE;
+	r->can_drain = false;
 	if (load_acq_u32(&r->cq->flags) & UP_RING_OVERFLOW) {
 		r->st.overflows++;
 		rc = up_ring_resync(r, NULL);
@@ -879,7 +939,7 @@ int up_ring_enter(struct up_ring_client *r, struct up_mglru_result *res_out,
 	if (r->sq_tail == sq_head_before)
 		return -EAGAIN;
 
-	rc = call_enter(r);
+	rc = is_drain ? call_drain(r) : call_enter(r);
 	if (rc == -ENOSPC || (load_acq_u32(&r->cq->flags) & UP_RING_OVERFLOW)) {
 		int rrc;
 
@@ -892,7 +952,10 @@ int up_ring_enter(struct up_ring_client *r, struct up_mglru_result *res_out,
 			mark_revoked(r);
 		return rc;
 	}
-	r->st.enters++;
+	if (is_drain)
+		r->st.drains++;
+	else
+		r->st.enters++;
 
 	rc = check_ring_bounds(r, &cq_tail, &sq_head_after);
 	if (rc)
@@ -909,6 +972,18 @@ int up_ring_enter(struct up_ring_client *r, struct up_mglru_result *res_out,
 		return -EPROTO;
 	}
 	return consume_done_event(r, res_out, done_status_out);
+}
+
+int up_ring_enter(struct up_ring_client *r, struct up_mglru_result *res_out,
+		  int *done_status_out)
+{
+	return enter_common(r, false, res_out, done_status_out);
+}
+
+int up_ring_drain_enter(struct up_ring_client *r, struct up_mglru_result *res_out,
+			int *done_status_out)
+{
+	return enter_common(r, true, res_out, done_status_out);
 }
 
 int up_ring_apply(struct up_ring_client *r, const struct up_mglru_apply *req,
@@ -932,9 +1007,47 @@ int up_ring_apply(struct up_ring_client *r, const struct up_mglru_apply *req,
 	return up_ring_enter(r, res_out, done_status_out);
 }
 
-int up_ring_arm(struct up_ring_client *r, const struct up_mglru_apply *req)
+int up_ring_drain(struct up_ring_client *r, const struct up_mglru_apply *req,
+		  struct up_mglru_result *res_out, int *done_status_out)
 {
-	uint32_t sq_head_before, sq_head_after, i;
+	uint32_t sq_head_before;
+	int rc;
+
+	if (!r || !req || !res_out || !done_status_out)
+		return -EINVAL;
+	rc = guard_not_armed(r);
+	if (rc)
+		return rc;
+	if (r->revoked)
+		return -ESTALE;
+	rc = validate_apply_class(req, true);
+	if (rc)
+		return rc;
+	r->can_drain = false;
+	if (load_acq_u32(&r->cq->flags) & UP_RING_OVERFLOW) {
+		r->st.overflows++;
+		rc = up_ring_resync(r, NULL);
+		return rc < 0 ? rc : -ENOSPC;
+	}
+	rc = check_ring_bounds(r, NULL, &sq_head_before);
+	if (rc)
+		return rc;
+	if (r->sq_tail != sq_head_before)
+		return -EBUSY;
+	rc = up_ring_sq_enqueue(r, req);
+	if (rc)
+		return rc;
+	rc = up_ring_drain_enter(r, res_out, done_status_out);
+	if (rc < 0 && !r->revoked &&
+	    load_acq_u32(&r->cq->sq_head) != r->sq_tail)
+		(void)up_ring_resync(r, NULL);
+	return rc;
+}
+
+static int arm_common(struct up_ring_client *r, const struct up_mglru_apply *req,
+		      enum up_arm_flavor flavor)
+{
+	uint32_t sq_head_before, sq_head_after;
 	int rc;
 
 	if (!r || !req)
@@ -944,12 +1057,10 @@ int up_ring_arm(struct up_ring_client *r, const struct up_mglru_apply *req)
 		return rc;
 	if (r->revoked)
 		return -ESTALE;
-	if (req->reserved != 0 || req->count < 1U || req->count > UP_MGLRU_BATCH)
-		return -EINVAL;
-	for (i = 0; i < req->count; i++) {
-		if (req->slot[i] < UP_MGLRU_PAGES || req->slot[i] >= UPR_SLOTS)
-			return -EOPNOTSUPP;
-	}
+	rc = validate_apply_class(req, flavor == UPR_ARM_SWAP);
+	if (rc)
+		return rc;
+	r->can_drain = false;
 	if (load_acq_u32(&r->cq->flags) & UP_RING_OVERFLOW) {
 		r->st.overflows++;
 		rc = up_ring_resync(r, NULL);
@@ -968,7 +1079,13 @@ int up_ring_arm(struct up_ring_client *r, const struct up_mglru_apply *req)
 	if (rc)
 		return rc;
 
-	rc = call_arm(r);
+	if (flavor == UPR_ARM_SWAP)
+		rc = call_arm_swap(r);
+	else if (flavor == UPR_ARM_BG)
+		rc = call_arm_bg(r);
+	else
+		rc = call_arm(r);
+
 	if (rc == 0) {
 		rc = check_ring_bounds(r, NULL, &sq_head_after);
 		if (rc)
@@ -978,21 +1095,43 @@ int up_ring_arm(struct up_ring_client *r, const struct up_mglru_apply *req)
 			return -EPROTO;
 		}
 		r->armed = true;
-		r->st.arms++;
+		r->arm_flavor = flavor;
+		if (flavor == UPR_ARM_SWAP)
+			r->st.arm_swaps++;
+		else if (flavor == UPR_ARM_BG)
+			r->st.arm_bgs++;
+		else
+			r->st.arms++;
 		return 0;
 	}
 
-	/* On failed ARM the SQ is intact: discard unconsumed SQ via RESYNC. */
+	/* On failed ARM* the SQ is intact: discard unconsumed SQ via RESYNC. */
 	if (rc == -ENOSPC || (load_acq_u32(&r->cq->flags) & UP_RING_OVERFLOW))
 		r->st.overflows++;
 	(void)up_ring_resync(r, NULL);
 	return rc;
 }
 
+int up_ring_arm(struct up_ring_client *r, const struct up_mglru_apply *req)
+{
+	return arm_common(r, req, UPR_ARM_FILE);
+}
+
+int up_ring_arm_swap(struct up_ring_client *r, const struct up_mglru_apply *req)
+{
+	return arm_common(r, req, UPR_ARM_SWAP);
+}
+
+int up_ring_arm_bg(struct up_ring_client *r, const struct up_mglru_apply *req)
+{
+	return arm_common(r, req, UPR_ARM_BG);
+}
+
 static int try_consume_armed_done(struct up_ring_client *r,
 				  struct up_mglru_result *res_out,
 				  int *done_status_out, bool *got_done_out)
 {
+	enum up_arm_flavor flavor;
 	uint32_t cq_tail;
 	int rc;
 
@@ -1008,7 +1147,11 @@ static int try_consume_armed_done(struct up_ring_client *r,
 	rc = consume_done_event(r, res_out, done_status_out);
 	if (rc)
 		return rc;
+	flavor = r->arm_flavor;
 	r->armed = false;
+	r->arm_flavor = UPR_ARM_NONE;
+	r->can_drain = (flavor == UPR_ARM_SWAP && *done_status_out == 0 &&
+			(res_out->pageout & ~res_out->reclaimed) != 0);
 	*got_done_out = true;
 	return 0;
 }

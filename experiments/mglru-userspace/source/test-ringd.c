@@ -32,6 +32,19 @@ enum charge_mode {
 	CHG_SIGNAL_WHILE_RUNNING_STUCK = 10,
 };
 
+enum sim_workload_kind {
+	WL_DEFAULT_FILE = 0,
+	WL_ANON_SWAP = 1,
+	WL_BG_INACTIVE_FILE = 2,
+};
+
+enum anon_sim_case {
+	ANON_PARTIAL_AND_DRAIN = 0,
+	ANON_DRAIN_ESTALE = 1,
+	ANON_NO_CANDIDATES = 2,
+	ANON_SIGNAL_DURING_DRAIN = 3,
+};
+
 struct sim_kernel {
 	struct up_ring_cq *cq;
 	struct up_ring_sq *sq;
@@ -51,12 +64,21 @@ struct sim_kernel {
 	uint64_t arm_time_ns;
 
 	enum charge_mode mode;
-	uint32_t refreshes, arms, cancels, cancel_ebusy, finish_after_ebusy;
+	enum sim_workload_kind wl;
+	enum anon_sim_case anon_case;
+	uint32_t refreshes, arms, arm_swaps, arm_bgs, drains;
+	uint32_t cancels, cancel_ebusy, finish_after_ebusy;
 	uint32_t poll_calls_while_armed;
+	uint32_t refreshes_while_drain_avail;
 	uint32_t delayed_idx;
 	int delayed_codes[4];
 	bool inject_gap_once;
-	bool hot_reclaimed_bug, non_cold_nominated_bug;
+	bool hot_reclaimed_bug, non_cold_nominated_bug, drain_proto_bug;
+
+	bool drain_avail;
+	uint64_t drain_seq, drain_ring_gen;
+	bool drain_slot_ok[UP_MGLRU_PAGES];
+	bool swapcache_clean[UP_MGLRU_PAGES];
 };
 
 static uint64_t sim_pa(uint32_t n)
@@ -104,7 +126,31 @@ static void sim_touch_workload(struct sim_kernel *k)
 {
 	uint32_t i;
 
-	/* Workload repeatedly reads hot file half [0..31] and odd anon slots;
+	if (k->wl == WL_ANON_SWAP) {
+		/* Hot anon half [0..31] and all 32 file pages stay active;
+		 * cold anon half [32..63] is never touched after initial fault-in. */
+		for (i = 0; i < 32U; i++) {
+			if ((k->live_state[0][i] & UP_MGLRU_PRESENT) &&
+			    !(k->live_state[0][i] & UP_MGLRU_SWAPPED))
+				k->live_state[0][i] |= UP_MGLRU_YOUNG;
+		}
+		for (i = 0; i < k->pages[1]; i++) {
+			if (k->live_state[1][i] & UP_MGLRU_PRESENT)
+				k->live_state[1][i] |= UP_MGLRU_YOUNG;
+		}
+		return;
+	}
+	if (k->wl == WL_BG_INACTIVE_FILE) {
+		/* Hot file [0..15] repeatedly read; [16..47] cold YOUNG=0 but PG_active
+		 * still set; [48..63] cold inactive file (no YOUNG, no ACTIVE). */
+		for (i = 0; i < 16U; i++) {
+			if (k->live_state[1][i] & UP_MGLRU_PRESENT)
+				k->live_state[1][i] |= UP_MGLRU_YOUNG | UP_MGLRU_ACTIVE;
+		}
+		return;
+	}
+
+	/* Default file workload: repeatedly reads hot file half [0..31] and odd anon slots;
 	 * cold file half [32..63] is never touched after initial fault-in. */
 	for (i = 0; i < 16U; i++) {
 		if (k->live_state[0][i] & UP_MGLRU_PRESENT) {
@@ -162,6 +208,10 @@ static int sim_refresh(void *priv)
 		return -ESTALE;
 	if (k->job_phase != 0)
 		return -EBUSY;
+	if (k->drain_avail) {
+		k->refreshes_while_drain_avail++;
+		k->drain_avail = false;
+	}
 	if (k->mode == CHG_REVOKE_AFTER_2 && k->refreshes >= 2U) {
 		sim_do_revoke(k);
 		return -ESTALE;
@@ -257,6 +307,7 @@ static int sim_arm(void *priv)
 		return -ESTALE;
 	if (k->job_phase != 0)
 		return -EBUSY;
+	k->drain_avail = false;
 	k->armed_req = k->sq->cmd[head & (UP_RING_SQ_SIZE - 1U)];
 	for (i = 0; i < k->armed_req.count; i++) {
 		uint16_t sl = k->armed_req.slot[i];
@@ -305,6 +356,214 @@ static int sim_arm(void *priv)
 		k->job_phase = 2;
 		(void)!write(k->sig_pfd[1], &b, 1);
 	}
+	return 0;
+}
+
+static int sim_arm_swap(void *priv)
+{
+	struct sim_kernel *k = priv;
+	uint32_t head = k->cq->sq_head, tail = k->cq->tail, i, valid;
+	uint32_t iso = 0, po = 0, rec = 0, recent = 0;
+	struct up_ring_event *e;
+
+	if (k->revoked)
+		return -ESTALE;
+	if (k->job_phase != 0)
+		return -EBUSY;
+	k->armed_req = k->sq->cmd[head & (UP_RING_SQ_SIZE - 1U)];
+	for (i = 0; i < k->armed_req.count; i++) {
+		uint16_t sl = k->armed_req.slot[i];
+
+		if (sl < 32U || sl >= 64U)
+			k->non_cold_nominated_bug = true;
+	}
+	k->ready = 0;
+	k->drain_avail = false;
+	memset(k->drain_slot_ok, 0, sizeof(k->drain_slot_ok));
+	k->job_phase = 1;
+	k->arm_swaps++;
+	k->arm_time_ns = mono_ns();
+	__atomic_store_n(&k->cq->sq_head, head + 1U, __ATOMIC_RELEASE);
+
+	valid = k->armed_req.count == 32U ? ~0U : ((1U << k->armed_req.count) - 1U);
+	if (k->anon_case == ANON_PARTIAL_AND_DRAIN) {
+		if (k->arm_swaps == 1U && k->armed_req.count == 8U) {
+			/* bits 0,3 reclaimed in charge; bit 1 recent; bits 2,4,5,6,7 pageout only */
+			iso = 0xffU;
+			rec = 0x09U;
+			recent = 0x02U;
+			po = 0xfdU;
+		} else {
+			iso = valid;
+			po = valid;
+			rec = valid & 0x03U;
+		}
+	} else if (k->anon_case == ANON_DRAIN_ESTALE) {
+		iso = valid;
+		po = valid;
+		rec = 0;
+	} else if (k->anon_case == ANON_NO_CANDIDATES) {
+		if (k->arm_swaps == 1U) {
+			/* Swap-off negative control: 0 isolated/pageout/reclaimed */
+			iso = 0;
+			po = 0;
+			rec = 0;
+		} else {
+			/* All paged-out pages already reclaimed in charge */
+			iso = valid;
+			po = valid;
+			rec = valid;
+		}
+	} else if (k->anon_case == ANON_SIGNAL_DURING_DRAIN) {
+		iso = valid;
+		po = valid;
+		rec = valid & 0x03U;
+	}
+
+	e = sim_ev(k, tail, k->armed_req.seq, UP_RING_DONE);
+	e->done.status = 0;
+	e->done.count = k->armed_req.count;
+	e->done.isolated = iso;
+	e->done.pageout = po;
+	e->done.reclaimed = rec;
+	e->done.recent = recent;
+
+	for (i = 0; i < k->armed_req.count; i++) {
+		uint16_t sl = k->armed_req.slot[i];
+		uint32_t bit = 1U << i;
+
+		if (sl >= UP_MGLRU_PAGES)
+			continue;
+		if (rec & bit) {
+			if (sl < 32U)
+				k->hot_reclaimed_bug = true;
+			k->live_state[0][sl] = UP_MGLRU_SWAPPED;
+			k->live_pa[sl] = 0;
+		} else if ((po & ~rec) & bit) {
+			/* Unmapped to swap PTE, sitting in swapcache until DRAIN! */
+			k->live_state[0][sl] = UP_MGLRU_SWAPPED;
+			k->live_pa[sl] = 0;
+			k->drain_slot_ok[sl] = true;
+			/* Leave original bit 6 (4th pending slot, DRAIN index 3) busy
+			 * in wave 1 so DRAIN tests partial completion & index order! */
+			k->swapcache_clean[sl] = !(k->anon_case == ANON_PARTIAL_AND_DRAIN &&
+						   k->arm_swaps == 1U && i == 6U);
+		}
+	}
+
+	if ((po & ~rec) != 0) {
+		k->drain_avail = true;
+		k->drain_seq = k->armed_req.seq;
+		k->drain_ring_gen = k->generation;
+	}
+	if (k->anon_case == ANON_DRAIN_ESTALE && k->arm_swaps == 1U) {
+		/* Extra mapping invalidation invalidates the DRAIN window early. */
+		k->generation++;
+	}
+
+	k->job_phase = 0;
+	__atomic_store_n(&k->cq->tail, tail + 1U, __ATOMIC_RELEASE);
+	/* Keep pipe readable during drain_ms wait to verify ring_fd is muted and
+	 * never triggers REFRESH before UP_RING_DRAIN runs! */
+	sim_wake(k);
+	if (k->anon_case == ANON_SIGNAL_DURING_DRAIN) {
+		char sig = SIGTERM;
+
+		(void)!write(k->sig_pfd[1], &sig, 1);
+	}
+	return 0;
+}
+
+static int sim_drain(void *priv)
+{
+	struct sim_kernel *k = priv;
+	uint32_t head = k->cq->sq_head, tail = k->cq->tail, i, j;
+	struct up_mglru_apply req;
+	struct up_ring_event *e;
+	int rc = 0;
+
+	if (k->revoked)
+		return -ESTALE;
+	if (k->job_phase != 0)
+		return -EBUSY;
+	k->drains++;
+	req = k->sq->cmd[head & (UP_RING_SQ_SIZE - 1U)];
+	if (req.reserved != 0 || req.count < 1U || req.count > UP_MGLRU_BATCH) {
+		k->drain_proto_bug = true;
+		rc = -EINVAL;
+	} else if (!k->drain_avail || k->generation != k->drain_ring_gen ||
+		   req.seq != k->drain_seq) {
+		rc = -ESTALE;
+	} else {
+		for (i = 0; i < req.count; i++) {
+			uint16_t sl = req.slot[i];
+
+			if (sl >= UP_MGLRU_PAGES || !k->drain_slot_ok[sl]) {
+				k->drain_proto_bug = true;
+				rc = -EINVAL;
+				break;
+			}
+			for (j = 0; j < i; j++) {
+				if (req.slot[j] == sl) {
+					k->drain_proto_bug = true;
+					rc = -EINVAL;
+					break;
+				}
+			}
+			if (rc)
+				break;
+		}
+	}
+
+	e = sim_ev(k, tail, req.seq, UP_RING_DONE);
+	e->done.status = rc;
+	e->done.count = req.count;
+	if (rc == 0) {
+		k->drain_avail = false;
+		for (i = 0; i < req.count; i++) {
+			uint16_t sl = req.slot[i];
+			uint32_t bit = 1U << i;
+
+			if (k->swapcache_clean[sl]) {
+				if (sl < 32U)
+					k->hot_reclaimed_bug = true;
+				e->done.isolated |= bit;
+				e->done.reclaimed |= bit;
+				k->swapcache_clean[sl] = false;
+			}
+		}
+	}
+	__atomic_store_n(&k->cq->sq_head, head + 1U, __ATOMIC_RELEASE);
+	__atomic_store_n(&k->cq->tail, tail + 1U, __ATOMIC_RELEASE);
+	sim_wake(k);
+	return 0;
+}
+
+static int sim_arm_bg(void *priv)
+{
+	struct sim_kernel *k = priv;
+	uint32_t head = k->cq->sq_head, i, valid;
+
+	if (k->revoked)
+		return -ESTALE;
+	if (k->job_phase != 0)
+		return -EBUSY;
+	k->armed_req = k->sq->cmd[head & (UP_RING_SQ_SIZE - 1U)];
+	for (i = 0; i < k->armed_req.count; i++) {
+		uint16_t sl = k->armed_req.slot[i];
+
+		/* Must ONLY nominate cold INACTIVE file slots [8192+48 .. 8192+63]! */
+		if (sl < UP_MGLRU_PAGES + 48U || sl >= UP_MGLRU_PAGES + 64U)
+			k->non_cold_nominated_bug = true;
+	}
+	k->ready = 0;
+	k->job_phase = 1;
+	k->arm_bgs++;
+	k->arm_time_ns = mono_ns();
+	__atomic_store_n(&k->cq->sq_head, head + 1U, __ATOMIC_RELEASE);
+
+	valid = k->armed_req.count == 32U ? ~0U : ((1U << k->armed_req.count) - 1U);
+	sim_complete_charge(k, 0, valid, 0, valid, 0);
 	return 0;
 }
 
@@ -421,6 +680,9 @@ static struct up_ring_client *sim_client(struct sim_kernel *k)
 		.arm = sim_arm,
 		.cancel = sim_cancel,
 		.priv = k,
+		.arm_swap = sim_arm_swap,
+		.arm_bg = sim_arm_bg,
+		.drain = sim_drain,
 	};
 	int err = -1;
 	struct up_ring_client *r = up_ring_open_custom(k->pfd[0], k->cq, k->sq, &ops, &err);
@@ -1207,6 +1469,425 @@ static void test_armed_revoke_cancel_ebusy_and_unsettled_exit(void)
 	}
 }
 
+static void sim_setup_anon_swap(struct sim_kernel *k, enum anon_sim_case ac)
+{
+	uint32_t i;
+
+	sim_init(k, CHG_IMMEDIATE_OK);
+	k->wl = WL_ANON_SWAP;
+	k->anon_case = ac;
+	k->pages[0] = 64;
+	k->pages[1] = 32;
+	for (i = 0; i < 64U; i++) {
+		k->live_state[0][i] = UP_MGLRU_PRESENT | UP_MGLRU_YOUNG |
+				      UP_MGLRU_ELIGIBLE | UP_MGLRU_DIRTY |
+				      UP_MGLRU_ACTIVE;
+		k->live_pa[i] = sim_pa(i + 1U);
+	}
+	for (i = 0; i < 32U; i++) {
+		k->live_state[1][i] = UP_MGLRU_PRESENT | UP_MGLRU_YOUNG |
+				      UP_MGLRU_ELIGIBLE | UP_MGLRU_ACTIVE;
+		k->live_pa[UP_MGLRU_PAGES + i] = sim_pa(1000U + i);
+	}
+}
+
+static void test_anon_arm_swap_and_drain_cycle(void)
+{
+	struct sim_kernel k;
+	struct up_ring_client *ring;
+	struct rd_cfg cfg = {
+		.ring_fd = 3,
+		.interval_ms = 3,
+		.hold_ms = 120,
+		.batch = 8,
+		.swappiness = 100,	/* verifies anon mode overrides to homogeneous anon */
+		.max_dones = 2,
+		.mode = RD_MODE_ANON,
+		.drain_enabled = true,
+		.drain_ms = 8,
+	};
+	struct rd_ctx ctx;
+	char *buf = NULL;
+	size_t len = 0;
+	FILE *out = open_memstream(&buf, &len);
+	uint32_t i, hot_anon_pres = 0, file_pres = 0;
+	const char *p_done1, *p_drain1;
+	int err = 0;
+
+	sim_setup_anon_swap(&k, ANON_PARTIAL_AND_DRAIN);
+	ring = sim_client(&k);
+	CHECK(rd_init(&ctx, &cfg, ring, k.sig_pfd[0], &err) == 0);
+	CHECK(rd_run_loop(&ctx, out) == 0);
+	fclose(out);
+
+	CHECK(!k.hot_reclaimed_bug && !k.non_cold_nominated_bug && !k.drain_proto_bug);
+	/* No REFRESH may ever occur during the --drain-ms timer wait! */
+	CHECK(k.refreshes_while_drain_avail == 0U);
+	CHECK(k.arm_swaps == 2U && k.arms == 0U && k.arm_bgs == 0U && k.drains == 2U);
+
+	for (i = 0; i < 32U; i++) {
+		hot_anon_pres += ((k.live_state[0][i] & UP_MGLRU_PRESENT) &&
+				  !(k.live_state[0][i] & UP_MGLRU_SWAPPED));
+		file_pres += (k.live_state[1][i] & UP_MGLRU_PRESENT) != 0;
+	}
+	CHECK(hot_anon_pres == 32U && file_pres == 32U);
+
+	/* Wave 1: 2 charge confirmed + 4 drain confirmed = 6 confirmed, 1 recent + 1 busy = 2 rejected.
+	 * Wave 2: 2 charge confirmed + 6 drain confirmed = 8 confirmed, 0 rejected. */
+	CHECK(ctx.confirm_errors == 0U);
+	CHECK(ctx.charge_confirmed_total == 4U);
+	CHECK(ctx.drain_runs_total == 2U);
+	CHECK(ctx.drain_confirmed_total == 10U);
+	CHECK(ctx.drain_unreclaimed_total == 1U);
+	CHECK(ctx.confirmed_total == 14U);
+	CHECK(ctx.rejected_total == 2U);
+	CHECK(upm_selected_count(ctx.v) == 0U && upm_selfcheck(ctx.v) == 0);
+	CHECK(upm_get_stats(ctx.v)->reclaimed == 14U);
+	CHECK(upm_get_stats(ctx.v)->rejected[UPM_REJ_ACTIVATED] == 1U);
+	CHECK(upm_get_stats(ctx.v)->rejected[UPM_REJ_BUSY] == 1U);
+
+	CHECK(strstr(buf, "READY status=ok window=4 ring_fd=3 interval_ms=3 hold_ms=120 "
+			  "swappiness=100 batch=8 slots=16384 mode=anon drain=1 drain_ms=8\n") != NULL);
+	p_done1 = strstr(buf, "DONE status=ok code=0 ");
+	p_drain1 = strstr(buf, "DRAIN status=ok code=0 ");
+	CHECK(p_done1 != NULL && p_drain1 != NULL && p_done1 < p_drain1);
+	CHECK(strstr(buf, "confirmed=2 rejected=1 reason=charge pending=5 pageout_unreclaimed=5\n") != NULL);
+	CHECK(strstr(buf, "reclaimed=0x00000017 recent=0x00000000 charge_confirmed=2 "
+			  "drain_confirmed=4 unreclaimed=1 rejected=1 reason=drain\n") != NULL);
+	CHECK(strstr(buf, " charge_confirmed=4 drain_runs=2 drain_confirmed=10 "
+			  "drain_unreclaimed=1\n") != NULL);
+	check_no_address_leak(buf);
+
+	rd_free(&ctx);
+	up_ring_close(ring);
+	sim_free(&k);
+	free(buf);
+}
+
+static void test_anon_drain_estale_no_candidates_and_shutdown(void)
+{
+	/* 1. DRAIN returning -ESTALE (mapping invalidation during wait) is legal and non-fatal. */
+	{
+		struct sim_kernel k;
+		struct up_ring_client *ring;
+		struct rd_cfg cfg = {
+			.ring_fd = 3,
+			.interval_ms = 3,
+			.hold_ms = 120,
+			.batch = 8,
+			.swappiness = 201,
+			.max_dones = 2,
+			.mode = RD_MODE_ANON,
+			.drain_enabled = true,
+			.drain_ms = 5,
+		};
+		struct rd_ctx ctx;
+		char *buf = NULL;
+		size_t len = 0;
+		FILE *out = open_memstream(&buf, &len);
+		int err = 0;
+
+		sim_setup_anon_swap(&k, ANON_DRAIN_ESTALE);
+		ring = sim_client(&k);
+		CHECK(rd_init(&ctx, &cfg, ring, k.sig_pfd[0], &err) == 0);
+		CHECK(rd_run_loop(&ctx, out) == 0);
+		fclose(out);
+
+		CHECK(!k.non_cold_nominated_bug && !k.drain_proto_bug);
+		CHECK(k.arm_swaps == 2U && k.drains == 2U);
+		CHECK(ctx.charge_confirmed_total == 0U);
+		CHECK(ctx.drain_confirmed_total == 8U);		/* wave 1 stale (0), wave 2 ok (8) */
+		CHECK(ctx.drain_unreclaimed_total == 8U);
+		CHECK(ctx.rejected_total == 8U);
+		CHECK(upm_selected_count(ctx.v) == 0U && upm_selfcheck(ctx.v) == 0);
+		CHECK(strstr(buf, "DRAIN status=stale code=-116 ") != NULL);
+		CHECK(strstr(buf, "DRAIN status=ok code=0 ") != NULL);
+		CHECK(strstr(buf, "EXIT status=ok reason=max_dones ") != NULL);
+		check_no_address_leak(buf);
+
+		rd_free(&ctx);
+		up_ring_close(ring);
+		sim_free(&k);
+		free(buf);
+	}
+
+	/* 2. Empty (pageout & ~reclaimed) emits DRAIN status=none without calling UP_RING_DRAIN. */
+	{
+		struct sim_kernel k;
+		struct up_ring_client *ring;
+		struct rd_cfg cfg = {
+			.ring_fd = 3,
+			.interval_ms = 3,
+			.hold_ms = 120,
+			.batch = 8,
+			.swappiness = 201,
+			.max_dones = 2,
+			.mode = RD_MODE_ANON,
+			.drain_enabled = true,
+			.drain_ms = 0,
+		};
+		struct rd_ctx ctx;
+		char *buf = NULL;
+		size_t len = 0;
+		FILE *out = open_memstream(&buf, &len);
+		int err = 0;
+
+		sim_setup_anon_swap(&k, ANON_NO_CANDIDATES);
+		ring = sim_client(&k);
+		CHECK(rd_init(&ctx, &cfg, ring, k.sig_pfd[0], &err) == 0);
+		CHECK(rd_run_loop(&ctx, out) == 0);
+		fclose(out);
+
+		CHECK(k.arm_swaps == 2U && k.drains == 0U);
+		CHECK(ctx.charge_confirmed_total == 8U && ctx.drain_runs_total == 0U);
+		CHECK(ctx.drain_confirmed_total == 0U && ctx.drain_unreclaimed_total == 0U);
+		CHECK(upm_selected_count(ctx.v) == 0U && upm_selfcheck(ctx.v) == 0);
+		CHECK(strstr(buf, "DRAIN status=none code=0 ") != NULL);
+		CHECK(strstr(buf, "reason=no_candidates\n") != NULL);
+		check_no_address_leak(buf);
+
+		rd_free(&ctx);
+		up_ring_close(ring);
+		sim_free(&k);
+		free(buf);
+	}
+
+	/* 3. Signal arriving during --drain-ms timer wait cancels pending DRAIN cleanly. */
+	{
+		struct sim_kernel k;
+		struct up_ring_client *ring;
+		struct rd_cfg cfg = {
+			.ring_fd = 3,
+			.interval_ms = 3,
+			.hold_ms = 120,
+			.batch = 8,
+			.swappiness = 201,
+			.mode = RD_MODE_ANON,
+			.drain_enabled = true,
+			.drain_ms = 500,
+		};
+		struct rd_ctx ctx;
+		char *buf = NULL;
+		size_t len = 0;
+		FILE *out = open_memstream(&buf, &len);
+		int err = 0;
+
+		sim_setup_anon_swap(&k, ANON_SIGNAL_DURING_DRAIN);
+		ring = sim_client(&k);
+		CHECK(rd_init(&ctx, &cfg, ring, k.sig_pfd[0], &err) == 0);
+		CHECK(rd_run_loop(&ctx, out) == 0);
+		fclose(out);
+
+		CHECK(k.arm_swaps == 1U && k.drains == 0U);
+		CHECK(ctx.charge_confirmed_total == 2U && ctx.rejected_total == 6U);
+		CHECK(ctx.drain_unreclaimed_total == 6U);
+		CHECK(upm_selected_count(ctx.v) == 0U && upm_selfcheck(ctx.v) == 0);
+		CHECK(strstr(buf, "DRAIN status=canceled code=-125 ") != NULL);
+		CHECK(strstr(buf, "reason=shutdown_cancel\n") != NULL);
+		CHECK(strstr(buf, "EXIT status=ok reason=signal ") != NULL);
+		check_no_address_leak(buf);
+
+		rd_free(&ctx);
+		up_ring_close(ring);
+		sim_free(&k);
+		free(buf);
+	}
+
+	/* 4. Anon mode without --drain-ms never issues DRAIN and settles immediately at DONE. */
+	{
+		struct sim_kernel k;
+		struct up_ring_client *ring;
+		struct rd_cfg cfg = {
+			.ring_fd = 3,
+			.interval_ms = 3,
+			.hold_ms = 120,
+			.batch = 8,
+			.swappiness = 201,
+			.max_dones = 1,
+			.mode = RD_MODE_ANON,
+			.drain_enabled = false,
+		};
+		struct rd_ctx ctx;
+		char *buf = NULL;
+		size_t len = 0;
+		FILE *out = open_memstream(&buf, &len);
+		int err = 0;
+
+		sim_setup_anon_swap(&k, ANON_PARTIAL_AND_DRAIN);
+		ring = sim_client(&k);
+		CHECK(rd_init(&ctx, &cfg, ring, k.sig_pfd[0], &err) == 0);
+		CHECK(rd_run_loop(&ctx, out) == 0);
+		fclose(out);
+
+		CHECK(k.arm_swaps == 1U && k.drains == 0U);
+		CHECK(ctx.confirmed_total == 2U && ctx.rejected_total == 6U);
+		CHECK(ctx.drain_unreclaimed_total == 5U);
+		CHECK(upm_selected_count(ctx.v) == 0U);
+		CHECK(strstr(buf, "mode=anon drain=0 drain_ms=0\n") != NULL);
+		CHECK(strstr(buf, "confirmed=2 rejected=6 reason=charge pending=0 "
+				  "pageout_unreclaimed=5\n") != NULL);
+		CHECK(strstr(buf, "\nDRAIN ") == NULL);
+		check_no_address_leak(buf);
+
+		rd_free(&ctx);
+		up_ring_close(ring);
+		sim_free(&k);
+		free(buf);
+	}
+}
+
+static void test_bg_inactive_file_only_and_cli_modes(void)
+{
+	/* 1. Background mode selects ONLY inactive cold file slots via UP_RING_ARM_BG. */
+	{
+		struct sim_kernel k;
+		struct up_ring_client *ring;
+		struct rd_cfg cfg = {
+			.ring_fd = 3,
+			.interval_ms = 3,
+			.hold_ms = 120,
+			.batch = 8,
+			.swappiness = 100,	/* verifies bg mode forces file-only */
+			.max_samples = 6,
+			.mode = RD_MODE_BG,
+		};
+		struct rd_ctx ctx;
+		char *buf = NULL;
+		size_t len = 0;
+		FILE *out = open_memstream(&buf, &len);
+		uint32_t i, active_file_pres = 0, inactive_file_pres = 0;
+		int err = 0;
+
+		sim_init(&k, CHG_IMMEDIATE_OK);
+		k.wl = WL_BG_INACTIVE_FILE;
+		/* [0..15] hot active, [16..47] cold YOUNG=0 but ACTIVE=1, [48..63] cold inactive */
+		for (i = 0; i < 48U; i++) {
+			k.live_state[1][i] = UP_MGLRU_PRESENT | UP_MGLRU_ELIGIBLE |
+					     UP_MGLRU_ACTIVE | (i < 16U ? UP_MGLRU_YOUNG : 0);
+		}
+		for (i = 48U; i < 64U; i++)
+			k.live_state[1][i] = UP_MGLRU_PRESENT | UP_MGLRU_ELIGIBLE;
+
+		ring = sim_client(&k);
+		CHECK(rd_init(&ctx, &cfg, ring, k.sig_pfd[0], &err) == 0);
+		CHECK(rd_run_loop(&ctx, out) == 0);
+		fclose(out);
+
+		CHECK(!k.non_cold_nominated_bug && !k.hot_reclaimed_bug);
+		CHECK(k.arm_bgs == 2U && k.arms == 0U && k.arm_swaps == 0U);
+		for (i = 0; i < 48U; i++)
+			active_file_pres += (k.live_state[1][i] & UP_MGLRU_PRESENT) != 0;
+		for (i = 48U; i < 64U; i++)
+			inactive_file_pres += (k.live_state[1][i] & UP_MGLRU_PRESENT) != 0;
+		CHECK(active_file_pres == 48U && inactive_file_pres == 0U);
+		CHECK(ctx.confirmed_total == 16U && ctx.rejected_total == 0U);
+		/* After the 16 inactive cold pages are reclaimed, sample 5 scans the
+		 * 32 cold-but-ACTIVE file pages at min_seq and skips all of them! */
+		CHECK(upm_get_stats(ctx.v)->ineligible_moves >= 32U);
+		CHECK(strstr(buf, "mode=bg drain=0 drain_ms=0\n") != NULL);
+		CHECK(strstr(buf, "reason=kswapd\n") != NULL);
+		check_no_address_leak(buf);
+
+		rd_free(&ctx);
+		up_ring_close(ring);
+		sim_free(&k);
+		free(buf);
+	}
+
+	/* 2. CLI validation for --mode and --drain-ms combinations. */
+	{
+		struct rd_cfg parsed;
+		int devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
+		char s_fd[32];
+
+		CHECK(devnull >= 0 && devnull < FD_SETSIZE);
+		snprintf(s_fd, sizeof(s_fd), "%d", devnull);
+
+		{
+			const char *argv_ok1[] = {
+				"upager-ringd", "--ring-fd", s_fd, "--interval-ms", "10",
+				"--batch", "8", "--swappiness", "201",
+				"--drain-ms", "50", "--mode", "anon",
+			};
+			char *b = NULL;
+			size_t l = 0;
+			FILE *o = open_memstream(&b, &l);
+
+			CHECK(rd_parse_cli(13, argv_ok1, &parsed, o) == 0);
+			fclose(o);
+			free(b);
+			CHECK(parsed.mode == RD_MODE_ANON && parsed.drain_enabled &&
+			      parsed.drain_ms == 50U);
+		}
+		{
+			const char *argv_ok2[] = {
+				"upager-ringd", "--ring-fd", s_fd, "--interval-ms", "10",
+				"--batch", "8", "--swappiness", "0", "--mode", "bg",
+			};
+			char *b = NULL;
+			size_t l = 0;
+			FILE *o = open_memstream(&b, &l);
+
+			CHECK(rd_parse_cli(11, argv_ok2, &parsed, o) == 0);
+			fclose(o);
+			free(b);
+			CHECK(parsed.mode == RD_MODE_BG && !parsed.drain_enabled);
+		}
+		{
+			/* --drain-ms without --mode anon must fail with usage error (2). */
+			const char *argv_bad1[] = {
+				"upager-ringd", "--ring-fd", s_fd, "--interval-ms", "10",
+				"--batch", "8", "--swappiness", "0", "--drain-ms", "50",
+			};
+			const char *argv_bad2[] = {
+				"upager-ringd", "--ring-fd", s_fd, "--interval-ms", "10",
+				"--batch", "8", "--swappiness", "0",
+				"--mode", "bg", "--drain-ms", "50",
+			};
+			const char *argv_bad3[] = {
+				"upager-ringd", "--ring-fd", s_fd, "--interval-ms", "10",
+				"--batch", "8", "--swappiness", "201",
+				"--mode", "anon", "--drain-ms", "9001",
+			};
+			const char *argv_bad4[] = {
+				"upager-ringd", "--ring-fd", s_fd, "--interval-ms", "10",
+				"--batch", "8", "--swappiness", "0", "--mode", "swap",
+			};
+			char *b = NULL;
+			size_t l = 0;
+			FILE *o;
+
+			o = open_memstream(&b, &l);
+			CHECK(rd_parse_cli(11, argv_bad1, &parsed, o) == 2);
+			fclose(o);
+			CHECK(b && strstr(b, "ERROR status=usage ") != NULL);
+			free(b);
+
+			b = NULL;
+			l = 0;
+			o = open_memstream(&b, &l);
+			CHECK(rd_parse_cli(13, argv_bad2, &parsed, o) == 2);
+			fclose(o);
+			free(b);
+
+			b = NULL;
+			l = 0;
+			o = open_memstream(&b, &l);
+			CHECK(rd_parse_cli(13, argv_bad3, &parsed, o) == 2);
+			fclose(o);
+			free(b);
+
+			b = NULL;
+			l = 0;
+			o = open_memstream(&b, &l);
+			CHECK(rd_parse_cli(11, argv_bad4, &parsed, o) == 2);
+			fclose(o);
+			free(b);
+		}
+		close(devnull);
+	}
+}
+
 int main(void)
 {
 	test_multi_round_cold_reclaim_and_partial_accounting();
@@ -1215,6 +1896,9 @@ int main(void)
 	test_signal_while_armed_revoke_and_gap_reset();
 	test_cli_and_fd_setsize_bounds();
 	test_armed_revoke_cancel_ebusy_and_unsettled_exit();
+	test_anon_arm_swap_and_drain_cycle();
+	test_anon_drain_estale_no_candidates_and_shutdown();
+	test_bg_inactive_file_only_and_cli_modes();
 	printf("test-ringd: %d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }
