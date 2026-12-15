@@ -139,7 +139,8 @@ def verify_concurrent(take, suite):
     no_extra = suite in ("qd-direct-noextra0", "qd-direct-noextra1")
     miss_probe = no_extra or suite in ("qd-direct-miss0", "qd-direct-miss1")
     flush_epoch = suite in ("qd-direct-flush0", "qd-direct-flush1")
-    renewal = suite in ("qd-direct-renewal0", "qd-direct-renewal1")
+    second = suite in ("qd-direct-second0", "qd-direct-second1")
+    renewal = second or suite in ("qd-direct-renewal0", "qd-direct-renewal1")
     spread = suite in ("qd-direct-spread0", "qd-direct-spread1")
     four = renewal or spread or suite in ("qd-direct-four0", "qd-direct-four1")
     normal = four or suite in ("qd-direct-normal0", "qd-direct-normal1")
@@ -255,6 +256,27 @@ def verify_concurrent(take, suite):
         check(d["side"] == side and d["pages"] == 8192 and
               d["swapped"] == z["swapped"] - a["swapped"] > 0 and
               d["absent"] == a["resident"] - z["resident"] > 0, d)
+    extra, slots2 = [], []
+    if second:
+        check(take("MIX_SECOND ") == "MIX_SECOND gen=5", suite)
+        end_anon, end_demoted, end_absent = {}, {}, {}
+        for side in range(2):
+            check(take("MIX_TOUCH ") ==
+                  f"MIX_TOUCH side={side} stride=0 reads={372 if side == high else 48} lost=0", suite)
+            end_anon[side] = read_transitions(take, side, "ANON", 0)
+            end_demoted[side] = read_demotions(take, side)
+            end_absent[side] = read_absent(take, side, True, 192 if side == high else 48)
+        later = []
+        overlap(take, later, True)
+        check(max(w["end_ns"] for w in writers) < min(w["start_ns"] for w in later), later)
+        v2, end = snapshot(take, 2, direct=True, charge=True)
+        for side in range(2):
+            check(later[side]["cgroup"] == writers[side]["cgroup"], later)
+            d = fields(take("MIX_PAR_DELTA "), "side pages swapped absent")
+            a, z = after[side][0], end[side][0]
+            check(d["side"] == side and d["pages"] == 8192 and
+                  d["swapped"] == z["swapped"] - a["swapped"] > 0 and
+                  d["absent"] == a["resident"] - z["resident"] > 0, d)
     seq, used, slots = [], [], []
     for side in range(2):
         check(take("MIX_SCOPE_LOG ") == f"MIX_SCOPE_LOG side={side}", suite)
@@ -263,7 +285,7 @@ def verify_concurrent(take, suite):
         if direct:
             policy = "tail-full" if not ratio and side == high else "tail-half"
         gens = verify_daemon(take, policy, timed=timed, audit_file=audit, long_direct=direct_retry or suite[:-1] == "qd-direct-long",
-                             high=high if adaptive else None, shift=shift, auto_volume=auto_scan, auto_age=auto_age, mapped=mapped, region=region, protect=protect, recent=2 if retain else int(recent), observe=observe, reserve=reserve and not no_extra, trace_try=trace_try and not no_extra, sample=sample, sample_file=sample_file, delta_file=delta_file, meter=meter, lanes=lanes, single_try=single_try, reset_refs=reset_refs, renew=renew and not rearm, flush_epoch=flush_epoch, rearm=rearm, keep_window=window, pooled=pooled, dense=dense, watch_pool=watch_pool, choice=choice, normal=normal,
+                             high=high if adaptive else None, shift=shift, auto_volume=auto_scan, auto_age=auto_age, mapped=mapped, region=region, protect=protect, recent=2 if retain else int(recent), observe=observe, reserve=reserve and not no_extra, trace_try=trace_try and not no_extra, sample=sample, sample_file=sample_file, delta_file=delta_file, meter=meter, lanes=lanes, single_try=single_try, reset_refs=reset_refs, renew=renew and not rearm, flush_epoch=flush_epoch, rearm=rearm, keep_window=window, pooled=pooled, dense=dense, watch_pool=watch_pool, choice=choice, normal=normal, feedback=second,
                              renewed=(after[side][0], anon_delta[side], absent[side], demoted[side]) if renewal else None,
                              percent=(25 if side == high or volume else 12) if ratio and not adaptive else 0,
                              volume=(100 if side == high else 75) if volume else 0,
@@ -272,9 +294,28 @@ def verify_concurrent(take, suite):
         seq.extend(g["seq_anon"] for g in gens)
         if renewal:
             next_ticket = gens.pop()
-            check(next_ticket["reason"] == "stop" and not next_ticket["count"] and
-                  not next_ticket["tail"]["calls"] and
-                  all(next_ticket[k]["queued"] == 1536 for k in NAMES), suite)
+            if second:
+                t = next_ticket
+                slots2.append(t["slot"])
+                complete_assignment(t)
+                counts = [t[k]["taken"] for k in NAMES]
+                validate_active(t, counts, "second wave")
+                ia, fi, af, aa = counts
+                q, h = t["anon_queues"]
+                for prior, final, picks in ((anon_delta[side], end_anon[side], q[:ia] + h[:aa]),
+                                            (absent[side], end_absent[side], t["fifo"][:fi]),
+                                            (demoted[side], end_demoted[side], t["active_fifo"][:af])):
+                    check(prior.isdisjoint(picks) and final == prior.union(picks), "second queue")
+                a, z = after[side][1], end[side][1]
+                check(z["pgscan_direct"] - a["pgscan_direct"] == ia + fi and
+                      z["pgsteal_direct"] - a["pgsteal_direct"] == fi >= 512 and
+                      z["pgrefill"] - a["pgrefill"] == z["pgdeactivate"] - a["pgdeactivate"] == af + aa,
+                      counts)
+                extra.append(counts)
+            else:
+                check(next_ticket["reason"] == "stop" and not next_ticket["count"] and
+                      not next_ticket["tail"]["calls"] and
+                      all(next_ticket[k]["queued"] == 1536 for k in NAMES), suite)
         live = gens[-1]
         if lanes:
             slots.append(live["slot"])
@@ -359,6 +400,14 @@ def verify_concurrent(take, suite):
     anon, file = (sum(row[k] for row in used) for k in (0, 1))
     file_steal = sum(8192 - z[0]["resident"] for z in after)
     check(delta == [anon, file, 0, file_steal, 0, 0], delta)
+    if second:
+        check(sorted(slots2) == [0, 1], slots2)
+        for side in range(2):
+            local_result(end[side][0], [a+b for a,b in zip(used[side], extra[side])])
+        a, f = (sum(row[i] for row in extra) for i in (0, 1))
+        check([v2[k] - v1[k] for k in VM.split()] == [a, f, 0, f, 0, 0], extra)
+        after, anon_delta, absent = end, end_anon, end_absent
+        print(suite, "second consumption", extra)
     if restore:
         previous = {}
         keys = "pgfault pgmajfault workingset_refault_anon workingset_refault_file pswpin pgscan_direct"

@@ -68,7 +68,7 @@ def read_ticket(take, suite, node, guard, full=False):
 
 
 def validate_active(g, used, suite):
-    reasons = ("timer",) if suite in ("qd-direct-renewal0", "qd-direct-renewal1") else ("stop", "pri")
+    reasons = ("timer",) if suite in ("qd-direct-renewal0", "qd-direct-renewal1", "qd-direct-second0", "qd-direct-second1") else ("stop", "pri")
     check(g["reason"] in reasons and g["count"] and sum(used[:2]) > 0 and
           all(not g[k]["dropped"] for k in NAMES), suite)
     check(g["anon"]["reclaimed"] + g["file"]["reclaimed"] + g["pageout"] > 0, suite)

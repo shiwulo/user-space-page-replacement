@@ -181,9 +181,10 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False, single_try=False, reset_refs=False, renew=False, flush_epoch=False, rearm=False, keep_window=False, pooled=False, dense=False, watch_pool=False, choice=False, normal=False, renewed=None):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False, single_try=False, reset_refs=False, renew=False, flush_epoch=False, rearm=False, keep_window=False, pooled=False, dense=False, watch_pool=False, choice=False, normal=False, feedback=False, renewed=None):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
+    prior_marked = 0
     prior_file, prior_anon = (set(), set()) if keep_window else (None, None)
     previous_file = set()
     result = []
@@ -317,10 +318,12 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             phase_high = 1 - high if (reset_refs or delta_file or not sample_file) and shift and gen > 1 and (2+shift-gen) % 2 else high
             if renewed and gen == 5:
                 phase_high = 1 - stride
-            percent = 25 if gen > 1 and stride == phase_high else 12
+            prev = result[-1]["file"]["reclaimed"] if feedback and result else 0
+            carry = prev and prior_marked >= 96
+            percent = 25 if carry or (gen > 1 and stride == phase_high) else 12
         if auto_volume:
             check(high is not None, "missing application heat")
-            volume = 75 if percent == 25 else 100
+            volume = 75 if percent == 25 and not prev else 100
         file_age = policy
         if auto_age:
             check(auto_volume and policy == "tail-half", policy)
@@ -389,7 +392,11 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             check(take("QD_PLAN ") == f"QD_PLAN gen={gen} tail={tail_pages}", policy)
         if high is not None:
             check(take("QD_HEAT ") == f"QD_HEAT gen={gen} marked={marked}", marked)
-            check(percent == (25 if marked >= 96 else 12), marked)
+            if feedback:
+                check(take("QD_FEEDBACK ") ==
+                      f"QD_FEEDBACK gen={gen} prior_marked={prior_marked} prior_file={prev}", gen)
+                prior_marked = marked
+            check(percent == (25 if marked >= 96 or carry else 12), marked)
         if choice:
             check(take("QD_CHOICE ") == f"QD_CHOICE gen={gen} file_first=1 rejected={2 if gen == 1 and not normal else 0}", gen)
         if percent:

@@ -25,6 +25,23 @@ def damaged(raw):
     for replacement in ("", line + "\n" + line, "QD_LANE gen=4 slot=2",
                         f"QD_LANE gen=4 slot={slots[1]}", f"QD_LANE gen=3 slot={slots[0]}"):
         yield raw.replace(line, replacement, 1)
+    if "MIX_SECOND " in raw:
+        first, second = raw.split("MIX_SECOND gen=5\n")
+        for key in ("prior_marked", "prior_file"):
+            yield re.sub(rf"(?m)^(QD_FEEDBACK gen=5 .*?\b{key}=)(\d+)",
+                         lambda m: m[1]+str(int(m[2])+1), raw, count=1)
+        for prefix, key in (("MIX_PAR_MAX", "cgroup"), ("MIX_PAR_MAX", "limit"),
+                            ("MIX_PAR_DELTA", "absent"), ("MIX_PAR_DELTA", "swapped"),
+                            ("MIX_SCOPE_CG point=2", "pgscan_direct"),
+                            ("MIX_SCOPE_CG point=2", "pgsteal_direct"),
+                            ("MIX_SCOPE_VM point=2", "scan_file")):
+            yield first + "MIX_SECOND gen=5\n" + re.sub(
+                rf"(?m)^({prefix} .*?\b{key}=)(\d+)",
+                lambda m: m[1]+str(int(m[2])+1), second, count=1)
+        for kind in ("ANON", "DEMOTED", "ABSENT"):
+            yield first + "MIX_SECOND gen=5\n" + re.sub(
+                rf"(?m)^(MIX_{kind} side=0 start=\d+ mask=)([a-f0-9])",
+                lambda m: m[1]+format(int(m[2], 16) ^ 1, "x"), second, count=1)
     if "QD_REARM gen=5 " in raw:
         yield raw.replace("QD_REARM gen=5 ", "QD_REARM gen=4 ", 1)
         yield raw.replace("QD_WINDOW gen=5 previous=4", "QD_WINDOW gen=5 previous=3", 1)
@@ -87,7 +104,7 @@ def damaged(raw):
 
 def replay(path):
     raw = path.read_text()
-    suite = re.search(r"(?m)^START (qd-direct-(?:lanes|single|epoch|renew|flush|rearm|readback|window|revisit|return|pool|dense|during|watch|choice|normal|four|spread|renewal)[01])$", raw)[1]
+    suite = re.search(r"(?m)^START (qd-direct-(?:lanes|single|epoch|renew|flush|rearm|readback|window|revisit|return|pool|dense|during|watch|choice|normal|four|spread|renewal|second)[01])$", raw)[1]
     with contextlib.redirect_stdout(io.StringIO()):
         verify(Stream(raw), suite)
         count = 0

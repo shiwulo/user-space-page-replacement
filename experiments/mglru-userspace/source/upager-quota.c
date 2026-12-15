@@ -1317,6 +1317,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 	int conserve_file = 0;
 	uint64_t errors[3] = {};
 	uint64_t gen = 0, last = 0, retries = 0;
+	int feedback = pool_policy && !strcmp(pool_policy, "feedback");
+	unsigned prior_marked = 0, prior_reclaimed = 0;
 	int64_t next = 0;
 	enum event why;
 
@@ -1474,11 +1476,13 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		unsigned marked = 0;
 		if (!rc && auto_percent) {
 			marked = count_marked();
-			anon_percent = heat_percent(marked);
+			/* Carry heat across one consumed epoch only. */
+			anon_percent = heat_percent(feedback && prior_reclaimed &&
+						    prior_marked > marked ? prior_marked : marked);
 			if (adaptive_age)
 				direct_age(&buf.direct, anon_percent == 25);
 			if (auto_volume)
-				scan_percent = anon_percent == 25 ? 75 : 100;
+				scan_percent = anon_percent == 25 && !(feedback && prior_reclaimed) ? 75 : 100;
 		}
 		if (!rc && anon_percent)
 			split_direct(r, anon_percent, scan_percent ? scan_percent : 100);
@@ -1609,6 +1613,9 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			printf("QD_PLAN gen=%" PRIu64 " tail=%u\n", gen, buf.direct.tail_pages);
 		if (auto_percent)
 			printf("QD_HEAT gen=%" PRIu64 " marked=%u\n", gen, marked);
+		if (feedback)
+			printf("QD_FEEDBACK gen=%" PRIu64 " prior_marked=%u prior_file=%u\n",
+			       gen, prior_marked, prior_reclaimed);
 		if (dual_choice)
 			printf("QD_CHOICE gen=%" PRIu64 " file_first=1 rejected=%u\n", gen, !pool_policy && gen == 1 ? 2U : 0U);
 		if (cap_control && gen == 4)
@@ -1735,6 +1742,10 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			    reuse_mode(p) ? &reuse : NULL);
 		if (rc)
 			return rc;
+		if (feedback) {
+			prior_marked = marked;
+			prior_reclaimed = direct.base.quad.tri.base.file.reclaimed;
+		}
 		if (show_stop)
 			print_bg_stop(gen, &stop);
 		if (p == BG_REUSE_AUDIT)
@@ -1839,7 +1850,7 @@ int main(int argc, char **argv)
 			   (!strcmp(argv[i+1], "4") || !strcmp(argv[i+1], "0"))) {
 			lock_tries = argv[i+1][0] - '0';
 		} else if (!strcmp(argv[i], "--pool-policy") && !pool_policy &&
-			   (!strcmp(argv[i+1], "file-first") || !strcmp(argv[i+1], "adaptive"))) {
+			   (!strcmp(argv[i+1], "feedback") || !strcmp(argv[i+1], "file-first") || !strcmp(argv[i+1], "adaptive"))) {
 			pool_policy = argv[i+1];
 		} else if (!strcmp(argv[i], "--range-epoch") && !range_epoch &&
 			   (!strcmp(argv[i+1], "1") || !strcmp(argv[i+1], "2") ||
@@ -1911,7 +1922,7 @@ int main(int argc, char **argv)
 		if (pooled || range_epoch != 2 || !mapped_age || lock_tries != 0)
 			return 2;
 		pooled = pool_files = watch_pool = 1;
-		dual_choice = !strcmp(pool_policy, "file-first");
+		dual_choice = strcmp(pool_policy, "adaptive") != 0;
 	}
 	int refresh = name && !strcmp(name, "bg-refresh");
 	if (refresh)

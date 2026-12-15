@@ -105,7 +105,7 @@ struct concurrent_pair {
 	unsigned long long inode[2];
 	uint64_t release;
 	struct concurrent_write *result;
-	int direct, charge;
+	int direct, charge, follow;
 };
 
 static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
@@ -143,7 +143,7 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 				r->before = value(usage);
 				check(r->before > 512 * PAGE, "concurrent baseline");
 				r->limit = pair->charge ? r->before + 256 * PAGE : r->before - 512 * PAGE;
-				if (fixed_limit) {
+				if (fixed_limit && !pair->follow) {
 					/* The two original arrays each occupy PAGES pages. */
 					r->limit = (2 * PAGES + 256) * PAGE;
 					check(r->before >= 2 * PAGES * PAGE && r->before < r->limit,
@@ -174,7 +174,7 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 			close(ready[1]);
 			await_fd(go[0]);
 			uint64_t begin = stamp_ns();
-			if (during)
+			if (during && !pair->follow)
 				__atomic_store_n(&readers[i].state, 1, __ATOMIC_RELEASE);
 			ssize_t n;
 			if (pair->charge) {
@@ -185,7 +185,7 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 				n = write(fd, payload, strlen(payload));
 			}
 			int error = n < 0 ? errno : 0;
-			if (during)
+			if (during && !pair->follow)
 				__atomic_store_n(&readers[i].state, 2, __ATOMIC_RELEASE);
 			uint64_t end = stamp_ns();
 
@@ -237,15 +237,18 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 	close(ready[0]);
 	check(pair->inode[0] != pair->inode[1], "distinct scope");
 	scope_sample(&points[0], w);
-	if (page_flags)
+	if (pair->follow) {
+		memset(demoted, 0, sizeof(demoted));
+		memset(anon_changes, 0, sizeof(anon_changes));
+	} else if (page_flags)
 		sample_active_files(w, 0);
-	if (anon_map)
+	if (anon_map && !pair->follow)
 		sample_anon_flags(&points[0], 0);
 	for (unsigned i = 0; i < 2; i++)
-		check(ticket_staged(i, 1) == 2U + shift_heat &&
-		      stamp_ns() - start < UINT64_C(2500000000) + shift_heat * UINT64_C(1400000000),
+		check(ticket_staged(i, 1) == 2U + shift_heat + pair->follow &&
+		      stamp_ns() - start < UINT64_C(2500000000) + (shift_heat + pair->follow) * UINT64_C(1400000000),
 		      "concurrent live generation");
-	if (during)
+	if (during && !pair->follow)
 		for (unsigned i = 0; i < 2; i++) {
 			signal_fd(w[i].resume);
 			await_fd(w[i].touched);
@@ -255,7 +258,7 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 	check(write(go[1], "RR", 2) == 2 && !close(go[1]), "release writers");
 	for (unsigned i = 0; i < 2; i++)
 		check(join(pair->pid[i]), "join writer");
-	if (during)
+	if (during && !pair->follow)
 		for (unsigned i = 0; i < 2; i++)
 			await_fd(w[i].touched);
 	if (pair->direct) {
@@ -274,9 +277,9 @@ static void concurrent_report(const struct concurrent_pair *pair)
 {
 	const struct concurrent_write *r = pair->result;
 
-	if (four_cpus)
+	if (four_cpus && !pair->follow)
 		printf("MIX_CPUS online=4 reader0=%u reader1=%u\n", readers[0].cpu, readers[1].cpu);
-	if (during)
+	if (during && !pair->follow)
 		for (unsigned i = 0; i < 2; i++)
 			printf("MIX_DURING side=%u passes=%u anon=192 file=192 first_ns=%llu last_ns=%llu\n",
 			       i, readers[i].passes, (unsigned long long)readers[i].first,

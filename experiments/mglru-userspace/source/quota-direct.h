@@ -260,6 +260,9 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 	pid_t daemon[2];
 	unsigned full = first;
 	int split = mode != SCOPE_DIRECT;
+	static struct scope_point later[3];
+	static uint64_t first_anon[2][PAGES/64], first_file[2][(PAGES-COLD)/64];
+	struct concurrent_pair follow = { .direct = 1, .follow = 1 };
 	struct concurrent_pair pair = { .direct = 1, .charge = mode >= SCOPE_DIRECT_CHARGE };
 	unsigned long before[2], after[2], limit[2];
 	uint64_t start;
@@ -366,9 +369,24 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 			usleep(10000);
 		}
 	}
+	if (second_wave) {
+		memcpy(first_anon, anon_changes, sizeof(first_anon));
+		memcpy(first_file, demoted, sizeof(first_file));
+		concurrent_run(&follow, cg, later, w, start, -1, 0);
+		for (unsigned i = 0; i < 2; i++)
+			scope_unchanged(&p[1].side[i], &later[0].side[i]);
+	}
 	for (unsigned i = 0; i < 2; i++)
 		check(!kill(daemon[i], SIGTERM), "direct stop");
 	if (mode >= SCOPE_DIRECT_PARALLEL) {
+		uint64_t last_anon[2][PAGES/64], last_file[2][(PAGES-COLD)/64];
+
+		if (second_wave) {
+			memcpy(last_anon, anon_changes, sizeof(last_anon));
+			memcpy(last_file, demoted, sizeof(last_file));
+			memcpy(anon_changes, first_anon, sizeof(first_anon));
+			memcpy(demoted, first_file, sizeof(first_file));
+		}
 		printf("MIX_DIRECT_PAR full=%u rejected=5 nid=0\n", full);
 		for (unsigned side = 0; side < 2; side++)
 			if (both_readers || side == full)
@@ -377,6 +395,16 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 		concurrent_report(&pair);
 		scope_report(1, &p[1]);
 		scope_changes(&p[0], &p[1], -1);
+		if (second_wave) {
+			memcpy(anon_changes, last_anon, sizeof(last_anon));
+			memcpy(demoted, last_file, sizeof(last_file));
+			puts("MIX_SECOND gen=5");
+			for (unsigned i = 0; i < 2; i++)
+				direct_presence(&later[1], i, mode);
+			concurrent_report(&follow);
+			scope_report(2, &later[1]);
+			scope_changes(&later[0], &later[1], -1);
+		}
 	} else {
 		printf("MIX_DIRECT first=%u rejected=5 nid=0\n", first);
 		scope_report(0, &p[0]);
@@ -393,7 +421,7 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 		check(!close(cg[i]), "direct close cgroup");
 	}
 	if (verify_restore)
-		direct_restore(w, p);
+		direct_restore(w, second_wave ? later : p);
 	for (unsigned i = 0; i < 2; i++) {
 		signal_fd(w[i].resume);
 		check(join(w[i].pid), "direct data");
