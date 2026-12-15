@@ -2887,3 +2887,23 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - qd-direct-burst0 符合序列 `7e99462303e968aac74de03912ab9c0bc623ae825fa4220111da027ee1c7ee87`
 - qd-direct-burst1 符合序列 `6a3fa079091d86f3f6e13f386fe301037d7b10e4d31995ffa2a65321f88c882d`
 - qd-direct-burst1 符合序列 `eef8f4405c7659dfb97294b94c8ff762bf771ecb010e29ce5098905375baabc4`
+
+### 284–287 非活躍掃描總量
+
+命令 82 在長票上允許每列總數從一半向上取整至全部，daemon 以 --scan-percent 50..100 逐列向上取整後分配兩類。測試固定匿名目標 25%，交換 75% 與 100%。284 測試程式變數重名，編譯失敗無開機。285 方向 1 過，方向 0 漏一次尾端。首版仍沿用全零列拒接語意，286 起新命令對正預算拒絕全零，舊命令不變。另驗短回覆、511 頁時的零、255、512、尾端 0、33 和保留欄非零都拒收，同票修正至半額與尾端 32 可提交。
+
+286 兩個負載窗各失去 19、7 個重讀頁且有取鎖失敗，兩個舊對照過。287 換邊皆過。100% 端原始／指派／取用為 970／970／942，75% 端為 1207／926／926。100% 端六列檔案指派 35–38 只取用 32，合計差 28。原始總量會隨後續輪次改變，不能將指定比例當整窗減量。核心仍生成基準並可提早停止。105 項離線測試、C sanitizer 回歸與六個非法命令列參數檢查過。
+
+- 285 映像 SHA-256 `48aba69ae23fb987936fd90fb92cc639c8d0453e916723445d807fe54a3f41c4`
+- qd-direct-volume0 失敗序列 `183a11d7f487b088d406c4809f8b3174237b69bbf3c735d9348e5623cad92a5c`
+- qd-direct-volume1 符合序列 `bd239c79443db810a92999de3c5865f90b1aba8353b3e8b3d54df38c2c44ec12`
+
+- 286 映像 SHA-256 `7f7e68dcd21b3ecb355e429c22f6a153c7468110420eafb17a76eee319ea1e6e`
+- qd-direct-burst0 符合序列 `13420611a5d8142499905a9d28c2c5e1bfea62ffe19429aaf10c7e83564549c0`
+- qd-direct-ratio1 符合序列 `834ab4d86cd8f7e542f6224a31365b33bcd87d667c1f62768879c8526af35bca`
+- qd-direct-volume0 失敗序列 `4b37cfd270c20f4e912a3e8ab9fc6145c8793b92c6d151c0d7e2cf5042a8e74c`
+- qd-direct-volume1 失敗序列 `f70347622a9bbecc21488394fb20efe97e67e3600ad87dabe452381314637355`
+
+- 287 映像 SHA-256 `7f7e68dcd21b3ecb355e429c22f6a153c7468110420eafb17a76eee319ea1e6e`
+- qd-direct-volume0 符合序列 `ec89ef5e807a5e1e0dcfcfcfa8397313e1ae9970f0bea034d1d0af299b0b1b4f`
+- qd-direct-volume1 符合序列 `5b74ef60b96ea9f43f052eb631aaada614ee62bd645da4ad251c92bdcaa01ea9`

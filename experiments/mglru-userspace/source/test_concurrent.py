@@ -175,3 +175,19 @@ class BurstDepth(unittest.TestCase):
         for opts in (dict(side=1), dict(second=2), dict(second=0), dict(misses=2)):
             with self.subTest(opts=opts), self.assertRaises(ValueError):
                 replay(**opts)
+
+
+class DirectBudget(unittest.TestCase):
+    def test_volume(self):
+        from check_quota_daemon import amounts, table_hash
+        policy = "tail-half"
+        self.assertEqual(table_hash(policy, 25, 100), table_hash(policy))
+        for volume in (50, 75, 99, 100):
+            for b in range(513):
+                a, f = amounts(policy, b, 25, volume)
+                self.assertEqual(a+f, (b*volume + 99)//100)
+                self.assertEqual(bool(a), a+f > 1)
+                self.assertEqual(bool(f), bool(b))
+        for volume in (49, 101):
+            with self.assertRaises(ValueError):
+                amounts(policy, 10, 25, volume)

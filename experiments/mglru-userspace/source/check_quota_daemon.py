@@ -43,7 +43,14 @@ def budget(policy, b):
     return b
 
 
-def amounts(policy, b, percent=0):
+def scan_target(b, volume):
+    return b - b * (100 - volume) // 100 if volume else b
+
+
+def amounts(policy, b, percent=0, volume=0):
+    if volume:
+        check(percent and 50 <= volume <= 100, volume)
+        b = scan_target(b, volume)
     if percent:
         check(policy == "tail-half" and 1 <= percent <= 99, percent)
         whole, remainder = divmod(percent * b, 100)
@@ -72,10 +79,10 @@ def amounts(policy, b, percent=0):
     return split("quota-" + policy, b)
 
 
-def table_hash(policy, percent=0):
+def table_hash(policy, percent=0, volume=0):
     h = 0xcbf29ce484222325
     for b in range(max_budget(policy) + 1):
-        for n in amounts(policy, b, percent):
+        for n in amounts(policy, b, percent, volume):
             for byte in n.to_bytes(2, "little"):
                 h = ((h ^ byte) * 0x100000001b3) & U64
     return f"{h:016x}"
@@ -172,7 +179,7 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     result = []
@@ -301,7 +308,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
         if high is not None:
             phase_high = 1 - high if shift and gen == 2 else high
             percent = 25 if gen > 1 and stride == phase_high else 12
-        digest = table_hash(policy, percent)
+        digest = table_hash(policy, percent, volume)
         line = take("QD_STAGED ")
         extra = f" seq_active={f+width} active={capacity} age_hash={age_hash(policy)}" if tri and not files else ""
         if policy in QUAD:
@@ -339,6 +346,8 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             check(percent == (25 if marked >= 96 else 12), marked)
         if percent:
             check(take("QD_RATIO ") == f"QD_RATIO gen={gen} percent={percent}", percent)
+        if volume:
+            check(take("QD_VOLUME ") == f"QD_VOLUME gen={gen} percent={volume}", volume)
         if audit_file:
             path_line = take("QD_PATHS ")
         clusters = []
@@ -387,10 +396,10 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                 check(not row["before_anon"] or not row["cap_file"], row)
                 assignment = (row["before_anon"], row["before_file"])
             else:
-                check(sum(amounts(policy, b, percent)) == budget(policy, b), row)
+                check(sum(amounts(policy, b, percent, volume)) == scan_target(budget(policy, b), volume), row)
                 caps = [row["cap_" + k] for k in NAMES]
                 left = [capacity - totals[k]["taken"] for k in NAMES]
-                assignment = amounts(policy, b, percent) if percent else preferred(policy, b, caps, left, conserve)
+                assignment = amounts(policy, b, percent, volume) if percent else preferred(policy, b, caps, left, conserve)
             for name, n in zip(NAMES, assignment):
                 t = totals[name]
                 cap = row["cap_" + name]

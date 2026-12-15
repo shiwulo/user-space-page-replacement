@@ -9,7 +9,7 @@ enum { COLD = 3072, COLD_LEN = COLD * PAGE, DROP = 128 * PAGE };
 
 static int target_node = -1, touch_side = -1;
 static unsigned char *application_bits;
-static int both_readers, ratio_test, adaptive, shift_heat, burst;
+static int both_readers, ratio_test, adaptive, shift_heat, direct_burst, volume_test;
 static unsigned anon_pages = COLD;
 static int refresh_bg, remap_reuse, history_run;
 static unsigned prefix;
@@ -423,12 +423,13 @@ int main(int argc, char **argv)
 		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', SCOPE_OFFLINE);
 	if (argc == 2 && (!strcmp(argv[1], "qd-direct-mid0") || !strcmp(argv[1], "qd-direct-mid1")))
 		allocation_pages = 512;
-	burst = argc == 2 && (!strcmp(argv[1], "qd-direct-burst0") || !strcmp(argv[1], "qd-direct-burst1"));
-	shift_heat = burst || (argc == 2 && (!strcmp(argv[1], "qd-direct-shift0") ||
+	volume_test = argc == 2 && (!strcmp(argv[1], "qd-direct-volume0") || !strcmp(argv[1], "qd-direct-volume1"));
+	direct_burst = argc == 2 && (!strcmp(argv[1], "qd-direct-burst0") || !strcmp(argv[1], "qd-direct-burst1"));
+	shift_heat = direct_burst || (argc == 2 && (!strcmp(argv[1], "qd-direct-shift0") ||
 					     !strcmp(argv[1], "qd-direct-shift1")));
 	adaptive = shift_heat || (argc == 2 && (!strcmp(argv[1], "qd-direct-adaptive0") ||
 				 !strcmp(argv[1], "qd-direct-adaptive1")));
-	ratio_test = adaptive || (argc == 2 && (!strcmp(argv[1], "qd-direct-ratio0") ||
+	ratio_test = volume_test || adaptive || (argc == 2 && (!strcmp(argv[1], "qd-direct-ratio0") ||
 					       !strcmp(argv[1], "qd-direct-ratio1")));
 	fixed_limit = ratio_test || (argc == 2 && (!strcmp(argv[1], "qd-direct-fixed0") ||
 						   !strcmp(argv[1], "qd-direct-fixed1")));

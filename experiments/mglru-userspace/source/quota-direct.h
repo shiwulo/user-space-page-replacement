@@ -1,5 +1,39 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Independent direct-pressure tickets for siblings on node zero. */
+/* Every negative uses the same offer and a single change from a valid reply. */
+static void volume_guards(int ctl, int cg)
+{
+	struct up_batch_offer q[UP_QUAD_WINDOWS];
+	struct up_direct_reply d = { .tail_pages = 32 };
+	int fd = scope_bind(ctl, cg, UP_PRE_BIND_DIRECT_VOLUME);
+
+	check(fd >= 0 && read(fd, q, sizeof(q)) == sizeof(q), "volume offer");
+	for (unsigned w = 0; w < UP_QUAD_WINDOWS; w++) {
+		check(q[w].count == 512 && q[w].limit == 384, "volume size");
+		d.base.masks[w].seq = q[w].seq;
+		memset(d.base.masks[w].mask, 255, 384 / 8);
+	}
+	for (unsigned b = 1; b <= 512; b++) {
+		d.base.file[b] = (b + 1) / 2;
+		d.base.age[b] = d.base.age_anon[b] = b;
+	}
+	check(write(fd, &d, sizeof(d.base)) == -1 && errno == EMSGSIZE, "short volume");
+	for (unsigned i = 0; i < 3; i++) {
+		d.base.file[511] = (unsigned[]){ 0, 255, 512 }[i];
+		check(write(fd, &d, sizeof(d)) == -1 && errno == EINVAL, "invalid volume");
+	}
+	d.base.file[511] = 256;
+	for (unsigned i = 0; i < 2; i++) {
+		d.tail_pages = i ? 33 : 0;
+		check(write(fd, &d, sizeof(d)) == -1 && errno == EINVAL, "tail range");
+	}
+	d.tail_pages = 32;
+	d.reserved[2] = 1;
+	check(write(fd, &d, sizeof(d)) == -1 && errno == EINVAL, "reserved volume");
+	d.reserved[2] = 0;
+	check(write(fd, &d, sizeof(d)) == sizeof(d) && !close(fd), "half volume");
+}
+
 static void direct_guards(int ctl, const int cg[2])
 {
 	int fd = scope_bind(ctl, cg[0], UP_PRE_BIND_DIRECT_SCOPE);
@@ -65,12 +99,15 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 	if (split)
 		first = 0;
 	direct_guards(ctl, cg);
+	if (volume_test)
+		volume_guards(ctl, cg[0]);
 	if (application_bits)
 		publish_exclusions();
 	start = stamp_ns();
 	for (unsigned i = 0; i < 2; i++) {
 		daemon[i] = launch_at(!ratio_test && split && i == full ? "tail-full" : "tail-half", 1, 0,
 				      pair_logs[i], scope_group[i],
+				      volume_test ? (i == full ? "--volume-full" : "--volume-trim") :
 				      adaptive ? "--ratio-auto" :
 				      ratio_test ? (i == full ? "--ratio-high" : "--ratio-low") :
 				      mode >= SCOPE_DIRECT_LONG ? "--direct-long" :

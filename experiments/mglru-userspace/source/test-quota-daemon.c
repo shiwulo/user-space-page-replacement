@@ -607,7 +607,7 @@ static void direct_sample(enum policy p)
 	for (unsigned i = 0; i < 3; i++)
 		assert(!buf.direct.reserved[i]);
 	for (unsigned percent = 1; percent < 100; percent++) {
-		split_direct(r, percent);
+		split_direct(r, percent, 100);
 		assert(!r.anon[0] && !r.file[0] && !r.anon[1] && r.file[1] == 1);
 		for (unsigned b = 2; b <= 512; b++) {
 			unsigned a = r.anon[b];
@@ -617,6 +617,16 @@ static void direct_sample(enum policy p)
 				assert(100 * a < percent * b + 50);
 			if (a < b - 1)
 				assert(100 * a + 50 >= percent * b);
+		}
+	}
+	for (unsigned volume = 50; volume <= 100; volume++) {
+		split_direct(r, 25, volume);
+		for (unsigned b = 1; b <= 512; b++) {
+			unsigned total = r.anon[b] + r.file[b];
+
+			assert((b + 1) / 2 <= total && total <= b);
+			assert(total * 100 >= b * volume && (total - 1) * 100 < b * volume);
+			assert(r.file[b] && !!r.anon[b] == (total > 1));
 		}
 	}
 	base->count = 129;

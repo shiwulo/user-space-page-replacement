@@ -1286,7 +1286,8 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 	bool deep = alternate || joint_cmd == UP_PRE_BIND_BG_DEEP;
 	bool extended = deep || joint_cmd == UP_PRE_BIND_BG_WIDE;
 	bool timed = joint_cmd == UP_PRE_BIND_TIMED;
-	bool long_direct = joint_cmd == UP_PRE_BIND_DIRECT_LONG;
+	bool volume = joint_cmd == UP_PRE_BIND_DIRECT_VOLUME;
+	bool long_direct = volume || joint_cmd == UP_PRE_BIND_DIRECT_LONG;
 	bool file_audit = long_direct || joint_cmd == UP_PRE_BIND_DIRECT_AUDIT;
 	enum ub_scope scope = file_audit || joint_cmd == UP_PRE_BIND_DIRECT_SCOPE ? UB_DIRECT_SCOPE :
 			      timed || joint_cmd == UP_PRE_BIND_SCOPE ? UB_PROACTIVE_SCOPE : UB_UNSCOPED;
@@ -1397,7 +1398,7 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 				t->offer[i].limit = 448;
 		}
 		t->quota->proactive = proactive;
-		t->quota->flexible = joint_cmd == UP_PRE_BIND_BUDGET;
+		t->quota->flexible = volume || joint_cmd == UP_PRE_BIND_BUDGET;
 	}
 	fd_install(fd, ticket);
 	return fd;
@@ -1456,7 +1457,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    cmd != UP_PRE_BIND_BG_LOG && cmd != UP_PRE_BIND_BG_LONG && cmd != UP_PRE_BIND_BG_PAIR && cmd != UP_PRE_BIND_BG_SPAN &&
 	    cmd != UP_PRE_BIND_BG_FILE && cmd != UP_PRE_BIND_BG_COMPACT && cmd != UP_PRE_BIND_BG_TRIM &&
 	    cmd != UP_PRE_BIND_BG_ALT && cmd != UP_PRE_BIND_BG_DEEP && cmd != UP_PRE_BIND_PROACTIVE &&
-	    cmd != UP_PRE_BIND_DIRECT_LONG &&
+	    cmd != UP_PRE_BIND_DIRECT_VOLUME && cmd != UP_PRE_BIND_DIRECT_LONG &&
 	    cmd != UP_PRE_BIND_DIRECT_AUDIT && cmd != UP_PRE_BIND_DIRECT_SCOPE &&
 	    cmd != UP_PRE_BIND_TIMED && cmd != UP_PRE_BIND_NODE && cmd != UP_PRE_BIND_SCOPE && cmd != UP_PRE_FILE_BUSY)
 		return -ENOTTY;
@@ -1470,7 +1471,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 		return ub_writer_window(cmd, arg);
 	if (cmd == UP_PRE_FILE_BUSY)
 		return put_user((u64)atomic64_read(&ub_file_busy), (u64 __user *)arg);
-	if (cmd == UP_PRE_BIND_DIRECT_LONG ||
+	if (cmd == UP_PRE_BIND_DIRECT_VOLUME || cmd == UP_PRE_BIND_DIRECT_LONG ||
 	    cmd == UP_PRE_BIND_DIRECT_AUDIT || cmd == UP_PRE_BIND_DIRECT_SCOPE ||
 	    cmd == UP_PRE_BIND_TIMED || cmd == UP_PRE_BIND_NODE || cmd == UP_PRE_BIND_SCOPE) {
 		struct up_node_bind req;
@@ -1496,6 +1497,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    (current->mm && mm_match_cgroup(current->mm, memcg)))
 		goto put_css;
 	switch (cmd) {
+	case UP_PRE_BIND_DIRECT_VOLUME:
 	case UP_PRE_BIND_DIRECT_LONG:
 	case UP_PRE_BIND_DIRECT_AUDIT:
 	case UP_PRE_BIND_DIRECT_SCOPE:

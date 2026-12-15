@@ -130,7 +130,8 @@ def verify_concurrent(take, suite):
     burst = suite in ("qd-direct-burst0", "qd-direct-burst1")
     shift = burst or suite in ("qd-direct-shift0", "qd-direct-shift1")
     adaptive = shift or suite in ("qd-direct-adaptive0", "qd-direct-adaptive1")
-    ratio = adaptive or suite in ("qd-direct-ratio0", "qd-direct-ratio1")
+    volume = suite in ("qd-direct-volume0", "qd-direct-volume1")
+    ratio = volume or adaptive or suite in ("qd-direct-ratio0", "qd-direct-ratio1")
     fixed = ratio or suite in ("qd-direct-fixed0", "qd-direct-fixed1")
     direct_retry = fixed or suite in ("qd-direct-retry0", "qd-direct-retry1")
     touch = suite in ("qd-direct-touch0", "qd-direct-touch1")
@@ -184,7 +185,8 @@ def verify_concurrent(take, suite):
             policy = "tail-full" if not ratio and side == high else "tail-half"
         gens = verify_daemon(take, policy, timed=timed, audit_file=audit, long_direct=direct_retry or suite[:-1] == "qd-direct-long",
                              high=high if adaptive else None, shift=shift,
-                             percent=(25 if side == high else 12) if ratio and not adaptive else 0,
+                             percent=(25 if side == high or volume else 12) if ratio and not adaptive else 0,
+                             volume=(100 if side == high else 75) if volume else 0,
                              stride=side if side in absent else None, bitmap="both" if both else bitmap)
         check(len(gens) == 2 + shift, suite)
         live = gens[-1]
@@ -196,6 +198,11 @@ def verify_concurrent(take, suite):
         if timed:
             clusters.append(cluster_intervals(live, writers[side]))
         seq.extend(g["seq_anon"] for g in gens)
+        if volume:
+            before_total = sum(r["before_anon"] + r["before_file"] for r in live["rows"])
+            assigned = sum(r["assigned_anon"] + r["assigned_file"] for r in live["rows"])
+            check(0 < assigned <= before_total and (assigned == before_total) == (side == high), live["count"])
+            print(suite, "side", side, "budget", before_total, "assigned", assigned)
         if side in absent:
             check(absent[side] == set(live["fifo"][:live["file"]["taken"]]), "actual file losses")
             print(suite, "side", side, "selected absent", len(absent[side]))
@@ -211,9 +218,9 @@ def verify_concurrent(take, suite):
         print(f"{suite} cluster_intersections={count} cluster_overlap_ns={joint}")
     seq.sort()
     check(all(a + 16 <= b for a, b in zip(seq, seq[1:])), seq)
-    if ratio:
+    if ratio and not volume:
         check(used[high][0] * used[1-high][1] > used[1-high][0] * used[high][1], used)
-    else:
+    elif not ratio:
         check(used[high][3] > used[1-high][3], used)
     delta = [v1[k] - v0[k] for k in VM.split()]
     anon, file = (sum(row[k] for row in used) for k in (0, 1))

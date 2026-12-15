@@ -218,7 +218,8 @@ static bool ub_quota_valid(const u16 *anon, const u16 *file,
 				return false;
 			continue;
 		}
-		if (!a && !f)
+		/* The direct volume contract applies even to a zero row. */
+		if (!a && !f && !(q->extra && q->flexible))
 			continue;
 		if ((!q->plan && (!a || !f)) || a > limit || f > limit ||
 		    a + f > b || a + f < (q->flexible ? DIV_ROUND_UP(b, 2) : b))
