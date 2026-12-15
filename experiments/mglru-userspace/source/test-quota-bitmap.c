@@ -53,6 +53,15 @@ int main(void)
 	assert(!select_stride(37, 22, q, r));
 	for (unsigned i = 0; i < 8; i++)
 		assert(r.masks[4].mask[i] == (i < 2 ? 0 : UINT64_MAX));
+	assert(count_marked() == 128 && heat_percent(count_marked()) == 25);
+	memset(exclusions, 0, sizeof(exclusions));
+	memset(exclusions, 255, 11);
+	exclusions[11] = 127;
+	exclusions[300] = 255; /* outside the ticket */
+	assert(count_marked() == 95 && heat_percent(count_marked()) == 12);
+	exclusions[255] = 128; /* the very last candidate */
+	assert(count_marked() == 96 && heat_percent(count_marked()) == 25);
+	assert(!read_exclusions(name));
 	exclusions[16] = 1;
 	assert(select_stride(37, 22, q, r) == ENOSPC);
 	memset(exclusions, 0, sizeof(exclusions));

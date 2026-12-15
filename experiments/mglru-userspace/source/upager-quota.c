@@ -1035,6 +1035,7 @@ static int log_times(int fd, uint64_t gen, const struct up_quota_result *ledger)
 
 /* Only the 4 inactive file windows, in the order used at commit. */
 static unsigned anon_percent;
+static int auto_percent;
 
 /* Both queues receive at least one page when the request allows it.
  * Ties favor file. A single page always goes to file.
@@ -1081,6 +1082,25 @@ static void report_exclusions(uint64_t gen)
 }
 
 static __u64 file_ids[4][UP_BATCH_MAX];
+
+/* Count only marked pages in this ticket, across all four file windows. */
+static unsigned count_marked(void)
+{
+	unsigned n = 0;
+
+	for (unsigned k = 0; k < 4; k++)
+		for (unsigned j = 0; j < UP_BATCH_MAX; j++) {
+			uint64_t page = file_ids[k][j];
+
+			n += (exclusions[page / 8] >> (page % 8)) & 1U;
+		}
+	return n;
+}
+
+static unsigned heat_percent(unsigned marked)
+{
+	return marked >= 96 ? 25 : 12;
+}
 
 static int select_stride(int fd, int disk, const struct up_batch_offer *q, struct reply r)
 {
@@ -1238,8 +1258,6 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			rc = n < 0 ? errno : EPROTO;
 		if (!rc)
 			rc = prepare(q, r, p, last);
-		if (!rc && anon_percent)
-			split_direct(r, anon_percent);
 		if (!rc && order_mode(p))
 			order_anon(&buf.ordered, q, p);
 		if (!rc && mirror_retry) {
@@ -1262,6 +1280,13 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			rc = select_stride(fd, disk, q, r);
 		else if (!rc && disk >= 0)
 			rc = file_offsets(fd, disk, q, &r, gen + 1, p, &best);
+		unsigned marked = 0;
+		if (!rc && auto_percent) {
+			marked = count_marked();
+			anon_percent = heat_percent(marked);
+		}
+		if (!rc && anon_percent)
+			split_direct(r, anon_percent);
 		if (!rc && conserve_file)
 			for (unsigned b = 4; b <= 512; b++)
 				buf.alt.alt_file[b] = (b + 4) / 5;
@@ -1295,6 +1320,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			log_stride(gen, r);
 		if (scope == 5)
 			printf("QD_PLAN gen=%" PRIu64 " tail=%u\n", gen, buf.direct.tail_pages);
+		if (auto_percent)
+			printf("QD_HEAT gen=%" PRIu64 " marked=%u\n", gen, marked);
 		if (anon_percent)
 			printf("QD_RATIO gen=%" PRIu64 " percent=%u\n", gen, anon_percent);
 		rc = wait_event(ep, sig, start + 1400, &why);
@@ -1466,7 +1493,11 @@ int main(int argc, char **argv)
 			mapping = argv[i + 1];
 		else if (!strcmp(argv[i], "--avoid-bitmap") && !avoid_bitmap && !avoid_every)
 			avoid_bitmap = argv[i+1];
-		else if (!strcmp(argv[i], "--anon-percent") && !anon_percent) {
+		else if (!strcmp(argv[i], "--anon-percent") && !anon_percent && !auto_percent) {
+			if (!strcmp(argv[i + 1], "auto")) {
+				auto_percent = 1;
+				continue;
+			}
 			int percent = parse_node(argv[i + 1]);
 
 			if (percent < 1 || percent > 99)
@@ -1506,12 +1537,12 @@ int main(int argc, char **argv)
 	for (p = ANON; p < POLICY_COUNT && name && strcmp(name, policies[p]); p++)
 		;
 	if ((retry_clock && !watch_mode(p)) || (warm_best && !two_mode(p)) || (history_fd >= 0) != live_mode(p) || !!events != history_mode(p) || (events && parse_history(events)) ||
-	    (anon_percent && scope != 5) || ((avoid_every || avoid_bitmap) && scope < 4) || (scope == 5 && !avoid_bitmap) ||
+	    ((anon_percent || auto_percent) && scope != 5) || ((avoid_every || avoid_bitmap) && scope < 4) || (scope == 5 && !avoid_bitmap) ||
 	    !!mapping != (avoid_bitmap || avoid_every || joint_mode(p) || p == BG_SPAN_FIRST || p == BG_SPAN_LAST) ||
 	    (refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (scope >= 3 ? (p != TAIL_HALF && p != TAIL_FULL) : nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only) | --direct-scope N | --direct-audit N | --direct-long N (requires bitmap) (tail policies only)] [--mapping PATH (file retention)] [--anon-percent 1..99 (direct-long only)] [--avoid-every N | --avoid-bitmap PATH (direct audit)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)] [--retry-clock | --retry-pair | --retry-mirror]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only) | --direct-scope N | --direct-audit N | --direct-long N (requires bitmap) (tail policies only)] [--mapping PATH (file retention)] [--anon-percent auto|1..99 (direct-long only)] [--avoid-every N | --avoid-bitmap PATH (direct audit)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)] [--retry-clock | --retry-pair | --retry-mirror]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

@@ -4,11 +4,11 @@ import re
 from check_repeat import check
 
 
-def history(side):
-    return {16*i + (3*i*i + 5*i + 7*side + 1) % 16 for i in range(192)}
+def history(side, count=192):
+    return {16*i + (3*i*i + 5*i + 7*side + 1) % 16 for i in range(count)}
 
 
-def read_bitmap(take, gen, side, both=False):
+def read_bitmap(take, gen, side, both=False, high=None):
     buf = bytearray()
     for i in range(0, 2048, 256):
         prefix = f"QD_EXCLUDE gen={gen} byte={i} bits="
@@ -17,16 +17,19 @@ def read_bitmap(take, gen, side, both=False):
         check(m, "bitmap chunk")
         buf.extend(bytes.fromhex(m[1]))
     marked = {i-8192*side for i in range(16384) if buf[i//8] >> (i%8) & 1}
-    expected = set() if gen == 1 else history(side)
+    def reads(i):
+        return history(i, 192 if high is None or high == i else 48)
+
+    expected = set() if gen == 1 else reads(side)
     if both and gen != 1:
-        expected.update(i+8192*(1-2*side) for i in history(1-side))
+        expected.update(i+8192*(1-2*side) for i in reads(1-side))
     check(marked == expected, "application reads")
     return {v for v in marked if 0 <= v < 8192}
 
 
-def read_stride(take, gen, side, picks, bitmap=False):
+def read_stride(take, gen, side, picks, bitmap=False, high=None):
     check(len(picks) == 4, "file mask count")
-    avoid = read_bitmap(take, gen, side, bitmap == "both") if bitmap else set(range(0, 3072, 16))
+    avoid = read_bitmap(take, gen, side, bitmap == "both", high) if bitmap else set(range(0, 3072, 16))
     seen, fifo = set(), []
     for w in range(4, 8):
         chosen = bits = 0
@@ -49,10 +52,10 @@ def read_stride(take, gen, side, picks, bitmap=False):
         expected = "".join(f"{bits >> i & (2**64-1):016x}" for i in range(0, 512, 64))
         check(picks[w-4] == expected, "submitted file mask")
         check(chosen == 384, w)
-    return fifo
+    return fifo if high is None else (fifo, len(seen & avoid))
 
 
-def read_absent(take, side, bitmap=False):
+def read_absent(take, side, bitmap=False, count=192):
     missing = set()
     for start in range(0, 8192, 512):
         prefix = f"MIX_ABSENT side={side} start={start} mask="
@@ -62,6 +65,6 @@ def read_absent(take, side, bitmap=False):
         for k in range(8):
             mask = int(m[1][16*k:16*k+16], 16)
             missing.update(start+64*k+b for b in range(64) if mask >> b & 1)
-    avoid = history(side) if bitmap else set(range(0, 3072, 16))
+    avoid = history(side, count) if bitmap else set(range(0, 3072, 16))
     check(all(i < 3072 and i not in avoid for i in missing), "hot or active loss")
     return missing

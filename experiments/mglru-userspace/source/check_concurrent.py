@@ -122,7 +122,8 @@ def read_busy(take, writer, retry=False):
 
 def verify_concurrent(take, suite):
     retry = suite in ("qd-proactive-retry0", "qd-proactive-retry1")
-    ratio = suite in ("qd-direct-ratio0", "qd-direct-ratio1")
+    adaptive = suite in ("qd-direct-adaptive0", "qd-direct-adaptive1")
+    ratio = adaptive or suite in ("qd-direct-ratio0", "qd-direct-ratio1")
     fixed = ratio or suite in ("qd-direct-fixed0", "qd-direct-fixed1")
     direct_retry = fixed or suite in ("qd-direct-retry0", "qd-direct-retry1")
     touch = suite in ("qd-direct-touch0", "qd-direct-touch1")
@@ -147,11 +148,12 @@ def verify_concurrent(take, suite):
     absent = {}
     if touch or stride:
         for side in range(2) if both else (high,):
+            reads = 48 if adaptive and side != high else 192
             check(take("MIX_TOUCH ") ==
-                  f"MIX_TOUCH side={side} stride={0 if bitmap else 16} reads=192 lost=0", suite)
+                  f"MIX_TOUCH side={side} stride={0 if bitmap else 16} reads={reads} lost=0", suite)
             if stride:
                 from check_stride import read_absent
-                absent[side] = read_absent(take, side, bitmap)
+                absent[side] = read_absent(take, side, bitmap, reads)
     v0, before = snapshot(take, 0, direct=direct)
     writers, clusters = [], []
     ns = overlap(take, writers, direct, charge, fixed)
@@ -174,7 +176,8 @@ def verify_concurrent(take, suite):
         if direct:
             policy = "tail-full" if not ratio and side == high else "tail-half"
         gens = verify_daemon(take, policy, timed=timed, audit_file=audit, long_direct=direct_retry or suite[:-1] == "qd-direct-long",
-                             percent=(25 if side == high else 12) if ratio else 0,
+                             high=high if adaptive else None,
+                             percent=(25 if side == high else 12) if ratio and not adaptive else 0,
                              stride=side if side in absent else None, bitmap="both" if both else bitmap)
         check(len(gens) == 2, suite)
         idle, live = gens

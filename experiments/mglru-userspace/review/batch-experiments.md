@@ -2842,3 +2842,18 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - qd-direct-fixed0 符合序列 `ff39daa2fd89d7f5526425ddad921df0d6ab2664470a8ee8094cb1a90a5f2257`
 - qd-direct-ratio0 符合序列 `a4aa3475e9a8d4a7b677afd02fc245f3adb740d8632c14ea70ecd3aade8b9dd5`
 - qd-direct-ratio1 符合序列 `fed1d0578097e1f1e470b39ae83d72b18229c00deb3461ede7e305e3dd6acd75`
+
+### 278–279 依候選重讀數調整匿名額度
+
+兩側同用 --anon-percent auto，在 2048 個檔案候選中逐一核對應用位圖。實驗分界為 96，達標將匿名目標提高至 25%，其餘用 12%。驗證器重建兩側整份位圖及候選交集，重算每代雜湊與每列指派。兩輪換邊四窗皆過。第一代均 0，第二代讀 192 頁的一側交集 128，另一側讀 48 頁交集 48，均保留重讀頁。未比較效能或最佳分界。
+
+279 固定比例對照有一次一般重試仍未取鎖，該側請求含 15 檔案頁，失去 15 個重讀頁，整窗失敗。不能從數量推出頁身分。離線 103 項及 C sanitizer 回歸過，位圖另測 95/96、末位和票外標記。
+
+- 278 映像 SHA-256 `238a1ee49498ab9673026a8c9df25254e0c56a2682209645c6cd1ad507301006`
+- qd-direct-adaptive0 符合序列 `9f39823dbdbb9f74d10c041712c937de53ca9c4ae019875337be4e9dd8e150c3`
+- qd-direct-adaptive1 符合序列 `162fc9eb0c5ac3564841a608803f69e3b56ae8dd34b27c524285fd00716d6460`
+
+- 279 映像 SHA-256 `238a1ee49498ab9673026a8c9df25254e0c56a2682209645c6cd1ad507301006`
+- qd-direct-adaptive0 符合序列 `23d5228d8649ef3ae20ca2a5d1c6729191141adf74798f5882cb13a44af14f30`
+- qd-direct-adaptive1 符合序列 `f64dc1c15b718a0352ffb6efd5cdacace12958e697a208b46a5458d5c82e83ae`
+- qd-direct-ratio0 失敗序列 `1cf72e6ce284ddb216f6a83adbda265f341eecdb55151774ee61416be942faab`

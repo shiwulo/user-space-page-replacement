@@ -172,7 +172,7 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     result = []
@@ -193,7 +193,8 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
     limit = 448 if files or policy in ("bg-deep", "bg-reserve", "bg-alt") else 384
     capacity = width * limit
     check(not percent or long_direct, percent)
-    digest = table_hash(policy, percent)
+    if high is not None:
+        check(high in (0, 1) and stride in (0, 1) and long_direct and bitmap == "both", high)
     conserve = False
     retries = 0
     while True:
@@ -297,6 +298,9 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
         anon_capacity = len(selected) if pair else 0 if files else capacity
         capacities = {"anon": anon_capacity, "file": capacity,
                       "active": 0 if files else capacity, "active_anon": 0 if files else capacity}
+        if high is not None:
+            percent = 25 if gen == 2 and stride == high else 12
+        digest = table_hash(policy, percent)
         line = take("QD_STAGED ")
         extra = f" seq_active={f+width} active={capacity} age_hash={age_hash(policy)}" if tri and not files else ""
         if policy in QUAD:
@@ -322,11 +326,16 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             order = read_order(take, gen, policy, selected)
         if stride is not None:
             from check_stride import read_stride
-            fifo = read_stride(take, gen, stride, stride_masks, bitmap)
+            fifo = read_stride(take, gen, stride, stride_masks, bitmap, high)
+            if high is not None:
+                fifo, marked = fifo
         if long_direct:
             check(policy in ("tail-full", "tail-half") and audit_file and bitmap, policy)
             tail_pages = 8 if policy == "tail-full" else 4
             check(take("QD_PLAN ") == f"QD_PLAN gen={gen} tail={tail_pages}", policy)
+        if high is not None:
+            check(take("QD_HEAT ") == f"QD_HEAT gen={gen} marked={marked}", marked)
+            check(percent == (25 if marked >= 96 else 12), marked)
         if percent:
             check(take("QD_RATIO ") == f"QD_RATIO gen={gen} percent={percent}", percent)
         if audit_file:
