@@ -90,13 +90,16 @@ def verify_bg(take, suite):
     check(not any(cg[0].values()), cg)
     carry = guard or trim or suite == "kswapd-bg-continue"
     compact = carry or suite in ("kswapd-bg-pairguard", "kswapd-bg-reuseguard", "kswapd-bg-orderguard", "kswapd-bg-mapguard", "kswapd-bg-compact", "kswapd-bg-endguard", "kswapd-bg-offsetguard")
-    alt = compact or suite == "kswapd-bg-alt"
+    six = suite == "kswapd-bg-six"
+    alt = compact or six or suite == "kswapd-bg-alt"
     reserve = alt or suite == "kswapd-bg-reserve"
     stop = reserve or suite == "kswapd-bg-stop"
     deep = stop or suite == "kswapd-bg-deep"
     wide = suite == "kswapd-bg-wide"
     reverse = suite == "kswapd-direct-guard"
-    gens = verify_daemon(take, "tail-half" if reverse else "bg-alt" if alt else "bg-reserve" if reserve else "bg-deep" if deep else "bg-wide" if wide else "bg-half", stop)
+    first_policy = ("tail-half" if reverse else "bg-six" if six else "bg-alt" if alt else
+                    "bg-reserve" if reserve else "bg-deep" if deep else "bg-wide" if wide else "bg-half")
+    gens = verify_daemon(take, first_policy, stop)
     check(len(gens) == 2, suite)
     idle, g = gens
     check(not idle["count"] and not idle["tail"]["calls"] and idle["reason"] == "timer", suite)
@@ -299,7 +302,12 @@ def verify_bg(take, suite):
         from check_quota_daemon import amounts
         changed = [r["idx"] for r in g["rows"] if r["assigned_file"] !=
                    amounts("bg-alt", r["before_anon"] + r["before_file"])[1]]
-        check(changed, suite)
+        if six:
+            # The larger ticket may never need the alternate table. Require
+            # actual consumption beyond the old four-window capacity instead.
+            check(max(used) > 4 * 448, used)
+        else:
+            check(changed, suite)
         print("alternate rows", changed)
     if deep:
         check(g["reason"] == "pri" and all(not g[k]["dropped"] for k in names), suite)

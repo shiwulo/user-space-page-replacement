@@ -513,16 +513,18 @@ def verify(path, suite):
             from check_refresh import verify_refresh
             verify_refresh(take)
             continue
-        if suite in ("kswapd-tail-half", "kswapd-bg-wide", "kswapd-bg-deep", "kswapd-bg-stop", "kswapd-bg-reserve", "kswapd-bg-alt", "kswapd-bg-compact", "kswapd-bg-continue", "kswapd-bg-trim", "kswapd-bg-file", "kswapd-bg-pairguard", "kswapd-bg-reuseguard", "kswapd-bg-orderguard", "kswapd-bg-mapguard", "kswapd-bg-log", "kswapd-bg-reuse", "kswapd-bg-reuse-zero", "kswapd-bg-reuse-new", "kswapd-bg-order-cache", "kswapd-bg-order-write", "kswapd-bg-watch-write", "kswapd-bg-watch-split", "kswapd-bg-keep-low", "kswapd-bg-keep-low-one", "kswapd-bg-probe-low", "kswapd-bg-lfu", "kswapd-bg-lfu-two-mirror", "kswapd-bg-lru-two-mirror", "kswapd-bg-lfu-two-pair", "kswapd-bg-lru-two-pair", "kswapd-bg-lfu-two-time", "kswapd-bg-lru-two-time", "kswapd-bg-lfu-two-auto", "kswapd-bg-lru-two-auto", "kswapd-bg-lfu-two-warm", "kswapd-bg-lru-two-warm", "kswapd-bg-lfu-two", "kswapd-bg-lru-two", "kswapd-bg-historyguard", "kswapd-bg-lfu-live", "kswapd-bg-lru-live", "kswapd-bg-lfu-flip", "kswapd-bg-lru-flip", "kswapd-bg-lru", "kswapd-bg-probe-high", "kswapd-bg-keep-high-one", "kswapd-bg-keep-high", "kswapd-bg-watch-cache", "kswapd-bg-reuse-expire", "kswapd-bg-reuse-remap", "kswapd-bg-reuse-audit", "kswapd-bg-reuse-audit-map", "kswapd-bg-long", "kswapd-bg-pair", "kswapd-bg-span", "kswapd-bg-span-first", "kswapd-bg-span-last", "kswapd-bg-endguard", "kswapd-bg-offsetguard", "kswapd-bg-span-half", "kswapd-bg-span-cap", "kswapd-bg-trim-guard", "kswapd-direct-guard"):
+        if suite in ("kswapd-tail-half", "kswapd-bg-wide", "kswapd-bg-deep", "kswapd-bg-stop", "kswapd-bg-reserve", "kswapd-bg-six", "kswapd-bg-alt", "kswapd-bg-compact", "kswapd-bg-continue", "kswapd-bg-trim", "kswapd-bg-file", "kswapd-bg-pairguard", "kswapd-bg-reuseguard", "kswapd-bg-orderguard", "kswapd-bg-mapguard", "kswapd-bg-log", "kswapd-bg-reuse", "kswapd-bg-reuse-zero", "kswapd-bg-reuse-new", "kswapd-bg-order-cache", "kswapd-bg-order-write", "kswapd-bg-watch-write", "kswapd-bg-watch-split", "kswapd-bg-keep-low", "kswapd-bg-keep-low-one", "kswapd-bg-probe-low", "kswapd-bg-lfu", "kswapd-bg-lfu-two-mirror", "kswapd-bg-lru-two-mirror", "kswapd-bg-lfu-two-pair", "kswapd-bg-lru-two-pair", "kswapd-bg-lfu-two-time", "kswapd-bg-lru-two-time", "kswapd-bg-lfu-two-auto", "kswapd-bg-lru-two-auto", "kswapd-bg-lfu-two-warm", "kswapd-bg-lru-two-warm", "kswapd-bg-lfu-two", "kswapd-bg-lru-two", "kswapd-bg-historyguard", "kswapd-bg-lfu-live", "kswapd-bg-lru-live", "kswapd-bg-lfu-flip", "kswapd-bg-lru-flip", "kswapd-bg-lru", "kswapd-bg-probe-high", "kswapd-bg-keep-high-one", "kswapd-bg-keep-high", "kswapd-bg-watch-cache", "kswapd-bg-reuse-expire", "kswapd-bg-reuse-remap", "kswapd-bg-reuse-audit", "kswapd-bg-reuse-audit-map", "kswapd-bg-long", "kswapd-bg-pair", "kswapd-bg-span", "kswapd-bg-span-first", "kswapd-bg-span-last", "kswapd-bg-endguard", "kswapd-bg-offsetguard", "kswapd-bg-span-half", "kswapd-bg-span-cap", "kswapd-bg-trim-guard", "kswapd-direct-guard"):
             from check_bg_quota import verify_bg
             verify_bg(take, suite)
             continue
-        if suite in ("qd-deep-guard", "qd-file-guard"):
+        if suite in ("qd-six-guard", "qd-deep-guard", "qd-file-guard"):
             from check_mix import baseline
             baseline(take, True)
             check(take("MIX_DEEP ") == "MIX_DEEP windows=16 limit=448 budget=2048 capacity=1792 unused=7168", suite)
             check(take("MIX_ALT ") == "MIX_ALT windows=16 limit=448 budget=2048 capacity=1792 alt_file=256", suite)
             check(take("MIX_TRIM ") == "MIX_TRIM mixed=0 partial=0 repeat=0 budget=512", suite)
+            if suite == "qd-six-guard":
+                check(take("MIX_SIX ") == "MIX_SIX windows=24 limit=448 capacity=2688 rejects=7", suite)
             if suite == "qd-file-guard":
                 check(take("MIX_FILE_ONLY ") == "MIX_FILE_ONLY windows=5 limit=448 capacity=2240 budget=2048", suite)
             check(take("MIX_DEEP_READ ") == "MIX_DEEP_READ data_ok=1", suite)

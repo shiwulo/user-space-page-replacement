@@ -31,7 +31,7 @@ struct ub_reuse {
 struct ub_quota {
 	struct ub_reuse *reuse;
 	struct up_batch_reply *table;
-	const u16 *anon, *file, *age, *age_anon;
+	const u16 *anon, *file, *age, *age_anon, *alt_file;
 	const struct up_direct_choice *choice;
 	union {
 		struct up_tail_result result;
@@ -811,6 +811,8 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 	bool quad = t->quota && t->quota->quad;
 	bool compact = quad && t->windows == UP_COMPACT_WINDOWS;
 	bool deep = quad && t->quota->deep;
+	bool six = deep && t->windows == UP_BG_SIX_WINDOWS;
+	const u16 *alt_file = NULL;
 	bool extended = quad && t->quota->extended;
 	bool promote = t->pooled && n == sizeof(struct up_direct_promote);
 	bool choice = promote || (t->pooled && n == sizeof(struct up_direct_choice));
@@ -828,6 +830,7 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 		  span ? sizeof(struct up_bg_span_reply) :
 		  file_only ? sizeof(struct up_bg_file_reply) :
 		  compact ? sizeof(struct up_bg_compact_reply) :
+		  six ? sizeof(struct up_bg_six_reply) :
 		  deep && t->quota->alternate ? sizeof(struct up_bg_alt_reply) :
 		  deep ? sizeof(struct up_bg_deep_reply) :
 		  extended ? sizeof(struct up_bg_wide_reply) :
@@ -940,6 +943,16 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 			file_budget = bg->file;
 			age = bg->age;
 			age_anon = bg->age_anon;
+		} else if (six) {
+			struct up_bg_six_reply *bg = (void *)r;
+
+			if (memchr_inv(bg->reserved, 0, sizeof(bg->reserved)))
+				goto invalid;
+			anon = bg->anon;
+			file_budget = bg->file;
+			age = bg->age;
+			age_anon = bg->age_anon;
+			alt_file = bg->alt_file;
 		} else if (deep) {
 			struct up_bg_deep_reply *bg = (struct up_bg_deep_reply *)r;
 
@@ -950,13 +963,7 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 
 				if (memchr_inv(alt->reserved, 0, sizeof(alt->reserved)))
 					goto invalid;
-				for (i = 0; i <= max_budget; i++) {
-					unsigned int f = alt->alt_file[i];
-
-					if (f && (f >= file_budget[i] || f > i ||
-						  i - f > per_class * picks_per_window))
-						goto invalid;
-				}
+				alt_file = alt->alt_file;
 			}
 			age = bg->age;
 			age_anon = bg->age_anon;
@@ -997,6 +1004,13 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 
 			anon = q->anon;
 			file_budget = q->file;
+		}
+		for (i = 0; alt_file && i <= max_budget; i++) {
+			unsigned int f = alt_file[i];
+
+			if (f && (f >= file_budget[i] || f > i ||
+				  i - f > per_class * picks_per_window))
+				goto invalid;
 		}
 		for (i = 0; age && i <= max_budget; i++)
 			if (age[i] > i || age[i] < DIV_ROUND_UP(i, 2) ||
@@ -1096,6 +1110,7 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 		}
 		t->quota->anon = anon;
 		t->quota->file = file_budget;
+		t->quota->alt_file = alt_file;
 		result->anon.selected = result->anon.queued = first;
 		result->file.selected = result->file.queued = paired ? keep - first : file_only ? keep : first;
 		if (quad) {
@@ -1580,7 +1595,8 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 	bool file_only = span || joint_cmd == UP_PRE_BIND_BG_FILE;
 	bool trim = joint_cmd == UP_PRE_BIND_BG_TRIM;
 	bool compact = trim || joint_cmd == UP_PRE_BIND_BG_COMPACT;
-	bool alternate = joint_cmd == UP_PRE_BIND_BG_ALT;
+	bool six = joint_cmd == UP_PRE_BIND_BG_SIX;
+	bool alternate = six || joint_cmd == UP_PRE_BIND_BG_ALT;
 	bool deep = alternate || joint_cmd == UP_PRE_BIND_BG_DEEP;
 	bool extended = deep || joint_cmd == UP_PRE_BIND_BG_WIDE;
 	bool timed = joint_cmd == UP_PRE_BIND_TIMED;
@@ -1609,7 +1625,7 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 		goto put_fd;
 	}
 	rc = ub_create(ticket, longer ? UP_LONG_WINDOWS : paired ? UP_PAIR_WINDOWS : span ? UP_SPAN_WINDOWS : file_only ? UP_FILE_WINDOWS : compact ? UP_COMPACT_WINDOWS :
-		       quad ? UP_QUAD_WINDOWS : tri ? UP_TRI_WINDOWS :
+		       six ? UP_BG_SIX_WINDOWS : quad ? UP_QUAD_WINDOWS : tri ? UP_TRI_WINDOWS :
 		       joint_cmd == UP_PRE_BIND_WIDE ? UP_WIDE_WINDOWS :
 		       joint_cmd ? (joint_cmd == UP_PRE_BIND_MIX ? 1 : 2) :
 		       (background || is_active_lru(lru)) ? UP_BG_WINDOWS : UP_PRE_WINDOWS,
@@ -1768,6 +1784,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    cmd != UP_PRE_BIND_BG_CLOCK && cmd != UP_PRE_BIND_BG_ORDER && cmd != UP_PRE_BIND_BG_AUDIT && cmd != UP_PRE_BIND_BG_REUSE &&
 	    cmd != UP_PRE_BIND_BG_LOG && cmd != UP_PRE_BIND_BG_LONG && cmd != UP_PRE_BIND_BG_PAIR && cmd != UP_PRE_BIND_BG_SPAN &&
 	    cmd != UP_PRE_BIND_BG_FILE && cmd != UP_PRE_BIND_BG_COMPACT && cmd != UP_PRE_BIND_BG_TRIM &&
+	    cmd != UP_PRE_BIND_BG_SIX &&
 	    cmd != UP_PRE_BIND_BG_ALT && cmd != UP_PRE_BIND_BG_DEEP && cmd != UP_PRE_BIND_PROACTIVE &&
 	    cmd != UP_PRE_BIND_DIRECT_POOL && cmd != UP_PRE_BIND_DIRECT_ONCE &&
 	    cmd != UP_PRE_BIND_DIRECT_TRY && cmd != UP_PRE_BIND_DIRECT_VOLUME && cmd != UP_PRE_BIND_DIRECT_LONG &&
@@ -1843,6 +1860,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	case UP_PRE_BIND_BG_PAIR:
 	case UP_PRE_BIND_BG_TRIM:
 	case UP_PRE_BIND_BG_COMPACT:
+	case UP_PRE_BIND_BG_SIX:
 	case UP_PRE_BIND_BG_ALT:
 	case UP_PRE_BIND_BG_DEEP:
 	case UP_PRE_BIND_BG_WIDE:

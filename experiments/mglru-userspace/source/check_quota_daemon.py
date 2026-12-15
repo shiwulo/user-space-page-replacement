@@ -24,7 +24,10 @@ PLANS = ("plan-file", "plan-anon", "plan-balanced", "plan-only")
 WIDE = ("wide-anon", "wide-file", "wide-balanced")
 BUDGET = ("tri-trim", "tri-slim")
 EARLY = ("tri-early", "tri-light") + BUDGET
-TAIL = ("bg-compact", "bg-trim", "tail-full", "tail-half", "bg-half", "bg-wide", "bg-reserve", "bg-alt", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75")
+ALTERNATE = ("bg-alt", "bg-six")
+RESERVE = ("bg-reserve",) + ALTERNATE
+DEEP = ("bg-deep",) + RESERVE
+TAIL = ("bg-compact", "bg-trim", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "proactive-aa-full", "proactive-aa-75") + DEEP
 QUAD = ("quad-full", "quad-half") + TAIL
 TRI = ("tri-full", "tri-half") + EARLY + QUAD
 U64 = (1 << 64) - 1
@@ -32,9 +35,9 @@ UINT = r"([0-9]{1,20})"
 
 
 def max_budget(policy):
-    if policy in SPAN or policy in PAIRED:
+    if policy in SPAN + PAIRED + DEEP:
         return 2048
-    return {"bg-file": 2048, "bg-alt": 2048, "bg-reserve": 2048, "bg-deep": 2048, "bg-wide": 1024}.get(policy, 512)
+    return {"bg-file": 2048, "bg-wide": 1024}.get(policy, 512)
 
 
 def budget(policy, b):
@@ -61,7 +64,7 @@ def amounts(policy, b, percent=0, volume=0):
         return b, b
     if policy in SPAN + ("bg-file", "bg-trim"):
         return 0, 0 if policy == "bg-span-cap" and b > 512 else b
-    if policy in ("bg-alt", "bg-reserve") and b > 1024:
+    if policy in RESERVE and b > 1024:
         return b - 384, 384
     if policy == "bg-deep" and b > 1024:
         return b - 576, 576
@@ -149,7 +152,7 @@ def alternate(b, conserve=False):
 
 def preferred(policy, b, caps, left, conserve=False):
     a, f = amounts(policy, b)
-    if policy == "bg-alt" and f > left[1] and a <= min(caps[0], left[0]) and f <= caps[1]:
+    if policy in ALTERNATE and f > left[1] and a <= min(caps[0], left[0]) and f <= caps[1]:
         other = alternate(b, conserve)
         if other and other <= left[1] and b-other <= min(caps[0], left[0]):
             return b-other, other
@@ -199,11 +202,11 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
     anon_age = {
         "proactive-aa-75": "aa-75", "proactive-aa-full": "tri-full",
         "quad-full": "tri-full", "tail-full": "tri-full",
-        "bg-wide": "bg-wide", "bg-deep": "bg-deep", "bg-reserve": "bg-deep", "bg-alt": "bg-deep",
+        "bg-wide": "bg-wide", **dict.fromkeys(DEEP, "bg-deep"),
     }.get(policy, "tri-half")
-    width = 7 if policy in LONG else 6 if span else 5 if files else 2 if policy in ("bg-compact", "bg-trim") else 4 if policy in WIDE + TRI else 1
+    width = 7 if policy in LONG else 6 if span or policy == "bg-six" else 5 if files else 2 if policy in ("bg-compact", "bg-trim") else 4 if policy in WIDE + TRI else 1
     maximum = max_budget(policy)
-    limit = 448 if files or policy in ("bg-deep", "bg-reserve", "bg-alt") else 384
+    limit = 448 if files or policy in DEEP else 384
     capacity = width * limit
     check(not percent or long_direct, percent)
     if high is not None:
@@ -337,7 +340,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
         extra = f" seq_active={f+width} active={capacity} age_hash={age_hash(file_age)}" if tri and not files else ""
         if policy in QUAD:
             extra += f" seq_active_anon={f+2*width} active_anon={capacity} age_anon_hash={age_hash(anon_age)}"
-        if policy == "bg-alt":
+        if policy in ALTERNATE:
             extra += f" alt_hash={age_hash(policy, True, conserve)}"
         check(line == f"QD_STAGED gen={gen} policy={policy} seq_anon={a} seq_file={f} "
               f"hash={digest} anon={anon_capacity} file={capacity}{extra}", line)

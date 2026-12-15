@@ -231,7 +231,7 @@ class TestQuotaDaemon(unittest.TestCase):
                 continue
             cases = verify_text(log, policy)
             self.assertEqual([e["count"] for e in cases], [0, 2, 0, 0])
-            self.assertEqual(cases[2]["anon"]["dropped"], 1792 if policy in ("bg-deep", "bg-reserve", "bg-alt") else 768 if policy in ("bg-compact", "bg-trim") else 1536 if policy in WIDE + TRI else 384)
+            self.assertEqual(cases[2]["anon"]["dropped"], 2688 if policy == "bg-six" else 1792 if policy in ("bg-deep", "bg-reserve", "bg-alt") else 768 if policy in ("bg-compact", "bg-trim") else 1536 if policy in WIDE + TRI else 384)
             if policy in PLANS + WIDE + TRI:
                 row = cases[1]["rows"][0]
                 self.assertEqual((row["before_anon"], row["before_file"]), (0, 1))
@@ -241,6 +241,19 @@ class TestQuotaDaemon(unittest.TestCase):
                 continue
             self.assertEqual(cases[1]["rows"][0]["assigned_anon"],
                              {"anon": 5, "file": 1, "balanced": 3}[policy])
+
+    def test_six_shape(self):
+        log = self.logs["bg-six"]
+        for old, new in (("window=5 seq=24 ", "window=5 seq=23 "),
+                         ("seq_file=7 ", "seq_file=5 "),
+                         ("active_anon=2688 ", "active_anon=1792 "),
+                         ("policy=bg-six ", "policy=bg-alt ")):
+            with self.subTest(old=old):
+                self.assertIn(old, log)
+                with self.assertRaises(ValueError):
+                    verify_text(log.replace(old, new, 1), "bg-six")
+        with self.assertRaises(ValueError):
+            verify_text(log, "bg-alt")
 
     def test_wide_shape(self):
         log = self.logs["wide-file"]

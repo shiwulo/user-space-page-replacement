@@ -292,8 +292,7 @@ static enum up_bg_stop_reason ub_quota_take(struct ub_ticket *t, struct scan_con
 	if (a > r->anon.queued + ub_retry_left(q))
 		return UP_BG_STOP_LEFT_ANON;
 	if (f > r->file.queued) {
-		const struct up_bg_alt_reply *alt = (const void *)q->table;
-		unsigned int other = q->alternate ? alt->alt_file[b] : 0;
+		unsigned int other = q->alt_file ? q->alt_file[b] : 0;
 
 		/* Retain the primary refusal if neither allocation fits. */
 		if (!other || other > r->file.queued ||

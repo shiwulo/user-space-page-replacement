@@ -7,16 +7,18 @@
 _Static_assert(_IOC_NR(UP_PRE_BIND_BG_DEEP) == 41, "deep command");
 _Static_assert(sizeof(struct up_bg_deep_reply) == 17544, "deep reply size");
 
-static int deep_open(int ctl, int cg, unsigned long cmd, struct up_bg_deep_reply *q)
+static int deep_masks(int ctl, int cg, unsigned long cmd, struct up_batch_reply *masks,
+		      unsigned windows)
 {
-	struct up_batch_offer offers[UP_QUAD_WINDOWS];
+	struct up_batch_offer offers[UP_BG_SIX_WINDOWS];
+	size_t bytes = windows * sizeof(*offers);
 	int fd = ioctl(ctl, cmd, &cg);
 
-	check(fd >= 0 && read(fd, offers, sizeof(offers)) == sizeof(offers), "deep offers");
-	memset(q, 0, sizeof(*q));
-	for (unsigned i = 0; i < UP_QUAD_WINDOWS; i++) {
-		unsigned file = i >= 4 && i < 12;
-		unsigned type = (file ? UP_BATCH_FILE : 0) | (i >= 8 ? UP_BATCH_ACTIVE : 0);
+	check(fd >= 0 && windows <= UP_BG_SIX_WINDOWS && read(fd, offers, bytes) == (ssize_t)bytes,
+	      "deep offers");
+	for (unsigned i = 0; i < windows; i++) {
+		unsigned file = i >= windows / 4 && i < 3 * windows / 4;
+		unsigned type = (file ? UP_BATCH_FILE : 0) | (i >= windows / 2 ? UP_BATCH_ACTIVE : 0);
 		unsigned allowed = UP_BATCH_REFERENCED |
 				   (file ? 0 : UP_BATCH_DIRTY | UP_BATCH_UNMAPPED_SWAP);
 
@@ -24,11 +26,20 @@ static int deep_open(int ctl, int cg, unsigned long cmd, struct up_bg_deep_reply
 		      offers[0].seq && offers[i].seq == offers[0].seq + i, "deep shape");
 		for (unsigned j = 0; j < 512; j++)
 			check((offers[i].flags[j] & ~allowed) == type, "deep class flags");
-		q->masks[i].seq = offers[i].seq;
+		masks[i].seq = offers[i].seq;
 		/* Exercise the last bit of the last word, not only the first 448. */
 		for (unsigned j = 1; j < 8; j++)
-			q->masks[i].mask[j] = UINT64_MAX;
+			masks[i].mask[j] = UINT64_MAX;
 	}
+	return fd;
+}
+
+static int deep_open(int ctl, int cg, unsigned long cmd, struct up_bg_deep_reply *q)
+{
+	int fd;
+
+	memset(q, 0, sizeof(*q));
+	fd = deep_masks(ctl, cg, cmd, q->masks, UP_QUAD_WINDOWS);
 	for (unsigned b = 1; b <= 2048; b++)
 		q->age[b] = q->age_anon[b] = (b + 1) / 2;
 	return fd;
@@ -517,4 +528,39 @@ static void order_guards(int ctl, int cg, int mapped)
 	      "unused reversed ticket");
 	check(!close(fd), "reverse close");
 	puts("MIX_ORDER rejected=5 reverse=3584");
+}
+
+_Static_assert(_IOC_NR(UP_PRE_BIND_BG_SIX) == 104, "six command");
+_Static_assert(sizeof(struct up_bg_six_reply) == 22224, "six reply size");
+
+static void six_guards(int ctl, int cg)
+{
+	struct up_bg_six_reply q = {};
+	int fd = deep_masks(ctl, cg, UP_PRE_BIND_BG_SIX, q.masks, UP_BG_SIX_WINDOWS);
+
+	for (unsigned b = 1; b <= 2048; b++)
+		q.age[b] = q.age_anon[b] = (b + 1) / 2;
+	q.anon[2048] = 1792;
+	q.file[2048] = 256;
+	q.alt_file[2048] = 255;
+	deep_rejected(fd, &q, sizeof(struct up_bg_alt_reply), EMSGSIZE, "six rejects alt length");
+	q.masks[23].seq--;
+	deep_rejected(fd, &q, sizeof(q), ESTALE, "six stale last offer");
+	q.masks[23].seq++;
+	q.masks[23].mask[7]--;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "six short last class");
+	q.masks[23].mask[7]++;
+	q.reserved[2] = 1;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "six reserved");
+	q.reserved[2] = 0;
+	q.alt_file[2048] = 256;
+	deep_rejected(fd, &q, sizeof(q), EINVAL, "six identical alternate");
+	q.alt_file[2048] = 255;
+	check(write(fd, &q, sizeof(q)) == sizeof(q), "six permits 1793 anon");
+	deep_rejected(fd, &q, sizeof(q), ESTALE, "six double commit");
+	unused_quota(fd, 2688);
+	fd = deep_masks(ctl, cg, UP_PRE_BIND_BG_ALT, q.masks, UP_QUAD_WINDOWS);
+	deep_rejected(fd, &q, sizeof(q), EMSGSIZE, "alt rejects six length");
+	check(!close(fd), "close alt after six");
+	puts("MIX_SIX windows=24 limit=448 capacity=2688 rejects=7");
 }

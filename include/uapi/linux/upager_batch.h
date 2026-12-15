@@ -268,6 +268,17 @@ struct up_bg_alt_reply {
 	__u16 alt_file[2049];
 	__u16 reserved[3];
 };
+/* BG_ALT with six offers per class. Keep the 2048-page budget per round
+ * and select exactly 448 pages from each of the 24 offers.
+ */
+#define UP_PRE_BIND_BG_SIX _IOW(0xb7, 104, __s32)
+#define UP_BG_SIX_WINDOWS 24
+struct up_bg_six_reply {
+	struct up_batch_reply masks[UP_BG_SIX_WINDOWS];
+	__u16 anon[2049], file[2049], age[2049], age_anon[2049];
+	__u16 alt_file[2049];
+	__u16 reserved[3];
+};
 /* Read-only after retirement of a BG_DEEP ticket. Only the main scan
  * refusal which closed an idle, unexpired ticket is recorded. NONE
  * means no such event; it does not imply that every pass used a ticket.
