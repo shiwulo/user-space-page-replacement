@@ -8,6 +8,8 @@ kind=${1:-}
 feed=${2:-}
 seed=${UPAGER_TIE_SEED:-12345}
 drain=${UPAGER_LOCAL_DRAIN:-0}
+rejoin=${UPAGER_LRU_REJOIN:-0}
+[[ $rejoin == 0 || $rejoin == 1 ]] || exit 2
 [[ $drain == 0 || $drain == 1 ]] || exit 2
 [[ $# == 2 && ( $kind == quick || $kind == minute ) &&
    ( $feed == host-shadow || $feed == host-protect || $feed == disabled ) ]] ||
@@ -26,6 +28,7 @@ printf '%s\n' "$kind" >root/rotate
 printf '%s\n' "$seed" >root/tie-seed
 printf '%s\n' "$feed" >root/access-feed
 printf '%s\n' "$drain" >root/local-drain
+printf '%s\n' "$rejoin" >lru-rejoin
 "${CC:-gcc}" -std=gnu11 -O2 -Wall -Wextra -Werror -static -Iinclude \
     "$src/access-resident.c" -o root/bin/access-resident
 "${CC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror -static -Iinclude \
@@ -60,7 +63,7 @@ fi
 machine+=,memory-backend=upager.ram,max-ram-below-4g=2G
 memory=(-m 2G -object memory-backend-memfd,id=upager.ram,size=2G,share=off,seal=on,merge=off,dump=off)
 printf '%s\n' "$machine" "${memory[@]}" >qemu-memory.txt
-sha256sum qemu-memory.txt >>manifest.before
+sha256sum qemu-memory.txt lru-rejoin >>manifest.before
 printf 'cpu=%s\n' "$cpu" >qemu-cpu.txt
 after+=(access.dump qemu-cpu.txt)
 
@@ -71,7 +74,7 @@ timeout -k 5 260 "${launcher[@]}" "${QEMU:-qemu-system-x86_64}" \
     -kernel bzImage -initrd initrd.gz "${serial[@]}" \
     -drive file=swap.raw,if=virtio,format=raw,cache=none \
     -drive file=data.raw,if=virtio,format=raw,readonly=on \
-    -append "console=ttyS0 rdinit=/init loglevel=3 upager_lab_driver=1 upager_pressure_guest=1 transparent_hugepage=never oops=panic panic=1 upager_reclaim_trace=1 upager_inventory_trace=1" \
+    -append "console=ttyS0 rdinit=/init loglevel=3 upager_lab_driver=1 upager_pressure_guest=1 transparent_hugepage=never oops=panic panic=1 upager_reclaim_trace=1 upager_inventory_trace=1 upager_lru_rejoin=$rejoin" \
     </dev/null >serial.raw 2>qemu.err || status=$?
 if ((status)); then
     echo "resident guest failed ($status), see $run/qemu.err and $run/serial.raw" >&2

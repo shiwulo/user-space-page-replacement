@@ -10,6 +10,7 @@ from check_access import SLOT, TAGGED, boot_records, csv, draw, host_report, hos
 from check_access_matrix import digest
 from check_resident_path import verify_resident_dump
 from check_resident_worker import MS, verify_worker
+from check_rejoin import verify_rejoin
 
 
 def expect(rows, line):
@@ -196,7 +197,17 @@ def verify_run(kind, run):
     require(worker[:1] == [f"RESIDENT_CONTROL local_drain={drain}"], "wrong LRU control")
     info = verify_worker(worker[1:], period, seed, feed)
     result = check_samples(info, err, out, period, seed, feed, drain)
-    boot = verify_resident_dump(serial, dump, result["epochs"], info["cgid"], result["missing"])
+    mode = 0
+    if (run / "lru-rejoin").exists():
+        digest(run, "lru-rejoin")
+        flag = (run / "lru-rejoin").read_text("ascii")
+        require(flag in ("0\n", "1\n"), "invalid LRU rejoin setting")
+        mode = int(flag)
+    result.update(masks=[phase["mask"] for phase in info["phases"]],
+                  period=period, drain=drain, rejoin=mode)
+    result["work_ns"] = verify_rejoin(serial, dump, result, mode)
+    boot = verify_resident_dump(serial, dump, result["epochs"], info["cgid"], result["missing"],
+                                worker_stack=bool(result["work_ns"]))
     if feed in TAGGED:
         common.append(digest(run, "host-vcpu-perf"))
         common.append(digest(run, "qemu-ram.json", "manifest.after"))
@@ -207,14 +218,13 @@ def verify_run(kind, run):
                 (run / "qemu-memory.txt").read_text("ascii").startswith("q35,accel=kvm,")
                 and not any((run / f).exists() for f in ("host-perf.log", "qemu-ram.json")),
                 "unexpected hardware evidence")
-    result.update(feed=feed, boot=boot, seed=seed, drain=drain, common=common,
-                  masks=[phase["mask"] for phase in info["phases"]],
-                  elapsed=info["elapsed"], period=period)
+    result.update(feed=feed, boot=boot, seed=seed, common=common, elapsed=info["elapsed"])
     return result
 
 
 def compare(shadow, protect):
     require(shadow["feed"] == "host-shadow" and protect["feed"] == "host-protect" and
+            shadow.get("rejoin", 0) == protect.get("rejoin", 0) and
             shadow["common"] == protect["common"] and shadow["boot"] != protect["boot"],
             "expected two independent matched boots")
     require(sum(shadow["hits"]) > 0 and sum(protect["hits"]) == 0, "no victim contrast")
@@ -228,7 +238,8 @@ def describe(r):
             f"elapsed_ms={ms([r['elapsed']])} samples={count}/{r['total']} epochs={csv(r['epochs'])} "
             f"hot_ms={ms(r['delays'])} arm_ms={ms(r['arms'])} pressure_ms={ms(r['pressure'])} "
             f"confirmed=96 primary_hot=0 "
-            f"alias_victims={csv(r['hits'])} refaults={r['refs']} off_lru={r['missing'][-1]}")
+            f"alias_victims={csv(r['hits'])} refaults={r['refs']} off_lru={r['missing'][-1]} "
+            f"rejoin={r['rejoin']} work_ms={ms(r['work_ns']) or '-'}")
 
 
 def main():

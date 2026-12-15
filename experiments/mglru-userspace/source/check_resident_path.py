@@ -49,7 +49,7 @@ def inventory(serial, dump, epochs, cgid, missing):
     stack(dump[events[0] + 1:end], INVENTORY_STACK)
 
 
-def verify_resident_dump(serial, dump, epochs, cgid, missing):
+def verify_resident_dump(serial, dump, epochs, cgid, missing, *, worker_stack=False):
     """Check the raw daemon stdout and first stacks. Return the bare boot UUID."""
     require(isinstance(epochs, list) and len(epochs) == 3 and
             all(type(n) is int and 0 < n <= MASK for n in epochs) and
@@ -72,6 +72,17 @@ def verify_resident_dump(serial, dump, epochs, cgid, missing):
         require(len(slots) == 32 and min(slots) >= SLOT and max(slots) < 2 * SLOT,
                 "duplicate or non-file slot")
         done.append(d)
+    if worker_stack:
+        # verify_rejoin has already verified this stack on the original
+        # stream. Remove only its frame block from the charge unwinder.
+        # Preserve all path records, command lines and diagnostics.
+        events = [i for i, row in enumerate(dump) if "UP_REJOIN" in row]
+        require(len(events) == 6, "worker trace boundaries")
+        start, finish = events[:2]
+        require(not any(re.search(r"UP_PATH|UP_INVENTORY|BUG:|Oops:|WARNING:|Kernel panic|"
+                                  r"messages dropped|Kernel command line:|Linux version |UP_ACCESS_END", row)
+                        for row in dump[start+1:finish]), "interleaved worker diagnostic")
+        dump = dump[:start+1] + dump[finish:]
     require(sum(line.strip() == "Call Trace:" for line in dump) == len(STACKS) + 1,
             "unexpected number of first stacks")
     boot = verify_claims(serial, dump, epochs, done)
