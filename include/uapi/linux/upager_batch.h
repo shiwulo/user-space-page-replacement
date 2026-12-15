@@ -704,6 +704,20 @@ struct up_mglru_result {
  */
 #define UP_RING_ARM_FILE_RUN _IO(0xb7, 125)
 #define UP_RING_FILE_RUN_MAX 4
+
+/* Read-only check of the registration inherited by an owner's child.
+ * Supply the latest idle snapshot and the parent's ranges. Only generation
+ * is returned. Compare it across the sampling interval. ARM must still
+ * revalidate the inventory, as this does not pin the mappings.
+ */
+struct up_ring_scope {
+	__u64 seq;
+	__u64 owner_tgid;
+	__u64 anon_start;
+	__u64 file_start;
+	__u64 generation;
+};
+#define UP_RING_CHECK_SCOPE _IOWR(0xb7, 126, struct up_ring_scope)
 /* After ARM_SWAP or ARM_BG_SWAP succeeds and before refreshing, DRAIN
  * accepts one SQ command with the same seq and a nonempty ordered subset
  * of submitted but unreclaimed logical slots. The first valid request
@@ -743,8 +757,8 @@ struct up_mglru_result {
  * zero or a negative errno. Failed ENTER consumes nothing. ENOSPC
  * latches OVERFLOW and stops submissions. Drain or discard the CQ
  * before RESYNC. Successful RESYNC drops outstanding SQ commands
- * without DONE and publishes a new full inventory. All ring ioctls
- * take a zero argument.
+ * without DONE and publishes a new full inventory. Ring ioctls take a
+ * zero argument except UP_RING_CHECK_SCOPE, which takes a scope pointer.
  */
 struct up_ring_event {
 	__aligned_u64 seq;

@@ -280,6 +280,52 @@ static int ub_ring_enter(struct ub_ring *b, u32 free, u32 posted, bool drain)
 	return 0;
 }
 
+/* Match the registered ranges against the mm bound to this ring.
+ * Equal endpoint PFNs alone do not exclude an intervening invalidation.
+ */
+static int ub_ring_check_scope(struct ub_ring *b, void __user *arg)
+{
+	struct ub_mglru_scope *s = b->scope;
+	struct ub_region *r = s->region;
+	struct up_ring_scope q;
+	struct task_struct *owner;
+	unsigned long flags;
+	bool match;
+	int rc = -ESTALE;
+
+	if (copy_from_user(&q, arg, sizeof(q)))
+		return -EFAULT;
+	if (!q.seq || !q.owner_tgid || q.generation)
+		return -EINVAL;
+	rcu_read_lock();
+	owner = rcu_dereference(current->real_parent);
+	task_lock(owner);
+	match = owner->mm == r->mm && task_tgid_vnr(owner) == q.owner_tgid;
+	task_unlock(owner);
+	rcu_read_unlock();
+	if (!match || q.anon_start != r->start || !r->mapping_file ||
+	    q.file_start != r->file_start)
+		return -ESTALE;
+
+	mutex_lock(&r->lock);
+	if (ub_ring_phase(b) != UB_JOB_IDLE) {
+		rc = -EBUSY;
+	} else {
+		spin_lock_irqsave(&s->change_lock, flags);
+		if (ub_mglru_current(s) && b->last->seq == q.seq &&
+		    s->ready == q.seq && !s->invalidating &&
+		    b->generation == s->generation) {
+			q.generation = b->generation;
+			rc = 0;
+		}
+		spin_unlock_irqrestore(&s->change_lock, flags);
+	}
+	mutex_unlock(&r->lock);
+	if (!rc && copy_to_user(arg, &q, sizeof(q)))
+		return -EFAULT;
+	return rc;
+}
+
 static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct ub_ring *b = file->private_data;
@@ -292,6 +338,8 @@ static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
+	if (cmd == UP_RING_CHECK_SCOPE)
+		return ub_ring_check_scope(b, (void __user *)arg);
 	if (arg)
 		return -EINVAL;
 	if (cmd != UP_RING_REFRESH && cmd != UP_RING_RESYNC && cmd != UP_RING_ENTER &&

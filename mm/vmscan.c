@@ -4809,9 +4809,11 @@ static bool isolate_folio(struct lruvec *lruvec, struct folio *folio, struct sca
 	return true;
 }
 
+#include "upager_scan.inc"
+
 static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 		       struct scan_control *sc, int type, int tier,
-		       struct list_head *list)
+		       struct list_head *list, struct up_scan_path *path)
 {
 	int i;
 	int gen;
@@ -4849,9 +4851,11 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 
 			scanned += delta;
 
-			if (sort_folio(lruvec, folio, sc, tier))
+			if (sort_folio(lruvec, folio, sc, tier)) {
+				if (path)
+					path->sorted_folios++;
 				sorted += delta;
-			else if (isolate_folio(lruvec, folio, sc)) {
+			} else if (isolate_folio(lruvec, folio, sc)) {
 				list_add(&folio->lru, list);
 				isolated += delta;
 			} else {
@@ -4873,6 +4877,16 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 			break;
 	}
 
+	/* Each consumed iteration calls sort_folio() once. Only false
+	 * returns reach isolate_folio(). Count folios separately from pages,
+	 * accumulating both attempts if the first type made no progress.
+	 */
+	if (path) {
+		path->sort_calls += scan_batch - remaining;
+		path->sorted += sorted;
+		path->isolated += isolated;
+		path->skipped += skipped;
+	}
 	item = PGSCAN_KSWAPD + reclaimer_offset(sc);
 	if (!cgroup_reclaim(sc)) {
 		__count_vm_events(item, isolated);
@@ -4934,18 +4948,27 @@ static int get_type_to_scan(struct lruvec *lruvec, int swappiness)
 
 static int isolate_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 			  struct scan_control *sc, int swappiness,
-			  int *type_scanned, struct list_head *list)
+			  int *type_scanned, struct list_head *list,
+			  struct up_scan_path *path)
 {
 	int i;
 	int type = get_type_to_scan(lruvec, swappiness);
 
+	if (path)
+		path->type = type;
 	for_each_evictable_type(i, swappiness) {
 		int scanned;
 		int tier = get_tier_idx(lruvec, type);
 
+		if (path) {
+			if (path->tier < 0)
+				path->tier = tier;
+			else
+				path->tier2 = tier;
+		}
 		*type_scanned = type;
 
-		scanned = scan_folios(nr_to_scan, lruvec, sc, type, tier, list);
+		scanned = scan_folios(nr_to_scan, lruvec, sc, type, tier, list, path);
 		if (scanned)
 			return scanned;
 
@@ -4962,7 +4985,7 @@ static int isolate_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 #endif
 
 static int evict_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
-			struct scan_control *sc, int swappiness)
+			struct scan_control *sc, int swappiness, struct up_scan_path *path)
 {
 	int type;
 	int scanned;
@@ -4975,24 +4998,33 @@ static int evict_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 	struct reclaim_stat stat;
 	struct lru_gen_mm_walk *walk;
 	bool skip_retry = false;
-	bool user_selected;
+	bool user_selected, advanced, forced;
 	unsigned long selected_pfn = 0;
 	struct lru_gen_folio *lrugen = &lruvec->lrugen;
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
 
 	scanned = up_choose(lruvec, sc, swappiness, &type, &list);
+	if (path)
+		path->chosen = scanned;
 	user_selected = scanned > 0;
 	if (user_selected)
 		selected_pfn = folio_pfn(list_first_entry(&list, struct folio, lru));
 	spin_lock_irq(&lruvec->lru_lock);
 
 	if (!user_selected)
-		scanned = isolate_folios(nr_to_scan, lruvec, sc, swappiness, &type, &list);
+		scanned = isolate_folios(nr_to_scan, lruvec, sc, swappiness, &type,
+					 &list, path);
 
-	scanned += try_to_inc_min_seq(lruvec, swappiness);
-
-	if (evictable_min_seq(lrugen->min_seq, swappiness) + MIN_NR_GENS > lrugen->max_seq)
+	advanced = try_to_inc_min_seq(lruvec, swappiness);
+	forced = evictable_min_seq(lrugen->min_seq, swappiness) + MIN_NR_GENS > lrugen->max_seq;
+	if (path) {
+		path->raw = scanned;
+		path->advanced = advanced;
+		path->forced = forced;
+	}
+	scanned += advanced;
+	if (forced)
 		scanned = 0;
 
 	spin_unlock_irq(&lruvec->lru_lock);
@@ -5095,30 +5127,43 @@ static bool should_run_aging(struct lruvec *lruvec, unsigned long max_seq,
  * 1. Defer try_to_inc_max_seq() to workqueues to reduce latency for memcg
  *    reclaim.
  */
-static long get_nr_to_scan(struct lruvec *lruvec, struct scan_control *sc, int swappiness)
+static long get_nr_to_scan(struct lruvec *lruvec, struct scan_control *sc, int swappiness,
+			   struct up_scan_path *path)
 {
 	bool success;
 	unsigned long nr_to_scan;
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 	DEFINE_MAX_SEQ(lruvec);
 
-	if (mem_cgroup_below_min(sc->target_mem_cgroup, memcg))
+	if (mem_cgroup_below_min(sc->target_mem_cgroup, memcg)) {
+		if (path)
+			path->reason = "min";
 		return -1;
+	}
 
 	success = should_run_aging(lruvec, max_seq, swappiness, &nr_to_scan);
 
 	/* try to scrape all its memory if this memcg was deleted */
-	if (nr_to_scan && !mem_cgroup_online(memcg))
+	if (nr_to_scan && !mem_cgroup_online(memcg)) {
+		if (path)
+			path->reason = "offline";
 		return nr_to_scan;
+	}
 
 	nr_to_scan = apply_proportional_protection(memcg, sc, nr_to_scan);
 
 	/* try to get away with not aging at the default priority */
-	if (!success || sc->priority == DEF_PRIORITY)
+	if (!success || sc->priority == DEF_PRIORITY) {
+		if (path)
+			path->reason = "shift";
 		return nr_to_scan >> sc->priority;
+	}
 
 	/* stop scanning this lruvec as it's low on cold folios */
-	return try_to_inc_max_seq(lruvec, max_seq, swappiness, false) ? -1 : 0;
+	success = try_to_inc_max_seq(lruvec, max_seq, swappiness, false);
+	if (path)
+		path->reason = success ? "aged" : "stalled";
+	return success ? -1 : 0;
 }
 
 static bool should_abort_scan(struct lruvec *lruvec, struct scan_control *sc)
@@ -5152,13 +5197,14 @@ static bool should_abort_scan(struct lruvec *lruvec, struct scan_control *sc)
 	return true;
 }
 
-#include "upager_scan.inc"
-
-static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
+static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc,
+				 const char *caller)
 {
 	long nr_to_scan;
 	unsigned long scanned = 0;
 	int swappiness = get_swappiness(lruvec, sc);
+	struct up_scan_path *path = NULL;
+	bool rotate;
 
 	while (true) {
 		int delta = 0;
@@ -5166,17 +5212,20 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 #ifdef CONFIG_UPAGER_MGLRU
 		unsigned long before = 0;
 
-		if (static_branch_unlikely(&up_scan_enabled))
+		if (static_branch_unlikely(&up_scan_enabled)) {
 			before = sc->nr_reclaimed;
+			if (up_scan_detailed)
+				path = up_scan_begin(caller, swappiness);
+		}
 #endif
 
-		nr_to_scan = get_nr_to_scan(lruvec, sc, swappiness);
+		nr_to_scan = get_nr_to_scan(lruvec, sc, swappiness, path);
 		ub_path(sc->max_charge, "route=native budget=%ld priority=%d swappiness=%d",
 			nr_to_scan, sc->priority, swappiness);
 		if (nr_to_scan <= 0) {
 			stop = "nonpositive";
 		} else {
-			delta = evict_folios(nr_to_scan, lruvec, sc, swappiness);
+			delta = evict_folios(nr_to_scan, lruvec, sc, swappiness, path);
 			ub_path(sc->max_charge, "route=native_scan delta=%d reclaimed=%lu",
 				delta, sc->nr_reclaimed);
 			scanned += delta;
@@ -5184,13 +5233,19 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 				stop = "no_progress";
 			else if (scanned >= nr_to_scan)
 				stop = "budget";
-			else if (should_abort_scan(lruvec, sc))
-				stop = "abort";
+			else {
+				bool abort = should_abort_scan(lruvec, sc);
+
+				if (path)
+					path->abort = abort;
+				if (abort)
+					stop = "abort";
+			}
 		}
 #ifdef CONFIG_UPAGER_MGLRU
 		if (static_branch_unlikely(&up_scan_enabled))
 			up_scan_publish(lruvec, sc, nr_to_scan, delta, scanned,
-					before, stop ?: "continue");
+					before, stop, path);
 #endif
 		if (stop)
 			break;
@@ -5206,7 +5261,12 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 		wakeup_flusher_threads(WB_REASON_VMSCAN);
 
 	/* whether this lruvec should be rotated */
-	return nr_to_scan < 0;
+	rotate = nr_to_scan < 0;
+#ifdef CONFIG_UPAGER_MGLRU
+	if (path)
+		up_scan_return(path, rotate);
+#endif
+	return rotate;
 }
 
 static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
@@ -5229,7 +5289,7 @@ static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
 		memcg_memory_event(memcg, MEMCG_LOW);
 	}
 
-	success = try_to_shrink_lruvec(lruvec, sc);
+	success = try_to_shrink_lruvec(lruvec, sc, __func__);
 
 	shrink_slab(sc->gfp_mask, pgdat->node_id, memcg, sc->priority);
 
@@ -5333,7 +5393,7 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 
 	set_mm_walk(NULL, sc->proactive);
 
-	if (try_to_shrink_lruvec(lruvec, sc))
+	if (try_to_shrink_lruvec(lruvec, sc, __func__))
 		lru_gen_rotate_memcg(lruvec, MEMCG_LRU_YOUNG);
 
 	clear_mm_walk();
@@ -5806,7 +5866,7 @@ static int run_eviction(struct lruvec *lruvec, unsigned long seq, struct scan_co
 			return 0;
 
 		if (!evict_folios(nr_to_reclaim - sc->nr_reclaimed, lruvec, sc,
-				  swappiness))
+				  swappiness, NULL))
 			return 0;
 
 		cond_resched();
