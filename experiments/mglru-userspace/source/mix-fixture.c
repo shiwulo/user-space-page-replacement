@@ -386,6 +386,8 @@ int main(int argc, char **argv)
 {
 	int ready[2], resume[2];
 	int disk = open("/dev/vdb", O_RDONLY | O_CLOEXEC);
+	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-survive0") || !strcmp(argv[1], "qd-proactive-survive1")))
+		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', -2);
 	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-offline0") || !strcmp(argv[1], "qd-proactive-offline1")))
 		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', -1);
 	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-scope0") || !strcmp(argv[1], "qd-proactive-scope1")))

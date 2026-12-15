@@ -9,13 +9,19 @@ STATE = ("offset present swapped resident swap cached out in "
          "inactive_anon inactive_file active_file active_anon")
 
 
-def snapshot(take, point):
+def snapshot(take, point, empty=None):
     vm = tagged(take, f"MIX_SCOPE_VM point={point}", VM)
     sides = []
     for side in range(2):
         suffix = f" point={point} side={side}"
         s = tagged(take, "MIX_SCOPE_STATE" + suffix, STATE)
         c = tagged(take, "MIX_SCOPE_CG" + suffix, CG)
+        if side == empty:
+            check(s["offset"] == side * PAGE * 8192 and s["present"] == s["resident"] == 8192 and
+                  all(not s[k] for k in s if k not in ("offset", "present", "resident")) and
+                  not any(c.values()), (s, c))
+            sides.append((s, c))
+            continue
         check(s["offset"] == side * PAGE * 8192 and s["present"] + s["swapped"] == 8192 and
               s["swap"] == s["cached"] == s["swapped"] * PAGE and s["out"] == s["swapped"] and
               not s["in"] and s["active_file"] + s["inactive_file"] == s["resident"] * PAGE and
@@ -103,6 +109,36 @@ def verify_offline(take, suite):
           r["old"] > 0 and r["fresh"] > 0 and r["old"] != r["fresh"] and
           r["stale"] == 2 and r["empty"] == 11 and r["queued"] == 6144 and
           0 < r["seq0"] <= r["seq1"] - 16, r)
+    for side in range(2):
+        check(take("MIX_SCOPE_READ ") == f"MIX_SCOPE_READ side={side} data_ok=1", suite)
+    check(take("END ") == f"END {suite} 0", suite)
+
+
+def verify_survive(take, suite):
+    gone = int(suite[-1])
+    live = 1 - gone
+    r = fields(take("MIX_SURVIVE "), "removed old fresh writer written errno elapsed_ns")
+    check(r["removed"] == gone and r["writer"] == live and r["old"] > 0 and
+          r["fresh"] > 0 and r["old"] != r["fresh"] and
+          r["written"] == len(f"{REQUEST} swappiness=100") and not r["errno"] and r["elapsed_ns"] > 0, r)
+    before, after = (snapshot(take, i, gone) for i in range(2))
+    changes(take, live, {live: before, live+1: after})
+    seq = []
+    for side in range(2):
+        check(take("MIX_SCOPE_LOG ") == f"MIX_SCOPE_LOG side={side}", suite)
+        check(take("QD_SCOPE ") == "QD_SCOPE nid=0", suite)
+        first, second = verify_daemon(take, "proactive-aa-75" if side == gone else "proactive-half")
+        seq.extend((first["seq_anon"], second["seq_anon"]))
+        for g, reason in ((first, "timer"), (second, "stop")):
+            if g is second and side == live:
+                verify_side(before, after, live, g, suite)
+            else:
+                check(g["reason"] == reason and not g["count"] and not g["tail"]["calls"] and
+                      all(g[k]["queued"] == 1536 and not g[k]["taken"] for k in NAMES), suite)
+        current = fields(take("MIX_EXIT "), "current")["current"]
+        check(current == 0 if side == gone else current > 0, suite)
+    seq.sort()
+    check(all(a+16 <= b for a, b in zip(seq, seq[1:])), seq)
     for side in range(2):
         check(take("MIX_SCOPE_READ ") == f"MIX_SCOPE_READ side={side} data_ok=1", suite)
     check(take("END ") == f"END {suite} 0", suite)

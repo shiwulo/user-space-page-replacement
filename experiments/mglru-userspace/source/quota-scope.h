@@ -244,6 +244,8 @@ static int scope_wave(int disk, unsigned high, int concurrent)
 		check(scope_bind(ctl, cg[i], UP_PRE_BIND_SCOPE) == -1 && errno == EBUSY,
 		      "scope pair busy");
 
+	if (concurrent == -2)
+		return scope_survive(ctl, cg, w, high, daemon, p);
 	/* Defer serial output until both writes, samples and stops. */
 	if (concurrent) {
 		concurrent_run(&pair, cg, p, w, start, concurrent >= 3 ? ctl : -1, concurrent == 4);

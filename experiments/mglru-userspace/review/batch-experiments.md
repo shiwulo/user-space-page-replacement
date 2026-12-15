@@ -2628,3 +2628,18 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - qd-proactive-offline0 符合序列 `bc89f8db5e58256c95b9498fa1398d5f7ce9768dc4ff8ffc190f8314388ae0f4`
 - qd-proactive-offline1 符合序列 `90b1129019080bf0572229857a19a4743119efa607fa0ef9c3d99099a0b278eb`
 - qd-proactive-scope0 符合序列 `d295a91e041811ce224fd5b9dae84de878829da64d9b71fb6b7572fe8572570a`
+
+### 251–252　另一組已提交票的消費
+
+兩個獨立 daemon 各完成一張空閒票、提交第二張後，將其中一組 worker 移到根、刪除該群組並同名重建。保留舊目錄 fd 和兩邊已提交票，只向存續組寫一次 2 MiB 的 memory.reclaim。取樣從重建後開始，舊 worker 的頁表與檔案駐留、同名新組的空帳分開驗證。
+
+四次含反向重跑均通過。離線側四類各 1536 頁未取。存續側每次 38 輪，依序取用匿名 180、檔案 532、活躍檔案 398、活躍匿名 894 頁。匿名送出 180 頁，檔案實收 532 頁，逐頁變化、群組及全域差額均相符。雙方讀回正確，另一次循序對照通過。四份序列各改寫 writer、身分、檔案頁計數、事件、PTE 變化、當前用量、停止原因及讀回結果，32 份均拒收。仍須驗證同名新組自行施壓時，舊票不被誤用。
+
+- 251 映像 SHA-256 `79bd05b2fb7891b9b0d80c33c0780e9f13d97e704a7945425287278e8cea23de`
+- qd-proactive-survive0 符合序列 `3c20d793f8050a0d91f77e559eed379725e71735ff030ad4203c6e60e66badc4`
+- qd-proactive-survive1 符合序列 `c9e82893016e60a481b933d669b7fdc7839edfbb6fa6f07a1737524b09f833a0`
+
+- 252 映像 SHA-256 `79bd05b2fb7891b9b0d80c33c0780e9f13d97e704a7945425287278e8cea23de`
+- qd-proactive-scope1 符合序列 `dc04be3523acb440c94cb31da3ce0ab91e16f8d9fcae664b392d1804bfc1097e`
+- qd-proactive-survive0 符合序列 `e9dd914d2e9662b0c7888b4777b3958bccadd7333a0efa0179db883ad48c3e52`
+- qd-proactive-survive1 符合序列 `de85be16d15c9e9d41cb50421267923ccfd29f319c5693042c9208eff1ca2dbf`

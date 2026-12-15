@@ -63,3 +63,48 @@ static int scope_offline(int ctl, int cg[2], struct dual_worker w[2], unsigned g
 	check(!close(ctl) && !rmdir(SCOPE_B), "offline cleanup");
 	return 0;
 }
+
+/* Both daemons have already submitted generation two. Sample only after
+ * recreation, so the empty directory counters and old worker residency
+ * describe different objects throughout both samples.
+ */
+static int scope_survive(int ctl, int cg[2], struct dual_worker w[2], unsigned gone,
+			 pid_t daemon[2], struct scope_point p[3])
+{
+	unsigned live = 1 - gone;
+	struct stat old, fresh;
+	char pid[32];
+
+	check(!fstat(cg[gone], &old), "committed old identity");
+	snprintf(pid, sizeof(pid), "%d", w[gone].pid);
+	control("/sys/fs/cgroup/cgroup.procs", pid);
+	check(!rmdir(scope_group[gone]) && !mkdir(scope_group[gone], 0755) &&
+	      !stat(scope_group[gone], &fresh) && old.st_ino != fresh.st_ino, "committed recreate");
+	scope_sample(&p[0], w);
+	check(ticket_staged(0, 1) == 2 && ticket_staged(1, 1) == 2, "both committed");
+	struct scope_write result = scope_send(live);
+
+	wait_idle();
+	scope_sample(&p[1], w);
+	for (unsigned i = 0; i < 2; i++)
+		check(!kill(daemon[i], SIGTERM), "survivor stop");
+	printf("MIX_SURVIVE removed=%u old=%llu fresh=%llu writer=%u written=%zd errno=%d elapsed_ns=%llu\n",
+	       gone, (unsigned long long)old.st_ino, (unsigned long long)fresh.st_ino,
+	       live, result.n, result.error, (unsigned long long)result.ns);
+	scope_report(0, &p[0]);
+	scope_report(1, &p[1]);
+	scope_changes(&p[0], &p[1], live);
+	scope_unchanged(&p[0].side[gone], &p[1].side[gone]);
+	for (unsigned i = 0; i < 2; i++) {
+		printf("MIX_SCOPE_LOG side=%u\n", i);
+		report_quota(daemon[i], value(i ? SCOPE_B "memory.current" : CG "memory.current"), pair_logs[i]);
+		check(!close(cg[i]), "close old group");
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		signal_fd(w[i].resume);
+		check(join(w[i].pid), "survivor data");
+		printf("MIX_SCOPE_READ side=%u data_ok=1\n", i);
+	}
+	check(!close(ctl) && !rmdir(SCOPE_B), "survivor cleanup");
+	return 0;
+}
