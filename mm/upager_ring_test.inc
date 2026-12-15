@@ -610,3 +610,7 @@ static struct kunit_suite ub_ring_test_suite = {
 };
 
 kunit_test_init_section_suite(ub_ring_test_suite);
+
+#ifdef CONFIG_SWAP
+#include "upager_swap_test.inc"
+#endif

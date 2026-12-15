@@ -3990,3 +3990,22 @@ AGY-57 將兩個方向登記為 mglru-max-cold0 和 mglru-max-cold1。經由 run
 - 424 映像 SHA-256 `078505c38b76c164daf90896a1a5daa55e916c268dbc18eb5ca5373af2c0a257`
 - mglru-max-cold0 符合序列 `b22376fdb0505d55a28335d7c519cae3640b1cba7a4ab05a9cef62d85c6a2fb2`
 - mglru-max-cold1 符合序列 `49351dee0c65e7265923fa37119f5aa53f915527fbb718cacb48684688cc0e3f`
+
+### 425–428 · 隔離客體中的交換快取與整頁讀回
+
+在專用 KUnit 映像建立一頁可寫匿名映射，填入非零圖樣，清除 young，配置交換空間，精確解除映射並等待寫回。交換快取仍駐留時，保留一個額外引用的對照允許隔離，但必須拒絕釋放。放掉引用再呼叫相同的逐頁清理函式，確認獨占交換 PTE 仍指向同一項目，快取查找已落空，最後重新讀入並比對全頁 4,096 位元組。
+
+第 425 組自動啟動時尚無 swap，該案例被標記為跳過，之後重跑仍報跳過。第 426 組使用 `kunit.enable=1 kunit.autorun=0 kunit.filter_glob=upager-swap*`。啟用客體專用 swap、停用原生 MGLRU 後，寫入 `/sys/kernel/debug/kunit/upager-swap/run`，從同目錄 results 檢查無跳過的通過紀錄。
+
+第 427 組另改動已保存的交換項目值和頁框值，各自確認拒絕隔離。兩次開機各重跑八次，16 次均通過。每次開機的整體 pswpin 及 pswpout 都從零增至八。這些是客體合計值。逐頁核對來自實際 PTE、快取查找與資料比對。這個測試直接呼叫 ub_drain_one，未經使用者端 SQ、真實 memory.max 觸發或完整 DRAIN 授權流程。
+
+- 425 映像 SHA-256 `45119ff8fd35b4c9553264ba343a5f0d24bbbebe751d460cd6e131037a926d94`，跳過序列 `ad482c475fc55bdf40a76046c3ef79a62a8b3db5fa8f9e11ae49d943f42ec3ca`
+- 426 映像 SHA-256 `45119ff8fd35b4c9553264ba343a5f0d24bbbebe751d460cd6e131037a926d94`，符合序列 `415826bea57290f608dbc3242c8266850e058c00abe2188d851677822c9a5dfb`
+- 427 映像 SHA-256 `22b29c0d082028e9cd2790ba998ed6b324fab5005a01dec61a48925ee3298161`，符合序列 `c34c45b860a117bc8e4f17cbd5f46576f25667ee3ef8275bd08a055b6afa470e`
+- 427 映像 SHA-256 `22b29c0d082028e9cd2790ba998ed6b324fab5005a01dec61a48925ee3298161`，符合序列 `13d6b78bfd98fbb7b1bb9cdccf599ff47b6a7c621d884dfabb551f67f9c09a8a`
+
+第 428 組在相同映像另跑開機期共享環測試。兩次各 17 項均通過，沒有跳過。
+
+- 428 映像 SHA-256 `22b29c0d082028e9cd2790ba998ed6b324fab5005a01dec61a48925ee3298161`，符合序列 `0515e506f83c8ad0e4231161a09006ff6d0aeec7f7613e87319f2b521500dd1b`
+
+- 428 映像 SHA-256 `22b29c0d082028e9cd2790ba998ed6b324fab5005a01dec61a48925ee3298161`，符合序列 `05330dfa50b4a8c0dcb34db269e03d4b70f951dfdb5d195bc4f79ce6ff307d41`

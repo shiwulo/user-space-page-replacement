@@ -1415,7 +1415,9 @@ config UPAGER_MGLRU_KUNIT_TEST
 	depends on UPAGER_MGLRU && KUNIT=y
 	help
 	  Run boot-time tests of shared ring validation, completion and
-	  cancellation in an isolated kernel test configuration.
+	  cancellation in an isolated kernel test configuration. With
+	  swap and KUnit debugfs, boot with kunit.autorun=0 and run the
+	  upager-swap suite after swapon to check swap cache and readback.
 # }
 
 config ARCH_SUPPORTS_PER_VMA_LOCK
