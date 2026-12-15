@@ -418,7 +418,8 @@ int main(int argc, char **argv)
 		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', SCOPE_OFFLINE);
 	if (argc == 2 && (!strcmp(argv[1], "qd-direct-mid0") || !strcmp(argv[1], "qd-direct-mid1")))
 		allocation_pages = 512;
-	else if (argc == 2 && (!strcmp(argv[1], "qd-direct-load0") || !strcmp(argv[1], "qd-direct-load1")))
+	int long_direct = argc == 2 && (!strcmp(argv[1], "qd-direct-long0") || !strcmp(argv[1], "qd-direct-long1"));
+	if (long_direct || (argc == 2 && (!strcmp(argv[1], "qd-direct-load0") || !strcmp(argv[1], "qd-direct-load1"))))
 		allocation_pages = 896;
 	int allocations = argc == 2 && (allocation_pages != 352 || !strcmp(argv[1], "qd-direct-charge0") || !strcmp(argv[1], "qd-direct-charge1"));
 	both_readers = argc == 2 && (allocations || !strcmp(argv[1], "qd-direct-both0") || !strcmp(argv[1], "qd-direct-both1"));
@@ -427,7 +428,8 @@ int main(int argc, char **argv)
 		application_bits = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
 		check(application_bits != MAP_FAILED, "shared exclusions");
 		memset(application_bits, 0, PAGE);
-		return scope_wave(disk, touch_side, allocations ? SCOPE_DIRECT_CHARGE : SCOPE_DIRECT_BITMAP);
+		return scope_wave(disk, touch_side, long_direct ? SCOPE_DIRECT_LONG :
+				  allocations ? SCOPE_DIRECT_CHARGE : SCOPE_DIRECT_BITMAP);
 	}
 	if (argc == 2 && (!strcmp(argv[1], "qd-direct-stride0") || !strcmp(argv[1], "qd-direct-stride1"))) {
 		touch_side = argv[1][strlen(argv[1]) - 1] - '0';

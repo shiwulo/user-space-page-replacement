@@ -2793,3 +2793,19 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - qd-direct-charge0 符合序列 `817529ccbc5bf5750200f67e76432107af7d8adbd2e5ba860c7ff2a69c2fb064`
 - qd-direct-charge1 符合序列 `4a90a3dbf7920d893d16963a295b6cc84ad970bda174c8fbd966554bea9e3022`
 - qd-proactive-concurrent0 符合序列 `f80d1636a2ab271e65c396950a25008e3e3414055043b056d6da897e1c5ba513`
+
+### 272–273 尾端降級與長帳本
+
+命令 76/77 限直接回收，獨立配置 64 列掃描及兩類降級擴充，合計 128 列。daemon 以 --direct-long 將一般降級表和額外尾端分開，後者每次指定 8 或 4 頁，核心接受 1–32，保留欄須為零。同步 896 頁兩輪兩方向均耗用 76–84 列，無溢位。兩輪方向 1 全過，每側各保留 192 頁，檔案回收 670、655 頁。方向 0 兩輪均失敗，272 一側 637 未達 640，對側漏一次降級請求。273 一側漏一次含 7 檔案頁的請求，亦失去 7 個重讀頁，無法由數量確定因果。兩個舊對照過。
+
+嚴格核心編譯、102 項離線測試與 C sanitizer 回歸過。另核對第 65、128 列及超界、未用列非零拒絕。對 272 方向 1 複本分別竄改尾端方案、三類第 65 列索引、總列數、溢位與尾端指派量，七份均遭拒。兩項改動一起測量，未分離各自效應。
+
+- 272 映像 SHA-256 `f0487c18bebc07cccbb35d82235ff53b215a09d6e1b7b196bee28f40fa1d19df`
+- qd-direct-long0 失敗序列 `bcfd3668787524be6786cf18662939dc883693a070a591c10914673e3acd4eb1`
+- qd-direct-long1 符合序列 `b633b7893b30300e1aa3e43bfab39e0fe611700c98c560d582fc17f62e01926c`
+
+- 273 映像 SHA-256 `f0487c18bebc07cccbb35d82235ff53b215a09d6e1b7b196bee28f40fa1d19df`
+- qd-direct-both0 符合序列 `2c377bfda4510797e90fdb81d3ae990c283e239113e2bae94d04314a32f14908`
+- qd-direct-charge1 符合序列 `9ae5dbed948f42f17b50052d3acb74b379035abb2ae7c14a772eb4e74f517fc7`
+- qd-direct-long0 失敗序列 `0d48c817ebc80b2d35e5c37a88a85f87b719e336ee34ca108f1ae071a3aa46c6`
+- qd-direct-long1 符合序列 `45f53b9d5568f11295f573339d262e9b5ca0315b1ea99bf64bcb043f394585a1`

@@ -160,7 +160,8 @@ static long ub_quota_retire(struct ub_ticket *t, unsigned int cmd, unsigned long
 	struct ub_quota *q = t->quota;
 	bool release, ready;
 
-	if (cmd != (q->more ? UP_PRE_LOG_RETIRE : q->proactive ? UP_PRE_PROACTIVE_RETIRE :
+	if (cmd != (q->extra ? UP_PRE_DIRECT_RETIRE :
+		    q->more ? UP_PRE_LOG_RETIRE : q->proactive ? UP_PRE_PROACTIVE_RETIRE :
 		    q->tail ? UP_PRE_TAIL_RETIRE : q->quad ? UP_PRE_QUAD_RETIRE :
 		    t->windows == UP_TRI_WINDOWS ? UP_PRE_TRI_RETIRE : UP_PRE_QUOTA_RETIRE))
 		return -EOPNOTSUPP;
@@ -180,6 +181,14 @@ static long ub_quota_retire(struct ub_ticket *t, unsigned int cmd, unsigned long
 		ub_quota_release(t);
 	else if (!ready)
 		return -EAGAIN;
+	if (q->extra) {
+		struct up_direct_result __user *out = (void __user *)arg;
+
+		if (copy_to_user(&out->base, &q->result, sizeof(out->base)) ||
+		    copy_to_user(&out->extra, q->extra, sizeof(out->extra)))
+			return -EFAULT;
+		return 0;
+	}
 	if (q->more) {
 		struct up_bg_log_result __user *out = (void __user *)arg;
 
@@ -233,6 +242,16 @@ static bool ub_mix_route(struct lruvec *lv, struct scan_control *sc,
 	return sc->target_mem_cgroup == memcg;
 }
 
+/* Only long direct tickets have aging rows beyond the base ledger. */
+static struct up_age_row *ub_aging_row(struct ub_quota *q, unsigned int i, bool file)
+{
+	unsigned int base = ARRAY_SIZE(q->result.quad.aging_anon);
+
+	if (i < base)
+		return file ? &q->result.quad.tri.aging[i] : &q->result.quad.aging_anon[i];
+	return file ? &q->extra->active[i - base] : &q->extra->active_anon[i - base];
+}
+
 /* Called with the ticket lock held after checking the reclaim route. */
 static enum up_bg_stop_reason ub_quota_take(struct ub_ticket *t, struct scan_control *sc,
 					    unsigned long *nr, const unsigned long *caps)
@@ -270,7 +289,8 @@ static enum up_bg_stop_reason ub_quota_take(struct ub_ticket *t, struct scan_con
 		f = other;
 		a = b - f;
 	}
-	if (r->count >= ARRAY_SIZE(r->rows) + (q->more ? UP_LOG_EXTRA : 0)) {
+	if (r->count >= ARRAY_SIZE(r->rows) +
+	    (q->extra ? ARRAY_SIZE(q->extra->rows) : q->more ? UP_LOG_EXTRA : 0)) {
 		if (!q->paired)
 			r->overflow = 1;
 		return UP_BG_STOP_ROWS;
@@ -285,7 +305,7 @@ static enum up_bg_stop_reason ub_quota_take(struct ub_ticket *t, struct scan_con
 	}
 	if (q->age && (sc->may_deactivate & DEACTIVATE_FILE)) {
 		unsigned long before = nr[LRU_ACTIVE_FILE];
-		struct up_age_row *row = &q->result.quad.tri.aging[r->count];
+		struct up_age_row *row = ub_aging_row(q, r->count, true);
 
 		if (before > max_budget)
 			return UP_BG_STOP_AF_RANGE;
@@ -296,7 +316,7 @@ static enum up_bg_stop_reason ub_quota_take(struct ub_ticket *t, struct scan_con
 		nr[LRU_ACTIVE_FILE] = row->assigned;
 	}
 	if (q->age_anon && (sc->may_deactivate & DEACTIVATE_ANON)) {
-		struct up_age_row *row = &q->result.quad.aging_anon[r->count];
+		struct up_age_row *row = ub_aging_row(q, r->count, false);
 
 		row->before = nr[LRU_ACTIVE_ANON];
 		row->assigned = q->age_anon[row->before];
@@ -516,7 +536,7 @@ static noinline void ub_quota_age(struct ub_ticket *t, struct lruvec *lv,
 	struct up_tri_result *r = &q->tri;
 	bool file = is_file_lru(lru);
 	struct up_age_row *row = tail ? &t->quota->result.tail :
-				 file ? &r->aging[r->base.count] : &q->aging_anon[r->base.count];
+				 ub_aging_row(t->quota, r->base.count, file);
 	struct up_pre_stats *active = file ? &r->active : &q->active_anon;
 	unsigned int offset = r->base.anon.selected + r->base.file.selected +
 			      (file ? 0 : r->active.selected) + active->taken;
@@ -559,6 +579,8 @@ static void ub_quota_finish(struct ub_ticket *t, bool tail)
 	if (!tail) {
 		if (r->count < ARRAY_SIZE(r->rows))
 			r->rows[r->count] = q->row;
+		else if (q->extra)
+			q->extra->rows[r->count - ARRAY_SIZE(r->rows)] = q->row;
 		else
 			q->more[r->count - ARRAY_SIZE(r->rows)] = q->row;
 		r->count++;
@@ -605,7 +627,13 @@ static noinline bool ub_quota_tail(struct lruvec *lv, struct scan_control *sc,
 	q = t->quota;
 	if (q->running || q->closing)
 		goto skip;
-	n = q->age_anon[SWAP_CLUSTER_MAX];
+	if (q->extra) {
+		const struct up_direct_reply *d = (const void *)q->table;
+
+		n = d->tail_pages;
+	} else {
+		n = q->age_anon[SWAP_CLUSTER_MAX];
+	}
 	if (!n || n > q->result.quad.active_anon.queued)
 		goto skip;
 	kref_get(&t->refs);

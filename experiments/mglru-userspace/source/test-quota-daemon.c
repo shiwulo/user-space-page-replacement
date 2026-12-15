@@ -251,7 +251,7 @@ static void pair_sample(enum policy policy, unsigned gen)
 	if (order_mode(policy))
 		report_order(gen, &buf.ordered);
 	assert(!report(gen, gen == 1 ? "timer" : gen == 4 ? "stop" : "pri", gen - 1,
-		       &ledger, 4, policy, proactive, policy >= BG_LOG ? more : NULL,
+		       &ledger, 4, policy, proactive, policy >= BG_LOG ? more : NULL, NULL,
 		       reuse_mode(policy) ? reuse_wire(&buf, policy) : NULL, reuse_mode(policy) ? &reuse : NULL));
 	print_bg_stop(gen, &stop);
 	if (watch_mode(policy)) {
@@ -335,7 +335,7 @@ static void file_sample(enum policy policy, unsigned gen)
 	else
 		z->file.queued = z->file.selected - z->file.taken;
 	assert(!report(gen, gen == 1 ? "timer" : gen == 4 ? "stop" : "pri", gen - 1, &ledger,
-		       4, policy, proactive, NULL, NULL, NULL));
+		       4, policy, proactive, NULL, NULL, NULL, NULL));
 }
 
 static void sample(enum policy p, unsigned gen)
@@ -592,12 +592,44 @@ static void sample(enum policy p, unsigned gen)
 			s->queued = s->selected - s->taken;
 	}
 	assert(!report(gen, gen == 1 ? "timer" : gen == 4 ? "stop" : "pri", gen - 1, &ledger,
-		       n / r.windows, p, proactive, NULL, NULL, NULL));
+		       n / r.windows, p, proactive, NULL, NULL, NULL, NULL));
+}
+
+static void direct_sample(enum policy p)
+{
+	union wire_reply buf;
+	struct reply r = direct_reply_for(&buf, p);
+	struct up_direct_result d = {};
+	struct up_quota_result *base = &d.base.quad.tri.base;
+
+	assert(r.size == sizeof(buf.direct) && r.age_anon == buf.direct.base.age_anon);
+	assert(buf.direct.tail_pages == (p == TAIL_FULL ? 8 : 4));
+	for (unsigned i = 0; i < 3; i++)
+		assert(!buf.direct.reserved[i]);
+	base->count = 129;
+	assert(report(1, "stop", 0, &d.base, 4, p, NULL, NULL, &d.extra, NULL, NULL) == EPROTO);
+	base->count = 64;
+	d.extra.rows[0].taken_file = 3;
+	assert(report(1, "stop", 0, &d.base, 4, p, NULL, NULL, &d.extra, NULL, NULL) == EPROTO);
+	base->count = 127;
+	d.extra.active[63].aged = 5;
+	assert(report(1, "stop", 0, &d.base, 4, p, NULL, NULL, &d.extra, NULL, NULL) == EPROTO);
+	d.extra.active[63].aged = 0;
+	d.extra.active_anon[63].aged = 7;
+	assert(report(1, "stop", 0, &d.base, 4, p, NULL, NULL, &d.extra, NULL, NULL) == EPROTO);
+	d.extra.active[63].aged = 5;
+	base->count = 128;
+	assert(!report(1, "stop", 0, &d.base, 4, p, NULL, NULL, &d.extra, NULL, NULL));
 }
 
 int main(int argc, char **argv)
 {
 	assert(argc == 2);
+	if (!strcmp(argv[1], "direct-long")) {
+		direct_sample(TAIL_FULL);
+		direct_sample(TAIL_HALF);
+		return 0;
+	}
 	for (unsigned p = 0; p < POLICY_COUNT; p++) {
 		if (strcmp(argv[1], policies[p]))
 			continue;

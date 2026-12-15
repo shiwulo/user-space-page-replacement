@@ -167,7 +167,7 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     result = []
@@ -317,6 +317,10 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
         if stride is not None:
             from check_stride import read_stride
             fifo = read_stride(take, gen, stride, stride_masks, bitmap)
+        if long_direct:
+            check(policy in ("tail-full", "tail-half") and audit_file and bitmap, policy)
+            tail_pages = 8 if policy == "tail-full" else 4
+            check(take("QD_PLAN ") == f"QD_PLAN gen={gen} tail={tail_pages}", policy)
         if audit_file:
             path_line = take("QD_PATHS ")
         clusters = []
@@ -327,7 +331,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             line = take("QD_")
         m = re.fullmatch(rf"QD_RETIRE gen={gen} reason=(pri|timer|stop) waits={UINT} "
                          rf"count={UINT} overflow=0", line)
-        check(m and int(m[2]) <= 2000 and int(m[3]) <= (96 if policy in LOG else 64), line)
+        check(m and int(m[2]) <= 2000 and int(m[3]) <= (128 if long_direct else 96 if policy in LOG else 64), line)
         entry = dict(gen=gen, reason=m[1], waits=int(m[2]), count=int(m[3]), overflow=0,
                      first_seq=first, seq_anon=a, seq_file=f, anon_fifo=selected, rows=[], aging=[], aging_anon=[], pageout=0)
         if policy in JOINT:
@@ -383,7 +387,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             check(row["pageout"] <= row["isolated_anon"], row)
             entry["rows"].append(row)
             entry["pageout"] += row["pageout"]
-            if idx >= 64:
+            if idx >= 64 and not long_direct:
                 continue
             for kind in names[2:]:
                 aa = kind == "active_anon"
@@ -402,7 +406,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             x = fields(take("QD_TAIL "), "gen calls before assigned taken isolated aged reserved")
             aa = totals["active_anon"]
             check(x["gen"] == gen and x["reserved"] == 0 and x["calls"] * 32 == x["before"] and
-                  x["calls"] * age_budget(anon_age, 32) == x["assigned"] == x["taken"] and
+                  x["calls"] * (tail_pages if long_direct else age_budget(anon_age, 32)) == x["assigned"] == x["taken"] and
                   x["aged"] <= x["isolated"] <= x["taken"] <= capacities["active_anon"] - aa["taken"], x)
             aa["taken"] += x["taken"]
             aa["isolated"] += x["isolated"]

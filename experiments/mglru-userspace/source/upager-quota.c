@@ -43,6 +43,7 @@ union wire_reply {
 	struct up_wide_reply wide;
 	struct up_tri_reply tri;
 	struct up_quad_reply quad;
+	struct up_direct_reply direct;
 	struct up_bg_wide_reply bg;
 	struct up_bg_deep_reply deep;
 	struct up_bg_alt_reply alt;
@@ -314,6 +315,17 @@ static struct reply reply_for(union wire_reply *buf, enum policy p)
 			       sizeof(buf->quota), 1, 2, 512, NULL, NULL };
 }
 
+/* Keep scan-loop budgets independent of the post-scan rebalance. */
+static struct reply direct_reply_for(union wire_reply *buf, enum policy p)
+{
+	struct up_quad_reply *q = &buf->direct.base;
+
+	memset(buf, 0, sizeof(*buf));
+	buf->direct.tail_pages = p == TAIL_FULL ? 8 : 4;
+	return (struct reply){ q->masks, q->anon, q->file, sizeof(buf->direct),
+			       4, UP_QUAD_WINDOWS, 512, q->age, q->age_anon };
+}
+
 static unsigned picks_per_window(enum policy p)
 {
 	return deep_mode(p) || p >= BG_FILE ? 448 : 384;
@@ -572,6 +584,7 @@ static void report_reuse(uint64_t gen, const struct up_bg_reuse_reply *wire,
 static int report(uint64_t gen, const char *reason, unsigned waits,
 		  const struct up_tail_result *ledger, unsigned classes, enum policy p,
 		  const __u32 *proactive, const struct up_quota_round *more,
+		  const struct up_direct_extra *extra,
 		  const struct up_bg_reuse_reply *wire, const struct up_reuse_info *info)
 {
 	const struct up_quad_result *result = &ledger->quad;
@@ -580,9 +593,10 @@ static int report(uint64_t gen, const char *reason, unsigned waits,
 	const struct up_pre_stats *stats[] = {
 		&anon, &q->file, &result->tri.active, &result->active_anon
 	};
-	unsigned out = 0, max = more ? 64 + UP_LOG_EXTRA : 64;
+	unsigned out = 0, max = extra ? 128 : more ? 64 + UP_LOG_EXTRA : 64;
 
-	if (!!more != (p >= BG_LOG) || q->count > max ||
+	if ((extra && (classes != 4 || (p != TAIL_FULL && p != TAIL_HALF))) ||
+	    !!more != (p >= BG_LOG) || q->count > max ||
 	    !!wire != reuse_mode(p) || !!info != reuse_mode(p))
 		return EPROTO;
 	if (info) {
@@ -599,7 +613,21 @@ static int report(uint64_t gen, const char *reason, unsigned waits,
 		anon.kswapd += s->kswapd;
 		anon.fallback += s->fallback;
 	}
-	if (more) {
+	if (extra) {
+		const struct up_quota_round zero = {};
+		const struct up_age_row empty = {};
+
+		for (unsigned i = q->count; i < max; i++) {
+			const struct up_quota_round *row = i < 64 ? &q->rows[i] : &extra->rows[i - 64];
+			const struct up_age_row *af = i < 64 ? &result->tri.aging[i] : &extra->active[i - 64];
+			const struct up_age_row *aa = i < 64 ? &result->aging_anon[i] : &extra->active_anon[i - 64];
+
+			if (memcmp(row, &zero, sizeof(zero)) || memcmp(af, &empty, sizeof(empty)) ||
+			    memcmp(aa, &empty, sizeof(empty)))
+				return EPROTO;
+		}
+		more = extra->rows;
+	} else if (more) {
 		struct up_quota_round zero = {};
 
 		for (unsigned i = q->count > 64 ? q->count : 64; i < max; i++)
@@ -618,8 +646,13 @@ static int report(uint64_t gen, const char *reason, unsigned waits,
 		       r->cap_anon, r->cap_file, r->priority, r->assigned_anon, r->assigned_file,
 		       r->taken_anon, r->taken_file, r->isolated_anon, r->isolated_file,
 		       r->reclaimed_anon, r->reclaimed_file, r->pageout);
-		for (unsigned k = 2; i < 64 && k < classes; k++) {
-			const struct up_age_row *a = k == 2 ? &result->tri.aging[i] : &result->aging_anon[i];
+		for (unsigned k = 2; (i < 64 || extra) && k < classes; k++) {
+			const struct up_age_row *a;
+
+			if (i < 64)
+				a = k == 2 ? &result->tri.aging[i] : &result->aging_anon[i];
+			else
+				a = k == 2 ? &extra->active[i - 64] : &extra->active_anon[i - 64];
 
 			printf("%s gen=%" PRIu64 " idx=%u before=%u assigned=%u taken=%u "
 			       "isolated=%u aged=%u\n", k == 2 ? "QD_AGE" : "QD_AGE_ANON", gen, i,
@@ -1094,11 +1127,12 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 	for (;;) {
 		struct up_batch_offer q[16];
 		union wire_reply buf;
-		struct reply r = reply_for(&buf, p);
+		struct reply r = scope == 5 ? direct_reply_for(&buf, p) : reply_for(&buf, p);
 		uint64_t best = UINT64_MAX;
 		size_t bytes = r.offers * sizeof(*q);
 		struct up_proactive_result result = {};
 		struct up_bg_log_result log = {};
+		struct up_direct_result direct = {};
 		struct up_reuse_info reuse = {};
 		struct up_reuse_audit audit = {};
 		struct up_order_misses misses = {};
@@ -1120,7 +1154,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 				return rc;
 		}
 		struct up_node_bind node = { .cgfd = cg, .nid = nid };
-		int fd = nid >= 0 ? ioctl(ctl, scope == 4 ? UP_PRE_BIND_DIRECT_AUDIT :
+		int fd = nid >= 0 ? ioctl(ctl, scope == 5 ? UP_PRE_BIND_DIRECT_LONG :
+				       scope == 4 ? UP_PRE_BIND_DIRECT_AUDIT :
 				       scope == 3 ? UP_PRE_BIND_DIRECT_SCOPE :
 				       scope == 2 ? UP_PRE_BIND_TIMED : scope ? UP_PRE_BIND_SCOPE : UP_PRE_BIND_NODE, &node) :
 			 ioctl(ctl, proactive_mode(p) ? UP_PRE_BIND_PROACTIVE :
@@ -1170,7 +1205,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			struct up_file_paths early;
 
 			if (ioctl(fd, UP_PRE_FILE_PATHS, &early) != -1 ||
-			    errno != (scope == 4 ? EAGAIN : EOPNOTSUPP)) {
+			    errno != (scope >= 4 ? EAGAIN : EOPNOTSUPP)) {
 				close(fd);
 				return EPROTO;
 			}
@@ -1241,8 +1276,11 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			report_exclusions(gen);
 		if (avoid_every || avoid_bitmap)
 			log_stride(gen, r);
+		if (scope == 5)
+			printf("QD_PLAN gen=%" PRIu64 " tail=%u\n", gen, buf.direct.tail_pages);
 		rc = wait_event(ep, sig, start + 1400, &why);
-		int err = p >= BG_LOG ? retire_cmd(fd, UP_PRE_LOG_RETIRE, &log, &waits) :
+		int err = scope == 5 ? retire_cmd(fd, UP_PRE_DIRECT_RETIRE, &direct, &waits) :
+			  p >= BG_LOG ? retire_cmd(fd, UP_PRE_LOG_RETIRE, &log, &waits) :
 			  proactive_mode(p) ? retire_cmd(fd, UP_PRE_PROACTIVE_RETIRE, &result, &waits) :
 			  p >= TAIL_FULL ? retire_cmd(fd, UP_PRE_TAIL_RETIRE, &result.base, &waits) :
 			  r.age_anon ? retire_cmd(fd, UP_PRE_QUAD_RETIRE, &result.base.quad, &waits) :
@@ -1292,7 +1330,7 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			else if (memcmp(&stop, &repeat, sizeof(stop)))
 				err = EPROTO;
 		}
-		if (!err && scope == 4) {
+		if (!err && scope >= 4) {
 			struct up_file_paths paths, again;
 
 			if (ioctl(fd, UP_PRE_FILE_PATHS, &paths) || ioctl(fd, UP_PRE_FILE_PATHS, &again))
@@ -1318,9 +1356,11 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			report_pairs(gen, &pairs);
 		if (order_mode(p))
 			report_order(gen, &buf.ordered);
-		rc = report(gen, reasons[why], waits, p >= BG_LOG ? &log.base : &result.base,
+		rc = report(gen, reasons[why], waits,
+			    scope == 5 ? &direct.base : p >= BG_LOG ? &log.base : &result.base,
 			    p >= BG_FILE ? 4 : r.offers / r.windows, p, result.proactive,
-			    p >= BG_LOG ? log.more : NULL, reuse_mode(p) ? reuse_wire(&buf, p) : NULL,
+			    p >= BG_LOG ? log.more : NULL, scope == 5 ? &direct.extra : NULL,
+			    reuse_mode(p) ? reuse_wire(&buf, p) : NULL,
 			    reuse_mode(p) ? &reuse : NULL);
 		if (rc)
 			return rc;
@@ -1416,8 +1456,10 @@ int main(int argc, char **argv)
 		} else if (!strcmp(argv[i], "--policy") && !name)
 			name = argv[i + 1];
 		else if ((!strcmp(argv[i], "--node") || !strcmp(argv[i], "--scope") || !strcmp(argv[i], "--timed-scope") ||
-			  !strcmp(argv[i], "--direct-scope") || !strcmp(argv[i], "--direct-audit")) && nid < 0) {
-			scope = !strcmp(argv[i], "--direct-audit") ? 4 : !strcmp(argv[i], "--direct-scope") ? 3 :
+			  !strcmp(argv[i], "--direct-scope") || !strcmp(argv[i], "--direct-audit") ||
+			  !strcmp(argv[i], "--direct-long")) && nid < 0) {
+			scope = !strcmp(argv[i], "--direct-long") ? 5 :
+				!strcmp(argv[i], "--direct-audit") ? 4 : !strcmp(argv[i], "--direct-scope") ? 3 :
 				!strcmp(argv[i], "--timed-scope") ? 2 : !strcmp(argv[i], "--scope");
 			nid = parse_node(argv[i + 1]);
 			if (nid < 0)
@@ -1439,12 +1481,12 @@ int main(int argc, char **argv)
 	for (p = ANON; p < POLICY_COUNT && name && strcmp(name, policies[p]); p++)
 		;
 	if ((retry_clock && !watch_mode(p)) || (warm_best && !two_mode(p)) || (history_fd >= 0) != live_mode(p) || !!events != history_mode(p) || (events && parse_history(events)) ||
-	    ((avoid_every || avoid_bitmap) && scope != 4) ||
+	    ((avoid_every || avoid_bitmap) && scope < 4) || (scope == 5 && !avoid_bitmap) ||
 	    !!mapping != (avoid_bitmap || avoid_every || joint_mode(p) || p == BG_SPAN_FIRST || p == BG_SPAN_LAST) ||
 	    (refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (scope >= 3 ? (p != TAIL_HALF && p != TAIL_FULL) : nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only) | --direct-scope N | --direct-audit N (tail policies only)] [--mapping PATH (file retention)] [--avoid-every N | --avoid-bitmap PATH (direct audit)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)] [--retry-clock | --retry-pair | --retry-mirror]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only) | --direct-scope N | --direct-audit N | --direct-long N (requires bitmap) (tail policies only)] [--mapping PATH (file retention)] [--avoid-every N | --avoid-bitmap PATH (direct audit)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)] [--retry-clock | --retry-pair | --retry-mirror]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

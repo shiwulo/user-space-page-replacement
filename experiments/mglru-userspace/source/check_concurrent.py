@@ -119,7 +119,7 @@ def read_busy(take, writer, retry=False):
 def verify_concurrent(take, suite):
     retry = suite in ("qd-proactive-retry0", "qd-proactive-retry1")
     touch = suite in ("qd-direct-touch0", "qd-direct-touch1")
-    charge = {"qd-direct-charge": 352, "qd-direct-mid": 512, "qd-direct-load": 896}.get(suite[:-1], 0)
+    charge = {"qd-direct-charge": 352, "qd-direct-mid": 512, "qd-direct-load": 896, "qd-direct-long": 896}.get(suite[:-1], 0)
     both = charge or suite in ("qd-direct-both0", "qd-direct-both1")
     bitmap = both or suite in ("qd-direct-bitmap0", "qd-direct-bitmap1")
     stride = bitmap or suite in ("qd-direct-stride0", "qd-direct-stride1")
@@ -164,7 +164,7 @@ def verify_concurrent(take, suite):
         policy = "proactive-aa-75" if side == high else "proactive-half"
         if direct:
             policy = "tail-full" if side == high else "tail-half"
-        gens = verify_daemon(take, policy, timed=timed, audit_file=audit,
+        gens = verify_daemon(take, policy, timed=timed, audit_file=audit, long_direct=suite[:-1] == "qd-direct-long",
                              stride=side if side in absent else None, bitmap="both" if both else bitmap)
         check(len(gens) == 2, suite)
         idle, live = gens

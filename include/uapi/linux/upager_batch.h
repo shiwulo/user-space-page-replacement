@@ -450,6 +450,24 @@ struct up_file_paths {
 #define UP_PRE_FILE_PATHS _IOR(0xb7, 75, struct up_file_paths)
 
 
+struct up_direct_reply {
+	struct up_quad_reply base;
+	__u16 tail_pages;
+	__u16 reserved[3];
+};
+
+struct up_direct_extra {
+	struct up_quota_round rows[64];
+	struct up_age_row active[64], active_anon[64];
+};
+
+struct up_direct_result {
+	struct up_tail_result base;
+	struct up_direct_extra extra;
+};
+#define UP_PRE_BIND_DIRECT_LONG _IOW(0xb7, 76, struct up_node_bind)
+#define UP_PRE_DIRECT_RETIRE _IOR(0xb7, 77, struct up_direct_result)
+
 struct up_bg_compact_reply {
 	struct up_batch_reply masks[UP_COMPACT_WINDOWS];
 	__u16 anon[513], file[513], age[513], age_anon[513];

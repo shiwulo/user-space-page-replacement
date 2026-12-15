@@ -58,7 +58,7 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 	pid_t daemon[2];
 	unsigned full = first;
 	int split = mode != SCOPE_DIRECT;
-	struct concurrent_pair pair = { .direct = 1, .charge = mode == SCOPE_DIRECT_CHARGE };
+	struct concurrent_pair pair = { .direct = 1, .charge = mode >= SCOPE_DIRECT_CHARGE };
 	unsigned long before[2], after[2], limit[2];
 	uint64_t start;
 
@@ -71,6 +71,7 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 	for (unsigned i = 0; i < 2; i++) {
 		daemon[i] = launch_at(split && i == full ? "tail-full" : "tail-half", 1, 0,
 				      pair_logs[i], scope_group[i],
+				      mode == SCOPE_DIRECT_LONG ? "--direct-long" :
 				      mode >= SCOPE_DIRECT_BITMAP && (both_readers || i == full) ? "--direct-bitmap" :
 				      mode == SCOPE_DIRECT_STRIDE && i == full ? "--direct-stride" :
 				      mode >= SCOPE_DIRECT_AUDIT ? "--direct-audit" : "--direct-scope");
