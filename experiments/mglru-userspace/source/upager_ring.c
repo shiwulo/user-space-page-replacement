@@ -1426,6 +1426,114 @@ int up_ring_arm_file_run(struct up_ring_client *r,
 	return 0;
 }
 
+/* Use the user's next DONE cursor. The kernel arbitrates a claim that
+ * has advanced past this cursor, including a DONE already in the CQ. */
+static int pending_file_run(const struct up_ring_client *r)
+{
+	if (!r || !r->armed)
+		return -EINVAL;
+	if (r->arm_flavor != UPR_ARM_FILE_RUN)
+		return -EOPNOTSUPP;
+	if (r->run_count > UP_RING_FILE_RUN_MAX || r->run_index >= r->run_count ||
+	    load_acq_u32(&r->cq->sq_head) != r->sq_tail)
+		return -EPROTO;
+	if (r->revoked || !r->have_epoch || !r->armed_req[r->run_index].seq ||
+	    r->armed_req[r->run_index].seq != r->epoch.seq)
+		return -ESTALE;
+	if (load_acq_u32(&r->cq->flags) & UP_RING_OVERFLOW)
+		return -ENOSPC;
+	return 0;
+}
+
+int up_ring_peek_run(struct up_ring_client *r, struct up_ring_run_peek *out)
+{
+	struct up_ring_run_peek peek = { 0 };
+	int rc = pending_file_run(r);
+
+	if (rc || !out)
+		return rc ? rc : -EINVAL;
+	peek.index = r->run_index;
+	peek.batches = r->run_count;
+	peek.view.seq = r->armed_req[r->run_index].seq;
+	if (r->custom_ops) {
+		if (!r->ops.peek_run)
+			return -ENOTTY;
+		rc = r->ops.peek_run(r->ops.priv, &peek);
+	} else {
+		rc = ioctl(r->fd, UP_RING_PEEK_RUN, &peek);
+		if (rc < 0)
+			return neg_errno();
+	}
+	if (rc < 0)
+		return rc;
+	if (rc || peek.index != r->run_index || peek.batches != r->run_count ||
+	    peek.view.seq != r->armed_req[r->run_index].seq)
+		return -EPROTO;
+	*out = peek;
+	return 0;
+}
+
+static int replace_run(struct up_ring_client *r, const struct up_mglru_apply *reqs,
+		       uint32_t nr, bool trim)
+{
+	struct up_ring_run_replace next = { 0 };
+	uint32_t i, index;
+	int rc = pending_file_run(r);
+
+	if (rc)
+		return rc;
+	index = r->run_index;
+	if (!reqs || nr != r->run_count - index)
+		return -EINVAL;
+	next.index = index;
+	next.batches = r->run_count;
+	/* Validate disjointness over the whole run, including all slots of
+	 * completed commands, then zero the prefix for the absolute ABI. */
+	memcpy(next.cmd, r->armed_req, index * sizeof(*reqs));
+	memcpy(next.cmd + index, reqs, nr * sizeof(*reqs));
+	for (i = index; i < next.batches; i++) {
+		if (next.cmd[i].seq != r->armed_req[i].seq)
+			return -ESTALE;
+		if (trim && r->armed_req[i].count != UP_MGLRU_BATCH)
+			return -EINVAL;
+		/* validate_file_run bounds the final count and checks padding. */
+		if ((!trim || i + 1 < next.batches) && next.cmd[i].count != r->armed_req[i].count)
+			return -EINVAL;
+	}
+	rc = validate_file_run(r, next.cmd, next.batches);
+	if (rc)
+		return rc;
+	memset(next.cmd, 0, index * sizeof(*reqs));
+	if (r->custom_ops) {
+		int (*op)(void *, const struct up_ring_run_replace *) =
+			trim ? r->ops.replace_trim : r->ops.replace_run;
+
+		if (!op)
+			return -ENOTTY;
+		rc = op(r->ops.priv, &next);
+	} else {
+		rc = ioctl(r->fd, trim ? UP_RING_REPLACE_TRIM : UP_RING_REPLACE_RUN, &next);
+		if (rc < 0)
+			return neg_errno();
+	}
+	if (rc)
+		return rc < 0 ? rc : -EPROTO;
+	memcpy(r->armed_req + index, next.cmd + index, nr * sizeof(*reqs));
+	return 0;
+}
+
+int up_ring_replace_run(struct up_ring_client *r,
+			const struct up_mglru_apply *reqs, uint32_t nr)
+{
+	return replace_run(r, reqs, nr, false);
+}
+
+int up_ring_replace_trim(struct up_ring_client *r,
+			 const struct up_mglru_apply *reqs, uint32_t nr)
+{
+	return replace_run(r, reqs, nr, true);
+}
+
 int up_ring_arm_swap(struct up_ring_client *r, const struct up_mglru_apply *req)
 {
 	return arm_common(r, req, UPR_ARM_SWAP);

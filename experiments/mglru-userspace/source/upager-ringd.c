@@ -13,8 +13,11 @@
  * origin. The workload never supplies the hot half or a list of victims.
  * --renew-on-timeout 1 is for a single seeded PTE file batch. It requests
  * a new inventory right after a canceled hold, subject to stop limits.
- * --replace-ms instead tries one in-place update of a pending 32-page
- * direct file list using a read-only PTE snapshot. The deadline is fixed.
+ * --replace-ms tries an in-place update of all pending full direct file
+ * batches using a read-only PTE snapshot. Optional --replace-rounds permits
+ * more attempts after new DONEs. The original deadline is fixed.
+ * With --trim-last 1, only the final command may shrink if cold pages
+ * cannot fill the entire suffix. A shortened run is never revised again.
  * No stdin prompt.  Attaches to an inherited ring_fd opened by the non-root
  * memcg owner after ENABLE.  Uses timerfd + select() to refresh delta state,
  * feeds anon & file observations into user-space MGLRU (window=4), pre-arms
@@ -85,6 +88,8 @@ struct rd_cfg {
 	bool random_ties;
 	bool renew_on_timeout;
 	uint32_t replace_ms;
+	uint32_t replace_rounds;
+	bool trim_last;
 	uint32_t tie_seed;
 	uint32_t offer_ms;
 	uint64_t start_ns;
@@ -120,6 +125,8 @@ struct rd_ctx {
 	bool unsettled_reported;
 	uint64_t arm_deadline_ns;
 	uint64_t replace_at_ns;
+	uint64_t next_replace_ns;
+	uint32_t replace_attempts;
 	uint64_t armed_seq;
 	uint32_t npicks;
 	/* FIFO of still-selected cookies. A file run shares one deadline. */
@@ -138,6 +145,7 @@ struct rd_ctx {
 	/* Accounting */
 	uint64_t samples, armed_total, dones, canceled_total;
 	uint64_t runs;
+	uint64_t trimmed_total;
 	uint64_t confirmed_total, rejected_total;
 	uint64_t charge_confirmed_total, drain_runs_total;
 	uint64_t drain_confirmed_total, drain_unreclaimed_total;
@@ -257,17 +265,21 @@ static int set_timer_ms(int tfd, uint64_t first_ns, uint32_t period_ms)
 
 static bool rd_grid_valid(const struct rd_cfg *cfg)
 {
+	if (cfg->trim_last && (!cfg->replace_ms || cfg->file_batches < 2))
+		return false;
+	if (cfg->replace_rounds && (!cfg->replace_ms || cfg->replace_rounds < 2 ||
+	    cfg->replace_rounds > cfg->file_batches || cfg->replace_rounds > UP_RING_FILE_RUN_MAX))
+		return false;
 	if (cfg->renew_on_timeout || cfg->replace_ms) {
 		uint32_t hold = cfg->hold_ms ? cfg->hold_ms : RD_DEFAULT_HOLD_MS;
 
 		if (cfg->replace_ms && (cfg->renew_on_timeout || cfg->batch != UP_MGLRU_BATCH ||
 		    cfg->replace_ms < cfg->interval_ms || cfg->replace_ms >= hold))
 			return false;
-		/* Reuse the full observation interval since the last PTE walk.
-		 * No hardware window, second outstanding batch or DRAIN here.
-		 */
+		/* One submission. No hardware window or DRAIN here. */
 		return !cfg->offer_ms && !cfg->start_ns && cfg->random_ties &&
-		       cfg->mode == RD_MODE_FILE && cfg->file_batches <= 1 &&
+		       cfg->mode == RD_MODE_FILE &&
+		       cfg->file_batches <= (cfg->replace_ms ? UP_RING_FILE_RUN_MAX : 1U) &&
 		       !cfg->feed_mode && !cfg->drain_enabled && cfg->interval_ms &&
 		       hold >= 5 && hold <= 9000 && hold >= cfg->interval_ms;
 	}
@@ -668,6 +680,13 @@ static void settle_done(struct rd_ctx *c, const struct up_mglru_result *res,
 	c->cancel_busy_retries = 0;
 	if (c->run_index < c->run_count) {
 		memmove(c->picks, c->picks + total_picks, c->npicks * sizeof(*c->picks));
+		/* Only a real completion can authorize the next cursor. If
+		 * several are ready, consume all before sampling the remainder.
+		 */
+		if (c->next_replace_ns && !done_code) {
+			c->replace_at_ns = c->next_replace_ns;
+			c->next_replace_ns = 0;
+		}
 		return;
 	}
 	c->armed = false;
@@ -885,7 +904,9 @@ static int rd_submit_picks(struct rd_ctx *c, FILE *out)
 		c->cancel_busy_retries = 0;
 		c->arm_deadline_ns = mono_ns() + (uint64_t)c->cfg.hold_ms * 1000000ULL;
 		c->replace_at_ns = 0;
-		if (c->cfg.replace_ms && c->npicks == UP_MGLRU_BATCH)
+		c->next_replace_ns = 0;
+		c->replace_attempts = 0;
+		if (c->cfg.replace_ms && c->npicks == UP_MGLRU_BATCH * c->run_count)
 			c->replace_at_ns = c->arm_deadline_ns -
 				(uint64_t)(c->cfg.hold_ms - c->cfg.replace_ms) * 1000000ULL;
 		c->armed_total += c->run_count;
@@ -1366,48 +1387,90 @@ static const char *rd_done_reason(const struct rd_ctx *c, int code, bool shutdow
  */
 static void rd_replace(struct rd_ctx *c, FILE *out)
 {
-	struct up_mglru_apply req = { .seq = c->armed_seq, .count = UP_MGLRU_BATCH };
-	struct up_ring_peek view;
-	struct upm_pick next[UP_MGLRU_BATCH];
-	struct upm_select_info si = { 0 };
+	struct up_mglru_apply req[UP_RING_FILE_RUN_MAX] = { 0 };
+	struct up_ring_run_peek query;
+	struct upm_pick next[RD_MAX_PICKS];
+	struct upm_select_info si[UP_RING_FILE_RUN_MAX] = { 0 };
+	uint32_t pending = c->run_count - c->run_index;
+	uint32_t selected = 0;
 	uint64_t cold[RD_SLOTS / 64] = { 0 };
 	uint64_t seed = (uint64_t)c->cfg.tie_seed + c->draws;
 	uint32_t count = 0;
 	struct upm_vec *copy;
-	char slots[512] = "-";
+	char slots[RD_SLOT_TEXT] = "-";
 	int rc;
 
 	_Static_assert(UPM_REPLACE_PAGES == UP_MGLRU_BATCH, "replacement size");
+	_Static_assert(UPM_REPLACE_BATCHES == UP_RING_FILE_RUN_MAX, "run length");
 	c->replace_at_ns = 0;
-	rc = up_ring_peek(c->ring, &view);
+	c->replace_attempts++;
+	if (pending > 1 && c->replace_attempts < c->cfg.replace_rounds) {
+		uint64_t due = mono_ns() + (uint64_t)c->cfg.replace_ms * 1000000ULL;
+
+		if (due < c->arm_deadline_ns)
+			c->next_replace_ns = due;
+	}
+	rc = rd_file_run(c) ? up_ring_peek_run(c->ring, &query) :
+			     up_ring_peek(c->ring, &query.view);
 	if (rc)
 		goto report;
-	for (uint32_t i = 0; i < UP_MGLRU_PAGES / 64; i++) {
-		cold[UP_MGLRU_PAGES / 64 + i] = view.cold[i];
-		count += __builtin_popcountll(view.cold[i]);
-	}
-	copy = upm_replace_file(c->v, c->picks, cold, RD_SLOTS / 64, seed, next, &si);
-	if (!copy) {
-		rc = si.status == UPM_NO_CANDIDATE ? -ENODATA :
-		     si.status == UPM_E_NOMEM ? -ENOMEM : -EINVAL;
+	if (query.view.seq != c->armed_seq || !pending || pending > UP_RING_FILE_RUN_MAX ||
+	    c->npicks != pending * UP_MGLRU_BATCH ||
+	    (rd_file_run(c) && (query.index != c->run_index || query.batches != c->run_count))) {
+		rc = -ESTALE;
 		goto report;
 	}
-	c->draws++;
-	for (uint32_t i = 0; i < req.count; i++)
-		req.slot[i] = (uint16_t)next[i].cookie;
-	fmt_slots(slots, sizeof(slots), next, req.count);
-	rc = mono_ns() >= c->arm_deadline_ns ? -ETIMEDOUT : up_ring_replace(c->ring, &req);
+	for (uint32_t i = 0; i < UP_MGLRU_PAGES / 64; i++) {
+		cold[UP_MGLRU_PAGES / 64 + i] = query.view.cold[i];
+		count += __builtin_popcountll(query.view.cold[i]);
+	}
+	if (c->cfg.trim_last)
+		copy = upm_replace_file_trim(c->v, c->picks, pending, cold,
+					     RD_SLOTS / 64, seed, next, si);
+	else
+		copy = upm_replace_file_run(c->v, c->picks, pending, cold,
+					    RD_SLOTS / 64, seed, next, si);
+	if (!copy) {
+		rc = si[0].status == UPM_NO_CANDIDATE ? -ENODATA :
+		     si[0].status == UPM_E_NOMEM ? -ENOMEM : -EINVAL;
+		goto report;
+	}
+	c->draws += pending;
+	for (uint32_t n = 0; n < pending; n++) {
+		req[n].seq = c->armed_seq;
+		req[n].count = si[n].picked;
+		for (uint32_t i = 0; i < req[n].count; i++)
+			req[n].slot[i] = (uint16_t)next[selected++].cookie;
+	}
+	fmt_slots(slots, sizeof(slots), next, selected);
+	if (mono_ns() >= c->arm_deadline_ns)
+		rc = -ETIMEDOUT;
+	else if (c->cfg.trim_last && selected < c->npicks)
+		rc = up_ring_replace_trim(c->ring, req, pending);
+	else if (rd_file_run(c))
+		rc = up_ring_replace_run(c->ring, req, pending);
+	else
+		rc = up_ring_replace(c->ring, req);
 	if (!rc) {
 		upm_destroy(c->v);
 		c->v = copy;
-		memcpy(c->picks, next, sizeof(next));
+		if (selected < c->npicks) {
+			c->trimmed_total += c->npicks - selected;
+			c->run_size[c->run_count - 1] = req[pending - 1].count;
+			c->npicks = selected;
+			c->next_replace_ns = 0;
+		}
+		memcpy(c->picks, next, c->npicks * sizeof(*next));
 	} else {
 		upm_destroy(copy);
 	}
 report:
 	fprintf(out, "HANDOFF seq=%" PRIu64 " cold=%u pool=%" PRIu64 " seed=%" PRIu64
-		" rc=%d adopted=%u slots=%s\n",
-		c->armed_seq, count, si.scanned, seed, rc, !rc, slots);
+		" rc=%d adopted=%u slots=%s",
+		c->armed_seq, count, si[0].scanned, seed, rc, !rc, slots);
+	if (rd_file_run(c))
+		fprintf(out, " index=%u batches=%u", c->run_index, c->run_count);
+	fputc('\n', out);
 	fflush(out);
 }
 
@@ -1441,7 +1504,8 @@ static int rd_step_armed(struct rd_ctx *c, bool ring_ready, bool timer_ready, FI
 					c->ring_poll_muted = true;
 					c->muted_wakeups++;
 				}
-				if (!timer_ready && !c->ring_poll_muted)
+				if (!timer_ready && !c->ring_poll_muted &&
+				    !(progressed && c->replace_at_ns))
 					return 0;
 				return schedule_armed_slice(c) < 0 ? -1 : 0;
 			}
@@ -1538,6 +1602,10 @@ static int rd_run_loop(struct rd_ctx *c, FILE *out)
 			fputs(" renew_on_timeout=1", out);
 		if (c->cfg.replace_ms)
 			fprintf(out, " replace_ms=%u", c->cfg.replace_ms);
+		if (c->cfg.replace_rounds)
+			fprintf(out, " replace_rounds=%u", c->cfg.replace_rounds);
+		if (c->cfg.trim_last)
+			fputs(" trim_last=1", out);
 		fputc('\n', out);
 	} else {
 		fprintf(out, "READY status=ok window=%u ring_fd=%d interval_ms=%u hold_ms=%u "
@@ -1694,6 +1762,8 @@ out:
 		fprintf(out, " unsettled=%u", c->unsettled_picks);
 	if (c && rd_file_run(c))
 		fprintf(out, " runs=%" PRIu64, c->runs);
+	if (c && c->cfg.trim_last)
+		fprintf(out, " trimmed=%" PRIu64, c->trimmed_total);
 	if (c && c->cfg.mode != RD_MODE_FILE) {
 		fprintf(out, " charge_confirmed=%" PRIu64 " drain_runs=%" PRIu64
 			" drain_confirmed=%" PRIu64 " drain_unreclaimed=%" PRIu64,
@@ -1726,7 +1796,8 @@ static int usage_err(FILE *out)
 		"--batch 1..32 --swappiness 0..201 [--hold-ms 5..9000] [--max-samples K] "
 		"[--max-dones K] [--mode file|anon|bg|bg-anon] [--drain-ms 0..9000] "
 		"[--file-batches 1..4] [--tie-seed 0..4294967295] [--renew-on-timeout 1] "
-		"[--replace-ms 1..8999] [--offer-ms 8000..60000 --start-ns N] "
+		"[--replace-ms 1..8999] [--replace-rounds 2..4] [--trim-last 1] "
+		"[--offer-ms 8000..60000 --start-ns N] "
 		"[--access-feed disabled|auto|all-loads|host-linux|host-shadow|host-protect]\n");
 	fflush(out);
 	return 2;
@@ -1778,6 +1849,14 @@ static int rd_parse_cli(int argc, const char *const *argv, struct rd_cfg *cfg_ou
 		} else if (!strcmp(argv[i], "--replace-ms")) {
 			if (cfg.replace_ms || parse_u32(argv[i + 1], 1, 8999, &cfg.replace_ms))
 				return usage_err(out);
+		} else if (!strcmp(argv[i], "--replace-rounds")) {
+			if (cfg.replace_rounds ||
+			    parse_u32(argv[i + 1], 2, UP_RING_FILE_RUN_MAX, &cfg.replace_rounds))
+				return usage_err(out);
+		} else if (!strcmp(argv[i], "--trim-last")) {
+			if (cfg.trim_last || strcmp(argv[i + 1], "1"))
+				return usage_err(out);
+			cfg.trim_last = true;
 		} else if (!strcmp(argv[i], "--offer-ms")) {
 			if (cfg.offer_ms || parse_u32(argv[i + 1], 8000, 60000, &cfg.offer_ms) ||
 			    cfg.offer_ms % 1000)

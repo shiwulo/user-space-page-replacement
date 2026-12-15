@@ -57,6 +57,9 @@ struct up_ring_ops {
 	int (*arm_file_run)(void *priv);
 	int (*peek)(void *priv, struct up_ring_peek *out);
 	int (*replace)(void *priv, const struct up_mglru_apply *req);
+	int (*peek_run)(void *priv, struct up_ring_run_peek *out);
+	int (*replace_run)(void *priv, const struct up_ring_run_replace *req);
+	int (*replace_trim)(void *priv, const struct up_ring_run_replace *req);
 };
 
 struct up_ring_stats {
@@ -187,6 +190,24 @@ int up_ring_replace(struct up_ring_client *r, const struct up_mglru_apply *req);
  * and the pending SQ entries cannot be executed with ENTER.
  * No automatic downgrade to a single ARM on unsupported kernels. */
 int up_ring_arm_file_run(struct up_ring_client *r,
+			 const struct up_mglru_apply *reqs, uint32_t nr);
+
+/* Query the pending suffix at the next unconsumed DONE index. A claim
+ * can still win. The output is unchanged on any failure. */
+int up_ring_peek_run(struct up_ring_client *r, struct up_ring_run_peek *out);
+
+/* Pass a packed array, reqs[0] for the next unconsumed command, through
+ * the end of the run. Keep each command's seq and count and avoid every
+ * prefix slot. Only synchronous success changes future DONE decoding.
+ * Neither operation consumes completions. On failure keep settling the
+ * previously accepted commands via poll_armed/cancel. */
+int up_ring_replace_run(struct up_ring_client *r,
+			const struct up_mglru_apply *reqs, uint32_t nr);
+
+/* Like replace_run, but every previously accepted pending command must
+ * be full, and only the last replacement may shrink to 1..32 slots.
+ * Success retains one DONE per command, with its new slot count. */
+int up_ring_replace_trim(struct up_ring_client *r,
 			 const struct up_mglru_apply *reqs, uint32_t nr);
 
 /* Stage one homogeneous anon-only up_mglru_apply (slots 0..8191) into SQ and

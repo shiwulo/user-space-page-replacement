@@ -78,9 +78,9 @@ struct sim_kernel {
 	int bg_swap_rc;
 	uint32_t cancels, cancel_ebusy, finish_after_ebusy;
 	uint32_t poll_calls_while_armed;
-	uint32_t peeks, replacements;
+	uint32_t peeks, replacements, trims;
 	int peek_rc, replace_rc;
-	bool insufficient;
+	bool insufficient, defer_claim;
 	uint32_t refreshes_while_drain_avail;
 	uint32_t delayed_idx;
 	int delayed_codes[4];
@@ -840,6 +840,80 @@ static int sim_replace(void *priv, const struct up_mglru_apply *next)
 	return k->replace_rc;
 }
 
+/* Test a disjoint handoff. Earlier nominees are excluded and the entire
+ * original suffix has become hot since ARM_FILE_RUN. */
+static void sim_run_excluded(const struct sim_kernel *k, bool *seen)
+{
+	for (uint32_t n = 0; n < k->run_count; n++)
+		for (uint32_t i = 0; i < k->run[n].count; i++)
+			seen[k->run[n].slot[i] - UP_MGLRU_PAGES] = true;
+}
+
+static int sim_peek_run(void *priv, struct up_ring_run_peek *query)
+{
+	struct sim_kernel *k = priv;
+	bool seen[UP_MGLRU_PAGES] = { false };
+
+	k->peeks++;
+	CHECK(k->job_phase == 1 && query->view.seq == k->seq);
+	CHECK(query->index == k->run_index && query->batches == k->run_count);
+	sim_run_excluded(k, seen);
+	for (uint32_t i = 32; i < k->pages[1]; i++)
+		if (!seen[i])
+			query->view.cold[i / 64] |= UINT64_C(1) << (i % 64);
+	return k->peek_rc;
+}
+
+static int sim_replace_suffix(struct sim_kernel *k, const struct up_ring_run_replace *next,
+			      bool trim)
+{
+	bool seen[UP_MGLRU_PAGES] = { false };
+	struct up_mglru_apply zero = { 0 };
+
+	k->replacements++;
+	k->trims += trim;
+	CHECK(k->job_phase == 1 && next->index == k->run_index && next->batches == k->run_count);
+	sim_run_excluded(k, seen);
+	for (uint32_t n = 0; n < UP_RING_FILE_RUN_MAX; n++) {
+		const struct up_mglru_apply *req = &next->cmd[n];
+
+		if (n < k->run_index || n >= k->run_count) {
+			CHECK(!memcmp(&zero, req, sizeof(zero)));
+			continue;
+		}
+		CHECK(req->seq == k->seq && k->run[n].count == 32);
+		if (trim && n + 1 == k->run_count)
+			CHECK(req->count && req->count < 32);
+		else
+			CHECK(req->count == 32);
+		for (uint32_t i = 0; i < req->count; i++) {
+			uint32_t idx = req->slot[i] - UP_MGLRU_PAGES;
+
+			if (idx < 32 || idx >= k->pages[1] || seen[idx])
+				return -EINVAL;
+			seen[idx] = true;
+		}
+	}
+	if (!k->replace_rc)
+		for (uint32_t n = k->run_index; n < k->run_count; n++)
+			k->run[n] = next->cmd[n];
+	/* A claim on either side of the commit publishes DONE before the
+	 * ioctl returns. On -ESTALE the old order remains authoritative. */
+	if (!k->defer_claim)
+		sim_finish_run(k, 0);
+	return k->replace_rc;
+}
+
+static int sim_replace_run(void *priv, const struct up_ring_run_replace *next)
+{
+	return sim_replace_suffix(priv, next, false);
+}
+
+static int sim_replace_trim(void *priv, const struct up_ring_run_replace *next)
+{
+	return sim_replace_suffix(priv, next, true);
+}
+
 static struct up_ring_client *sim_client(struct sim_kernel *k)
 {
 	struct up_ring_ops ops = {
@@ -856,6 +930,9 @@ static struct up_ring_client *sim_client(struct sim_kernel *k)
 		.arm_bg_swap = sim_arm_bg_swap,
 		.peek = sim_peek,
 		.replace = sim_replace,
+		.peek_run = sim_peek_run,
+		.replace_run = sim_replace_run,
+		.replace_trim = sim_replace_trim,
 	};
 	int err = -1;
 	struct up_ring_client *r = up_ring_open_custom(k->pfd[0], k->cq, k->sq, &ops, &err);
@@ -2713,6 +2790,7 @@ static void test_replace(void)
 		"upager-ringd", "--ring-fd", number, "--batch", "32", "--interval-ms", "100",
 		"--swappiness", "0", "--tie-seed", "71", "--replace-ms", "100",
 		"--hold-ms", "2000", "--renew-on-timeout", "1",
+		"--replace-rounds", "2", "--replace-rounds", "2",
 	};
 	FILE *out = tmpfile();
 	struct rd_cfg cfg, good;
@@ -2720,6 +2798,7 @@ static void test_replace(void)
 	CHECK(out && fd >= 0);
 	snprintf(number, sizeof(number), "%d", fd);
 	CHECK(!rd_parse_cli(15, argv, &good, out) && good.replace_ms == 100);
+	CHECK(good.replace_rounds == 0);
 	CHECK(rd_parse_cli(17, argv, &cfg, out) == 2);
 	argv[15] = "--replace-ms";
 	argv[16] = "110";
@@ -2728,6 +2807,52 @@ static void test_replace(void)
 	CHECK(rd_parse_cli(15, argv, &cfg, out) == 2);
 	argv[12] = "2000";
 	CHECK(rd_parse_cli(15, argv, &cfg, out) == 2);
+	argv[12] = "100";
+	argv[15] = "--file-batches";
+	argv[16] = "2";
+	CHECK(!rd_parse_cli(17, argv, &cfg, out) && cfg.file_batches == 2);
+	CHECK(!rd_parse_cli(19, argv, &cfg, out) && cfg.replace_rounds == 2);
+	CHECK(rd_parse_cli(21, argv, &cfg, out) == 2);
+	argv[18] = "3";
+	CHECK(rd_parse_cli(19, argv, &cfg, out) == 2);
+	argv[16] = "4";
+	CHECK(!rd_parse_cli(17, argv, &cfg, out) && cfg.file_batches == 4);
+	CHECK(!rd_parse_cli(19, argv, &cfg, out) && cfg.replace_rounds == 3);
+	argv[18] = "4";
+	CHECK(!rd_parse_cli(19, argv, &cfg, out) && cfg.replace_rounds == 4);
+	argv[18] = "5";
+	CHECK(rd_parse_cli(19, argv, &cfg, out) == 2);
+	argv[18] = "1";
+	CHECK(rd_parse_cli(19, argv, &cfg, out) == 2);
+	argv[18] = "0";
+	CHECK(rd_parse_cli(19, argv, &cfg, out) == 2);
+	argv[18] = "2";
+	argv[11] = "--max-dones";
+	CHECK(rd_parse_cli(19, argv, &cfg, out) == 2);
+	argv[11] = "--replace-ms";
+	argv[16] = "5";
+	CHECK(rd_parse_cli(17, argv, &cfg, out) == 2);
+	argv[16] = "2";
+	argv[17] = "--trim-last";
+	argv[18] = "1";
+	CHECK(!rd_parse_cli(19, argv, &cfg, out) && cfg.trim_last && !cfg.replace_rounds);
+	CHECK(!rd_parse_cli(21, argv, &cfg, out) && cfg.trim_last && cfg.replace_rounds == 2);
+	argv[19] = "--trim-last";
+	argv[20] = "1";
+	CHECK(rd_parse_cli(21, argv, &cfg, out) == 2);
+	argv[18] = "0";
+	CHECK(rd_parse_cli(19, argv, &cfg, out) == 2);
+	argv[18] = "2";
+	CHECK(rd_parse_cli(19, argv, &cfg, out) == 2);
+	argv[18] = "1";
+	argv[16] = "1";
+	CHECK(rd_parse_cli(19, argv, &cfg, out) == 2);
+	argv[16] = "2";
+	argv[11] = "--max-dones";
+	CHECK(rd_parse_cli(19, argv, &cfg, out) == 2);
+	argv[11] = "--replace-ms";
+	argv[4] = "31";
+	CHECK(rd_parse_cli(19, argv, &cfg, out) == 2);
 	close(fd);
 	cfg = good;
 	cfg.batch = 31;
@@ -2740,6 +2865,8 @@ static void test_replace(void)
 	CHECK(!rd_grid_valid(&cfg));
 	cfg = good;
 	cfg.file_batches = 2;
+	CHECK(rd_grid_valid(&cfg));
+	cfg.file_batches = UP_RING_FILE_RUN_MAX + 1;
 	CHECK(!rd_grid_valid(&cfg));
 
 	for (unsigned which = 0; which < 8; which++) {
@@ -2796,9 +2923,263 @@ static void test_replace(void)
 	fclose(out);
 }
 
+/* Publish a prefix before the timer fires. The REPLACE_RUN callback
+ * races the next claim, then the daemon settles every remaining DONE. */
+static void test_replace_run(unsigned batches, unsigned before, unsigned cold, int outcome,
+			     bool trim)
+{
+	struct rd_cfg cfg = {
+		.ring_fd = 3, .interval_ms = 100, .hold_ms = 2000, .batch = 32,
+		.file_batches = 4, .max_dones = batches, .replace_ms = 100,
+		.random_ties = true, .tie_seed = 71, .trim_last = trim,
+	};
+	struct sim_kernel k;
+	struct rd_ctx c;
+	struct up_ring_client *r;
+	struct up_mglru_apply old[UP_RING_FILE_RUN_MAX];
+	unsigned pages = cold < batches * 32 ? cold : batches * 32;
+	bool full = pages == batches * 32;
+	bool peek = full && before < batches;
+	bool submit = peek && outcome != -ENODATA;
+	bool adopted = submit && !outcome;
+	unsigned needed = 32 * (batches - before), pool = cold - pages;
+	bool shrink = trim && submit && pool < needed;
+	unsigned dropped = adopted && shrink ? needed - pool : 0;
+	char *buf = NULL;
+	size_t len = 0;
+	FILE *out = open_memstream(&buf, &len);
+	int err;
+
+	sim_init(&k, CHG_NONE_TIMEOUT);
+	k.replace_rc = outcome;
+	if (dropped && batches - before > 1)
+		cfg.replace_rounds = 2;
+	k.pages[1] = 32 + cold;
+	for (unsigned i = 64; i < k.pages[1]; i++) {
+		k.live_state[1][i] = UP_MGLRU_PRESENT | UP_MGLRU_YOUNG | UP_MGLRU_ELIGIBLE;
+		k.live_pa[UP_MGLRU_PAGES + i] = sim_pa(1000U + i);
+	}
+	r = sim_client(&k);
+	CHECK(!rd_init(&c, &cfg, r, k.sig_pfd[0], &err));
+	for (unsigned i = 0; i < 3; i++)
+		CHECK(!rd_step_unarmed(&c, false, out));
+	CHECK(c.armed && c.run_count == batches && c.npicks == pages && k.run_count == batches);
+	CHECK(c.draws == batches && upm_selected_count(c.v) == pages);
+	CHECK((c.replace_at_ns != 0) == full);
+	uint64_t end = c.arm_deadline_ns;
+	memcpy(old, k.run, sizeof(old));
+	for (unsigned n = 0; n < before; n++)
+		sim_finish_run(&k, 0);
+	if (full)
+		c.replace_at_ns = 1;
+	CHECK(!rd_step_armed(&c, before != 0, true, out));
+	CHECK(k.peeks == peek && k.replacements == submit && k.trims == shrink);
+	CHECK(c.trimmed_total == dropped && c.run_size[batches - 1] == k.run[batches - 1].count);
+	CHECK(c.npicks + c.confirmed_total + dropped == pages);
+	CHECK(!c.next_replace_ns);
+	CHECK(c.draws == batches + (submit ? batches - before : 0));
+	CHECK(c.run_index == before + submit && c.dones == c.run_index);
+	CHECK(c.arm_deadline_ns == end && (!c.armed || !c.replace_at_ns));
+	CHECK(!k.cancels && !up_ring_is_revoked(r) && k.refreshes == 3 && k.runs == 1);
+	for (unsigned n = 0, pos = 0; n < batches; n++) {
+		CHECK((memcmp(&old[n], &k.run[n], sizeof(old[n])) != 0) == (adopted && n >= before));
+		if (n >= c.run_index)
+			for (unsigned i = 0; i < k.run[n].count; i++)
+				CHECK(c.picks[pos++].cookie == k.run[n].slot[i]);
+	}
+	CHECK(upm_selected_count(c.v) == c.npicks && !upm_selfcheck(c.v));
+	while (k.run_count)
+		sim_finish_run(&k, 0);
+	if (c.armed)
+		CHECK(!rd_step_armed(&c, true, false, out));
+	CHECK(!c.armed && !up_ring_is_armed(r) && !upm_selected_count(c.v));
+	CHECK(c.confirmed_total == pages - dropped && !c.rejected_total && !c.confirm_errors);
+	CHECK(c.dones == batches && c.armed_total == batches && !c.unsettled_picks);
+	CHECK(!upm_selfcheck(c.v) && upm_get_stats(c.v)->reclaimed == pages - dropped);
+	CHECK(upm_get_stats(c.v)->selected == pages + (adopted ? needed - dropped : 0));
+	for (unsigned n = 0; n < batches; n++) {
+		struct upm_page_info page;
+		uint16_t victim = k.run[n].slot[0];
+
+		CHECK(upm_page_info(c.v, victim, &page) == UPM_E_NOENT);
+		CHECK(!up_ring_slot_since(r, k.seq, victim));
+		if (adopted && n >= before) {
+			CHECK(!upm_page_info(c.v, old[n].slot[0], &page) && !page.selected);
+			/* The superseded page kept its identity from the first warmup. */
+			CHECK(up_ring_slot_since(r, k.seq, old[n].slot[0]) == 1);
+		}
+	}
+	fclose(out);
+	const char *line = strstr(buf, "HANDOFF ");
+
+	CHECK((line != NULL) == peek);
+	if (line) {
+		char result[64], cursor[64];
+
+		snprintf(result, sizeof(result), " rc=%d adopted=%u slots=", outcome, adopted ? 1U : 0U);
+		snprintf(cursor, sizeof(cursor), " index=%u batches=%u\n", before, batches);
+		CHECK(strstr(line, result) && strstr(line, cursor) && !strstr(line + 1, "HANDOFF "));
+	}
+	rd_free(&c);
+	up_ring_close(r);
+	sim_free(&k);
+	free(buf);
+}
+
+/* The shortened last command still receives one real CANCEL completion.
+ * The unoffered slot belongs only to trimmed_total. */
+static void test_trim_timeout(void)
+{
+	struct rd_cfg cfg = {
+		.ring_fd = 3, .interval_ms = 10, .hold_ms = 250, .batch = 32,
+		.file_batches = 2, .max_dones = 2, .max_samples = 9,
+		.replace_ms = 20, .replace_rounds = 2, .trim_last = true,
+		.random_ties = true, .tie_seed = 71,
+	};
+	struct sim_kernel k;
+	struct rd_ctx c;
+	struct up_ring_client *r;
+	char *buf = NULL;
+	size_t len = 0;
+	FILE *out = open_memstream(&buf, &len);
+	int err;
+
+	sim_init(&k, CHG_NONE_TIMEOUT);
+	k.pages[1] = 32 + 64 + 63;
+	for (unsigned i = 64; i < k.pages[1]; i++) {
+		k.live_state[1][i] = UP_MGLRU_PRESENT | UP_MGLRU_YOUNG | UP_MGLRU_ELIGIBLE;
+		k.live_pa[UP_MGLRU_PAGES + i] = sim_pa(1000U + i);
+	}
+	r = sim_client(&k);
+	CHECK(!rd_init(&c, &cfg, r, k.sig_pfd[0], &err));
+	CHECK(!rd_run_loop(&c, out));
+	fclose(out);
+	CHECK(k.peeks == 1 && k.trims == 1 && k.replacements == 1 && k.cancels == 1);
+	CHECK(c.dones == 2 && c.confirmed_total == 32 && c.rejected_total == 31);
+	CHECK(c.canceled_total == 1 && c.trimmed_total == 1 && !c.unsettled_picks);
+	CHECK(!c.armed && !up_ring_is_armed(r) && !upm_selected_count(c.v));
+	CHECK(!upm_selfcheck(c.v) && !c.confirm_errors);
+	CHECK(strstr(buf, " replace_rounds=2 trim_last=1\n") != NULL);
+	CHECK(strstr(buf, "DONE status=canceled ") && strstr(buf, " count=31 slots="));
+	CHECK(strstr(buf, "confirmed=0 rejected=31 reason=timeout_cancel run_index=1 run_count=2\n"));
+	CHECK(strstr(buf, "EXIT status=ok reason=max_dones ") && strstr(buf, " runs=1 trimmed=1\n"));
+	rd_free(&c);
+	up_ring_close(r);
+	sim_free(&k);
+	free(buf);
+}
+
+static void test_replace_rounds(bool stale)
+{
+	struct rd_cfg cfg = {
+		.ring_fd = 3, .interval_ms = 100, .hold_ms = 4000, .batch = 32,
+		.file_batches = 4, .replace_ms = 1200, .replace_rounds = 2,
+		.random_ties = true, .tie_seed = 71,
+	};
+	struct sim_kernel k;
+	struct rd_ctx c;
+	struct up_ring_client *r;
+	struct up_mglru_apply original[4], first[4];
+	struct itimerspec timer = { 0 };
+	FILE *out = tmpfile();
+	int err;
+
+	sim_init(&k, CHG_NONE_TIMEOUT);
+	/* Three disjoint sets let both handoffs succeed even if the policy
+	 * excludes every page marked hot at the preceding peek. */
+	k.pages[1] = 32 + 3 * 128;
+	for (unsigned i = 64; i < k.pages[1]; i++) {
+		k.live_state[1][i] = UP_MGLRU_PRESENT | UP_MGLRU_YOUNG | UP_MGLRU_ELIGIBLE;
+		k.live_pa[UP_MGLRU_PAGES + i] = sim_pa(1000U + i);
+	}
+	r = sim_client(&k);
+	CHECK(!rd_init(&c, &cfg, r, k.sig_pfd[0], &err));
+	for (unsigned i = 0; i < 3; i++)
+		CHECK(!rd_step_unarmed(&c, false, out));
+	CHECK(c.armed && c.npicks == 128 && k.run_count == 4 && c.replace_at_ns);
+	uint64_t end = c.arm_deadline_ns;
+
+	memcpy(original, k.run, sizeof(original));
+	k.defer_claim = true;
+	c.replace_at_ns = 1;
+	CHECK(!rd_step_armed(&c, false, true, out));
+	CHECK(k.peeks == 1 && k.replacements == 1 && !c.dones && !c.run_index);
+	CHECK(!c.replace_at_ns && c.arm_deadline_ns == end && c.draws == 8);
+	memcpy(first, k.run, sizeof(first));
+	for (unsigned n = 0; n < 4; n++) {
+		CHECK(memcmp(&original[n], &first[n], sizeof(first[n])));
+		CHECK(c.picks[32 * n].cookie == first[n].slot[0]);
+	}
+	/* Repeated timer wakeups at the same cursor cannot trigger another
+	 * PEEK. Only settlement of a new DONE permits the next attempt. */
+	CHECK(!rd_step_armed(&c, false, true, out));
+	CHECK(k.peeks == 1 && k.replacements == 1 && !c.replace_at_ns && !c.dones);
+	sim_finish_run(&k, 0);
+	CHECK(!rd_step_armed(&c, true, false, out));
+	CHECK(c.run_index == 1 && c.dones == 1 && c.confirmed_total == 32);
+	CHECK(c.replace_at_ns && c.replace_at_ns < end && c.arm_deadline_ns == end);
+	/* A ring-only wakeup must actually reprogram the one-shot timerfd
+	 * for the next attempt instead of sleeping until the hold deadline. */
+	CHECK(!timerfd_gettime(c.timer_fd, &timer));
+	CHECK(!timer.it_interval.tv_sec && !timer.it_interval.tv_nsec &&
+	      (timer.it_value.tv_sec || timer.it_value.tv_nsec) && timer.it_value.tv_sec < 2);
+	CHECK(k.peeks == 1 && k.replacements == 1 && !up_ring_slot_since(r, k.seq, first[0].slot[0]));
+
+	/* The second ioctl races a claim. On -ESTALE keep the first adopted
+	 * suffix, including the order for the DONE published in the callback. */
+	k.defer_claim = false;
+	k.replace_rc = stale ? -ESTALE : 0;
+	c.replace_at_ns = 1;
+	CHECK(!rd_step_armed(&c, false, true, out));
+	CHECK(k.peeks == 2 && k.replacements == 2 && c.run_index == 2 && c.dones == 2);
+	CHECK(!c.replace_at_ns && c.arm_deadline_ns == end && c.draws == 11);
+	CHECK(!memcmp(&first[0], &k.run[0], sizeof(first[0])));
+	for (unsigned n = 1; n < 4; n++) {
+		CHECK((memcmp(&first[n], &k.run[n], sizeof(first[n])) == 0) == stale);
+		if (n >= 2)
+			for (unsigned i = 0; i < 32; i++)
+				CHECK(c.picks[(n - 2) * 32 + i].cookie == k.run[n].slot[i]);
+	}
+	CHECK(!up_ring_slot_since(r, k.seq, k.run[1].slot[0]));
+	CHECK(c.npicks == 64 && upm_selected_count(c.v) == 64 && !upm_selfcheck(c.v));
+	sim_finish_run(&k, 0);
+	CHECK(!rd_step_armed(&c, true, true, out));
+	CHECK(!c.replace_at_ns && c.arm_deadline_ns == end && k.peeks == 2);
+	sim_finish_run(&k, 0);
+	CHECK(!rd_step_armed(&c, true, false, out));
+	CHECK(!c.armed && !up_ring_is_armed(r) && !upm_selected_count(c.v));
+	CHECK(c.dones == 4 && c.confirmed_total == 128 && !c.rejected_total && !c.confirm_errors);
+	CHECK(!upm_selfcheck(c.v) && upm_get_stats(c.v)->selected == (stale ? 256U : 352U));
+	CHECK(!k.cancels && k.runs == 1 && k.refreshes == 3 && k.peeks == 2 && k.replacements == 2);
+	rd_free(&c);
+	up_ring_close(r);
+	sim_free(&k);
+	fclose(out);
+}
+
 int main(void)
 {
 	test_replace();
+	test_replace_rounds(false);
+	test_replace_rounds(true);
+	test_trim_timeout();
+	test_replace_run(1, 0, 64, 0, false);
+	test_replace_run(2, 0, 128, 0, false);
+	test_replace_run(3, 1, 159, -ENODATA, false);
+	test_replace_run(3, 1, 75, 0, false);
+	test_replace_run(4, 0, 256, 0, false);
+	test_replace_run(4, 1, 224, 0, false);
+	test_replace_run(4, 1, 224, -ESTALE, false);
+	test_replace_run(4, 3, 160, 0, false);
+	test_replace_run(4, 4, 128, 0, false);
+	/* A 64-page suffix gets pools of 32, 33, 63 and 64 pages. */
+	test_replace_run(3, 1, 128, -ENODATA, true);
+	test_replace_run(3, 1, 129, 0, true);
+	test_replace_run(3, 1, 159, 0, true);
+	test_replace_run(3, 1, 160, 0, true);
+	test_replace_run(3, 1, 75, 0, true);
+	test_replace_run(4, 0, 255, -ESTALE, true);
+	test_replace_run(2, 1, 95, 0, true);
 	test_renewal();
 	test_grid_cli();
 	test_grid_init();

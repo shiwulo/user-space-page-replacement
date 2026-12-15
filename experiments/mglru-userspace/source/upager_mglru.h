@@ -48,6 +48,7 @@ extern "C" {
 #define UPM_MIN_BATCH		64U	/* MIN_LRU_BATCH, BITS_PER_LONG */
 #define UPM_MAX_BATCH		4096U	/* MAX_LRU_BATCH */
 #define UPM_REPLACE_PAGES	32U	/* one armed file batch */
+#define UPM_REPLACE_BATCHES	4U	/* maximum pending file batches */
 
 /* upm_page.flags */
 #define UPM_F_WORKINGSET	0x01U	/* PG_workingset */
@@ -196,18 +197,39 @@ int upm_select_seeded(struct upm_vec *v, uint32_t swappiness, uint64_t nr_to_sca
 		      uint64_t seed);
 
 /*
- * Stage a replacement for the sole armed file batch in the same epoch.
+ * Stage a replacement for a pending suffix of 1..UPM_REPLACE_BATCHES
+ * full file batches. Settle the completed prefix first and exclude all
+ * its slots from cold. Supply disjoint old and next arrays of
+ * batches * UPM_REPLACE_PAGES picks and an info array of batches records.
  * Bit cookie % 64 of cold[cookie / 64] may retain existing eligibility.
  * Missing bits (including out of range) exclude a file page. Rank the
  * original generation again, including still-cold old picks, without a
- * second observation, promotion or aging pass. Use distinct pick arrays.
+ * second observation, promotion or aging pass. Draw b uses seed + b
+ * modulo 2^64 and excludes every earlier draw. info[b].scanned counts
+ * eligible candidates ranked in that draw, capped at UPM_MAX_BATCH.
  *
- * On success, next and the returned independent vector hold 32 new picks.
+ * On success, next and the returned independent vector hold all new picks.
  * Adopt both only after the kernel accepts the replacement. Destroy the
  * unused vector with upm_destroy(). On NULL, next is untouched and the
- * required info->status is UPM_NO_CANDIDATE for fewer than 32 eligible
- * pages or a negative error code. info->scanned counts eligible candidates.
+ * only valid record is info[0]. Its status is UPM_NO_CANDIDATE for an
+ * insufficient pool or a negative error code.
  */
+struct upm_vec *upm_replace_file_run(const struct upm_vec *v, const struct upm_pick *old,
+				     uint32_t batches, const uint64_t *cold, uint32_t words,
+				     uint64_t seed, struct upm_pick *next,
+				     struct upm_select_info *info);
+/*
+ * Opt in to a shorter final draw. All input batches must still be full.
+ * Each output except the last has UPM_REPLACE_PAGES picks. The last has
+ * 1..UPM_REPLACE_PAGES. Read each length from info[b].picked and leave
+ * unused output slots out of the submission. A pool too small for even
+ * one pick in the last batch returns UPM_NO_CANDIDATE in info[0].status.
+ */
+struct upm_vec *upm_replace_file_trim(const struct upm_vec *v, const struct upm_pick *old,
+				      uint32_t batches, const uint64_t *cold, uint32_t words,
+				      uint64_t seed, struct upm_pick *next,
+				      struct upm_select_info *info);
+/* Single-batch form of upm_replace_file_run(). */
 struct upm_vec *upm_replace_file(const struct upm_vec *v,
 				 const struct upm_pick old[UPM_REPLACE_PAGES],
 				 const uint64_t *cold, uint32_t words, uint64_t seed,
@@ -219,7 +241,7 @@ int upm_confirm(struct upm_vec *v, uint64_t cookie);
 int upm_reject(struct upm_vec *v, uint64_t cookie, enum upm_reject_reason why);
 /*
  * On the live vector, only after the kernel confirmed -ECANCELED for an
- * unclaimed nomination. upm_replace_file() also uses this on a private
+ * unclaimed nomination. The replacement APIs also use this on a private
  * copy, whose filtered eligibility is committed only on REPLACE success.
  * Restore the scan position and heat, clamping the generation to the live
  * window. Eligibility is cleared. Supply a complete new observation before
