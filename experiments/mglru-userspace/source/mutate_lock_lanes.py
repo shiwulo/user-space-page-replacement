@@ -25,13 +25,18 @@ def damaged(raw):
     for replacement in ("", line + "\n" + line, "QD_LANE gen=4 slot=2",
                         f"QD_LANE gen=4 slot={slots[1]}", f"QD_LANE gen=3 slot={slots[0]}"):
         yield raw.replace(line, replacement, 1)
+    if "QD_ACTIONS " in raw:
+        for key in ("eligible", "promoted"):
+            yield re.sub(rf"(?m)^(QD_ACTIONS gen=5 .*?\b{key}=)([01])",
+                         lambda m: m[1]+str(1-int(m[2])), raw, count=1)
+        yield raw.replace("QD_ACTIONS gen=4", "QD_ACTIONS gen=5", 1)
     if "MIX_TARGET " in raw:
         yield raw.replace(" same=1", " same=0", 1)
         yield raw.replace(" before=0 after=", " before=1 after=", 1)
     if "QD_PROMOTE " in raw:
         yield raw.replace("QD_PROMOTE gen=5 enabled=1", "QD_PROMOTE gen=5 enabled=0", 1)
-        yield raw.replace("QD_PROMOTE gen=1 enabled=0 rejected=2",
-                          "QD_PROMOTE gen=1 enabled=0 rejected=1", 1)
+        yield re.sub(r"QD_PROMOTE gen=1 enabled=0 rejected=[02]",
+                     "QD_PROMOTE gen=1 enabled=0 rejected=1", raw, count=1)
     if "MIX_LATE " in raw:
         yield raw.replace("offset=1024", "offset=1025", 1)
         for changed in ("0 0 0", "0 1 0", "1 0 0", "0 0 2"):
@@ -124,7 +129,7 @@ def damaged(raw):
 
 def replay(path):
     raw = path.read_text()
-    suite = re.search(r"(?m)^START (qd-direct-(?:lanes|single|epoch|renew|flush|rearm|readback|window|revisit|return|pool|dense|during|watch|choice|normal|four|spread|renewal|second|extend|tight|ref|stay|rise)[01])$", raw)[1]
+    suite = re.search(r"(?m)^START (qd-direct-(?:lanes|single|epoch|renew|flush|rearm|readback|window|revisit|return|pool|dense|during|watch|choice|normal|four|spread|renewal|second|extend|tight|ref|stay|rise|override|native)[01])$", raw)[1]
     with contextlib.redirect_stdout(io.StringIO()):
         verify(Stream(raw), suite)
         count = 0

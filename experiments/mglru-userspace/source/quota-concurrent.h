@@ -130,6 +130,13 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 			struct concurrent_write *r = &pair->result[i];
 			cpu_set_t cpus;
 
+			if (track_actions) {
+				unsigned char vec;
+
+				for (unsigned j = 0; j < 2; j++)
+					check(mincore(w[j].file, PAGE, &vec) == -1 && errno == ENOMEM,
+					      "writer inherited file mapping");
+			}
 			close(ready[0]);
 			close(go[1]);
 			CPU_ZERO(&cpus);

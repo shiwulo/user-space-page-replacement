@@ -18,13 +18,16 @@ def compare(runs):
         check(common == artifacts, ("artifact mismatch", key))
         seen[key] = inputs, masks, counts
     check(len(seen) == 4, "both directions and policies required")
+    policies = {key[1] for key in seen}
+    check(policies in ({"rise", "stay"}, {"override", "native"}), "mixed controls")
+    control, action = ("stay", "rise") if "rise" in policies else ("native", "override")
     for high in (0, 1):
-        unchanged, promoted = seen[high, "stay"], seen[high, "rise"]
+        unchanged, promoted = seen[high, control], seen[high, action]
         for field, a, b in zip(("inputs and outcomes", "masks", "faults"), unchanged, promoted):
             check(a == b, ("unmatched", high, field))
         # The individual verifiers require the same frame within each boot,
         # and check both the page flag and net active-file count.
-        print(f"normal={high} offset=1024 stay_active=0 rise_active=1 faults={promoted[-1]}")
+        print(f"normal={high} offset=1024 {control}_active=0 {action}_active=1 faults={promoted[-1]}")
     print("SHA256 kernel worker daemon data", *common)
 
 

@@ -232,6 +232,11 @@ static int scope_wave(int disk, unsigned high, enum scope_mode concurrent)
 			check(region_fds[i] >= 0, "create region");
 		}
 		dual_start_at(&w[i], i, i, disk, i ? SCOPE_B "cgroup.procs" : CG "cgroup.procs");
+		/* The observer needs mincore, but later writers and daemons
+		 * should not acquire this VMA and tear it down during reclaim.
+		 */
+		if (track_actions)
+			check(!madvise(w[i].file, LEN, MADV_DONTFORK), "observer file only");
 		scope_ready(i);
 	}
 	if (concurrent == SCOPE_OFFLINE)

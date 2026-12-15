@@ -3452,3 +3452,21 @@ audit_file_prefix.py 另外列出配置差額，不會放寬完整檢查。六�
 - qd-direct-rise1 符合序列 `d9dc9e3a9f6ea736ffbc73872c863f816498953e530c533da900d13708ace203`
 - qd-direct-stay0 符合序列 `4aa59b3408fec7c597495e59e3b4c165b9cf02150bbb0aa8b6af1df5a7e0401b`
 - qd-direct-stay1 符合序列 `35adae099ae8b53f27e4c5ba37e7162f8f2df8c8de4dabd093bfaf2e01af38af`
+
+### 365–366 · 核心改判次數
+
+365 三窗符合。native1 第五票指定側有一次正值與一次無法判定，保留兩個頁面，未通過單頁控制。兩個偏移為 1024 與 1440，合計計數無法直接把原因分配到個別頁面。
+
+366 由觀察程序在各目標工作程序啟動後設 MADV_DONTFORK。兩次施壓的子程序在進入屏障前，均核對兩段映射起點的 mincore 回 ENOMEM。四窗配對通過。兩方向第五票的 MADV_NORMAL 側原會保持非活躍的頁數均為 1。維持原判時改判 0，daemon 指定升級時改判 1，與同頁活躍旗標及 cgroup 淨帳一致。另一側兩欄皆為 0。兩個對照窗各拒絕 104 個變造，兩個升級窗各拒絕 106 個。未證明映射繼承是 365 失敗的原因。
+
+- 365 映像 SHA-256 `8a4f8a4bbdd5444c3ece96e9075e2a3e2f78fd341ef0b5b0a86b68417261a0dc`
+- qd-direct-native0 符合序列 `db78bf22bb44ca914e2ea9a48135390570bc4fa65ee05d6ef911641f61a6e090`
+- qd-direct-native1 失敗序列 `b521a8d95d66819da1cafb39bdc3f78af9482bf7504a31df2d824abb071b6b51`
+- qd-direct-override0 符合序列 `a88f0534d13b31fe4c8d471bca5b79e24c06c737616628c70e47e7e0db9fcc9e`
+- qd-direct-override1 符合序列 `8bdf7519f0532614a5397c7ddb1b5466775f79b317b5eeb1dc968d37832690b6`
+
+- 366 映像 SHA-256 `8a4f8a4bbdd5444c3ece96e9075e2a3e2f78fd341ef0b5b0a86b68417261a0dc`
+- qd-direct-native0 符合序列 `20b5904a6938c28b1321187a3dc0b8caa4087a270815890e095a1e00ccbbb203`
+- qd-direct-native1 符合序列 `5b2b7a313c389da148e7fad2b271698cbba781a77366963df29b0f837765e6d7`
+- qd-direct-override0 符合序列 `f827d664da0bedbdf9ff833967b48625e70173215b312882dcf5d6d3dd7a05c2`
+- qd-direct-override1 符合序列 `63a7620f48ee707bb1af6bb0f003eeceb175470520a86ad4d21dc32dba89a2e4`

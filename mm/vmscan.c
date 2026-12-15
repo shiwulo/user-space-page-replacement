@@ -883,9 +883,15 @@ static bool lru_gen_set_refs(struct folio *folio)
 }
 #endif /* CONFIG_LRU_GEN */
 
+struct ub_file_refs {
+	struct up_file_refs base;
+	struct up_file_actions actions;
+	bool promote;
+};
+
 static enum folio_references folio_check_references(struct folio *folio,
 						  struct scan_control *sc,
-						  struct up_file_refs *refs, bool promote)
+						  struct ub_file_refs *refs)
 {
 	int referenced_ptes, referenced_folio;
 	vm_flags_t vm_flags;
@@ -899,7 +905,7 @@ static enum folio_references folio_check_references(struct folio *folio,
 	 */
 	if (vm_flags & VM_LOCKED) {
 		if (refs)
-			refs->locked++;
+			refs->base.locked++;
 		return FOLIOREF_ACTIVATE;
 	}
 
@@ -911,11 +917,11 @@ static enum folio_references folio_check_references(struct folio *folio,
 	 */
 	if (referenced_ptes == -1) {
 		if (refs)
-			refs->indeterminate++;
+			refs->base.indeterminate++;
 		return FOLIOREF_KEEP;
 	}
 	if (refs && referenced_ptes > 0)
-		refs->positive++;
+		refs->base.positive++;
 
 	if (lru_gen_enabled()) {
 		if (!referenced_ptes)
@@ -943,7 +949,7 @@ static enum folio_references folio_check_references(struct folio *folio,
 		 */
 		folio_set_referenced(folio);
 
-		if (referenced_folio || referenced_ptes > 1 || promote)
+		if (referenced_folio || referenced_ptes > 1)
 			return FOLIOREF_ACTIVATE;
 
 		/*
@@ -952,6 +958,13 @@ static enum folio_references folio_check_references(struct folio *folio,
 		if ((vm_flags & VM_EXEC) && folio_is_file_lru(folio))
 			return FOLIOREF_ACTIVATE;
 
+		if (refs) {
+			refs->actions.eligible++;
+			if (refs->promote) {
+				refs->actions.promoted++;
+				return FOLIOREF_ACTIVATE;
+			}
+		}
 		return FOLIOREF_KEEP;
 	}
 
@@ -1092,13 +1105,13 @@ static bool may_enter_fs(struct folio *folio, gfp_t gfp_mask)
 /* Per-cluster scratch owned by one background quota reservation. */
 struct ub_capture {
 	struct up_file_paths *paths;
-	struct up_file_refs *refs;
+	struct ub_file_refs *refs;
 	struct folio *original[SWAP_CLUSTER_MAX], *saved[SWAP_CLUSTER_MAX];
 	swp_entry_t entry[SWAP_CLUSTER_MAX];
 	unsigned int count;
 	unsigned long allow, sent, reclaimed;
 	unsigned long busy, mapped, writeback, dirty, stale;
-	bool retry, promote;
+	bool retry;
 };
 
 enum ub_retry_state {
@@ -1315,8 +1328,7 @@ retry:
 		}
 
 		if (!ignore_references)
-			references = folio_check_references(folio, sc, cap ? cap->refs : NULL,
-							    cap && cap->promote);
+			references = folio_check_references(folio, sc, cap ? cap->refs : NULL);
 
 		if (cap && cap->paths &&
 		    (references == FOLIOREF_ACTIVATE || references == FOLIOREF_KEEP))

@@ -529,6 +529,14 @@ struct up_file_refs {
 	__u32 locked, indeterminate, positive;
 };
 #define UP_PRE_FILE_REFS _IOR(0xb7, 99, struct up_file_refs)
+
+/* After all native activation tests, count remaining classic file
+ * KEEP candidates with a positive lookup and userspace overrides.
+ */
+struct up_file_actions {
+	__u32 eligible, promoted;
+};
+#define UP_PRE_FILE_ACTIONS _IOR(0xb7, 100, struct up_file_actions)
 /* Same lanes and meters as DIRECT_TRY, no additional lock attempts. */
 #define UP_PRE_BIND_DIRECT_ONCE _IOW(0xb7, 94, struct up_node_bind)
 #define UP_PRE_BIND_DIRECT_TRY _IOW(0xb7, 87, struct up_node_bind)

@@ -16,7 +16,7 @@ def trial(run, *, promotion=False):
     lines = path.read_text().splitlines()
     starts = [s for s in lines if s.startswith("START ")]
     check(len(starts) == 1, starts)
-    variants = "rise|stay" if promotion else "extend|second"
+    variants = "rise|stay|override|native" if promotion else "extend|second"
     m = re.fullmatch(rf"START (qd-direct-({variants})([01]))", starts[0])
     check(m, starts)
     with contextlib.redirect_stdout(io.StringIO()):

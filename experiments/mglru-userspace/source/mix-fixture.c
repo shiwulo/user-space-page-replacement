@@ -22,7 +22,7 @@ struct live_reader {
 };
 static struct live_reader *readers;
 static uint64_t stamp_ns(void);
-static int rise_file, track_file, late_ref, tight_history, extend_history, second_wave, renewal, four_cpus, use_adaptive, normal_policy, choice_mode, cap_control, watch_pool, during, dense, pool_mode, revisit, keep_window, verify_restore, rearm, flush_epoch, renew, epoch_fd = -1, reset_refs, single_try, show_lane, meter_try, no_extra, miss_probe, delta_file, sample_file, sample_anon, trace_try, reserve_try, plain_writer, cool_anon, retain_anon, observe_anon, recent_anon, protect_anon, use_region, region_fds[2] = {-1, -1}, region_launch = -1;
+static int track_actions, rise_file, track_file, late_ref, tight_history, extend_history, second_wave, renewal, four_cpus, use_adaptive, normal_policy, choice_mode, cap_control, watch_pool, during, dense, pool_mode, revisit, keep_window, verify_restore, rearm, flush_epoch, renew, epoch_fd = -1, reset_refs, single_try, show_lane, meter_try, no_extra, miss_probe, delta_file, sample_file, sample_anon, trace_try, reserve_try, plain_writer, cool_anon, retain_anon, observe_anon, recent_anon, protect_anon, use_region, region_fds[2] = {-1, -1}, region_launch = -1;
 static unsigned anon_pages = COLD;
 static int refresh_bg, remap_reuse, history_run;
 static unsigned prefix;
@@ -612,9 +612,13 @@ int main(int argc, char **argv)
 				   !strcmp(argv[1], "qd-direct-miss1")));
 	flush_epoch = argc == 2 && (!strcmp(argv[1], "qd-direct-flush0") ||
 				    !strcmp(argv[1], "qd-direct-flush1"));
-	rise_file = argc == 2 && (!strcmp(argv[1], "qd-direct-rise0") ||
-				  !strcmp(argv[1], "qd-direct-rise1"));
-	track_file = rise_file || (argc == 2 && (!strcmp(argv[1], "qd-direct-stay0") ||
+	rise_file = argc == 2 && (!strcmp(argv[1], "qd-direct-override0") ||
+				  !strcmp(argv[1], "qd-direct-override1"));
+	track_actions = rise_file || (argc == 2 && (!strcmp(argv[1], "qd-direct-native0") ||
+						    !strcmp(argv[1], "qd-direct-native1")));
+	rise_file |= argc == 2 && (!strcmp(argv[1], "qd-direct-rise0") ||
+				   !strcmp(argv[1], "qd-direct-rise1"));
+	track_file = track_actions || rise_file || (argc == 2 && (!strcmp(argv[1], "qd-direct-stay0") ||
 				       !strcmp(argv[1], "qd-direct-stay1")));
 	late_ref = track_file || (argc == 2 && (!strcmp(argv[1], "qd-direct-ref0") ||
 				 !strcmp(argv[1], "qd-direct-ref1")));

@@ -43,7 +43,7 @@ struct ub_quota {
 	struct up_scope_times *times;
 	struct ub_capture *file_cap;
 	struct up_file_paths paths;
-	struct up_file_refs refs;
+	struct ub_file_refs refs;
 	struct up_bg_stop stop;
 	bool paired, file_only, trim, alternate, deep, extended, tail, quad, flexible, early, plan, running, closing, releasing, released, late;
 };
@@ -1069,7 +1069,7 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 
 		t->quota->table = r;
 		if (promote)
-			t->quota->file_cap->promote = true;
+			t->quota->refs.promote = true;
 		if (choice)
 			t->quota->choice = (const void *)r;
 		if (ordered) {
@@ -1305,18 +1305,22 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 	if (cmd == UP_PRE_INDICES && t->quota &&
 	    (t->quota->file_cap || t->quota->file_only || (t->quota->reuse && t->quota->reuse->ordered)))
 		return ub_indices(t, (void __user *)arg, cmd);
-	if (cmd == UP_PRE_FILE_PATHS || cmd == UP_PRE_FILE_REFS) {
+	if (cmd == UP_PRE_FILE_PATHS || cmd == UP_PRE_FILE_REFS || cmd == UP_PRE_FILE_ACTIONS) {
 		struct ub_quota *q = t->quota;
 
-		if (!q || !q->file_cap || (cmd == UP_PRE_FILE_REFS && !t->pooled))
+		if (!q || !q->file_cap || (cmd != UP_PRE_FILE_PATHS && !t->pooled))
 			return -EOPNOTSUPP;
 		ub_registry_lock();
 		complete = t->retired && q->released;
 		ub_registry_unlock();
 		if (!complete)
 			return -EAGAIN;
+		if (cmd == UP_PRE_FILE_ACTIONS)
+			return copy_to_user((void __user *)arg, &q->refs.actions,
+					    sizeof(q->refs.actions)) ? -EFAULT : 0;
 		if (cmd == UP_PRE_FILE_REFS)
-			return copy_to_user((void __user *)arg, &q->refs, sizeof(q->refs)) ? -EFAULT : 0;
+			return copy_to_user((void __user *)arg, &q->refs.base,
+					    sizeof(q->refs.base)) ? -EFAULT : 0;
 		return copy_to_user((void __user *)arg, &q->paths, sizeof(q->paths)) ? -EFAULT : 0;
 	}
 	if (cmd == UP_PRE_RETRY_PAIRS || cmd == UP_PRE_SAVED_NS || cmd == UP_PRE_RETRY_NS ||

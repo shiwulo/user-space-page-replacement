@@ -113,3 +113,9 @@ qd-direct-rise0、qd-direct-rise1 另用 promote-test 在首票確認錯誤動�
 ```bash
 python3 -B "$s/compare_promote.py" "$STAY0" "$RISE0" "$STAY1" "$RISE1"
 ```
+
+## 核對核心原判與實際改判
+
+搭配 `--file-refs 1` 或 `--file-refs promote` 可加 `--file-actions 1` 讀取 cmd 100。eligible 只計傳統 LRU 查詢為正、完成所有原有升級檢查後原應保持非活躍的檔案頁。promoted 僅計實際依使用者空間指示改判的次數。正值且原本就會升級的頁不計入這兩欄。cmd 99 的長度與語意不變。這些計數僅在票退役且釋放後可讀。
+
+以 qd-direct-native0、qd-direct-override0、qd-direct-native1、qd-direct-override1 的目錄執行同一個 compare_promote.py。native 只表示維持原有引用升級判定，選頁和其他配額仍來自 daemon。兩組都檢查施壓程序未繼承觀察程序的兩段檔案映射起點。
