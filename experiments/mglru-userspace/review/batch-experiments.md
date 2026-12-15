@@ -4465,3 +4465,55 @@ AGY-62 在同一群組內準備 7,936 個未映射的檔案快取頁，再登記
 - 504 映像 SHA-256 `b5bd44d171d44fac6bc959a47ada478d7ca11b77c9d5eac09447e3a2de7fee1d`，符合序列 `b26f484d23306b8c9f1eb609f791a55750c6d98e5f8eb5d86db32738c1ca52cf`
 - 506 mglru-bg-cold0 映像 SHA-256 `3e9428bd49da1dfbb3b9cd767127aa780f371b1605593745a849a8c3dbb269e2`，符合序列 `35b247431b538da800641e06a13d75a73af48a562d301a5416fe9d82f48bec8f`
 - 506 mglru-bg-cold1 映像 SHA-256 `3e9428bd49da1dfbb3b9cd767127aa780f371b1605593745a849a8c3dbb269e2`，符合序列 `97942f9510d5d5be2bdb093212f6999a333160badbfe903a09afead0c759a447`
+
+### 508–520 · 交換快取暫存引用與讀回計數延遲
+
+**獨占資格。** 第 507、508 組共用診斷映像與常駐程序。負載只增加 MADV_DONTFORK，避免啟動常駐程序時讓子程序繼承匿名測試區間。兩方向獨占頁數均由 0 增至 32。第 508 組二次實收 28 和 6 頁。第 509 組移除獨占計數後為 22 和 31。交換引用數為一的條件無法單獨證明獨占。
+
+**釋放前的額外引用。** 第 510 組在二次提名前試過排空所有 CPU 的 LRU 暫存批次。兩方向實收 32 和 28，其餘 4 頁已由原生路徑釋放。此做法需要跨 CPU 同步，後續移除。第 511 組方向 1 有 32 頁隔離，28 頁在移除前有額外引用，只釋放 4 頁。第 512 組讓核心在完成前把匿名頁放回原來的 LRU，兩方向實收 32 和 31，方向 1 有一頁帶額外引用。
+
+第 514 組進一步讓共享環的匿名提名在送出交換寫入時不主動要求完成後移到隊尾，避免這個步驟在另一個 CPU 的暫存批次保留引用。兩方向額外引用皆為零，二次實收各 32。原生路徑與檔案提名仍採原有做法。即使常駐程序沒有送出 DRAIN，這批匿名頁也不會由本次寫入要求旋轉到隊尾。原生重掃仍可能重新要求旋轉。批次放回活躍頁會推進 nonresident_age，對重取距離的影響尚未量測。
+
+**計數延遲。** 方向 1 的讀回統計反覆低於已移除頁數。診斷版在格式化 memory.stat 之後額外彙總並記下差異，未替換已格式化的值。第 512 組 pswpin 由 9 到 31，第 514 組由 9 到 32。兩次都保留第一次讀值造成的失敗。已移除臨時診斷和強制彙總。
+
+**配對試跑。** 第 513 組在兩個冷熱方向對照上游原生、實驗樹原生與使用者政策。六次啟動共用同一個負載執行檔，各完成 2,048 次操作和 144 頁壓力，兩個方向各自的工作摘要一致。常駐程序就緒和結束前的群組檢查都符合。兩方向記錄的使用者實收為 128 和 96 頁。現有配對驗證器拒絕新的延後取樣欄位，這組不納入效能比較。
+
+**移除診斷後的結果。** 第 515 組兩次各 30 項核心測試通過。第 516 組 16 次核心交換與讀回通過。第 517 組兩方向各有 32 頁寫出、配額回收當下實收零頁、DRAIN 實收 32 頁。兩次在 DRAIN 前後的 memory.current 都減少 131,072 位元組，另有 40 個檔案頁由原生路徑回收。完整資料及熱區符合。方向 1 的即時 pswpin 為 23，嚴格驗證未通過。停用交換與兩個檔案配額對照通過。
+
+第 518、519 組保留負載結束碼，在程序退出後另外讀取統計，三秒後再讀一次。兩組各方向都實收 32 個指定冷頁，兩組方向 1 都因負載內讀到 23 而失敗。程序退出後和三秒後均為 32。停用交換兩次均為零。第 519 組另換用擴充中的常駐程序。第 520 組以該程序跑原有背景檔案模式，各實收 32 個提名冷頁及 1,831 個原生額外頁。未驗證背景匿名模式。後續應在讀回後、程序退出前保留即時及延後統計，並以固定的觀察時間核對缺口。
+
+- 508 mglru-swap-cold0 映像 SHA-256 `bc452ec0eb97fbf8b384ec1ec11ce356f4a3c68a80d6b0db80b273e9a9fcff0d`，符合序列 `39543978ba8bd37bd494a8a0291e9cc2dcf23f3584b13e5fe746e2a72b4eeeb0`
+- 508 mglru-swap-cold1 映像 SHA-256 `bc452ec0eb97fbf8b384ec1ec11ce356f4a3c68a80d6b0db80b273e9a9fcff0d`，未通過序列 `cc907367097b8b8d2b5d370daee28fd7ae84ad1e1a9f49910591277e684587f0`
+- 509 mglru-swap-cold0 映像 SHA-256 `3e9428bd49da1dfbb3b9cd767127aa780f371b1605593745a849a8c3dbb269e2`，符合序列 `d5f39e831af8b28e742ccb6d1a257f822c16674d6d0f2571ebceca326f7c2a9b`
+- 509 mglru-swap-cold1 映像 SHA-256 `3e9428bd49da1dfbb3b9cd767127aa780f371b1605593745a849a8c3dbb269e2`，未通過序列 `c6ad2b8a691b2eafdadb63cc36d53928c5227ebd1c9ad2f91cfa95f4545bbf1c`
+- 509 mglru-swap-noswap 映像 SHA-256 `3e9428bd49da1dfbb3b9cd767127aa780f371b1605593745a849a8c3dbb269e2`，符合序列 `ed8006b76040120d7709c3402a9a796c27ba14df595fd772c9088b9b1107f529`
+- 510 mglru-swap-cold0 映像 SHA-256 `9aa6b3cf7e9a35d542f384f8fd5bccf2394c0fd95bfe621362996eb4b03cd43f`，符合序列 `2eb18efc675594943eb29ef4d3f12e69d2a5c420ed5d465fdda296358f40debc`
+- 510 mglru-swap-cold1 映像 SHA-256 `9aa6b3cf7e9a35d542f384f8fd5bccf2394c0fd95bfe621362996eb4b03cd43f`，未通過序列 `f25c35dad06c1e4ee592815bd5dbef458b430a52e0961e26553ad799f96f24dc`
+- 510 mglru-swap-noswap 映像 SHA-256 `9aa6b3cf7e9a35d542f384f8fd5bccf2394c0fd95bfe621362996eb4b03cd43f`，符合序列 `549af6182524f69d2f7b1fe232542106b67dfdd7fd966252fdb5a41f01bd0526`
+- 511 mglru-swap-cold0 映像 SHA-256 `cb37b71209f55ad818ec09091b55e3bf8b0bb9b107decefbeae6b265b806c6db`，符合序列 `670e72831d452f27ca8d694aa38198c4c1d9d5d21b236e7ff353a86f2dd0e7cc`
+- 511 mglru-swap-cold1 映像 SHA-256 `cb37b71209f55ad818ec09091b55e3bf8b0bb9b107decefbeae6b265b806c6db`，未通過序列 `8393d4baf1abd0303842ea6a018ecd124fa34b9618e22b4d5a94c1060a529db3`
+- 512 mglru-swap-cold0 映像 SHA-256 `fbe4b674eaa2d869d316684471371465002fdf5d998579d36c88a1b059fdd53e`，符合序列 `bcbcd6cadfac471cff9431f9ed0e92c72504f83714410c84cee6ca0bf4a02744`
+- 512 mglru-swap-cold1 映像 SHA-256 `fbe4b674eaa2d869d316684471371465002fdf5d998579d36c88a1b059fdd53e`，未通過序列 `8864f5a59da6072b987a1bdbb32bd0a625a97714ea70277a14b240be11298f13`
+- 514 mglru-swap-cold0 映像 SHA-256 `84d3ca61574a2938f187b28bcc489b8d854cbc54d02d85863a62f3ef43c1a9f3`，符合序列 `375e7c68ee94da0a4e91fd8722df691cc2ae11ec67835005e763d93b14676fb0`
+- 514 mglru-swap-cold1 映像 SHA-256 `84d3ca61574a2938f187b28bcc489b8d854cbc54d02d85863a62f3ef43c1a9f3`，未通過序列 `09720f5a0ad0010ef863b39cb320d1a97cd6141eca7c0ba9e3564c9f6effb8ce`
+- 518 mglru-swap-cold0 映像 SHA-256 `4100bc32f19ba0e0b9f3a26f916093c12d5e9f3a813e059d0cabb31e42bbc1f7`，符合序列 `76fe281920ca9f6be064bc928d69c3008da0c9a8f94231fac74dca8f3e8e0026`
+- 518 mglru-swap-cold1 映像 SHA-256 `4100bc32f19ba0e0b9f3a26f916093c12d5e9f3a813e059d0cabb31e42bbc1f7`，未通過序列 `50ad2ac7821320bbc83a52e28f67024c618d7a9cb011ba18dfc59c4db0ef8c4b`
+- 518 mglru-swap-noswap 映像 SHA-256 `4100bc32f19ba0e0b9f3a26f916093c12d5e9f3a813e059d0cabb31e42bbc1f7`，符合序列 `b70969d46b6477646d854fc4ca5cc59719e8ef0d178d0dff15640ddbfa1ec1cd`
+
+- 515 映像 SHA-256 `84bb4272ef7337fe0ebd8a9fac135c69a6e0caf5b29cfb5c965eb2266027055c`，符合序列 `bd73a72a9788e862271df628897474a1a2b78363d196ea78c468feb1a2960655`
+
+- 515 映像 SHA-256 `84bb4272ef7337fe0ebd8a9fac135c69a6e0caf5b29cfb5c965eb2266027055c`，符合序列 `9305d263c3f9f152fdd3074792bb15de3adbfda54417ee50dda9e0bbb25d604d`
+- 516 映像 SHA-256 `84bb4272ef7337fe0ebd8a9fac135c69a6e0caf5b29cfb5c965eb2266027055c`，符合序列 `b11e5c4c23a6d8fc9ce4eb26402e93d6c8764cf32d0a36e36f587685cc0f409d`
+- 516 映像 SHA-256 `84bb4272ef7337fe0ebd8a9fac135c69a6e0caf5b29cfb5c965eb2266027055c`，符合序列 `45d019d57ac8c166b10a4cf80850f442e45026a45cbe809e38e325919196b00c`
+
+- 517 映像 SHA-256 `4100bc32f19ba0e0b9f3a26f916093c12d5e9f3a813e059d0cabb31e42bbc1f7`
+- mglru-ringd-cold0 符合序列 `98219dd2f399ba0f83fdf577a70df9e3b6dafd0998910d376b928798f0360bff`
+- mglru-ringd-cold1 符合序列 `4981d91628fac73357bdcb702bdfa469c50ee3338506850ed761f6f75f557c36`
+- mglru-swap-cold0 符合序列 `686ba11603a9311bfde80064e92445cd16d67c9a15febebe33e6e75905262c85`
+- mglru-swap-cold1 失敗序列 `cdadd543ba81af77b8913a76813d6ce2185b457f70858978c1afd9b39425b719`
+- mglru-swap-noswap 符合序列 `4dc131263f04199a47770b082791902156c8e179b01d0fe83f13cceda48a76ff`
+- 519 mglru-swap-cold0 映像 SHA-256 `4100bc32f19ba0e0b9f3a26f916093c12d5e9f3a813e059d0cabb31e42bbc1f7`，符合序列 `790bddc805811fca7ea9806e2a773372ff1e2dae1adb47901f7bccc18f06711a`
+- 519 mglru-swap-cold1 映像 SHA-256 `4100bc32f19ba0e0b9f3a26f916093c12d5e9f3a813e059d0cabb31e42bbc1f7`，未通過序列 `8eed85d7c75061c6abc3059aea546f3b9664b60473b71395ba5a5faa8348c073`
+- 519 mglru-swap-noswap 映像 SHA-256 `4100bc32f19ba0e0b9f3a26f916093c12d5e9f3a813e059d0cabb31e42bbc1f7`，符合序列 `abca3481e09de3090196615fbd37cff06f1d8177b97d4f03ae36fe8301a03547`
+- 520 mglru-bg-cold0 映像 SHA-256 `4100bc32f19ba0e0b9f3a26f916093c12d5e9f3a813e059d0cabb31e42bbc1f7`，符合序列 `134d58648986dcfeead9caa0d805fbc98a065532f3967c30aaeed9f4aa1c7edf`
+- 520 mglru-bg-cold1 映像 SHA-256 `4100bc32f19ba0e0b9f3a26f916093c12d5e9f3a813e059d0cabb31e42bbc1f7`，符合序列 `90d9dc3f1be3c58fef188dbac65ff6e1f46ed7eebd692497fe55d2b083df0175`

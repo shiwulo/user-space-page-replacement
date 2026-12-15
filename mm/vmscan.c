@@ -645,8 +645,6 @@ static pageout_t writeout(struct folio *folio, struct address_space *mapping,
 {
 	int res;
 
-	folio_set_reclaim(folio);
-
 	/*
 	 * The large shmem folio can be split if CONFIG_THP_SWAP is not enabled
 	 * or we failed to allocate contiguous swap entries, in which case
@@ -677,7 +675,8 @@ static pageout_t writeout(struct folio *folio, struct address_space *mapping,
  * pageout is called by shrink_folio_list() for each dirty folio.
  */
 static pageout_t pageout(struct folio *folio, struct address_space *mapping,
-			 struct swap_iocb **plug, struct list_head *folio_list)
+			 struct swap_iocb **plug, struct list_head *folio_list,
+			 bool userspace_drain)
 {
 	/*
 	 * We no longer attempt to writeback filesystem folios here, other
@@ -702,6 +701,12 @@ static pageout_t pageout(struct folio *folio, struct address_space *mapping,
 		return PAGE_ACTIVATE;
 	if (!folio_clear_dirty_for_io(folio))
 		return PAGE_CLEAN;
+	/* A ring-selected anonymous write can be followed by a userspace
+	 * DRAIN. Asynchronous tail rotation would leave a remote CPU holding
+	 * an extra reference until its LRU batch happens to fill up.
+	 */
+	if (!userspace_drain)
+		folio_set_reclaim(folio);
 	return writeout(folio, mapping, plug, folio_list);
 }
 
@@ -1114,7 +1119,7 @@ struct ub_capture {
 	unsigned int count;
 	unsigned long allow, sent, reclaimed;
 	unsigned long busy, mapped, writeback, dirty, stale;
-	bool retry;
+	bool retry, userspace_drain;
 	struct ub_unmap *exact;
 };
 
@@ -1532,7 +1537,8 @@ retry:
 			 * starts and then write it out here.
 			 */
 			try_to_unmap_flush_dirty();
-			switch (pageout(folio, mapping, &plug, folio_list)) {
+			switch (pageout(folio, mapping, &plug, folio_list,
+					cap && cap->userspace_drain)) {
 			case PAGE_KEEP:
 				goto keep_locked;
 			case PAGE_ACTIVATE:

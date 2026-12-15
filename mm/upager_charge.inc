@@ -80,6 +80,7 @@ static int ub_ring_arm(struct file *file, u32 free, u32 posted, unsigned int cmd
 	j->result.count = j->req.count;
 	j->cap.count = j->req.count;
 	j->cap.exact = j->target;
+	j->cap.userspace_drain = j->anon;
 	j->expires = jiffies + 10 * HZ;
 
 	spin_lock(&ub_job_lock);
@@ -426,6 +427,7 @@ static noinline unsigned long ub_ring_reclaim(struct lruvec *lv, struct scan_con
 	struct reclaim_stat stat;
 	struct ub_ring_job *j;
 	struct ub_ring *b;
+	struct folio *f, *next;
 	struct file *file;
 	struct mm_struct *held = NULL;
 	enum vm_event_item event;
@@ -489,14 +491,17 @@ static noinline unsigned long ub_ring_reclaim(struct lruvec *lv, struct scan_con
 		goto finish;
 
 	__shrink_folio_list(&list, pgdat, sc, &stat, true, memcg, &j->cap);
-	while (!list_empty(&list)) {
-		struct folio *f = lru_to_folio(&list);
-
-		list_del(&f->lru);
+	/* Return surviving anonymous folios to their original lruvec
+	 * before DONE, without parking references on the reclaiming CPU.
+	 */
+	list_for_each_entry_safe(f, next, &list, lru) {
 		for (i = 0; i < j->req.count; i++)
 			if (j->cap.original[i] == f && j->active[i])
 				folio_set_active(f);
-		folio_putback_lru(f);
+		if (is_file) {
+			list_del(&f->lru);
+			folio_putback_lru(f);
+		}
 	}
 	for (i = 0; i < j->req.count; i++)
 		if (j->target[i].recent)
@@ -504,13 +509,15 @@ static noinline unsigned long ub_ring_reclaim(struct lruvec *lv, struct scan_con
 	j->result.reclaimed = j->cap.reclaimed;
 	j->result.pageout = j->cap.sent;
 	freed = hweight32(j->result.reclaimed);
-	mod_node_page_state(pgdat, NR_ISOLATED_ANON + is_file, -(long)taken);
+	spin_lock_irq(&lv->lru_lock);
+	if (!list_empty(&list))
+		move_folios_to_lru(lv, &list);
+	__mod_node_page_state(pgdat, NR_ISOLATED_ANON + is_file, -(long)taken);
 	event = PGSTEAL_KSWAPD + reclaimer_offset(sc);
 	if (!cgroup_reclaim(sc))
-		count_vm_events(event, freed);
+		__count_vm_events(event, freed);
 	count_memcg_events(memcg, event, freed);
-	count_vm_events(PGSTEAL_ANON + is_file, freed);
-	spin_lock_irq(&lv->lru_lock);
+	__count_vm_events(PGSTEAL_ANON + is_file, freed);
 	lru_note_cost_unlock_irq(lv, is_file, stat.nr_pageout, scanned - freed);
 	sc->nr.dirty += stat.nr_dirty;
 	sc->nr.congested += stat.nr_congested;

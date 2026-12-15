@@ -219,6 +219,7 @@ static void ub_ring_test_cancel(struct kunit *test)
 	struct ub_ring_fixture *f = test->priv;
 
 	ub_ring_test_publish(test);
+	KUNIT_EXPECT_FALSE(test, f->job.cap.userspace_drain);
 	KUNIT_EXPECT_EQ(test, ub_ring_ioctl(&f->file, UP_RING_ENTER, 0), -EBUSY);
 	ub_mglru_revoke(&f->scope);
 	KUNIT_EXPECT_EQ(test, ub_ring_poll(&f->file, NULL), EPOLLHUP | EPOLLERR);
@@ -420,6 +421,7 @@ static void ub_ring_test_endpoints(struct kunit *test, unsigned int cmd)
 	KUNIT_ASSERT_EQ(test, ub_ring_ioctl(&f->file, cmd, 0), 0);
 	KUNIT_ASSERT_EQ(test, ub_ring_phase(&f->ring), UB_JOB_ARMED);
 	KUNIT_EXPECT_EQ(test, f->job.anon, anon);
+	KUNIT_EXPECT_EQ(test, f->job.cap.userspace_drain, anon);
 	KUNIT_EXPECT_EQ(test, f->job.background, background);
 	KUNIT_EXPECT_EQ(test, f->ring.cq->sq_head, 1U);
 	KUNIT_EXPECT_EQ(test, f->scope.ready, 0ULL);
