@@ -51,6 +51,11 @@ The [anonymous spare test](review/swap-choice.md) lets the daemon preselect
 one alternate for direct swap pressure. It checks the actual swap PTEs,
 the allocating task's immediate return and the later swap cache removals
 across nine independent boots, including a switch to slot zero.
+The [paired anonymous and file test](review/swap-file.md) submits a second
+list of cold file pages to cover the direct reclaim shortfall during swap
+I/O. In 15 boots it compares the exact pages selected, the immediate
+charge return, and the later swap cache frees. It includes a case where
+both file candidates heat up and native reclaim takes another hot page.
 In a separate [paired memory.max test](review/host-pebs-selection.md),
 the daemon uses corroborated host PEBS hits to protect hot file pages
 accessed through a second mapping. Optional [same-boot kernel stacks](review/host-pebs-selection.md#同一次開機的核心回傳與呼叫堆疊)
