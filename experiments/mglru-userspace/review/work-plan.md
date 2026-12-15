@@ -22,7 +22,7 @@
 
 | ID | 前置 | 負責 | 完成條件與現況 |
 |---|---|---|---|
-| I1 | — | 整合端 | [公開版指紋](i1-fingerprints.md)已核對。[G7/G8 候選](candidate-inventory.md)已核對九處文字與定義符號。[物件與連結檢查](candidate-objects.md)核對 24 組分支，另 21 組仍缺獨立符號。已比對 ID 7、8 的四處呼叫提示與 debugfs 的兩處直接呼叫，尚無內聯證明。[工具封裝](candidate-tools.md)已比對 10 份清單、9 個不同 initrd。待確認正式端點、loader、runner 與開機身分。缺件先補，保存回退映像。待整合證據 |
+| I1 | — | 整合端 | [公開版指紋](i1-fingerprints.md)已核對。[G7/G8 候選](candidate-inventory.md)已核對九處文字與定義符號。[物件與連結檢查](candidate-objects.md)核對 24 組分支，另 21 組仍缺獨立符號。已比對 ID 7、8 的四處呼叫提示與 debugfs 的兩處直接呼叫，尚無內聯證明。[工具封裝](candidate-tools.md)已比對 10 份清單、9 個不同 initrd，另重建 D04 三件封裝產物。待確認正式端點、loader、runner 與開機身分。缺件先補，保存回退映像。待整合證據 |
 | I2 | I1 | 整合端 | 凍結 commit、patch、config、vmlinux、映像及工具 SHA，固定 CPU 與開機身分。建置改變要重做受影響項目 |
 | A0 | I2 | 整合端 | [候選映像診斷](a0/README.md)完成 81 欄與 18 次 perf 開啟核對。最終映像待 I2 固定後重取。
 | A1P | C3,A0 | 整合端、agy | [root 診斷](diagnostic-findings.md)兩個 vCPU 各見 58 次 ID 1，仍缺完整對照。清冊與同建置物件、語意邊及寬探逐一對帳，交代未解析項和正式 fixture，不跨窗補證 |
@@ -56,7 +56,7 @@ D1–D4 是後續 /dev/upager 提案，不追加至 M1 門檻。各批次依證�
 
 ## 獨立 userspace 策略原型
 
-在 [userspace-policy 的 P1–P10 工作計畫](https://github.com/shiwulo/user-space-page-replacement/blob/f38c163cb0f1ea6d521b94d4a1c8f564fd0c76fa/experiments/mglru-userspace/review/work-plan.md) 分別追蹤批次排序、active 降級、相鄰兩輪身分對應、匿名與檔案比例及壓力前預選。每次 guest 測量的適用範圍、失敗窗與摘要指紋收錄於[批次實驗紀錄](https://github.com/shiwulo/user-space-page-replacement/blob/f38c163cb0f1ea6d521b94d4a1c8f564fd0c76fa/experiments/mglru-userspace/review/batch-experiments.md)。
+在 [userspace-policy 的 P1–P10 工作計畫](https://github.com/shiwulo/user-space-page-replacement/blob/1f12837af325d5d6787debd0c8dabf95d90233a8/experiments/mglru-userspace/review/work-plan.md) 分別追蹤批次排序、active 降級、相鄰兩輪身分對應、匿名與檔案比例及壓力前預選。每次 guest 測量的適用範圍、失敗窗與摘要指紋收錄於[批次實驗紀錄](https://github.com/shiwulo/user-space-page-replacement/blob/1f12837af325d5d6787debd0c8dabf95d90233a8/experiments/mglru-userspace/review/batch-experiments.md)。
 
 截至該版本，非 root cgroup 的指定 writer 可讓 daemon 選匿名與乾淨檔案基頁。單節點、MGLRU 關閉的獨立 guest 另外測了降低 memory.max、配置觸頂及 kswapd 的乾淨檔案頁預選，逐頁對照偏移與駐留。清單用完時仍由核心維持進展。一般系統壓力、長時間運作、多節點、髒頁與大頁的替換政策仍待驗證。
 
@@ -76,6 +76,6 @@ D1–D4 是後續 /dev/upager 提案，不追加至 M1 門檻。各批次依證�
 
 後續無窗間等待的四次連降使用獨立版本。每類清單由 384 擴到 1536 頁後，偏檔案與平分無額外非活躍掃描，偏匿名仍多 384 頁掃描。再增加活躍檔案頁清單與早期輪次後，三類全額及半額降級各三次開機，整段掃描、實收與降級均無清單外差額。全額每次降級 767、檔案實收 554，半額降級 402、檔案實收 535。匿名僅送出，這項實驗沒有活躍匿名負載。測到的零差額限於指定負載與計數器，仍有核心決定回收時機、初始額度與安全檢查。
 
-另用四類清單同時測活躍及非活躍的匿名與檔案頁。初版仍有 1024 頁匿名降級差額。接手迴圈外老化時機的選頁後，全額與半額各三次四連降均記錄 32 次迴圈外操作，分別處理 1024 與 512 頁，整段計數無額外差額。相同核心保留舊模式時仍有 1024 頁差額。核心保有觸發、上限及原生備援。持續壓力跨代及背景回收仍待驗。
+另用四類清單同時測活躍及非活躍的匿名與檔案頁。初版仍有 1024 頁匿名降級差額。接手迴圈外老化時機的選頁後，全額與半額各三次四連降均記錄 32 次迴圈外操作，分別處理 1024 與 512 頁，整段計數無額外差額。相同核心保留舊模式時仍有 1024 頁差額。核心保有觸發、上限及原生備援。固定間隔 24 次連降另經三類及四類各三次開機，分別跨四代實取 104 及 102 輪，整段仍無額外差額。未驗所有交接時序及背景回收。
 
 這些結果不修改 M0–M4 門檻。正式 B 仍未驗收，不把獨立映像結果拼入正式測量。
