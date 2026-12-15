@@ -576,8 +576,12 @@ static void ub_quota_finish(struct ub_ticket *t, bool tail)
 	struct ub_quota *q = t->quota;
 	struct up_quota_result *r = &q->result.quad.tri.base;
 	bool release;
+	unsigned int left;
 
-	spin_lock(&ub_ticket_lock);
+	/* The scan owner still holds the ticket reference and exclusive
+	 * access to the result until running clears. A concurrent detach
+	 * can mark closing but cannot release the queues before then.
+	 */
 	if (!tail) {
 		if (r->count < ARRAY_SIZE(r->rows))
 			r->rows[r->count] = q->row;
@@ -587,9 +591,11 @@ static void ub_quota_finish(struct ub_ticket *t, bool tail)
 			q->more[r->count - ARRAY_SIZE(r->rows)] = q->row;
 		r->count++;
 	}
+	left = r->anon.queued + ub_retry_left(q) + r->file.queued +
+	       q->result.quad.tri.active.queued + q->result.quad.active_anon.queued;
+	spin_lock(&ub_ticket_lock);
 	q->running = false;
-	t->stats.queued = r->anon.queued + ub_retry_left(q) + r->file.queued +
-			  q->result.quad.tri.active.queued + q->result.quad.active_anon.queued;
+	t->stats.queued = left;
 	release = (q->closing || !t->stats.queued ||
 		   (!q->paired && ((!q->file_only && !r->anon.queued) || !r->file.queued)) ||
 		   (q->age && !q->result.quad.tri.active.queued) ||

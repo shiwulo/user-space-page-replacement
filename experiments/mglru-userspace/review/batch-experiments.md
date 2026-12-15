@@ -3144,3 +3144,18 @@ audit_file_prefix.py 另外列出配置差額，不會放寬完整檢查。六�
 - 322 映像 SHA-256 `4b5296917ffefdfd7066af85b8a402280f1235e902510d3c5fda481d4a30bef1`
 - qd-direct-meter0 符合序列 `bc287598244d722921572e26cc7f7a8ed3115ae90a3ca03bb6a6561bc5b71543`
 - qd-direct-meter1 符合序列 `eea49314c803bdcf772e9f2e4c0505d264d96afb23acfef731c91b0a55c37f5f`
+
+### P10 第 323–324 組　縮短掃描完成時的共用鎖區間
+
+掃描所有者持有票券引用且 running 尚未清除時，先寫入結果列並計算剩餘量。發布剩餘量、清除 running 與決定釋放仍在鎖內。
+
+323 方向 1 側 0 一次耗盡，四類請求 2、3、6、2，吻合掃描 5 頁與降級 8 頁差額。讀過的 1、5、9 號頁在取用前綴外失去駐留。方向 0 與主動回收對照過。324 另建單節點映像，背景 LFU、LRU 各一窗過。縮短鎖區間仍無法消除兄弟群組互相競爭的可能。
+
+- 323 映像 SHA-256 `87cf33659be707bece6fc7ebae1cbc4e7eb9e41ec51315dba9e5d81ee04c5d13`
+- qd-direct-meter0 符合序列 `62ad27ab1e480e1492d6185018c6ac6edc09bd6e9a4bd9fec6eae3ecdeff28b9`
+- qd-direct-meter1 失敗序列 `7be562232951cda5215a325c9c936bbe4d43cbc38e7f318e36be80423006c85c`
+- qd-proactive-retry1 符合序列 `1d6c137f93b5c8b08ccbe68695c57ce9e26e6fa2f059650a21179839c15b9ca7`
+
+- 324 映像 SHA-256 `b28825d398cc89f2ec536493999086d9ef15d037a717f3967e89a925ac6b8b79`
+- kswapd-bg-lfu-two-mirror 符合序列 `4f550a42c7da4edf9368b276ef4ee2cb1fe6268926a65815015565bf63db203b`
+- kswapd-bg-lru-two-mirror 符合序列 `0e520ebeac1b3a7d929869ab4b2aa2aeb1ac60fb348a210efcb2b945a72559a7`
