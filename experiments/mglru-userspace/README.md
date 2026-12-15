@@ -12,6 +12,10 @@ checks page identity and byte offsets as the guest switches hot pages every minu
 The [timed file reclaim test](review/pebs-minute-reclaim.md) repeats that
 A → B → A pattern on a read-only disk. Each strategy runs for three minutes
 in one TCG guest, with a fresh cgroup and daemon for each interval.
+The [resident test](review/resident-hot-pages.md) keeps one daemon, owner,
+ring and cgroup for the full three minutes. It replays all 96 victims per
+boot and checks the sampled hot half against independent memory pressure,
+kernel return values and file contents.
 In a separate [paired memory.max test](review/host-pebs-selection.md),
 the daemon uses corroborated host PEBS hits to protect hot file pages
 accessed through a second mapping. Optional [same-boot kernel stacks](review/host-pebs-selection.md#同一次開機的核心回傳與呼叫堆疊)
