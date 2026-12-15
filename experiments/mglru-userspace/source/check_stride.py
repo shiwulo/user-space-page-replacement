@@ -65,16 +65,21 @@ def read_stride(take, gen, side, picks, bitmap=False, high=None, mapped=False):
     return fifo if high is None else (fifo, len(inactive))
 
 
-def read_demotions(take, side):
+def read_transitions(take, side, kind, first):
     pages = set()
-    for start in range(3072, 8192, 512):
-        prefix = f"MIX_DEMOTED side={side} start={start} mask="
+    for start in range(first, 8192, 512):
+        prefix = f"MIX_{kind} side={side} start={start} mask="
         line = take(prefix)
         m = re.fullmatch(prefix+r"([0-9a-f]{128})", line)
-        check(m, "file demotions")
+        check(m, kind)
         for k in range(8):
             bits = int(m[1][16*k:16*k+16], 16)
             pages.update(start+64*k+j for j in range(64) if bits >> j & 1)
+    return pages
+
+
+def read_demotions(take, side):
+    pages = read_transitions(take, side, "DEMOTED", 3072)
     check(pages.isdisjoint(range(3072+13, 8192, 32)), "marked active file demoted")
     return pages
 

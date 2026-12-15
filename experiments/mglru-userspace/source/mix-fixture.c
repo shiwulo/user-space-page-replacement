@@ -9,7 +9,7 @@ enum { COLD = 3072, COLD_LEN = COLD * PAGE, DROP = 128 * PAGE };
 
 static int target_node = -1, touch_side = -1;
 static unsigned char *application_bits;
-static int both_readers, ratio_test, adaptive, shift_heat, direct_burst, volume_test, auto_scan, auto_age, active_map, page_flags;
+static int both_readers, ratio_test, adaptive, shift_heat, direct_burst, volume_test, auto_scan, auto_age, active_map, page_flags, anon_map;
 static unsigned anon_pages = COLD;
 static int refresh_bg, remap_reuse, history_run;
 static unsigned prefix;
@@ -433,8 +433,10 @@ int main(int argc, char **argv)
 	if (argc == 2 && (!strcmp(argv[1], "qd-direct-mid0") || !strcmp(argv[1], "qd-direct-mid1")))
 		allocation_pages = 512;
 	volume_test = argc == 2 && (!strcmp(argv[1], "qd-direct-volume0") || !strcmp(argv[1], "qd-direct-volume1"));
-	page_flags = argc == 2 && (!strcmp(argv[1], "qd-direct-flags0") ||
-				   !strcmp(argv[1], "qd-direct-flags1"));
+	anon_map = argc == 2 && (!strcmp(argv[1], "qd-direct-anonmap0") ||
+				 !strcmp(argv[1], "qd-direct-anonmap1"));
+	page_flags = anon_map || (argc == 2 && (!strcmp(argv[1], "qd-direct-flags0") ||
+				   !strcmp(argv[1], "qd-direct-flags1")));
 	active_map = page_flags || (argc == 2 && (!strcmp(argv[1], "qd-direct-mapped0") ||
 				   !strcmp(argv[1], "qd-direct-mapped1")));
 	auto_age = active_map || (argc == 2 && (!strcmp(argv[1], "qd-direct-autoage0") ||

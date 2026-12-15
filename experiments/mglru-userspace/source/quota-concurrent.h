@@ -7,6 +7,36 @@
 
 static uint64_t file_frames[2][PAGES-COLD], demoted[2][(PAGES-COLD)/64];
 
+static uint64_t anon_changes[2][PAGES/64];
+
+static void sample_anon_flags(const struct scope_point *point, int final)
+{
+	int fd = open("/proc/kpageflags", O_RDONLY | O_CLOEXEC);
+
+	check(fd >= 0, "open anon flags");
+	for (unsigned i = 0; i < 2; i++) {
+		for (unsigned j = 0; j < PAGES; j++) {
+			uint64_t entry = point->side[i].pte[j], flags;
+			uint64_t frame = entry & ((UINT64_C(1) << 55) - 1);
+			int hot = j >= COLD;
+
+			if (entry >> 62 == 1) {
+				check(final && !hot, "unexpected swapped anon");
+				anon_changes[i][j/64] |= UINT64_C(1) << (j%64);
+				continue;
+			}
+			check(frame && pread(fd, &flags, sizeof(flags), frame * sizeof(flags)) == sizeof(flags) &&
+			      (flags & (UINT64_C(1) << KPF_LRU)) && (flags & (UINT64_C(1) << KPF_ANON)) &&
+			      !(flags & (UINT64_C(1) << KPF_UNEVICTABLE)), "anonymous LRU flags");
+			if (!!(flags & (UINT64_C(1) << KPF_ACTIVE)) != hot) {
+				check(final && hot, "unexpected anonymous activity");
+				anon_changes[i][j/64] |= UINT64_C(1) << (j%64);
+			}
+		}
+	}
+	check(!close(fd), "close anonymous flags");
+}
+
 static void sample_active_files(struct dual_worker w[2], int final)
 {
 	int fd = open("/proc/kpageflags", O_RDONLY | O_CLOEXEC);
@@ -42,6 +72,14 @@ static void sample_active_files(struct dual_worker w[2], int final)
 
 static void report_demotions(unsigned side)
 {
+	if (anon_map) {
+		for (unsigned j = 0; j < PAGES; j += 512) {
+			printf("MIX_ANON side=%u start=%u mask=", side, j);
+			for (unsigned k = 0; k < 8; k++)
+				printf("%016llx", (unsigned long long)anon_changes[side][j/64+k]);
+			putchar('\n');
+		}
+	}
 	for (unsigned j = 0; j < PAGES-COLD; j += 512) {
 		printf("MIX_DEMOTED side=%u start=%u mask=", side, COLD+j);
 		for (unsigned k = 0; k < 8; k++)
@@ -197,6 +235,8 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 	scope_sample(&points[0], w);
 	if (page_flags)
 		sample_active_files(w, 0);
+	if (anon_map)
+		sample_anon_flags(&points[0], 0);
 	for (unsigned i = 0; i < 2; i++)
 		check(ticket_staged(i, 1) == 2U + shift_heat &&
 		      stamp_ns() - start < UINT64_C(2500000000) + shift_heat * UINT64_C(1400000000),
@@ -214,6 +254,8 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 	scope_sample(&points[1], w);
 	if (page_flags)
 		sample_active_files(w, 1);
+	if (anon_map)
+		sample_anon_flags(&points[1], 1);
 }
 
 static void concurrent_report(const struct concurrent_pair *pair)

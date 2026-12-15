@@ -2962,3 +2962,16 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - qd-direct-flags0 符合序列 `d5f2a220e106eeb963880ee520408eae42ad50c5cf13c30a49b9285917e2d56a`
 - qd-direct-flags1 符合序列 `fe3993950090ceefea87a2008b7738912b5c5d948d7bce03431ec4e691e9bf85`
 - qd-direct-mapped0 符合序列 `ed938d647d5eb40ec8bea901c39aad0582cbc6a09cdcfef4b76b3e36cd38dbdc`
+
+### 296–297 匿名位圖
+
+客體對原工作程序的匿名範圍逐頁取樣。起始 3072 頁應為非活躍、其餘 5120 頁活躍。核對原非活躍位置轉交換 PTE，原活躍位置轉非活躍且仍在匿名 LRU，拒絕其餘轉換。兩輪雙向及舊對照全過。高交集側 230 個換出、989 個降級，低交集側 107、668。107 項離線測試過。這裡只將匿名變化位置的數量與帳本比對，尚無逐一對應候選位置的證據。
+
+- 296 映像 SHA-256 `ff897c204ba79eb508980cdb199fc3637d9c2b8661af85d2936f3b4376e27034`
+- qd-direct-anonmap0 符合序列 `38b3f6250f297ac2e75dd4e48e4e1520043724327eec34658e588a90cd7c96d7`
+- qd-direct-anonmap1 符合序列 `b731efdd839dd0209aab0760e1759461631bc00e2b2c6fd601e769f67ab22035`
+
+- 297 映像 SHA-256 `ff897c204ba79eb508980cdb199fc3637d9c2b8661af85d2936f3b4376e27034`
+- qd-direct-anonmap0 符合序列 `a7aa6883a30d38f0a23292de5ce333eafb037d848f429ec8b467357f16679096`
+- qd-direct-anonmap1 符合序列 `9860a0195ca2354ec3f147b715c01f4b866ff9f12640a3d9bcb577e2fac1de29`
+- qd-direct-flags0 符合序列 `fcb8a8e2de3bc6c30253517356e8bee5d7b8e11fdca05115b3c0a363e1e4d829`
