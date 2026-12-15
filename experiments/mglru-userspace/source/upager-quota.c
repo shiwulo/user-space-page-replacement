@@ -45,6 +45,7 @@ union wire_reply {
 	struct up_quad_reply quad;
 	struct up_direct_reply direct;
 	struct up_direct_choice choice;
+	struct up_direct_promote promote;
 	struct up_bg_wide_reply bg;
 	struct up_bg_deep_reply deep;
 	struct up_bg_alt_reply alt;
@@ -1572,6 +1573,20 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 				buf.choice.reserved = 0;
 			}
 		}
+		if (!rc && file_refs == 3 && !gen) {
+			buf.promote.action = 2;
+			if (write(fd, &buf, sizeof(buf.promote)) != -1 || errno != EINVAL)
+				rc = EPROTO;
+			buf.promote.action = UP_FILE_PROMOTE;
+			buf.promote.reserved = 1;
+			if (!rc && (write(fd, &buf, sizeof(buf.promote)) != -1 || errno != EINVAL))
+				rc = EPROTO;
+			buf.promote.reserved = 0;
+		}
+		if (!rc && file_refs > 1 && prior_reclaimed) {
+			buf.promote.action = UP_FILE_PROMOTE;
+			r.size = sizeof(buf.promote);
+		}
 		if (!rc && !pool_policy && pooled && !gen) {
 			/* Same grand total, wrong boundaries for both file queues. */
 			if (!(r.masks[4].mask[0] & 1) || (r.masks[8].mask[0] & 1))
@@ -1677,6 +1692,9 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			       gen, prior_marked, prior_reclaimed);
 		if (dual_choice)
 			printf("QD_CHOICE gen=%" PRIu64 " file_first=1 rejected=%u\n", gen, !pool_policy && gen == 1 ? 2U : 0U);
+		if (file_refs > 1)
+			printf("QD_PROMOTE gen=%" PRIu64 " enabled=%u rejected=%u\n",
+			       gen, prior_reclaimed ? 1U : 0U, file_refs == 3 && gen == 1 ? 2U : 0U);
 		if (cap_control && gen == 4)
 			puts("QD_CAP gen=4 file_only=1");
 		if (anon_percent)
@@ -1920,8 +1938,11 @@ int main(int argc, char **argv)
 		} else if (!strcmp(argv[i], "--lock-tries") && lock_tries < 0 &&
 			   (!strcmp(argv[i+1], "4") || !strcmp(argv[i+1], "0"))) {
 			lock_tries = argv[i+1][0] - '0';
-		} else if (!strcmp(argv[i], "--file-refs") && !file_refs && !strcmp(argv[i+1], "1")) {
-			file_refs = 1;
+		} else if (!strcmp(argv[i], "--file-refs") && !file_refs &&
+			   (!strcmp(argv[i+1], "1") || !strcmp(argv[i+1], "promote") ||
+			    !strcmp(argv[i+1], "promote-test"))) {
+			file_refs = !strcmp(argv[i+1], "1") ? 1 :
+				    !strcmp(argv[i+1], "promote") ? 2 : 3;
 		} else if (!strcmp(argv[i], "--pool-policy") && !pool_policy &&
 			   (!strcmp(argv[i+1], "feedback-history") ||
 			    !strcmp(argv[i+1], "feedback") || !strcmp(argv[i+1], "file-first") || !strcmp(argv[i+1], "adaptive"))) {
@@ -1992,6 +2013,9 @@ int main(int argc, char **argv)
 			break;
 		}
 	}
+	if (file_refs > 1 && (!pool_policy || (strcmp(pool_policy, "feedback") &&
+					       strcmp(pool_policy, "feedback-history"))))
+		return 2;
 	if (file_refs && !pool_policy)
 		return 2;
 	if (pool_policy) {
@@ -2021,7 +2045,7 @@ int main(int argc, char **argv)
 	    (refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (scope >= 3 ? (p != TAIL_HALF && p != TAIL_FULL) : nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only) | --direct-scope N | --direct-audit N | --direct-long N (requires bitmap) (tail policies only)] [--mapping PATH (file retention)] [--region-fd FD (requires mapped)] [--sample-file 1 --sample-young 1 --lock-tries 0 --range-epoch 2 --pool-policy adaptive|file-first|feedback|feedback-history] [--file-refs 1 (pool only)] [--anon-bank or --recent-bank 0|1 (requires region fd and 4096-byte bitmap)] [--age auto|mapped (requires tail-half and automatic scan)] [--scan-percent 50..100|auto (auto requires --anon-percent auto)] [--anon-percent auto|1..99 (direct-long only)] [--avoid-every N | --avoid-bitmap PATH (direct audit)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)] [--retry-clock | --retry-pair | --retry-mirror]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only) | --direct-scope N | --direct-audit N | --direct-long N (requires bitmap) (tail policies only)] [--mapping PATH (file retention)] [--region-fd FD (requires mapped)] [--sample-file 1 --sample-young 1 --lock-tries 0 --range-epoch 2 --pool-policy adaptive|file-first|feedback|feedback-history] [--file-refs 1|promote (promote requires feedback or feedback-history)] [--anon-bank or --recent-bank 0|1 (requires region fd and 4096-byte bitmap)] [--age auto|mapped (requires tail-half and automatic scan)] [--scan-percent 50..100|auto (auto requires --anon-percent auto)] [--anon-percent auto|1..99 (direct-long only)] [--avoid-every N | --avoid-bitmap PATH (direct audit)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)] [--retry-clock | --retry-pair | --retry-mirror]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

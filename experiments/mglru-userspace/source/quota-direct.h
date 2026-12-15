@@ -254,6 +254,24 @@ static void direct_restore(struct dual_worker w[2], struct scope_point p[3])
 	}
 }
 
+/* Keep frame identity local to the disposable guest. */
+static uint64_t file_target(struct dual_worker *w, int active)
+{
+	uint64_t pte, flags, frame;
+	off_t off = ((uintptr_t)w->file / PAGE + 1024) * sizeof(pte);
+	int fd = open("/proc/kpageflags", O_RDONLY | O_CLOEXEC);
+
+	check(fd >= 0 && pread(w->pm, &pte, sizeof(pte), off) == sizeof(pte) &&
+	      pte >> 61 == 5, "target present file PTE");
+	frame = pte & ((UINT64_C(1) << 55) - 1);
+	check(frame && pread(fd, &flags, sizeof(flags), frame * sizeof(flags)) == sizeof(flags) &&
+	      (flags & (UINT64_C(1) << KPF_LRU)) &&
+	      !(flags & ((UINT64_C(1) << KPF_ANON) | (UINT64_C(1) << KPF_UNEVICTABLE))) &&
+	      !!(flags & (UINT64_C(1) << KPF_ACTIVE)) == active && !close(fd),
+	      "target file activity");
+	return frame;
+}
+
 static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned first,
 		       struct scope_point p[3], enum scope_mode mode)
 {
@@ -265,7 +283,7 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 	struct concurrent_pair follow = { .direct = 1, .follow = 1 };
 	struct concurrent_pair pair = { .direct = 1, .charge = mode >= SCOPE_DIRECT_CHARGE };
 	unsigned long before[2], after[2], limit[2];
-	uint64_t start;
+	uint64_t start, target = 0;
 
 	if (split)
 		first = 0;
@@ -369,6 +387,8 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 			usleep(10000);
 		}
 	}
+	if (track_file)
+		target = file_target(&w[touch_side], 0);
 	if (late_ref)
 		for (unsigned i = 0; i < 2; i++) {
 			check(p[1].side[i].file[1024], "late read resident");
@@ -379,6 +399,8 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 		memcpy(first_anon, anon_changes, sizeof(first_anon));
 		memcpy(first_file, demoted, sizeof(first_file));
 		concurrent_run(&follow, cg, later, w, start, -1, 0);
+		if (track_file)
+			check(target == file_target(&w[touch_side], rise_file), "target file identity");
 		for (unsigned i = 0; i < 2; i++)
 			scope_unchanged(&p[1].side[i], &later[0].side[i]);
 	}
@@ -407,6 +429,9 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 			puts("MIX_SECOND gen=5");
 			if (late_ref)
 				printf("MIX_LATE reads_per_side=1 normal=%d offset=1024\n", touch_side);
+			if (track_file)
+				printf("MIX_TARGET side=%d offset=1024 before=0 after=%d same=1\n",
+				       touch_side, rise_file);
 			for (unsigned i = 0; i < 2; i++)
 				direct_presence(&later[1], i, mode);
 			concurrent_report(&follow);

@@ -181,7 +181,7 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False, single_try=False, reset_refs=False, renew=False, flush_epoch=False, rearm=False, keep_window=False, pooled=False, dense=False, watch_pool=False, choice=False, normal=False, feedback=False, extend=False, tight=False, late_ref=False, renewed=None):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False, single_try=False, reset_refs=False, renew=False, flush_epoch=False, rearm=False, keep_window=False, pooled=False, dense=False, watch_pool=False, choice=False, normal=False, feedback=False, extend=False, tight=False, late_ref=False, rise=False, renewed=None):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     older_file, older_anon = set(), set()
@@ -408,6 +408,9 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             check(percent == (25 if marked >= 96 or carry else 12), marked)
         if choice:
             check(take("QD_CHOICE ") == f"QD_CHOICE gen={gen} file_first=1 rejected={2 if gen == 1 and not normal else 0}", gen)
+        if rise:
+            check(take("QD_PROMOTE ") ==
+                  f"QD_PROMOTE gen={gen} enabled={int(bool(prev))} rejected={2 if gen == 1 else 0}", gen)
         if percent:
             check(take("QD_RATIO ") == f"QD_RATIO gen={gen} percent={percent}", percent)
         if volume:

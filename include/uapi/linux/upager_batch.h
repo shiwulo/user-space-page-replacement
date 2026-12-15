@@ -468,6 +468,16 @@ struct up_direct_choice {
 	__u32 reserved;
 };
 
+/* Optional DIRECT_POOL extension for the classic LRU. Promote a
+ * referenced inactive file folio that would otherwise be kept inactive.
+ * Never changes the outcome of a negative or indeterminate lookup.
+ */
+#define UP_FILE_PROMOTE 1U
+struct up_direct_promote {
+	struct up_direct_choice base;
+	__u32 action, reserved;
+};
+
 struct up_direct_extra {
 	struct up_quota_round rows[64];
 	struct up_age_row active[64], active_anon[64];

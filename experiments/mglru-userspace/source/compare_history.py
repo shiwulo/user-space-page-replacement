@@ -11,12 +11,13 @@ from check_repeat import check, fields
 from compare_revisit import digest
 
 
-def trial(run):
+def trial(run, *, promotion=False):
     path = run / "serial.raw"
     lines = path.read_text().splitlines()
     starts = [s for s in lines if s.startswith("START ")]
     check(len(starts) == 1, starts)
-    m = re.fullmatch(r"START (qd-direct-(extend|second)([01]))", starts[0])
+    variants = "rise|stay" if promotion else "extend|second"
+    m = re.fullmatch(rf"START (qd-direct-({variants})([01]))", starts[0])
     check(m, starts)
     with contextlib.redirect_stdout(io.StringIO()):
         verify(path, m[1])
@@ -40,6 +41,10 @@ def trial(run):
     check(len(tasks) == 8 and masks, m[1])
     counts = [tuple(sum(tasks[i+j][k] - tasks[i][k] for i in range(2))
                     for k in ("minor", "major")) for j in (2, 6)]
+    if promotion:
+        inputs.extend(line for line in lines if line.startswith((
+            "MIX_LATE ", "MIX_PRIME ", "MIX_ANON ", "MIX_ABSENT ", "MIX_DEMOTED ",
+            "QD_REFS ", "QD_PATHS ", "QD_ROW ", "QD_AGE ", "QD_AGE_ANON ", "QD_TAIL ")))
     return (int(m[3]), m[2]), artifacts, inputs, masks, counts
 
 

@@ -103,3 +103,13 @@ feedback-history 先排除本代、前代和上上代的標記。若某類不足
 `--file-refs 1` 搭配 --pool-policy 時，會驗證提交前讀取 cmd 99 回 EAGAIN，並於退役後讀取兩次。cmd 75 的 referenced 計數維持原意。cmd 99 依 folio_check_references 的判定順序拆分為 VM_LOCKED、反向映射查詢回傳 -1、查詢回傳正值。正值可能包含 folio 層的資訊，無法單憑此計數還原某一次應用程式存取。-1 也無法單獨證明特定鎖競爭。這些是每張票的合計值。
 
 qd-direct-ref0、qd-direct-ref1 在第五票已提交且兩側偏移 1024 仍駐留時，各讀該檔案頁一次。指定側改用 MADV_NORMAL，另一側維持 MADV_RANDOM。完整讀回前兩側都恢復 MADV_RANDOM。僅這個案例要求指定側第五票恰好保留一頁，且必須是該偏移。原有全回收案例繼續拒絕任何保留。
+
+## 由 daemon 預先決定新引用的檔案頁是否升級
+
+一般啟動可用 `--pool-policy feedback-history --file-refs promote`。前票確有檔案回收時，daemon 才送出較長的 up_direct_promote，整張票的非活躍檔案頁共用這個決定。限傳統 LRU。正值查詢原本會保留於非活躍類時改成升級，VM_LOCKED、反向映射無法判定、查無引用及原生升級的結果不變。既有短回覆與雙表長度保持原意。舊核心不接受新長度，沒有自動降級。
+
+qd-direct-rise0、qd-direct-rise1 另用 promote-test 在首票確認錯誤動作及非零保留欄位都被拒絕。qd-direct-stay0、qd-direct-stay1 沿用舊雙表。每個方向的 MADV_NORMAL 側比對偏移 1024 在兩次取樣的頁框與活躍旗標，序列只輸出相同與否。客體內另以 cgroup 活躍檔案頁總量核對淨變化。
+
+```bash
+python3 -B "$s/compare_promote.py" "$STAY0" "$RISE0" "$STAY1" "$RISE1"
+```

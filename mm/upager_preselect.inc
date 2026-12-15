@@ -794,7 +794,8 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 	bool compact = quad && t->windows == UP_COMPACT_WINDOWS;
 	bool deep = quad && t->quota->deep;
 	bool extended = quad && t->quota->extended;
-	bool choice = t->pooled && n == sizeof(struct up_direct_choice);
+	bool promote = t->pooled && n == sizeof(struct up_direct_promote);
+	bool choice = promote || (t->pooled && n == sizeof(struct up_direct_choice));
 	unsigned int picks_per_window = deep || file_only ? 448 : 384;
 	unsigned int max_budget = paired || deep || file_only ? 2048 : extended ? 1024 : 512;
 	bool tri = t->quota && t->windows == UP_TRI_WINDOWS;
@@ -812,6 +813,7 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 		  deep && t->quota->alternate ? sizeof(struct up_bg_alt_reply) :
 		  deep ? sizeof(struct up_bg_deep_reply) :
 		  extended ? sizeof(struct up_bg_wide_reply) :
+		  promote ? sizeof(struct up_direct_promote) :
 		  choice ? sizeof(struct up_direct_choice) :
 		  t->quota && t->quota->extra ? sizeof(struct up_direct_reply) :
 		  quad ? sizeof(struct up_quad_reply) : tri ? sizeof(struct up_tri_reply) :
@@ -985,6 +987,13 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 				goto invalid;
 		if (!ub_quota_valid(anon, file_budget, t->quota, (file_only ? t->windows : per_class) * picks_per_window))
 			goto invalid;
+		if (promote) {
+			const struct up_direct_promote *p = (const void *)r;
+
+			if (p->action != UP_FILE_PROMOTE || p->reserved || lru_gen_enabled() ||
+			    !t->quota->file_cap)
+				goto invalid;
+		}
 		if (choice) {
 			const struct up_direct_choice *c = (const void *)r;
 
@@ -1059,6 +1068,8 @@ static ssize_t ub_ticket_write(struct file *file, const char __user *buf, size_t
 		struct up_quota_result *result = &t->quota->result.quad.tri.base;
 
 		t->quota->table = r;
+		if (promote)
+			t->quota->file_cap->promote = true;
 		if (choice)
 			t->quota->choice = (const void *)r;
 		if (ordered) {

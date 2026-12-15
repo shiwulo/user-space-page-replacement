@@ -3442,3 +3442,13 @@ audit_file_prefix.py 另外列出配置差額，不會放寬完整檢查。六�
 - 363 映像 SHA-256 `2c3a90eeed55e703330f03a95eff6f6161fe6b816a225cc13f2d61de3fa23172`
 - qd-direct-ref0 符合序列 `6369f10a5143774b2a01d8daa4e7f124a17c2dcb9ad3c779c58ce81ce778896e`
 - qd-direct-ref1 符合序列 `5ea00861d677ef12148de8f70a12c97698f98dd651a4539ba5e6c73c30b51149`
+
+### 364 · 使用者空間決定首次引用後的升級
+
+四次開機的核心、工作程序、daemon 和資料相同。兩方向分別比對提案順序、存取位元、選擇遮罩、取用及回收列、逐頁交換與駐留變化和讀回成本。對照與升級案例皆保留指定頁，兩次取樣頁框相同。對照組起訖均非活躍，啟用升級後轉為活躍。兩方向完整讀回皆為 529 次次要、2764 次主要缺頁。此處僅有端點和淨帳，正值計數包含原生可升級的頁面，尚無分支改判次數。
+
+- 364 映像 SHA-256 `dff2d638ee944c448a8e161515097be2a2b6e39794b27416a224981475ce9bae`
+- qd-direct-rise0 符合序列 `debf987f1c3c1c5e8543d866722048a69f7650f07278b3ac0edc4abfe078ebcc`
+- qd-direct-rise1 符合序列 `d9dc9e3a9f6ea736ffbc73872c863f816498953e530c533da900d13708ace203`
+- qd-direct-stay0 符合序列 `4aa59b3408fec7c597495e59e3b4c165b9cf02150bbb0aa8b6af1df5a7e0401b`
+- qd-direct-stay1 符合序列 `35adae099ae8b53f27e4c5ba37e7162f8f2df8c8de4dabd093bfaf2e01af38af`

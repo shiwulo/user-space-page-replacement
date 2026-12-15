@@ -885,7 +885,7 @@ static bool lru_gen_set_refs(struct folio *folio)
 
 static enum folio_references folio_check_references(struct folio *folio,
 						  struct scan_control *sc,
-						  struct up_file_refs *refs)
+						  struct up_file_refs *refs, bool promote)
 {
 	int referenced_ptes, referenced_folio;
 	vm_flags_t vm_flags;
@@ -943,7 +943,7 @@ static enum folio_references folio_check_references(struct folio *folio,
 		 */
 		folio_set_referenced(folio);
 
-		if (referenced_folio || referenced_ptes > 1)
+		if (referenced_folio || referenced_ptes > 1 || promote)
 			return FOLIOREF_ACTIVATE;
 
 		/*
@@ -1098,7 +1098,7 @@ struct ub_capture {
 	unsigned int count;
 	unsigned long allow, sent, reclaimed;
 	unsigned long busy, mapped, writeback, dirty, stale;
-	bool retry;
+	bool retry, promote;
 };
 
 enum ub_retry_state {
@@ -1315,7 +1315,8 @@ retry:
 		}
 
 		if (!ignore_references)
-			references = folio_check_references(folio, sc, cap ? cap->refs : NULL);
+			references = folio_check_references(folio, sc, cap ? cap->refs : NULL,
+							    cap && cap->promote);
 
 		if (cap && cap->paths &&
 		    (references == FOLIOREF_ACTIVATE || references == FOLIOREF_KEEP))

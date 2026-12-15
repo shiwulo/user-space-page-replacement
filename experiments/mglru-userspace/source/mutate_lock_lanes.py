@@ -25,6 +25,13 @@ def damaged(raw):
     for replacement in ("", line + "\n" + line, "QD_LANE gen=4 slot=2",
                         f"QD_LANE gen=4 slot={slots[1]}", f"QD_LANE gen=3 slot={slots[0]}"):
         yield raw.replace(line, replacement, 1)
+    if "MIX_TARGET " in raw:
+        yield raw.replace(" same=1", " same=0", 1)
+        yield raw.replace(" before=0 after=", " before=1 after=", 1)
+    if "QD_PROMOTE " in raw:
+        yield raw.replace("QD_PROMOTE gen=5 enabled=1", "QD_PROMOTE gen=5 enabled=0", 1)
+        yield raw.replace("QD_PROMOTE gen=1 enabled=0 rejected=2",
+                          "QD_PROMOTE gen=1 enabled=0 rejected=1", 1)
     if "MIX_LATE " in raw:
         yield raw.replace("offset=1024", "offset=1025", 1)
         for changed in ("0 0 0", "0 1 0", "1 0 0", "0 0 2"):
@@ -117,7 +124,7 @@ def damaged(raw):
 
 def replay(path):
     raw = path.read_text()
-    suite = re.search(r"(?m)^START (qd-direct-(?:lanes|single|epoch|renew|flush|rearm|readback|window|revisit|return|pool|dense|during|watch|choice|normal|four|spread|renewal|second|extend|tight|ref)[01])$", raw)[1]
+    suite = re.search(r"(?m)^START (qd-direct-(?:lanes|single|epoch|renew|flush|rearm|readback|window|revisit|return|pool|dense|during|watch|choice|normal|four|spread|renewal|second|extend|tight|ref|stay|rise)[01])$", raw)[1]
     with contextlib.redirect_stdout(io.StringIO()):
         verify(Stream(raw), suite)
         count = 0
