@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Guest-only x86 DMA32 pressure driver. */
 #include <sys/resource.h>
+#include "pressure-repeat.h"
 
 struct zone_sample {
 	long free, min, low, high, managed;
@@ -33,8 +34,10 @@ static struct zone_sample sample_zone(void)
 	return z;
 }
 
-static void run_background(int ready, int resume, unsigned scale)
+static void run_zone(int ready, int resume, unsigned scale, unsigned wave, int fixed_pcp)
 {
+	struct bg_snapshot s0, s1;
+	unsigned long initial = wave ? counter(CG "memory.stat", "pgsteal") : 0;
 	const size_t cap = 736UL << 20;
 	struct rlimit lim = {cap, cap};
 	unsigned long direct = counter("/proc/vmstat", "pgscan_direct");
@@ -47,6 +50,17 @@ static void run_background(int ready, int resume, unsigned scale)
 	check(f && fgets(cmdline, sizeof(cmdline), f) && strstr(cmdline, "upager_pressure_guest=1")
 	      && !access("/kswapd", F_OK), "guest only");
 	fclose(f);
+	if (fixed_pcp) {
+		const char *path = "/proc/sys/vm/percpu_pagelist_high_fraction";
+		unsigned value;
+		FILE *knob;
+
+		set_control(path, "512");
+		knob = fopen(path, "r");
+		check(knob && fscanf(knob, "%u", &value) == 1 && value == 512, "pcp");
+		fclose(knob);
+		printf("ZONE_PCP wave=%u fraction=%u\n", wave, value);
+	}
 	set_control("/proc/sys/vm/swappiness", "0");
 	set_control("/proc/sys/vm/min_free_kbytes", "4096");
 	set_control("/proc/sys/vm/watermark_scale_factor", "10");
@@ -76,6 +90,8 @@ static void run_background(int ready, int resume, unsigned scale)
 	await_fd(ready);
 	check(bg == counter("/proc/vmstat", "pgscan_kswapd") &&
 	      direct == counter("/proc/vmstat", "pgscan_direct"), "pre-trigger reclaim");
+	if (wave)
+		bg_sample(&s0);
 	z = sample_zone();
 	long start = z.free;
 	/* The external daemon series uses a separately recorded, larger
@@ -95,18 +111,29 @@ static void run_background(int ready, int resume, unsigned scale)
 		unsigned long now = counter("/proc/vmstat", "pgscan_kswapd");
 		unsigned long steal = counter(CG "memory.stat", "pgsteal");
 
-		if (z.free >= z.high && now > bg && steal && now == last_bg && steal == last_steal) {
+		if (z.free >= z.high && now > bg && steal > initial && now == last_bg && steal == last_steal) {
 			stable = 1;
 			break;
 		}
 		last_bg = now;
 		last_steal = steal;
 	}
+	if (wave)
+		bg_sample(&s1);
 	printf("ZONE_END free=%ld high=%ld stable=%d\n", z.free, z.high, stable);
 	fflush(stdout);
 	set_control("/proc/sys/vm/watermark_scale_factor", "10");
-	munmap(fill, cap);
+	check(!munmap(fill, cap), "unmap filler");
+	if (wave) {
+		bg_report(wave, 0, &s0);
+		bg_report(wave, 1, &s1);
+	}
 	check(stable && z.free >= z.high && direct == counter("/proc/vmstat", "pgscan_direct"), "background");
+}
+
+static void run_background(int ready, int resume, unsigned scale)
+{
+	run_zone(ready, resume, scale, 0, 0);
 }
 
 /* Launch outside the target cgroup, before the DMA32 filler is allocated.
@@ -126,7 +153,7 @@ static unsigned bg_staged(void)
 	return n;
 }
 
-static void run_bg_policy(int ready, int resume, int stall)
+static void run_bg_policy(int ready, int resume, int stall, int repeat)
 {
 	unsigned long bg = counter("/proc/vmstat", "pgscan_kswapd");
 	unsigned long direct = counter("/proc/vmstat", "pgscan_direct");
@@ -159,7 +186,19 @@ static void run_bg_policy(int ready, int resume, int stall)
 	      direct == counter("/proc/vmstat", "pgscan_direct") &&
 	      !counter(CG "memory.stat", "pgscan") &&
 	      !counter(CG "memory.stat", "pgsteal"), "bg initial counters");
-	run_background(ready, resume, 145);
+	if (repeat) {
+		run_zone(ready, resume, 145, 1, repeat == 2);
+		signal_fd(resume);
+		await_fd(ready);
+		/* Leave all earlier tickets behind, even if a refresh raced refault. */
+		unsigned previous = bg_staged();
+		for (int i = 0; i < 400 && bg_staged() == previous; i++)
+			usleep(10000);
+		check(bg_staged() > previous, "repeat refresh");
+		run_zone(ready, resume, 145, 2, repeat == 2);
+	} else {
+		run_background(ready, resume, 145);
+	}
 	check(!kill(daemon, SIGTERM) && (!stall || !kill(daemon, SIGCONT)) &&
 	      join(daemon), "stop bg policy");
 	FILE *f = fopen("/bg.log", "r");

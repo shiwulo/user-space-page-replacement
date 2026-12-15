@@ -525,6 +525,10 @@ def verify(path, suite):
             check(take("SERVICE_COMPLETE ") == "SERVICE_COMPLETE data_ok=1 oom=0", mode)
             check(take("END ") == "END service 0", mode)
             continue
+        if suite in ("kswapd-repeat", "kswapd-pcp"):
+            from check_repeat import verify_repeat
+            verify_repeat(take, suite)
+            continue
         if suite.startswith("kswapd"):
             if mode == "kswapd-limit":
                 verify_cross(take, mode)
@@ -657,6 +661,6 @@ def verify(path, suite):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk", "charge", "kswapd", "kswapd-native", "kswapd-empty", "kswapd-expire", "kswapd-wide", "kswapd-cross", "kswapd-limit", "kswapd-daemon", "kswapd-stall", "controls", "hot-expire", "hot-fault", "hot-paired", "hot-chain", "hot-half", "hot-zero", "hot-daemon", "hot-policy", "hot-native", "hot-empty", "hot-even", "hot-odd", "swap-pipe", "swap-cascade", "swap-hot", "swap-warm", "swap-recycle", "swap-native", "swap-policy", "swap-drain", "stream", "stream-stall", "hint", "busy", "handoff", "service", "policyd", "policyd-random"):
-        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd[-native|-empty|-expire|-daemon|-stall|-wide|-cross|-limit]|controls|hot-{expire,fault,paired,chain,half,zero,daemon,policy,native,empty,even,odd}|swap-{pipe,cascade,hot,warm,native,policy,drain,recycle}|stream[-stall]|hint|busy|handoff|service|policyd[-random] serial.raw")
+    if len(sys.argv) != 3 or sys.argv[1] not in ("small", "large", "file", "age", "age-anon", "follow", "mixed", "pressure", "bulk", "charge", "kswapd", "kswapd-native", "kswapd-empty", "kswapd-expire", "kswapd-wide", "kswapd-cross", "kswapd-limit", "kswapd-daemon", "kswapd-stall", "kswapd-repeat", "kswapd-pcp", "controls", "hot-expire", "hot-fault", "hot-paired", "hot-chain", "hot-half", "hot-zero", "hot-daemon", "hot-policy", "hot-native", "hot-empty", "hot-even", "hot-odd", "swap-pipe", "swap-cascade", "swap-hot", "swap-warm", "swap-recycle", "swap-native", "swap-policy", "swap-drain", "stream", "stream-stall", "hint", "busy", "handoff", "service", "policyd", "policyd-random"):
+        sys.exit("usage: check_batch_run.py small|large|file|age|age-anon|follow|mixed|pressure|bulk|charge|kswapd[-native|-empty|-expire|-daemon|-stall|-wide|-cross|-limit|-repeat|-pcp]|controls|hot-{expire,fault,paired,chain,half,zero,daemon,policy,native,empty,even,odd}|swap-{pipe,cascade,hot,warm,native,policy,drain,recycle}|stream[-stall]|hint|busy|handoff|service|policyd[-random] serial.raw")
     verify(Path(sys.argv[2]), sys.argv[1])

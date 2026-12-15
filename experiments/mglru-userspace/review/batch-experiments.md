@@ -918,3 +918,36 @@ UP_PRE_BIND_BACKGROUND 由目標群組以外的 daemon 持有。使用
 - swap-policy 符合序列 `b1832123473dd9c9a0e6471b1a88f324a240bdcd08322bdc7c6fd6b5291ad863`
 - swap-recycle 符合序列 `7f427e9133c444aac6bebe7996c9f755b62257346d280faf5d4ddb7772176044`
 - swap-warm 符合序列 `22dff4aab8ef1dba24969ecf0df8c4f2add782c20340a853426d133beb2e79b2`
+
+### P9 同一背景 daemon 的兩個獨立壓力窗
+
+kswapd-repeat 固定負載於 guest CPU 1，每窗前都核對 8192 頁全數駐留且為 inactive file。第一窗後讀回同一檔案，重新降溫，等待新一代提名。第二窗沿用相同水位算法，實際填充量依起始空閒頁數而定。每窗各自要求背景實收至少 1024 頁，直接回收為零，逐代實收和該窗掃描、實收、缺席頁數吻合。kswapd-pcp 另在 guest 寫入並讀回 percpu_pagelist_high_fraction=512，限制後續 PCP 高水位調整，既存快取仍可超過該水位。兩組都沒有改動宿主機參數。
+
+開發期前三次無法確立首窗基線，固定 CPU 後兩次第二窗基線失敗。在全區 MADV_COLD 後再對首頁呼叫一次，以促使本 CPU 處理待辦降級。隨後兩次完整測試分別遇到第二窗 cgroup 計數與讀回不符、第二窗實收僅 58 頁。這七次均不計通過。
+
+四對交錯測試中，兩組各有三次雙窗通過。預設組一個第二窗實收 58 頁，DMA32 空閒頁增加 4251，PCP 減少 4255。固定組一次首窗實收 976，PCP 減少 2697，次窗實收 5824，其中清單只覆蓋 4096，另有 54 次備援呼叫、1728 頁原生實收。PCP 的變動可解釋部分水位與實收差距，觀測點並非原子快照，也不能認定固定設定消除了低進展或證明先前各窗成因。另驗單次背景 daemon、暫停、原有 145 水位對照與小批次回歸。五組合成測試涵蓋逐窗門檻、事件順序、計數及設定讀回。
+
+整理模式判別後各追加一次。預設組兩窗為 1878、3456，均通過。固定組兩窗為 1878、5574，第二窗再次超過單票容量，整組未通過。
+
+- 映像 SHA-256 `8145774063d72761b638248587bec2bad686ee63088c1efb8b71bf0f8333e0a6`
+- kswapd-repeat 失敗序列 `c9339e32d42165e4d5e2f1141a223a94047615dddff3845c49b61232af8dd5ef`
+- kswapd-repeat 失敗序列 `8565bb275a94b525a4e7a0f6f4ce102cb45fb9484676005fb8f2c723c46ac9bc`
+- kswapd-repeat 失敗序列 `23b8d7a152d6f95bb82c1ef99a478a1e5602558e193290915a1e34572238441f`
+- kswapd-repeat 失敗序列 `4bf6a66e9bf0b73b837c315f1197b7ff99d11ded7a59c3764f9c3b7f6e9c2a74`
+- kswapd-repeat 失敗序列 `e18f18b07dd7e48b6088147d3b3e1379b800e91e5f86ff98e4f39e9428bb87a6`
+- kswapd-repeat 失敗序列 `463768f90a4aa2b759493f25a3450f3b18d5ec47b401070bd3a39b2fd9127b67`
+- kswapd-repeat 失敗序列 `37be5102db0002675339faf4800816e8eecae68a0e65a99bef31436ed6ba3248`
+- kswapd-daemon 符合序列 `f7bdb0201b802abe2df87116b251615b1b05a774a849ae863078c8b4f2b9d321`
+- kswapd-pcp 符合序列 `39cdff463d8aa22ef3df0ba5f15061e61d793792963507776755f78748b5e1d2`
+- kswapd-pcp 符合序列 `a7620a588a8b41141e4b1f5a579ca57bac324a0c20b200c4de5f8c040ff0539a`
+- kswapd-pcp 符合序列 `3b885a045db4fa34b5a4504c32416fe6dbae1e03fa9451fac261009d555e639f`
+- kswapd-pcp 失敗序列 `fb90887afb9d2201b1745586b80f41a1dacef5852602054d1800687176c1f989`
+- kswapd-repeat 符合序列 `ab297e079d5cfa35658424fb4763cb580dbc236b39ab1e271fdef6d6db307135`
+- kswapd-repeat 符合序列 `e9a3207266738e9bf1ab39dd0969d2b23b17e4720ab9bdbd19b3ebcdcf5a88c2`
+- kswapd-repeat 失敗序列 `f741cefc40f745746cd1358fd010f16035e94506153b8911f0fbf2915ef038fc`
+- kswapd-repeat 符合序列 `f6e21e242adadc9c52887c46772824b37fca706c73cd421ed5db335767566dca`
+- kswapd-stall 符合序列 `6ac475deae197b44759d321a5f309bf9a91669de6beaf6cfba481235b3ade61e`
+- kswapd-wide 符合序列 `024a0f8f9e72adc4f104a9cc99a7e54b2bad26ebfe7d7f0dc9bf34f32fb28628`
+- small 符合序列 `66ac09cc46e2d86db7671ab29cc6ba8a8fb8b880bcf891d19069c3d159d5aba8`
+- kswapd-pcp 失敗序列 `e4a7c99b7f462ca9b099d469a65f51fa1819090112cf9dbf7659b88b5f9eae83`
+- kswapd-repeat 符合序列 `39f2cd36e79eec8403a124bd89d6de98b34c6566bb5c2433ad5f259973b94412`

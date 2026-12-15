@@ -17,6 +17,13 @@ static void set_control(const char *path, const char *value)
 
 #include "pressure-zone.h"
 
+static int repeat_mode(const char *mode)
+{
+	if (!strcmp(mode, "kswapd-pcp"))
+		return 2;
+	return !strcmp(mode, "kswapd-repeat");
+}
+
 static int workload(const char *mode, int ready, int resume)
 {
 	const unsigned pages = 8192, len = pages * PAGE;
@@ -43,6 +50,13 @@ static int workload(const char *mode, int ready, int resume)
 	int fd = -1;
 
 	set_control(CG "cgroup.procs", "0");
+	if (repeat_mode(mode)) {
+		cpu_set_t mask;
+
+		CPU_ZERO(&mask);
+		CPU_SET(1, &mask);
+		check(!sched_setaffinity(0, sizeof(mask), &mask), "repeat cpu");
+	}
 	int disk = open("/dev/vdb", O_RDONLY);
 	unsigned char *data = mmap(NULL, len, PROT_READ, MAP_SHARED, disk, 0);
 	check(data != MAP_FAILED && !madvise(data, len, MADV_RANDOM), "map");
@@ -51,6 +65,8 @@ static int workload(const char *mode, int ready, int resume)
 			return 3;
 	check(!madvise(data, len, MADV_COLD), "cold");
 	check(resident(data, pages) == pages && counter(CG "memory.stat", "file") >= len, "file");
+	if (repeat_mode(mode))
+		return repeat_workload(data, ready, resume);
 	if (background) {
 		signal_fd(ready);
 		await_fd(resume);
@@ -281,8 +297,10 @@ int main(int argc, char **argv)
 	if (!strncmp(argv[1], "kswapd", 6)) {
 		if (!strcmp(argv[1], "kswapd-limit") || !strcmp(argv[1], "kswapd-cross"))
 			cross_pressure(ready[0], resume[1], !strcmp(argv[1], "kswapd-limit"));
-		else if (!strcmp(argv[1], "kswapd-daemon") || !strcmp(argv[1], "kswapd-stall"))
-			run_bg_policy(ready[0], resume[1], !strcmp(argv[1], "kswapd-stall"));
+		else if (!strcmp(argv[1], "kswapd-daemon") || !strcmp(argv[1], "kswapd-stall") ||
+			 repeat_mode(argv[1]))
+			run_bg_policy(ready[0], resume[1], !strcmp(argv[1], "kswapd-stall"),
+				      repeat_mode(argv[1]));
 		else
 			run_background(ready[0], resume[1], !strcmp(argv[1], "kswapd-wide") ? 145 : 130);
 		signal_fd(resume[1]);
