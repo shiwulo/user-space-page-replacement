@@ -6,8 +6,10 @@ umask 077
 (( UID != 0 && EUID == UID )) || { echo "run the controller as a non-root user" >&2; exit 2; }
 src=$(cd "$(dirname "$0")" && pwd)
 (( $# <= 1 )) || exit 2
+verify=--require-raw
 case "${1:-minute}" in
     minute) arg= ;;
+    strict) arg=; verify=--strict ;;
     quick) arg=quick ;;
     *) exit 2 ;;
 esac
@@ -43,7 +45,7 @@ timeout -k 5 245 python3 -B "$src/qemu_minute.py" "${QEMU:-qemu-system-x86_64}" 
     -append 'console=ttyS0 rdinit=/init loglevel=3 oops=panic panic=1' \
     </dev/null >serial.raw 2>qemu.err
 sha256sum serial.raw minute.log minute.perf minute-proof.jsonl >manifest.after
-python3 -B "$src/check_minute.py" --require-raw "${arg:-minute}" .
+python3 -B "$src/check_minute.py" "$verify" "${arg:-minute}" .
 if [[ -z $arg ]]; then
     python3 -B "$src/plot_minute.py" . >hot-pages.svg
 fi

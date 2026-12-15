@@ -89,7 +89,7 @@ def parse_windows(mode, guest, host):
     return results, int(end[1]), windows
 
 
-def read_verified(mode, run, require_raw=False):
+def read_verified(mode, run, require_raw=False, *, strict=False):
     attest(run, "manifest.before", ["bzImage", "initrd.gz", "host-vcpu-perf", "root/init",
                                     "root/bin/access-minute", "root/bin/busybox"])
     init = (run / "root/init").read_text("ascii").splitlines()
@@ -99,7 +99,8 @@ def read_verified(mode, run, require_raw=False):
         private_files(run)
         names.extend((PERF_FILE, PROOF_FILE))
     else:
-        require(not require_raw and not any((run / name).exists() for name in (PERF_FILE, PROOF_FILE)),
+        require(not (require_raw or strict) and
+                not any((run / name).exists() for name in (PERF_FILE, PROOF_FILE)),
                 "raw evidence required or inconsistent run format")
     attest(run, "manifest.after", names)
     command = "/bin/access-minute" + (" quick" if mode == "quick" else "")
@@ -108,7 +109,7 @@ def read_verified(mode, run, require_raw=False):
     guest = (run / "serial.raw").read_text("ascii", errors="replace")
     results, duration, windows = parse_windows(mode, guest, host)
     if raw:
-        count, edges, multiplexed = verify_raw(run, host)
+        count, edges, multiplexed = verify_raw(run, host, strict=strict)
         evidence = (f"evidence=raw source=host_tcg perf_clock=default_tsc samples={count} "
                     f"edge_samples={edges} multiplexed_windows={multiplexed}")
     else:
@@ -126,9 +127,12 @@ def coverage(windows, require_all=False):
             "hit_masks=" + ",".join(f"{m:04x}" for m in masks))
 
 
-def verify(mode, run, require_raw=False, require_all=False):
-    results, duration, windows, evidence = read_verified(mode, run, require_raw or require_all)
-    summary = coverage(windows, require_all)
+def verify(mode, run, require_raw=False, require_all=False, *, strict=False):
+    results, duration, windows, evidence = read_verified(
+        mode, run, require_raw or require_all, strict=strict)
+    summary = coverage(windows, require_all or strict)
+    if strict:
+        evidence += " strict=1 edge_test_hits=0"
     print(evidence)
     for group, when, n, checked, bins in results:
         print(f"group={group} switch_ns={when} samples={n} roundtrips={checked} "
@@ -143,10 +147,14 @@ if __name__ == "__main__":
     parser.add_argument("--require-raw", action="store_true")
     parser.add_argument("--require-all-hot", action="store_true",
                         help="require raw replay and all eight hot pages in each of nine windows")
+    parser.add_argument("--strict", action="store_true",
+                        help="require all hot pages and reject multiplexing or any test-page "
+                             "sample outside the inner clock bounds")
     parser.add_argument("mode", choices=("minute", "quick"))
     parser.add_argument("run", type=Path)
     args = parser.parse_args()
     try:
-        verify(args.mode, args.run, require_raw=args.require_raw, require_all=args.require_all_hot)
+        verify(args.mode, args.run, require_raw=args.require_raw,
+               require_all=args.require_all_hot, strict=args.strict)
     except (ValueError, OSError) as exc:
         sys.exit(f"minute verification failed: {exc}")

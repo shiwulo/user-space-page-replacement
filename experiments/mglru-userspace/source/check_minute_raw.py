@@ -125,7 +125,7 @@ def stamp(row, key):
     return value
 
 
-def replay_window(perf, row, window, context, previous, line):
+def replay_window(perf, row, window, context, previous, line, *, strict=False):
     tgid, base, cpus, frames, origin = context
     tid = cpus[0][1]
     require(snapshot(row["before"], tgid) == snapshot(row["after"], tgid) == (base, cpus),
@@ -136,6 +136,8 @@ def replay_window(perf, row, window, context, previous, line):
     require(re.fullmatch(r"[0-9a-f]{64}", row["counters"]), "bad counter bytes")
     loads, enabled_time, running_time, lost = struct.unpack("<QQQQ", bytes.fromhex(row["counters"]))
     require(loads and 0 < running_time <= enabled_time and not lost, "lost or inactive event")
+    if strict:
+        require(running_time == enabled_time, "multiplexed event")
     request, enabled, stopping = (stamp(row, k) for k in ("request_ns", "enabled_ns", "stopping_ns"))
     require(previous < request <= before <= enabled < stopping <= after,
             "invalid enable/disable boundaries")
@@ -158,7 +160,8 @@ def replay_window(perf, row, window, context, previous, line):
         relative = (when - start) & MASK
         require(prior <= relative <= end, "out-of-order or out-of-window sample")
         prior = relative
-        edges += not inner_lo <= relative <= inner_hi
+        edge = not inner_lo <= relative <= inner_hi
+        edges += edge
         nonzero += addr != 0
         gpa = addr - base
         if not (1 << 20) <= gpa < (2 << 30):
@@ -174,6 +177,10 @@ def replay_window(perf, row, window, context, previous, line):
         if len(pages) < 32:
             pages[pfn] = None
         if pfn in frames:
+            # Non-workload loads in the enable/disable margins cannot
+            # contribute to a hot-page hit, but still count as edges.
+            if strict:
+                require(not edge, "test page outside inner clock bounds")
             slot = frames.index(pfn)
             require(offset == 19 + 197 * slot + 17 * ((window - 1) // 3),
                     "unexpected workload byte")
@@ -192,7 +199,7 @@ def replay_window(perf, row, window, context, previous, line):
     return after, count, edges, running_time != enabled_time
 
 
-def verify_raw(run, host):
+def verify_raw(run, host, *, strict=False):
     """Call after the normal minute verifier has validated the guest and clock grid."""
     private_files(run)
     lines = host.splitlines()
@@ -218,7 +225,7 @@ def verify_raw(run, host):
                 row = read_line(proof, "header attr counters clock sha256 before after lookups audit_sha256 "
                                 "result request_ns enabled_ns stopping_ns")
                 previous, count, outside, mux = replay_window(
-                    perf, row, i, context, previous, lines[2 * i])
+                    perf, row, i, context, previous, lines[2 * i], strict=strict)
                 total += count
                 edges += outside
                 multiplexed += mux

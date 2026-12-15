@@ -124,6 +124,53 @@ class ReplayTest(unittest.TestCase):
                        b"%x" % BASE, b"%d" % TID, b"%d" % TGID):
             self.assertNotIn(secret, public)
 
+    def strict_recording(self):
+        # Move the first workload sample onto the inclusive inner bound.
+        # Leave one unrelated sample at the far edge of every window.
+        rows = [json.loads(r) for r in self.rows.splitlines()]
+        raw = bytearray(self.raw)
+        for i, row in enumerate(rows[1:]):
+            lo, hi = (row["clock"][j] for j in (1, 3))
+            struct.pack_into("<Q", raw, i * WIDTH + 16, (lo["tsc"] // 2 + lo["time_zero"]) & MASK)
+            struct.pack_into("<Q", raw, (i+1) * WIDTH - 16,
+                             (hi["tsc"] // 2 + hi["time_zero"]) & MASK)
+            row["sha256"] = sha256(raw[i*WIDTH:(i+1)*WIDTH]).hexdigest()
+        Path(PERF_FILE).write_bytes(raw)
+        self.replace(rows)
+        return rows
+
+    def test_strict_allows_only_unrelated_edge_samples(self):
+        self.replay()
+        # The original fixture hits all eight pages but uses the enable
+        # margin for its first hit in each window.
+        with self.assertRaisesRegex(ValueError, "window 1.*outside inner clock"):
+            verify("quick", Path.cwd(), strict=True)
+        self.strict_recording()
+        self.replay()
+        with redirect_stdout(StringIO()) as summary:
+            verify("quick", Path.cwd(), strict=True)
+        self.assertIn("edge_samples=9 multiplexed_windows=0 strict=1 edge_test_hits=0",
+                      summary.getvalue())
+
+    def test_strict_rejects_late_target(self):
+        rows = self.strict_recording()
+        # Set the last inner clock mark of window 6 immediately before
+        # its eighth hit. Keep the records ordered and inside outer bounds.
+        row = rows[6]
+        row["clock"][2]["tsc"] = row["clock"][1]["tsc"] + 10
+        self.replace(rows)
+        self.replay()
+        with self.assertRaisesRegex(ValueError, "window 6.*outside inner clock"):
+            verify("quick", Path.cwd(), strict=True)
+
+    def test_strict_rejects_multiplexed_window(self):
+        rows = self.strict_recording()
+        rows[9]["counters"] = struct.pack("<QQQQ", 200000, 30, 29, 0).hex()
+        self.replace(rows)
+        self.assertIn("multiplexed_windows=1", self.replay())
+        with self.assertRaisesRegex(ValueError, "window 9.*multiplexed event"):
+            verify("quick", Path.cwd(), strict=True)
+
     def test_minute_plot(self):
         self.replay()
         with self.assertRaisesRegex(ValueError, "launch mode"):
@@ -218,6 +265,8 @@ class ReplayTest(unittest.TestCase):
         self.assertIn("evidence=aggregate_only", summary.getvalue())
         with self.assertRaises(ValueError):
             verify("quick", Path.cwd(), require_raw=True)
+        with self.assertRaises(ValueError):
+            verify("quick", Path.cwd(), strict=True)
 
 
 class WireTest(unittest.TestCase):
