@@ -2666,3 +2666,17 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - qd-proactive-recreate0 符合序列 `7159231f5d9640eda87a4e198fa9880ab0df017dbfa92d81672518dbebf5d439`
 - qd-proactive-replace1 符合序列 `10a2c04c44ff0e4d52c424441ebb2dd9efd1541b47190ca48974aa913346aa7c`
 - qd-proactive-survive0 符合序列 `c897b8166a39b7a9e266966fac2d961b5bb28a7031b0758e5512c9c6d37f20fe`
+
+### 256–257　只替換一側 daemon
+
+新組已有第三段負載時，兩張舊票佔用名額，額外綁定回 EBUSY。只停止離線組的 daemon，舊票四類共 6144 頁未取。新 daemon 在同名群組取得第一張票，再次額外綁定仍為 EBUSY。先讓新組用 75% 策略，再讓存續組使用原第二代半額票，各寫一次 2 MiB 的 memory.reclaim。兩個方向各兩次，五個世代的序號範圍互斥，新票晚於四張舊票，三個 worker 資料均正確。
+
+四窗各由新組送出匿名 169、實收檔案 512、降級活躍匿名 1401 頁。存續組各自為 180、532、894 頁。逐次核對未施壓組不變。這些寫入由控制程序循序觸發，未涵蓋同層兩組的 memory.max 直接壓力。
+
+- 256 映像 SHA-256 `79bd05b2fb7891b9b0d80c33c0780e9f13d97e704a7945425287278e8cea23de`
+- qd-proactive-rolling0 符合序列 `d46862d205ce1d3383bac00e81b058ddd43edd8741b4913b869d66de2ed39067`
+- qd-proactive-rolling1 符合序列 `0c93109b9bbee3e4cf9f341bdc1ed5d2896b8d3f0c21babae8a730bae527bc7c`
+
+- 257 映像 SHA-256 `79bd05b2fb7891b9b0d80c33c0780e9f13d97e704a7945425287278e8cea23de`
+- qd-proactive-rolling0 符合序列 `67b592182f64aa06fba53cb959bf6ec35153eb12a658b4cf0372443d44a1626a`
+- qd-proactive-rolling1 符合序列 `7b66af3ef76390de12cde751df4cadbd849a0d25420807d8e88b48b4bc2c6155`

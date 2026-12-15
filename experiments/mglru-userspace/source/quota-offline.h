@@ -109,6 +109,71 @@ static int scope_survive(int ctl, int cg[2], struct dual_worker w[2], unsigned g
 	return 0;
 }
 
+/* Replace just one daemon. The sibling keeps its second ticket while the
+ * new daemon serves its first. Both must be live at the first write.
+ */
+static int scope_rolling(int ctl, int cg[2], struct dual_worker w[2], unsigned gone,
+			 pid_t daemon[2], struct scope_point p[3], struct dual_worker old_worker,
+			 unsigned long long old, unsigned long long fresh)
+{
+	unsigned live = 1 - gone;
+	struct scope_write results[2];
+	uint64_t start = stamp_ns();
+	int replacement = open(scope_group[gone], O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+
+	check(replacement >= 0 && scope_bind(ctl, replacement, UP_PRE_BIND_SCOPE) == -1 &&
+	      errno == EBUSY, "both slots occupied");
+	check(!kill(daemon[gone], SIGTERM), "old stop only");
+	printf("MIX_ROLL removed=%u old=%llu fresh=%llu busy=1\n", gone, old, fresh);
+	report_quota(daemon[gone], value(gone ? SCOPE_B "memory.current" : CG "memory.current"),
+		     pair_logs[gone]);
+	check(!unlink(pair_logs[gone]), "rotate old log");
+	daemon[gone] = launch_at("proactive-aa-75", 1, 0, pair_logs[gone], scope_group[gone], "--scope");
+	while (!ticket_staged(gone, 1)) {
+		check(stamp_ns() - start < UINT64_C(500000000), "first replacement generation");
+		usleep(2000);
+	}
+	check(scope_bind(ctl, replacement, UP_PRE_BIND_SCOPE) == -1 && errno == EBUSY &&
+	      !close(replacement), "replacement and survivor staged");
+	scope_sample(&p[0], w);
+	for (unsigned i = 0; i < 2; i++) {
+		unsigned side = i ? live : gone;
+
+		check(ticket_staged(side, 1) == (i ? 2U : 1U), "writer generation");
+		results[i] = scope_send(side);
+		wait_idle();
+		scope_sample(&p[i+1], w);
+		scope_unchanged(&p[i].side[1-side], &p[i+1].side[1-side]);
+	}
+	for (unsigned i = 0; i < 2; i++)
+		check(!kill(daemon[i], SIGTERM), "rolling stop");
+	scope_report(0, &p[0]);
+	for (unsigned i = 0; i < 2; i++) {
+		unsigned side = i ? live : gone;
+
+		printf("MIX_SCOPE_WRITE side=%u bytes=2097152 swappiness=100 written=%zd "
+		       "errno=%d elapsed_ns=%llu\n", side, results[i].n, results[i].error,
+		       (unsigned long long)results[i].ns);
+		scope_report(i+1, &p[i+1]);
+		scope_changes(&p[i], &p[i+1], side);
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		printf("MIX_SCOPE_LOG side=%u\n", i);
+		report_quota(daemon[i], value(i ? SCOPE_B "memory.current" : CG "memory.current"), pair_logs[i]);
+		check(!close(cg[i]), "rolling fd close");
+	}
+	signal_fd(old_worker.resume);
+	check(join(old_worker.pid), "rolling original");
+	puts("MIX_ORIGINAL data_ok=1");
+	for (unsigned i = 0; i < 2; i++) {
+		signal_fd(w[i].resume);
+		check(join(w[i].pid), "rolling read");
+		printf("MIX_SCOPE_READ side=%u data_ok=1\n", i);
+	}
+	check(!close(ctl) && !rmdir(SCOPE_B), "rolling cleanup");
+	return 0;
+}
+
 /* A third disk range isolates the new workload. RECREATE and REPLACE retain
  * old tickets during native reclaim. REBIND explicitly binds a new daemon.
  */
@@ -129,6 +194,8 @@ static int scope_recreate(int ctl, int disk, int cg[2], struct dual_worker w[2],
 	      !stat(scope_group[gone], &fresh) && old.st_ino != fresh.st_ino, "replacement identity");
 	dual_start_at(&w[gone], gone, 2, disk, gone ? SCOPE_B "cgroup.procs" : CG "cgroup.procs");
 	scope_ready(gone);
+	if (mode == SCOPE_ROLLING)
+		return scope_rolling(ctl, cg, w, gone, daemon, p, old_worker, old.st_ino, fresh.st_ino);
 	if (mode == SCOPE_REBIND) {
 		for (unsigned i = 0; i < 2; i++)
 			check(!kill(daemon[i], SIGTERM), "old stop before rebind");

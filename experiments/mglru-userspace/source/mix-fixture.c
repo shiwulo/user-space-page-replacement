@@ -388,6 +388,8 @@ int main(int argc, char **argv)
 	int disk = open("/dev/vdb", O_RDONLY | O_CLOEXEC);
 	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-replace0") || !strcmp(argv[1], "qd-proactive-replace1")))
 		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', SCOPE_REPLACE);
+	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-rolling0") || !strcmp(argv[1], "qd-proactive-rolling1")))
+		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', SCOPE_ROLLING);
 	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-rebind0") || !strcmp(argv[1], "qd-proactive-rebind1")))
 		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', SCOPE_REBIND);
 	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-recreate0") || !strcmp(argv[1], "qd-proactive-recreate1")))
