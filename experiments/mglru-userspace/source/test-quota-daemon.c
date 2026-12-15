@@ -46,6 +46,14 @@ static void file_sample(enum policy policy, unsigned gen)
 		assert(r.file[b] == (policy == BG_SPAN_CAP && b > 512 ? 0 : b));
 	for (unsigned i = 0; i < 3; i++)
 		assert(!(span ? buf.span.reserved[i] : buf.files.reserved[i]));
+	if (policy == BG_SPAN_FIRST || policy == BG_SPAN_LAST) {
+		uint64_t ids[UP_SPAN_WINDOWS][512] = {};
+		for (unsigned w = 0; w < r.offers; w++)
+			for (unsigned j = 0; j < q[w].count; j++)
+				ids[w][j] = 512*w+j;
+		assert(!log_offsets(q, &r, gen, ids));
+		capacity--;
+	}
 	staged(gen, q, r, policy);
 	z->file.selected = capacity;
 	if (gen == 2) {

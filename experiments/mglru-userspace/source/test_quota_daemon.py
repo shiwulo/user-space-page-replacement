@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 import unittest
 
-from check_quota_daemon import SPAN, POLICIES, PLANS, WIDE, TRI, verify_text
+from check_quota_daemon import KEEP, SPAN, POLICIES, PLANS, WIDE, TRI, verify_text
 
 
 class TestQuotaDaemon(unittest.TestCase):
@@ -81,6 +81,22 @@ class TestQuotaDaemon(unittest.TestCase):
                             "-I", str(root / "include"), "-idirafter", str(root / "../../../include/uapi"), str(root / "test-quota-daemon.c"),
                             "-o", str(exe)], check=True)
             cls.logs = {p: subprocess.check_output([exe, p], text=True) for p in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",)}
+
+    def test_offsets(self):
+        for policy in KEEP:
+            log = self.logs[policy]
+            records = verify_text(log, policy)
+            for r, n in zip(records, [2561, 2893, 3071, 3072]):
+                self.assertEqual(r["offsets"], list(range(n)))
+                self.assertEqual(r["file"]["selected"], n-1)
+            for old, new in (("ids=0,1,", "ids=1,1,"), ("start=32", "start=33"),
+                             ("ids=0,1,", "ids=1,"), ("seq=6 ", "seq=7 ")):
+                self.assertIn(old, log)
+                with self.assertRaises(ValueError):
+                    verify_text(log.replace(old, new, 1), policy)
+            other = KEEP[1] if policy == KEEP[0] else KEEP[0]
+            with self.assertRaises(ValueError):
+                verify_text(log.replace(policy, other), other)
 
     def test_partial_file(self):
         for policy, taken in zip(SPAN, (2049, 1025, 513)):

@@ -39,6 +39,11 @@ static pid_t launch_at(const char *policy, int single, int nid, const char *path
 	check(daemon >= 0, "start daemon");
 	if (!daemon) {
 		check(dup2(log, STDOUT_FILENO) == STDOUT_FILENO, "daemon output");
+		if (!strcmp(policy, "bg-span-first") || !strcmp(policy, "bg-span-last")) {
+			execl("/bin/upager-quota", "upager-quota", "--cgroup", group, "--policy", policy,
+			      "--mapping", "/dev/vdb", "--single-wave", NULL);
+			_exit(127);
+		}
 		if (nid >= 0) {
 			execl("/bin/upager-quota", "upager-quota", "--cgroup", group,
 			      "--policy", policy, selector, nid ? "1" : "0", "--single-wave", NULL);

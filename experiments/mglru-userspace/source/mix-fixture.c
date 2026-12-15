@@ -255,6 +255,19 @@ static void wait_idle(void)
 #include "quota-scope.h"
 #include "quota-deep-guard.h"
 
+static void file_presence(unsigned char *file, unsigned point)
+{
+	unsigned char vec[PAGES];
+
+	check(!mincore(file, LEN, vec), "file presence");
+	for (unsigned i = 0; i < PAGES; i += 512) {
+		printf("MIX_RESIDENT point=%u base=%u bits=", point, i);
+		for (unsigned j = 0; j < 512; j++)
+			putchar('0' + (vec[i + j] & 1));
+		putchar('\n');
+	}
+}
+
 int main(int argc, char **argv)
 {
 	int ready[2], resume[2];
@@ -279,12 +292,15 @@ int main(int argc, char **argv)
 	int stop = argc == 2 && !strcmp(argv[1], "kswapd-bg-stop");
 	int trim = argc == 2 && !strcmp(argv[1], "kswapd-bg-trim");
 	int file_only = argc == 2 && !strcmp(argv[1], "kswapd-bg-file");
-	const char *span = argc == 2 && (!strcmp(argv[1], "kswapd-bg-span") ||
+	int positions = argc == 2 && (!strcmp(argv[1], "kswapd-bg-span-first") ||
+					  !strcmp(argv[1], "kswapd-bg-span-last"));
+	const char *span = argc == 2 && (positions || !strcmp(argv[1], "kswapd-bg-span") ||
 		!strcmp(argv[1], "kswapd-bg-span-half") || !strcmp(argv[1], "kswapd-bg-span-cap")) ?
 		argv[1] + 7 : NULL;
 	int fixed = span || file_only || trim || (argc == 2 && !strcmp(argv[1], "kswapd-bg-trim-guard"));
 	int carry = fixed || (argc == 2 && !strcmp(argv[1], "kswapd-bg-continue"));
-	int endguard = argc == 2 && !strcmp(argv[1], "kswapd-bg-endguard");
+	int offsetguard = argc == 2 && !strcmp(argv[1], "kswapd-bg-offsetguard");
+	int endguard = offsetguard || (argc == 2 && !strcmp(argv[1], "kswapd-bg-endguard"));
 	int compact = endguard || carry || (argc == 2 && !strcmp(argv[1], "kswapd-bg-compact"));
 	refresh_bg = argc == 2 && !strcmp(argv[1], "kswapd-bg-refresh");
 	int alt = refresh_bg || compact || (argc == 2 && !strcmp(argv[1], "kswapd-bg-alt"));
@@ -496,8 +512,10 @@ int main(int argc, char **argv)
 		if (compact) {
 			check(ioctl(ctl, UP_PRE_BIND_BG_ALT, &cg) == -1 && errno == EAGAIN,
 			      "large ticket unexpectedly available");
+			if (positions)
+				file_presence(file, 0);
 			if (endguard)
-				span_guards(ctl, cg, z.fi / PAGE);
+				span_guards(ctl, cg, z.fi / PAGE, offsetguard ? disk : -1);
 			check(!unlink("/quota.log"), "clear retired log");
 			pid_t follow = start_quota(span ? span : file_only ? "bg-file" : trim ? "bg-trim" : carry ? "bg-compact-stop" : "bg-compact", 1);
 
@@ -510,6 +528,8 @@ int main(int argc, char **argv)
 			wait_idle();
 			struct state end = snapshot("compact", pm, anon, file);
 
+			if (positions)
+				file_presence(file, 1);
 			if (carry)
 				check(end.bg > z.bg && end.disk < z.disk && end.in == z.in &&
 				      end.present + end.swapped == anon_pages, "compact pressure");

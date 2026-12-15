@@ -2034,3 +2034,31 @@ bg-refresh 沿用命令 44。當上一次回收退役時 IF 剩餘少於 IA，da
 - kswapd-bg-endguard 符合序列 `61d1db494473ba822a48dca550208244476f89541ad670a6b5205ffc807a4d3e`
 - kswapd-bg-file 失敗序列 `1aeea631b05add6a2258e0d84e9b8c71f261a0e144181294557be27f7717d9b9`
 - kswapd-bg-span-cap 符合序列 `12f1892be91d883afcd50814432c321988a4b914650ba90231aef20ac2548feb`
+
+### P9 由 daemon 指定留下的單頁（189–191）
+
+只對純檔案票開啟既有 UP_PRE_INDICES。daemon 以可讀的映射 fd 在提交前每次查最多 64 個檔案頁偏移。按清單順序保留第一頁或最後一頁，提交其餘遮罩。guest 在第二波前後分別輸出全部 8192 頁的 mincore 向量。回放要求候選無重複、原先都駐留、所選全部消費並實收、留下的頁仍在且沒有其他駐留差異。
+
+189 首頁組準備時提前回收，末頁組符合。190 六次交錯五次整窗符合，一次觸發前回收。191 四次全部符合。另有兩次 fd 對照通過，末窗最後一頁只回一筆且尾部清零，超出範圍、錯序號、無效 fd、不同映射與提交後查詢均被拒絕。C11 與 Python 另驗短窗長度、偏移缺漏、重複、分段順序及互換策略標記。
+
+[配對檢查](../source/check_keep_pair.py)依序接收首頁組與末頁組兩份原始序列，先各自完整回放，再要求兩次施壓前的駐留向量與有序候選完全相同。以相鄰兩次預排為一對，190 的三對中第一對符合，第二對缺有效窗，第三對初始工作集不同。191 兩對均符合。三對各有 2893 個候選，兩端分別為檔案頁偏移 3609 和 6434，兩側各實收 2892 頁。交換保留策略後，末端駐留差異精確限於這兩個位置。這項結果只對應第二波的檔案集合，仍有原生匿名實收，無法推論其他入口、跨輪同一 folio 或效能。
+
+- 189 映像 SHA-256 `717de5b9195f35e215ca6cf00717ef8e38011ee7f2b77c04b3500b040d7ca4fb`
+- kswapd-bg-span-first 失敗序列 `8d1af22a9ad0adbb184671c4e5715183f37394d8b108193a6c71f3895e90e835`
+- kswapd-bg-span-last 符合序列 `27b3f033421db4a1df2b30d61c219f1d7536285959a2e311527e1b7df148a6e4`
+
+- 190 映像 SHA-256 `717de5b9195f35e215ca6cf00717ef8e38011ee7f2b77c04b3500b040d7ca4fb`
+- kswapd-bg-span-first 失敗序列 `369b582aec926ced487ae2d60484a1c6e50a7faaace3e2b478723cf70e7e4954`
+- kswapd-bg-span-first 符合序列 `5b011776c87cb0b8604e2b6c4fd6855e1855d07a8ba7754603ad44ebdc98c0ee`
+- kswapd-bg-span-first 符合序列 `38df00258153e3619bda3a76dfe575b4f66ece73b69879cc07d6fdbefd649a84`
+- kswapd-bg-span-last 符合序列 `3018c3329d81b744a7ffdc59eaf9015160915334e48d4ee7fd5037f25faaa9e7`
+- kswapd-bg-span-last 符合序列 `9cc2e7f6a70accfe170c57275f775290fddf24b8e32d15b1cb5b4fa3589afb33`
+- kswapd-bg-span-last 符合序列 `36ee2353aeb57201ea6449dcfefcb0f522e38c3c349ec31ea5e0daa09ea47d63`
+
+- 191 映像 SHA-256 `717de5b9195f35e215ca6cf00717ef8e38011ee7f2b77c04b3500b040d7ca4fb`
+- kswapd-bg-offsetguard 符合序列 `7601bd0b0c6a27f11eb3e01d89486f5602659687a11e0c30012d79a7b504b3eb`
+- kswapd-bg-offsetguard 符合序列 `232f7fd8e16d3a0634b90c406f9ebe531b2aa724406253ada8e0c2309a3f9037`
+- kswapd-bg-span-first 符合序列 `9d0847099fad1284c4fe81f852720f668d8673721fd9d982bbb5e58db6cee35d`
+- kswapd-bg-span-first 符合序列 `57546b454bf02066b0a712cc0dffc5fa14c32926b328b876020917b97b73298d`
+- kswapd-bg-span-last 符合序列 `4f77e56877264a333b58e30ee1220df8e29084f7f7cb3c68b17d26baff1bc955`
+- kswapd-bg-span-last 符合序列 `de424f787da6ac53d74fd5eb841802bf628a85124ec6b753677e41bfa48fe48b`

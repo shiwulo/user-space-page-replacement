@@ -1,11 +1,22 @@
 """Attribute one global reclaim wave to the target and its single working ticket."""
 from check_mix import PAGE, STATE, VM, tagged
-from check_quota_daemon import verify_daemon
+from check_quota_daemon import KEEP, verify_daemon
 from check_repeat import check, fields
+
+
+def resident(take, point):
+    pages = set()
+    for base in range(0, 8192, 512):
+        prefix = f"MIX_RESIDENT point={point} base={base} bits="
+        bits = take(prefix)[len(prefix):]
+        check(len(bits) == 512 and set(bits) <= {"0", "1"}, "bitmap")
+        pages.update(base+i for i, bit in enumerate(bits) if bit == "1")
+    return pages
 
 
 def verify_bg(take, suite):
     from check_refresh import NAMES, account, read_wave
+    keep = suite[7:] in KEEP
     span = suite.startswith("kswapd-bg-span")
     files = span or suite == "kswapd-bg-file"
     trim = files or suite == "kswapd-bg-trim"
@@ -15,7 +26,7 @@ def verify_bg(take, suite):
     _, a, v0, w, c, vm, cg = read_wave(take, 1, refresh=False)
     check(not any(cg[0].values()), cg)
     carry = guard or trim or suite == "kswapd-bg-continue"
-    compact = carry or suite in ("kswapd-bg-compact", "kswapd-bg-endguard")
+    compact = carry or suite in ("kswapd-bg-compact", "kswapd-bg-endguard", "kswapd-bg-offsetguard")
     alt = compact or suite == "kswapd-bg-alt"
     reserve = alt or suite == "kswapd-bg-reserve"
     stop = reserve or suite == "kswapd-bg-stop"
@@ -30,10 +41,14 @@ def verify_bg(take, suite):
     z = tagged(take, "MIX_STATE phase=after", STATE)
     v = tagged(take, "MIX_VM phase=after", VM)
     if compact:
-        if suite == "kswapd-bg-endguard":
+        if suite == "kswapd-bg-offsetguard":
+            check(take("MIX_INDEX ") == "MIX_INDEX last=1 bad_fd=1 wrong_mapping=1 stale=2 past=1", suite)
+        if suite in ("kswapd-bg-endguard", "kswapd-bg-offsetguard"):
             n = z["inactive_file"] // PAGE - 2560
             check(0 < n < 512 and take("MIX_SPAN ") ==
                   f"MIX_SPAN final={n} index={n-1} queued=1", suite)
+        if keep:
+            before = resident(take, 0)
         check(take("MIX_COMPACT ") == "MIX_COMPACT large_errno=11", suite)
         if carry:
             _, _, _, w2, c2, sys2, cg2 = read_wave(take, 2, previous=(z, v), refresh=False)
@@ -46,6 +61,8 @@ def verify_bg(take, suite):
             available = z["inactive_file"] // PAGE
             check(2560 < available < 3072, z)
             expected[1] = (available+1)//2 if suite.endswith("-half") else available
+            if keep:
+                expected[1] -= 1
             check(fresh[1]["file"]["selected"] == expected[1], suite)
         for t in fresh[:1] if carry else fresh:
             check(not t["count"] and not t["tail"]["calls"] and
@@ -53,6 +70,15 @@ def verify_bg(take, suite):
         check(fields(take("MIX_EXIT "), "current")["current"] > 0, suite)
         final = tagged(take, "MIX_STATE phase=compact", STATE)
         vm2 = tagged(take, "MIX_VM phase=compact", VM)
+        if keep:
+            after = resident(take, 1)
+            ids = fresh[1]["offsets"]
+            saved = ids[0 if suite.endswith("-first") else -1]
+            check(len(before) == z["resident"] and len(after) == final["resident"], suite)
+            check(all(set(u["offsets"]) <= before for u in fresh), suite)
+            check(after == (before - set(ids)) | {saved} and final["inactive_file"] == PAGE, saved)
+            check(fresh[1]["file"]["queued"] == 0 and not fresh[1]["stop"]["reason"], suite)
+            print("kept offset", saved, "first", ids[0], "last", ids[-1], "removed", len(before-after))
         if carry:
             t = fresh[1]
             taken = account("compact second", z, v, final, vm2, w2, c2, t)

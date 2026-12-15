@@ -787,6 +787,8 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 	struct up_pre_stats stats;
 	bool notify = false, complete;
 
+	if (cmd == UP_PRE_INDICES && t->quota && t->quota->file_only)
+		return ub_indices(t, (void __user *)arg);
 	if (cmd == UP_PRE_BG_STOP)
 		return ub_bg_read_stop(t, arg);
 

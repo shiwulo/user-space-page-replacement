@@ -281,7 +281,7 @@ static void file_guards(int ctl, int cg)
 _Static_assert(sizeof(struct up_bg_span_reply) == 4536, "span layout");
 _Static_assert(_IOC_NR(UP_PRE_BIND_BG_SPAN) == 48, "span command");
 
-static void span_guards(int ctl, int cg, unsigned expected)
+static void span_guards(int ctl, int cg, unsigned expected, int disk)
 {
 	struct up_batch_offer offers[UP_SPAN_WINDOWS];
 	struct up_bg_span_reply q = {};
@@ -302,6 +302,27 @@ static void span_guards(int ctl, int cg, unsigned expected)
 	unsigned n = offers[5].count;
 	uint64_t last = UINT64_C(1) << ((n - 1) % 64);
 
+	struct up_pre_indices ix = { .fd = disk, .window = 5, .seq = offers[5].seq, .start = n };
+
+	if (disk >= 0) {
+		int other = open("/bin/busybox", O_RDONLY | O_CLOEXEC);
+		check(other >= 0, "alternate mapping");
+		check(ioctl(fd, UP_PRE_INDICES, &ix) == -1 && errno == EINVAL, "past index");
+		ix.start--;
+		ix.seq--;
+		check(ioctl(fd, UP_PRE_INDICES, &ix) == -1 && errno == ESTALE, "wrong sequence");
+		ix.seq++;
+		ix.fd = UINT32_MAX;
+		check(ioctl(fd, UP_PRE_INDICES, &ix) == -1 && errno == EBADF, "bad mapping fd");
+		ix.fd = other;
+		check(ioctl(fd, UP_PRE_INDICES, &ix) == -1 && errno == EXDEV, "unrelated mapping");
+		check(!close(other), "close other");
+		ix.fd = disk;
+		check(!ioctl(fd, UP_PRE_INDICES, &ix) && ix.count == 1 && ix.index[0] < PAGES,
+		      "last mapping index");
+		for (unsigned i = 1; i < 64; i++)
+			check(!ix.index[i], "index padding");
+	}
 	q.file[1] = 1;
 	deep_rejected(fd, &q, sizeof(q), EINVAL, "empty span");
 	q.masks[5].mask[n / 64] = UINT64_C(1) << (n % 64);
@@ -315,6 +336,10 @@ static void span_guards(int ctl, int cg, unsigned expected)
 	deep_rejected(fd, &q, sizeof(q), EINVAL, "span sum");
 	q.file[2048] = 0;
 	check(write(fd, &q, sizeof(q)) == sizeof(q), "last available bit");
+	if (disk >= 0) {
+		check(ioctl(fd, UP_PRE_INDICES, &ix) == -1 && errno == ESTALE, "committed index");
+		puts("MIX_INDEX last=1 bad_fd=1 wrong_mapping=1 stale=2 past=1");
+	}
 	deep_rejected(fd, &q, sizeof(q), ESTALE, "repeat span");
 	check(!ioctl(fd, UP_PRE_TAIL_RETIRE, &a) && !ioctl(fd, UP_PRE_TAIL_RETIRE, &b) &&
 	      !memcmp(&a, &b, sizeof(a)) && !ioctl(fd, UP_PRE_BG_STOP, &stop) &&

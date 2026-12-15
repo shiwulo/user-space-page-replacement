@@ -7,7 +7,8 @@ from check_mix import CLASS
 from check_quota import ROW, NAMES, split
 from check_repeat import fields, check
 
-SPAN = ("bg-span", "bg-span-half", "bg-span-cap")
+KEEP = ("bg-span-first", "bg-span-last")
+SPAN = ("bg-span", "bg-span-half", "bg-span-cap") + KEEP
 POLICIES = ("anon", "file", "balanced")
 PLANS = ("plan-file", "plan-anon", "plan-balanced", "plan-only")
 WIDE = ("wide-anon", "wide-file", "wide-balanced")
@@ -89,13 +90,18 @@ def cold_mask(flags, seq, start=0, limit=384):
     return "".join(f"{mask >> i & U64:016x}" for i in range(0, 512, 64))
 
 
-def pick(line, gen, name, window=None, limit=384, size=512):
+def pick(line, gen, name, window=None, limit=384, size=512, omit=None):
     extra = "" if window is None else f" window={window}"
     alphabet = "014589cd" if name == "anon" else "2367abef" if name == "active_anon" else "23" if name == "active" else "01"
     m = re.fullmatch(rf"QD_PICK gen={gen} name={name}{extra} seq={UINT} flags=([{alphabet}]{{{size}}}) "
                      r"mask=([0-9a-f]{128})", line)
     start = 64 if name.startswith("active") and window == 0 else 0
-    check(m and 0 < int(m[1]) <= U64 and m[3] == cold_mask(m[2], int(m[1]), start, limit), line)
+    check(m and 0 < int(m[1]) <= U64, line)
+    if omit is None:
+        check(m[3] == cold_mask(m[2], int(m[1]), start, limit), line)
+    else:
+        bits = ((1 << size) - 1) ^ (1 << omit)
+        check(m[3] == "".join(f"{bits >> i & U64:016x}" for i in range(0, 512, 64)), line)
     mask = sum(int(m[3][j:j+16], 16) << (4*j) for j in range(0, 128, 16))
     return int(m[1]), [int(f, 16) for i, f in enumerate(m[2]) if mask >> i & 1]
 
@@ -168,7 +174,15 @@ def verify_daemon(take, policy, stop=False, refresh=False):
             check(not refresh or retries == end["retries"], end)
             return result
         gen = len(result) + 1
+        indices = []
+        if policy in KEEP:
+            while line.startswith("QD_INDEX "):
+                item = re.fullmatch(rf"QD_INDEX gen={gen} seq={UINT} start={UINT} ids=([0-9]+(?:,[0-9]+){{0,31}})", line)
+                check(item and len(indices) < 96, "file offsets")
+                indices.append((int(item[1]), int(item[2]), list(map(int, item[3].split(",")))))
+                line = take("QD_")
         selected = []
+        sizes = []
         if span:
             capacity = 0
         offered = ("file",) if files else names
@@ -183,7 +197,15 @@ def verify_daemon(take, policy, stop=False, refresh=False):
                     check(1 <= size <= 512, "partial last window")
                 limit = (size+1)//2 if policy == "bg-span-half" else size
                 capacity += limit
-            seq, flags = pick(line, gen, name, slot % width if width > 1 else None, limit, size)
+            sizes.append(size)
+            omit = None
+            if policy == KEEP[0] and slot == 0:
+                omit = 0
+            if policy == KEEP[1] and slot == width - 1:
+                omit = size - 1
+            if omit is not None:
+                capacity -= 1
+            seq, flags = pick(line, gen, name, slot % width if width > 1 else None, limit, size, omit)
             if slot == 0:
                 a = seq
                 check(not result or (result[-1]["first_seq"] + len(offered) * width <= a and
@@ -207,6 +229,16 @@ def verify_daemon(take, policy, stop=False, refresh=False):
         check(m and int(m[2]) <= 2000 and int(m[3]) <= 64, line)
         entry = dict(gen=gen, reason=m[1], waits=int(m[2]), count=int(m[3]), overflow=0,
                      first_seq=first, seq_anon=a, seq_file=f, anon_fifo=selected, rows=[], aging=[], aging_anon=[], pageout=0)
+        if policy in KEEP:
+            entry["offsets"] = []
+            for win, size in enumerate(sizes):
+                for start in range(0, size, 32):
+                    check(indices, "missing indices")
+                    seq, j, ids = indices.pop(0)
+                    check((seq, j, len(ids)) == (first+win, start, min(32, size-start)), "offset span")
+                    entry["offsets"].extend(ids)
+            check(not indices and len(set(entry["offsets"])) == capacity + 1 and
+                  max(entry["offsets"]) <= U64, "offset identity")
         if refresh:
             entry["retry"] = retry
         totals = {k: dict(taken=0, isolated=0, reclaimed=0) for k in names}

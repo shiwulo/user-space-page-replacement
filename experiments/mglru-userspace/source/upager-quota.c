@@ -18,12 +18,12 @@
 enum policy {
 	ANON, FILE_FIRST, BALANCED, PLAN_ANON, PLAN_FILE, PLAN_BALANCED, PLAN_ONLY,
 	WIDE_ANON, WIDE_FILE, WIDE_BALANCED, TRI_FULL, TRI_HALF, TRI_EARLY, TRI_LIGHT, TRI_TRIM, TRI_SLIM,
-	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, BG_WIDE, PROACTIVE_HALF, BG_DEEP, PROACTIVE_AA_FULL, PROACTIVE_AA_75, BG_RESERVE, BG_ALT, BG_COMPACT, BG_TRIM, BG_FILE, BG_SPAN, BG_SPAN_HALF, BG_SPAN_CAP, POLICY_COUNT
+	QUAD_FULL, QUAD_HALF, TAIL_FULL, TAIL_HALF, BG_HALF, BG_WIDE, PROACTIVE_HALF, BG_DEEP, PROACTIVE_AA_FULL, PROACTIVE_AA_75, BG_RESERVE, BG_ALT, BG_COMPACT, BG_TRIM, BG_FILE, BG_SPAN, BG_SPAN_HALF, BG_SPAN_CAP, BG_SPAN_FIRST, BG_SPAN_LAST, POLICY_COUNT
 };
 static const char *const policies[] = {
 	"anon", "file", "balanced", "plan-anon", "plan-file", "plan-balanced", "plan-only",
 	"wide-anon", "wide-file", "wide-balanced", "tri-full", "tri-half", "tri-early", "tri-light", "tri-trim", "tri-slim",
-	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75", "bg-reserve", "bg-alt", "bg-compact", "bg-trim", "bg-file", "bg-span", "bg-span-half", "bg-span-cap"
+	"quad-full", "quad-half", "tail-full", "tail-half", "bg-half", "bg-wide", "proactive-half", "bg-deep", "proactive-aa-full", "proactive-aa-75", "bg-reserve", "bg-alt", "bg-compact", "bg-trim", "bg-file", "bg-span", "bg-span-half", "bg-span-cap", "bg-span-first", "bg-span-last"
 };
 static const char *const names[] = {"anon", "file", "active", "active_anon"};
 
@@ -158,6 +158,10 @@ static int prepare(const struct up_batch_offer *q, struct reply r,
 			memmove(mask + 1, mask, 7 * sizeof(*mask));
 			mask[0] = 0;
 		}
+		if (policy == BG_SPAN_FIRST && !k)
+			mask[0] &= ~UINT64_C(1);
+		if (policy == BG_SPAN_LAST && k + 1 == r.offers)
+			mask[(count - 1) / 64] &= ~(UINT64_C(1) << ((count - 1) % 64));
 		r.masks[k].seq = q[k].seq;
 		memcpy(r.masks[k].mask, mask, sizeof(mask));
 	}
@@ -260,6 +264,8 @@ static void staged(uint64_t gen, const struct up_batch_offer *q, struct reply r,
 			printf("%016llx", r.masks[k].mask[i]);
 		putchar('\n');
 	}
+	if (p == BG_SPAN_FIRST || p == BG_SPAN_LAST)
+		capacity--;
 	printf("QD_STAGED gen=%" PRIu64 " policy=%s seq_anon=%llu seq_file=%llu hash=%016" PRIx64
 	       " anon=%u file=%u", gen, policies[p], p >= BG_FILE ? 0ULL : q[0].seq, q[p >= BG_FILE ? 0 : r.windows].seq,
 	       hash, p >= BG_FILE ? 0 : capacity, capacity);
@@ -466,7 +472,46 @@ static void refresh_log(uint64_t gen, uint64_t errors[3])
 	errors[0] = errors[1] = errors[2] = 0;
 }
 
-static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, int nid, int scope, int show_stop, int refresh)
+static int log_offsets(const struct up_batch_offer *offers, const struct reply *reply,
+		       uint64_t gen, const uint64_t ids[UP_SPAN_WINDOWS][512])
+{
+	for (unsigned w = 0; w < reply->offers; w++) {
+		unsigned n = offers[w].count;
+
+		for (unsigned j = 0; j < n; j += 32) {
+			printf("QD_INDEX gen=%" PRIu64 " seq=%llu start=%u ids=", gen, offers[w].seq, j);
+			for (unsigned k = j; k < n && k < j + 32; k++)
+				printf("%s%" PRIu64, k == j ? "" : ",", ids[w][k]);
+			putchar('\n');
+		}
+	}
+	return ferror(stdout) ? EIO : 0;
+}
+
+/* Resolve indices while the offers are live. Nothing is printed on failure. */
+static int file_offsets(int fd, int disk, const struct up_batch_offer *offers,
+			const struct reply *reply, uint64_t gen)
+{
+	uint64_t ids[UP_SPAN_WINDOWS][512];
+
+	for (unsigned w = 0; w < reply->offers; w++) {
+		unsigned n = offers[w].count;
+
+		for (unsigned j = 0; j < n; j += 64) {
+			struct up_pre_indices ix = { .fd = disk, .window = w,
+				.seq = offers[w].seq, .start = j };
+
+			if (ioctl(fd, UP_PRE_INDICES, &ix))
+				return errno;
+			if (ix.count != (n - j < 64 ? n - j : 64))
+				return EPROTO;
+			memcpy(&ids[w][j], ix.index, ix.count * sizeof(ids[w][j]));
+		}
+	}
+	return log_offsets(offers, reply, gen, ids);
+}
+
+static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, int nid, int scope, int show_stop, int refresh, int disk)
 {
 	static const char *const reasons[] = {"timer", "stop", "pri"};
 	int conserve_file = 0;
@@ -526,6 +571,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			rc = n < 0 ? errno : EPROTO;
 		if (!rc)
 			rc = prepare(q, r, p, last);
+		if (!rc && disk >= 0)
+			rc = file_offsets(fd, disk, q, &r, gen + 1);
 		if (!rc && conserve_file)
 			for (unsigned b = 4; b <= 512; b++)
 				buf.alt.alt_file[b] = (b + 4) / 5;
@@ -625,7 +672,7 @@ static int parse_node(const char *s)
 
 int main(int argc, char **argv)
 {
-	const char *path = NULL, *name = NULL;
+	const char *path = NULL, *name = NULL, *mapping = NULL;
 	int single = (argc == 6 || argc == 8) && !strcmp(argv[argc - 1], "--single-wave");
 	int nid = -1, scope = 0, i;
 	enum policy p;
@@ -633,6 +680,8 @@ int main(int argc, char **argv)
 	for (i = 1; i + 1 < argc - single; i += 2) {
 		if (!strcmp(argv[i], "--cgroup") && !path)
 			path = argv[i + 1];
+		else if (!strcmp(argv[i], "--mapping") && !mapping)
+			mapping = argv[i + 1];
 		else if (!strcmp(argv[i], "--policy") && !name)
 			name = argv[i + 1];
 		else if ((!strcmp(argv[i], "--node") || !strcmp(argv[i], "--scope")) && nid < 0) {
@@ -656,10 +705,11 @@ int main(int argc, char **argv)
 	}
 	for (p = ANON; p < POLICY_COUNT && name && strcmp(name, policies[p]); p++)
 		;
-	if ((refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||
+	if (!!mapping != (p == BG_SPAN_FIRST || p == BG_SPAN_LAST) ||
+	    (refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N (proactive policies only)] [--single-wave]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N (proactive policies only)] [--mapping PATH (first/last only)] [--single-wave]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -675,9 +725,14 @@ int main(int argc, char **argv)
 	int ctl = open("/sys/kernel/debug/upager_policy", O_RDWR | O_CLOEXEC);
 	if (ctl < 0)
 		goto fail;
+	int disk = mapping ? open(mapping, O_RDONLY | O_CLOEXEC) : -1;
+	if (mapping && disk < 0)
+		goto fail;
 	int rc = watch(ep, sig, EPOLLIN);
 	if (!rc)
-		rc = serve(ctl, cg, ep, sig, p, single, nid, scope, show_stop || p >= BG_FILE || p == BG_TRIM || p == BG_RESERVE || p == BG_ALT, refresh);
+		rc = serve(ctl, cg, ep, sig, p, single, nid, scope, show_stop || p >= BG_FILE || p == BG_TRIM || p == BG_RESERVE || p == BG_ALT, refresh, disk);
+	if (disk >= 0)
+		close(disk);
 	close(ctl);
 	close(cg);
 	close(ep);
