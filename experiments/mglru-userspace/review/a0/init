@@ -1,0 +1,34 @@
+#!/bin/busybox sh
+# Guest-only initramfs /init. No writable host devices.
+set -eu
+b=/bin/busybox
+trap '$b poweroff -f' EXIT
+$b mount -t proc proc /proc
+$b mount -t sysfs sysfs /sys
+$b mount -t devtmpfs devtmpfs /dev
+$b mount -t tracefs tracefs /sys/kernel/tracing
+$b mount -t debugfs debugfs /sys/kernel/debug
+cd /capture
+t=/sys/kernel/tracing
+$b uname -r > release
+$b cat /proc/sys/kernel/random/boot_id > boot_id
+$b cat /proc/sys/kernel/bpf_stats_enabled > bpf_stats_enabled
+$b cat /proc/config.gz > config.gz
+$b cat /proc/kallsyms > kallsyms
+$b cat "$t/available_filter_functions" > available_filter_functions
+$b cat /sys/kernel/debug/kprobes/list > kprobes.before
+for name in online possible present; do
+    $b cat "/sys/devices/system/cpu/$name" > "$name"
+done
+for name in reclaim_write_begin reclaim_write_end victim_req_submit victim_req_complete victim_reply_drop classic_userspace_isolate classic_scan_account native_semantic non_admin_bypass; do
+    $b cat "$t/events/upager/$name/id" > "$name.id"
+    $b cat "$t/events/upager/$name/format" > "$name.format"
+    /bin/perf-check "$($b cat "$name.id")" >> perf
+done
+$b cat /sys/kernel/debug/kprobes/list > kprobes.after
+$b tar -cf /capture.tar .
+$b gzip /capture.tar
+$b sha256sum /capture.tar.gz
+echo CAPTURE_BEGIN
+$b base64 /capture.tar.gz
+echo CAPTURE_END
