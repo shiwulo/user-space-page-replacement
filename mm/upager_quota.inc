@@ -94,14 +94,15 @@ static void ub_quota_release(struct ub_ticket *t)
 /* Only the owner of the first idle detach can reach this point.
  * No successful reservation has changed nr on this failure path.
  */
-static void ub_bg_record_stop(struct ub_quota *q, enum up_bg_stop_reason reason,
+static void ub_bg_record_stop(struct ub_ticket *t, enum up_bg_stop_reason reason,
 			      const struct scan_control *sc, const unsigned long *nr,
 			      const unsigned long *caps)
 {
+	struct ub_quota *q = t->quota;
 	const struct up_quad_result *r = &q->result.quad;
 	struct up_bg_stop *s = &q->stop;
 
-	lockdep_assert_held(&ub_ticket_lock);
+	lockdep_assert_held(ub_lane(t));
 	s->reason = reason;
 	s->accepted = r->tri.base.count;
 	s->priority = sc->priority;
@@ -125,7 +126,7 @@ static long ub_bg_read_stop(struct ub_ticket *t, unsigned long arg)
 	struct up_bg_stop s;
 	unsigned int limit;
 
-	if (!q || (!q->paired && !q->file_only && !q->deep && !(t->background && q->quad && t->windows == UP_COMPACT_WINDOWS)))
+	if (!q || (!t->pooled && !q->paired && !q->file_only && !q->deep && !(t->background && q->quad && t->windows == UP_COMPACT_WINDOWS)))
 		return -EOPNOTSUPP;
 	ub_registry_lock();
 	if (!t->retired || !q->released) {

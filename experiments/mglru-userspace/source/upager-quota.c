@@ -336,7 +336,7 @@ static unsigned file_picks(enum policy p, unsigned n)
 	return p == BG_SPAN_HALF ? (n + 1) / 2 : n;
 }
 
-static int pooled, pool_files;
+static int pooled, pool_files, watch_pool, cap_control;
 
 static int prepare(const struct up_batch_offer *q, struct reply r,
 		   enum policy policy, uint64_t last)
@@ -1480,6 +1480,15 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		}
 		if (!rc && anon_percent)
 			split_direct(r, anon_percent, scan_percent ? scan_percent : 100);
+		/* Guest negative control. Native caps still apply at consumption. */
+		if (!rc && cap_control && gen == 3) {
+			anon_percent = 0;
+			scan_percent = 100;
+			for (unsigned b = 1; b <= r.max_budget; b++) {
+				r.anon[b] = 0;
+				r.file[b] = b;
+			}
+		}
 		if (!rc && conserve_file)
 			for (unsigned b = 4; b <= 512; b++)
 				buf.alt.alt_file[b] = (b + 4) / 5;
@@ -1581,6 +1590,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 			printf("QD_PLAN gen=%" PRIu64 " tail=%u\n", gen, buf.direct.tail_pages);
 		if (auto_percent)
 			printf("QD_HEAT gen=%" PRIu64 " marked=%u\n", gen, marked);
+		if (cap_control && gen == 4)
+			puts("QD_CAP gen=4 file_only=1");
 		if (anon_percent)
 			printf("QD_RATIO gen=%" PRIu64 " percent=%u\n", gen, anon_percent);
 		if (scan_percent)
@@ -1808,8 +1819,11 @@ int main(int argc, char **argv)
 			lock_tries = argv[i+1][0] - '0';
 		} else if (!strcmp(argv[i], "--range-epoch") && !range_epoch &&
 			   (!strcmp(argv[i+1], "1") || !strcmp(argv[i+1], "2") ||
-			    !strcmp(argv[i+1], "pool") || !strcmp(argv[i+1], "all"))) {
-			pool_files = !strcmp(argv[i+1], "all");
+			    !strcmp(argv[i+1], "pool") || !strcmp(argv[i+1], "all") || !strcmp(argv[i+1], "watch") ||
+			    !strcmp(argv[i+1], "cap"))) {
+			cap_control = !strcmp(argv[i+1], "cap");
+			watch_pool = cap_control || !strcmp(argv[i+1], "watch");
+			pool_files = watch_pool || !strcmp(argv[i+1], "all");
 			pooled = pool_files || !strcmp(argv[i+1], "pool");
 			range_epoch = pooled ? 2 : argv[i+1][0] - '0';
 		} else if (!strcmp(argv[i], "--flush-epoch") && !flush_epoch && !strcmp(argv[i+1], "1")) {
@@ -1910,7 +1924,7 @@ int main(int argc, char **argv)
 		goto fail;
 	int rc = watch(ep, sig, EPOLLIN);
 	if (!rc)
-		rc = serve(ctl, cg, ep, sig, p, single, nid, scope, show_stop || p >= BG_FILE || p == BG_TRIM || p == BG_RESERVE || p == BG_ALT, refresh, disk);
+		rc = serve(ctl, cg, ep, sig, p, single, nid, scope, watch_pool || show_stop || p >= BG_FILE || p == BG_TRIM || p == BG_RESERVE || p == BG_ALT, refresh, disk);
 	if (disk >= 0)
 		close(disk);
 	close(ctl);

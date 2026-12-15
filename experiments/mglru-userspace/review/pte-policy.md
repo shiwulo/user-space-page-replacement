@@ -56,3 +56,7 @@ qd-direct-window0 與 qd-direct-window1 將 --range-epoch 設為 2。daemon 以�
 ## 同類跨窗選頁
 
 qd-direct-pool0、qd-direct-pool1 使用 --range-epoch pool，把匿名兩類分別視為 2048 個候選，依提供的順序選 1536 個合格頁。qd-direct-dense0、qd-direct-dense1 使用 --range-epoch all，檔案兩類也這樣選。每類首個活躍窗的前 64 個位置仍保留。這兩個選項均保留前輪取樣，需搭配單次取鎖。命令 98 允許單窗 0 至 512 頁，逐類驗總額後才壓縮，既有命令 94 仍限制每窗 384 頁。合格總量不足時 daemon 回報 ENOSPC，未覆蓋的請求沿用核心備援。
+
+## 壓力期間持續讀取
+
+qd-direct-during0、qd-direct-during1 在同側施壓時持續讀取。qd-direct-watch0、qd-direct-watch1 另要求退役後的 UP_PRE_BG_STOP 全零。這個欄位只涵蓋已記錄的拒絕，仍需核對取鎖失敗、各類實取和實際頁面變化。qd-direct-cap0、qd-direct-cap1 只供負對照，第四輪改填全檔案掃描表。check_direct_cap.py 由主檢查器呼叫，驗證超過檔案上限、退役、額外原生掃描、壓力與讀回，不授予完整覆蓋結論。

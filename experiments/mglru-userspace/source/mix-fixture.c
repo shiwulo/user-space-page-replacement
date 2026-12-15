@@ -15,7 +15,14 @@ static unsigned prior_index(unsigned side, unsigned i)
 static int target_node = -1, touch_side = -1;
 static unsigned char *application_bits;
 static int both_readers, ratio_test, adaptive, shift_heat, direct_burst, volume_test, auto_scan, auto_age, active_map, page_flags, anon_map;
-static int dense, pool_mode, revisit, keep_window, verify_restore, rearm, flush_epoch, renew, epoch_fd = -1, reset_refs, single_try, show_lane, meter_try, no_extra, miss_probe, delta_file, sample_file, sample_anon, trace_try, reserve_try, plain_writer, cool_anon, retain_anon, observe_anon, recent_anon, protect_anon, use_region, region_fds[2] = {-1, -1}, region_launch = -1;
+struct live_reader {
+	unsigned state;
+	unsigned passes;
+	uint64_t first, last;
+};
+static struct live_reader *readers;
+static uint64_t stamp_ns(void);
+static int cap_control, watch_pool, during, dense, pool_mode, revisit, keep_window, verify_restore, rearm, flush_epoch, renew, epoch_fd = -1, reset_refs, single_try, show_lane, meter_try, no_extra, miss_probe, delta_file, sample_file, sample_anon, trace_try, reserve_try, plain_writer, cool_anon, retain_anon, observe_anon, recent_anon, protect_anon, use_region, region_fds[2] = {-1, -1}, region_launch = -1;
 static unsigned anon_pages = COLD;
 static int refresh_bg, remap_reuse, history_run;
 static unsigned prefix;
@@ -224,6 +231,35 @@ reload:
 				check(((volatile unsigned char *)file)[j * PAGE] == tag(page * PAGE),
 				      "active application read");
 				application_bits[page / 8] |= 1U << (page % 8);
+			}
+		}
+		signal_fd(ready);
+		await_fd(resume);
+	}
+	if (during) {
+		struct live_reader *r = &readers[offset / LEN];
+		uint64_t until = stamp_ns() + UINT64_C(2000000000);
+
+		signal_fd(ready);
+		for (;;) {
+			unsigned state = __atomic_load_n(&r->state, __ATOMIC_ACQUIRE);
+			uint64_t begin = stamp_ns();
+
+			if (state == 2)
+				break;
+			check(begin < until, "live reader deadline");
+			for (unsigned j = 0; j < 192; j++)
+				check(((volatile unsigned char *)anon)[j * PAGE] == tag(offset + j * PAGE),
+				      "live anonymous data");
+			for (unsigned j = COLD+64; j < COLD+256; j++)
+				check(((volatile unsigned char *)file)[j * PAGE] == tag(offset + j * PAGE),
+				      "live file data");
+			uint64_t end = stamp_ns();
+
+			if (state == 1 && __atomic_load_n(&r->state, __ATOMIC_ACQUIRE) == 1) {
+				if (!r->passes++)
+					r->first = begin;
+				r->last = end;
 			}
 		}
 		signal_fd(ready);
@@ -552,8 +588,14 @@ int main(int argc, char **argv)
 				   !strcmp(argv[1], "qd-direct-miss1")));
 	flush_epoch = argc == 2 && (!strcmp(argv[1], "qd-direct-flush0") ||
 				    !strcmp(argv[1], "qd-direct-flush1"));
-	dense = argc == 2 && (!strcmp(argv[1], "qd-direct-dense0") ||
-				!strcmp(argv[1], "qd-direct-dense1"));
+	cap_control = argc == 2 && (!strcmp(argv[1], "qd-direct-cap0") ||
+				     !strcmp(argv[1], "qd-direct-cap1"));
+	watch_pool = cap_control || (argc == 2 && (!strcmp(argv[1], "qd-direct-watch0") ||
+				    !strcmp(argv[1], "qd-direct-watch1")));
+	during = watch_pool || (argc == 2 && (!strcmp(argv[1], "qd-direct-during0") ||
+				 !strcmp(argv[1], "qd-direct-during1")));
+	dense = during || (argc == 2 && (!strcmp(argv[1], "qd-direct-dense0") ||
+				!strcmp(argv[1], "qd-direct-dense1")));
 	pool_mode = dense || (argc == 2 && (!strcmp(argv[1], "qd-direct-pool0") ||
 				  !strcmp(argv[1], "qd-direct-pool1")));
 	int return_window = pool_mode || (argc == 2 && (!strcmp(argv[1], "qd-direct-return0") ||
@@ -631,6 +673,11 @@ int main(int argc, char **argv)
 	both_readers = argc == 2 && (allocations || !strcmp(argv[1], "qd-direct-both0") || !strcmp(argv[1], "qd-direct-both1"));
 	if (argc == 2 && (both_readers || !strcmp(argv[1], "qd-direct-bitmap0") || !strcmp(argv[1], "qd-direct-bitmap1"))) {
 		touch_side = argv[1][strlen(argv[1]) - 1] - '0';
+		if (during) {
+			readers = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+			check(readers != MAP_FAILED, "reader state");
+			memset(readers, 0, PAGE);
+		}
 		application_bits = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
 		check(application_bits != MAP_FAILED, "shared exclusions");
 		memset(application_bits, 0, PAGE);

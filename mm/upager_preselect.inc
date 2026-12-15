@@ -2063,9 +2063,9 @@ static noinline struct ub_ticket *ub_mix_take(struct lruvec *lv, struct scan_con
 			 */
 			if (!ub_quota_detach(t))
 				goto skip;
-			if (!t->quota->late && (t->quota->paired || t->quota->deep || t->quota->file_only ||
+			if (!t->quota->late && (t->pooled || t->quota->paired || t->quota->deep || t->quota->file_only ||
 			    (t->background && t->quota->quad && t->windows == UP_COMPACT_WINDOWS)))
-				ub_bg_record_stop(t->quota, reason, sc, nr, caps);
+				ub_bg_record_stop(t, reason, sc, nr, caps);
 			kref_get(&t->refs);
 			spin_unlock(lock);
 			ub_quota_release(t);

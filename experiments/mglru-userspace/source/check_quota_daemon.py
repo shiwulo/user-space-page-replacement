@@ -181,7 +181,7 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False, single_try=False, reset_refs=False, renew=False, flush_epoch=False, rearm=False, keep_window=False, pooled=False, dense=False):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False, auto_age=False, mapped=False, region=False, protect=False, recent=False, observe=False, reserve=False, trace_try=False, sample=False, sample_file=False, delta_file=False, meter=False, lanes=False, single_try=False, reset_refs=False, renew=False, flush_epoch=False, rearm=False, keep_window=False, pooled=False, dense=False, watch_pool=False):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     prior_file, prior_anon = (set(), set()) if keep_window else (None, None)
@@ -513,6 +513,11 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             from check_reuse import read_reuse
             read_reuse(take, entry, policy, pairs if partner else None, mapping)
         check(take("QD_DONE ") == f"QD_DONE gen={gen} pageout={entry['pageout']}", gen)
+        if watch_pool:
+            from check_bg_stop import keys
+            refusal = fields(take("QD_BG_STOP "), "gen reason accepted priority age_mask " +
+                             keys("before") + " cap_anon cap_file " + keys("want") + " " + keys("left"))
+            check(refusal.pop("gen") == gen and not any(refusal.values()), refusal)
         if stop or pair:
             from check_bg_stop import read_stop
             entry["stop"] = read_stop(take, entry, policy, conserve)

@@ -174,6 +174,8 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 			close(ready[1]);
 			await_fd(go[0]);
 			uint64_t begin = stamp_ns();
+			if (during)
+				__atomic_store_n(&readers[i].state, 1, __ATOMIC_RELEASE);
 			ssize_t n;
 			if (pair->charge) {
 				for (unsigned j = 0; j < allocation; j += PAGE)
@@ -183,6 +185,8 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 				n = write(fd, payload, strlen(payload));
 			}
 			int error = n < 0 ? errno : 0;
+			if (during)
+				__atomic_store_n(&readers[i].state, 2, __ATOMIC_RELEASE);
 			uint64_t end = stamp_ns();
 
 			if (ctl >= 0) {
@@ -241,11 +245,19 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 		check(ticket_staged(i, 1) == 2U + shift_heat &&
 		      stamp_ns() - start < UINT64_C(2500000000) + shift_heat * UINT64_C(1400000000),
 		      "concurrent live generation");
+	if (during)
+		for (unsigned i = 0; i < 2; i++) {
+			signal_fd(w[i].resume);
+			await_fd(w[i].touched);
+		}
 	/* Both children read exactly one byte from a common gate. */
 	pair->release = stamp_ns();
 	check(write(go[1], "RR", 2) == 2 && !close(go[1]), "release writers");
 	for (unsigned i = 0; i < 2; i++)
 		check(join(pair->pid[i]), "join writer");
+	if (during)
+		for (unsigned i = 0; i < 2; i++)
+			await_fd(w[i].touched);
 	if (pair->direct) {
 		control(CG "memory.max", "max");
 		control(SCOPE_B "memory.max", "max");
@@ -262,6 +274,11 @@ static void concurrent_report(const struct concurrent_pair *pair)
 {
 	const struct concurrent_write *r = pair->result;
 
+	if (during)
+		for (unsigned i = 0; i < 2; i++)
+			printf("MIX_DURING side=%u passes=%u anon=192 file=192 first_ns=%llu last_ns=%llu\n",
+			       i, readers[i].passes, (unsigned long long)readers[i].first,
+			       (unsigned long long)readers[i].last);
 	printf("MIX_PAR_GATE ready=2 release_ns=%llu\n", (unsigned long long)pair->release);
 	for (unsigned i = 0; i < 2; i++) {
 		if (pair->charge)

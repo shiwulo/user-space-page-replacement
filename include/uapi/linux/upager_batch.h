@@ -296,6 +296,9 @@ struct up_bg_stop {
 	__aligned_u64 before[4], cap[2]; /* IA, IF, AF, AA; caps IA, IF */
 	__u32 want[4], left[4]; /* disabled or out-of-range wants are zero */
 };
+/* Also available after retirement on DIRECT_POOL. Zero reason means
+ * no recorded refusal, not proof of full coverage.
+ */
 #define UP_PRE_BG_STOP _IOR(0xb7, 43, struct up_bg_stop)
 /* Four classes with two offers each. Use UP_PRE_TAIL_RETIRE. */
 #define UP_COMPACT_WINDOWS 8

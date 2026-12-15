@@ -3295,3 +3295,27 @@ audit_file_prefix.py 另外列出配置差額，不會放寬完整檢查。六�
 - 342 映像 SHA-256 `e5ac1ee8307dee64787a4eefbbd98dc4b015055379a0f4592e40bbf04e14ac06`
 - qd-direct-dense0 符合序列 `058688bb131bfc4030c69d4e1cdfece159d165639b9210827495e46c3350bab3`
 - qd-direct-dense1 符合序列 `31d1a22f15c1e03682fbbbd79badc84db7d40f26fba617f61844ccbc5a7dae01`
+
+### 343–346 · 施壓期間持續讀取與配額拒絕
+
+每個工作程序反覆讀取已受保護的 192 個匿名頁與 192 個檔案頁，每輪驗資料。僅計完整落入同側 896 頁配置起訖之間的輪次。這只證明使用者空間時段重疊，無法證明兩個 CPU 同時執行回收。第 343 組方向 1 通過，方向 0 的一側當輪讀過的檔案頁失去 15 頁，直接掃描多出 27 頁，未記到取鎖失敗。當時沒有拒絕紀錄，原因未定。
+
+第 344 組起命令 98 的票在退役後可讀取第一個導致閒置票提前退出的拒絕原因，兩次讀取須相同。兩組 watch 雙向共四窗通過。第 345 組兩個 cap 案例起初均未通過完整覆蓋檢查，下列「符合」僅指另以負對照檢查器重播。兩側在第四輪全部要求檔案頁，要求 24、上限 23，拒絕碼 9，原生直接回收有進展，逐位元組讀回完整。第 346 組交錯重跑，cap1 符合，cap0 另有一次取鎖失敗，不能單獨歸因於配額，判失敗。三份單純拒絕紀錄各拒絕 18 個變造。負對照可出現實際換入，分開核對交換總量和 swapcache。
+
+- 343 映像 SHA-256 `e5ac1ee8307dee64787a4eefbbd98dc4b015055379a0f4592e40bbf04e14ac06`
+- qd-direct-during0 失敗序列 `e6af1b3ad9eab22da0ec586ae95e504c226c9cebe6a1982c9247d9d2707f1f9d`
+- qd-direct-during1 符合序列 `5ebae3984efc54242d330a23fbdfa709707a13088caf23b56e50f6581f85a3f9`
+
+- 344 映像 SHA-256 `9c6802dbb53ac253506afc8892e486730fa1b77040efc6699d7d38a9da29394d`
+- qd-direct-watch0 符合序列 `61e65f35b96661024d40088b8bac2e1179bf8f6200bdc79bb9491f42515b663b`
+- qd-direct-watch1 符合序列 `237c4972af18db850635717c89f1771a322e50e861957f3213741cba5ee1d916`
+
+- 345 映像 SHA-256 `9c6802dbb53ac253506afc8892e486730fa1b77040efc6699d7d38a9da29394d`
+- qd-direct-cap0 符合序列 `94875688ce34f72497f78b1185ae3d841d4c9300935e0c56ef663ea307f8aba5`
+- qd-direct-cap1 符合序列 `957854660cfae649cd021e2e9017607e8f07149f774f9a86b2cffac24ea03f1d`
+
+- 346 映像 SHA-256 `9c6802dbb53ac253506afc8892e486730fa1b77040efc6699d7d38a9da29394d`
+- qd-direct-cap0 失敗序列 `cc5d692de30f6ddc3d97afa6c0a1dbe24efe279c32ac54b499152f87b0c4ea8d`
+- qd-direct-cap1 符合序列 `0e20ffa6f6351e5acac9012f5f38d052fe902ab39e849f835b5021362937396a`
+- qd-direct-watch0 符合序列 `7ce379a7983a5faeb3e1fff99425bba30a037dfe43f9a742dcb23c93a3ccfdf4`
+- qd-direct-watch1 符合序列 `5bd0063ed8027feb0cdc34f99981d121186773fb273ae899b16b03138ed3d6f7`
