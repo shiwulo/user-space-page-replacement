@@ -1,12 +1,33 @@
 # TCG 每分鐘切換熱頁的位址驗證
 
-2026-12-15。在同一次 QEMU TCG 開機中，客體把存取目標依序切為 A → B → A。**九個取樣窗都辨識出當時的熱區。** 每分鐘預期的八個頁面全都被取到，冷區命中與頁內位移錯誤均為零。此測試針對[主機 Linux PEBS 到客體實體位址的換算](qemu-host-pebs.md)，沒有施加回收壓力。
+2026-12-15。兩次獨立開機，每次在同一個 QEMU TCG 客體內依序切換 A → B → A。**18 個取樣窗各自命中當時全部 8 個熱頁。冷頁誤中與頁內位移錯誤均為零。** 此測試針對[主機 Linux PEBS 到客體實體位址的換算](qemu-host-pebs.md)，沒有施加回收壓力。
+
+## 每個取樣窗都要看到全部熱頁
+
+核心 `485eb802b`，驗證器 `33ac3489d`。[客體測試](../source/access-minute.c)固定 16 個 4 KiB 頁，在每分鐘第 10、30、50 秒附近取樣。第三分鐘回到 A 區，頁內讀取位移比第一分鐘多 34 bytes。主機以這次 QEMU 的 RAM 映射起點換算 `GPA = HVA − base`，在 `1 MiB ≤ GPA < 2 GiB` 內逐筆向 QEMU 反查。2 GiB 是配置長度，映射起點由當次執行取得。
+
+![第二次開機的九個取樣窗。每格為主機樣本命中指定客體頁號和位移的次數](qemu-pebs-minute.svg)
+
+| 開機 | 客體經過秒數 | 熱頁 | 主機 PEBS | RAM 反查吻合 | 命中熱頁及位移 | 三個窗的頁面遮罩 |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| 1 | 0–60 | A，0–7 | 1,022 | 85 | 72 | `00ff 00ff 00ff` |
+| 1 | 60–120 | B，8–15 | 968 | 78 | 72 | `ff00 ff00 ff00` |
+| 1 | 120–180 | A，0–7 | 950 | 86 | 74 | `00ff 00ff 00ff` |
+| 2 | 0–60 | A，0–7 | 1,251 | 86 | 71 | `00ff 00ff 00ff` |
+| 2 | 60–120 | B，8–15 | 1,004 | 78 | 69 | `ff00 ff00 ff00` |
+| 2 | 120–180 | A，0–7 | 962 | 83 | 73 | `00ff 00ff 00ff` |
+
+第一輪在 60.000500228 秒及 120.000556525 秒切換，總長 180.003133838 秒。第二輪在 60.000275536 秒及 120.000301308 秒切換，總長 180.002482196 秒。兩輪共 6,157 筆非零精確樣本，其中 496 筆在受查 RAM 內，431 筆命中指定位置，65 筆在其他頁。兩輪都沒有事件遺失、溢位或多工。第二輪第 3 窗有 1 筆計時邊界樣本在其他 RAM 頁，第 6 窗有 1 筆在受查範圍外，兩筆都未計入熱頁。兩張圖共 288 格已逐格核對。
+
+每個遮罩的第 i 位表示當窗有樣本命中測試頁 i。一般檢查接受每窗至少 4 個熱頁且每分鐘聯集涵蓋 8 頁。[嚴格模式](../source/check_minute.py) `--require-all-hot` 會重播原始記錄，並要求每窗 8 頁齊全。把某一窗的一頁命中轉到相鄰頁，即使總數與整分鐘覆蓋不變，嚴格模式也會拒絕。第二次的 `minute.perf` SHA-256 為 `60ca42b92f9f91a82524909c68668e7fb5790a92d1f53f4e720f41b0c32a65df`。
+
+這項結果只涵蓋已取到樣本的位址。另見[匿名頁選擇和實際回收](swap-choice.md)，該測試使用相同的核心映像，分開開機。
 
 ## 逐頁核對九個取樣窗
 
 2026-12-15，核心 `4963577c0`。與[停讀補選測試](charge-cooling.md)使用相同映像，分開開機。[客體程式](../source/access-minute.c)鎖住 16 個 4 KiB 匿名頁，反覆讀取其中 8 頁。第 60.000469756 秒從 A 區切到 B 區，第 120.000447288 秒回到 A 區。再次存取同一頁時，第三分鐘的指定讀取位置比第一分鐘多 34 bytes。全程 180.002468443 秒。
 
-![TCG 每分鐘切換熱頁的九個取樣窗與 16 個測試頁命中數](qemu-pebs-minute.svg)
+[這次較早實驗的逐頁熱圖](https://github.com/shiwulo/user-space-page-replacement/blob/df6aa1a97dded7d14ee949db3aea53ff384fc796/experiments/mglru-userspace/review/qemu-pebs-minute.svg)
 
 [繪圖程式](../source/plot_minute.py)只接受通過逐筆重播的三分鐘實錄。每列是一次約 3.29–5.52 ms 的取樣窗。**這次每一窗都命中全部 8 個當期熱頁，沒有命中另一組。** 驗證器原本的門檻為每窗至少 8 筆、涵蓋至少 4 個熱頁，每分鐘合計須覆蓋全部 8 頁。圖中 144 格已另逐一與主機的分頁計數核對。
 
@@ -150,8 +171,9 @@ export KERNEL BUSYBOX QEMU
 python3 -B "$src/test_minute.py"
 cd "$(mktemp -d)"
 "$src/run-access-minute.sh" minute | tee summary.log
-python3 -B "$src/check_minute.py" --require-raw minute "$(head -1 summary.log)"
-python3 -B "$src/plot_minute.py" "$(head -1 summary.log)" > minute.svg
+run=$(head -1 summary.log)
+python3 -B "$src/check_minute.py" --require-all-hot minute "$run"
+printf '%s\n' "$run/hot-pages.svg"
 ```
 
 [啟動腳本](../source/run-access-minute.sh)預設跑滿三分鐘。`quick` 僅供 3 × 3 秒的連線檢查。以一般帳號執行，首行為私有輸出目錄。`minute.log` 有每個窗的 16 個分頁計數，`serial.raw` 有客體切換與結束紀錄。新版同時保存逐筆原始檔，使用 `--require-raw` 會拒絕僅有彙總的舊資料。

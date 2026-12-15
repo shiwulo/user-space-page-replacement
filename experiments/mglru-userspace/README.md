@@ -11,6 +11,9 @@ identified hot pages in TCG. The [three-minute test](review/qemu-pebs-minute.md)
 checks page identity and byte offsets as the guest switches hot pages every minute.
 Its standalone runner records private raw perf windows for offline replay,
 including event attributes, clock conversion and QEMU reverse lookups.
+The full run writes a [page-by-page heatmap](review/qemu-pebs-minute.svg).
+Use `check_minute.py --require-all-hot minute RUN` to require a sample
+from each of the eight active pages in every window.
 The [timed file reclaim test](review/pebs-minute-reclaim.md) repeats that
 A → B → A pattern on a read-only disk. Each strategy runs for three minutes
 in one TCG guest, with a fresh cgroup and daemon for each interval.
@@ -44,6 +47,10 @@ more choice for that final position. When the primary became hot, the
 kernel reclaimed the preselected spare in all three trials where it
 remained cold. When both were hot, native reclaim supplied one page.
 The final charge stack and per-page outcomes are checked together.
+The [anonymous spare test](review/swap-choice.md) lets the daemon preselect
+one alternate for direct swap pressure. It checks the actual swap PTEs,
+the allocating task's immediate return and the later swap cache removals
+across nine independent boots, including a switch to slot zero.
 In a separate [paired memory.max test](review/host-pebs-selection.md),
 the daemon uses corroborated host PEBS hits to protect hot file pages
 accessed through a second mapping. Optional [same-boot kernel stacks](review/host-pebs-selection.md#同一次開機的核心回傳與呼叫堆疊)
