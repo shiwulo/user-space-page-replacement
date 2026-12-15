@@ -273,7 +273,10 @@ int main(int argc, char **argv)
 	int ready[2], resume[2];
 	int disk = open("/dev/vdb", O_RDONLY | O_CLOEXEC);
 	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-scope0") || !strcmp(argv[1], "qd-proactive-scope1")))
-		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0');
+		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', 0);
+	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-concurrent0") ||
+			  !strcmp(argv[1], "qd-proactive-concurrent1")))
+		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', 1);
 	if (argc == 2 && !strcmp(argv[1], "qd-peer-guard"))
 		return dual_wave(disk, 0, 3);
 	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-dual0") || !strcmp(argv[1], "qd-proactive-dual1")))

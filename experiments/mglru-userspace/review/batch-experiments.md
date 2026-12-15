@@ -2062,3 +2062,22 @@ bg-refresh 沿用命令 44。當上一次回收退役時 IF 剩餘少於 IA，da
 - kswapd-bg-span-first 符合序列 `57546b454bf02066b0a712cc0dffc5fa14c32926b328b876020917b97b73298d`
 - kswapd-bg-span-last 符合序列 `4f77e56877264a333b58e30ee1220df8e29084f7f7cb3c68b17d26baff1bc955`
 - kswapd-bg-span-last 符合序列 `de424f787da6ac53d74fd5eb841802bf628a85124ec6b753677e41bfa48fe48b`
+
+### P10 同節點兩個同層 cgroup 並行提交（192–193）
+
+兩個獨立寫入程序分別固定於 CPU 0、1，在同一閘門放行後各寫一次 2 MiB memory.reclaim。兩個群組各有獨立負載、策略與頁面讀回。交換 75% 與 50% 匿名降級策略，檢查各群組的快照、序號、實際降級量、換出、實收與全域合計。單調時鐘僅包住 write，區間相交可能包含排程延遲，無法由此認定核心同時消費。
+
+六次有五次完整符合，計時交集 4389873 至 5261573 ns。按 inactive anon、inactive file、active file、active anon 順序，75% 組消費 169、512、371、1401 頁，50% 組消費 180、532、398、894 頁，策略換邊後結果跟著交換。192 的 concurrent0 第零組檔案票只實收 509 頁，快照實收 539 頁，換出 188 頁也多於票內的 168 頁，拒收。第 193 組另有兩次循序對照與一次互斥檢查符合。仍須定位票外差額。
+
+- 192 映像 SHA-256 `d49ba06d381f7addd908fd62bcbd966dae1b445262225cd36900ea33262cae49`
+- qd-proactive-concurrent0 失敗序列 `7085242ad242b4d5ccf81b37aa38a71acb51fba3b3ebfcce036393f8bd8e53f9`
+- qd-proactive-concurrent1 符合序列 `6071784b2f1929e7dbc00c9885bc9d1fb3ce0f200849d1b6768d8101044ef8cc`
+
+- 193 映像 SHA-256 `d49ba06d381f7addd908fd62bcbd966dae1b445262225cd36900ea33262cae49`
+- qd-peer-guard 符合序列 `675d807754a4b39acd1d8bb774a9063f9bc20a465dce34eb1b33140b5e508d12`
+- qd-proactive-concurrent0 符合序列 `df4407db5958fbe93ba5135da09af311b6fcca7b649c5cab54c9f61f22e5fd71`
+- qd-proactive-concurrent0 符合序列 `af5ebd1f0edeb16cb1a5675c4cb99f17a8c0897f9bfba78cd6ff1221e5fa75a2`
+- qd-proactive-concurrent1 符合序列 `954397c3adab44c8068f94716cc7e747dfe6fbb7612d643702ca977c1b7fa6c0`
+- qd-proactive-concurrent1 符合序列 `245c56149316bbb1eab5ffa17cbc14f951988555d3a39bd8655113bff462165a`
+- qd-proactive-scope0 符合序列 `fbfa9b3361b72c306f5a0009306af0b3b282ea43c2cc144858fae99be10e9e3e`
+- qd-proactive-scope1 符合序列 `3d7ea7f22331319c02bb49899a01ea6594de4d6746ac3f00d1c8a95aaba167f1`

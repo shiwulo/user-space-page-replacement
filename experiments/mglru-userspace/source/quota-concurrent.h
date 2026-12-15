@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: GPL-2.0
+/* Included by quota-scope.h after the common sampling helpers. */
+struct concurrent_write {
+	uint64_t ready, start, end;
+	ssize_t n;
+	int error;
+};
+
+struct concurrent_pair {
+	pid_t pid[2];
+	unsigned long long inode[2];
+	uint64_t release;
+	struct concurrent_write *result;
+};
+
+static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
+			   struct scope_point points[3], struct dual_worker w[2], uint64_t start)
+{
+	static const char request[] = "2097152 swappiness=100";
+	int ready[2], go[2];
+
+	pair->result = mmap(NULL, PAGE, PROT_READ | PROT_WRITE,
+			    MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	check(pair->result != MAP_FAILED && !pipe2(ready, O_CLOEXEC) && !pipe2(go, O_CLOEXEC),
+	      "concurrent barrier");
+	for (unsigned i = 0; i < 2; i++) {
+		struct stat st;
+
+		check(!fstat(cg[i], &st) && st.st_ino, "concurrent cgroup");
+		pair->inode[i] = st.st_ino;
+		pair->pid[i] = fork();
+		check(pair->pid[i] >= 0, "fork writer");
+		if (!pair->pid[i]) {
+			struct concurrent_write *r = &pair->result[i];
+			cpu_set_t cpus;
+
+			close(ready[0]);
+			close(go[1]);
+			CPU_ZERO(&cpus);
+			CPU_SET(i, &cpus);
+			check(!sched_setaffinity(0, sizeof(cpus), &cpus), "writer pin");
+			int fd = openat(cg[i], "memory.reclaim", O_WRONLY | O_CLOEXEC);
+
+			check(fd >= 0 && sched_getcpu() == (int)i, "writer ready");
+			r->ready = stamp_ns();
+			signal_fd(ready[1]);
+			close(ready[1]);
+			await_fd(go[0]);
+			uint64_t begin = stamp_ns();
+			ssize_t n = write(fd, request, sizeof(request) - 1);
+			int error = n < 0 ? errno : 0;
+			uint64_t end = stamp_ns();
+
+			r->start = begin;
+			r->end = end;
+			r->n = n;
+			r->error = error;
+			check(!close(fd) && sched_getcpu() == (int)i, "writer close");
+			_exit(0);
+		}
+	}
+	close(ready[1]);
+	close(go[0]);
+	await_fd(ready[0]);
+	await_fd(ready[0]);
+	close(ready[0]);
+	check(pair->inode[0] != pair->inode[1], "distinct scope");
+	scope_sample(&points[0], w);
+	for (unsigned i = 0; i < 2; i++)
+		check(ticket_staged(i, 1) == 2 && stamp_ns() - start < UINT64_C(2500000000),
+		      "concurrent second generation");
+	/* Both children read exactly one byte from a common gate. */
+	pair->release = stamp_ns();
+	check(write(go[1], "RR", 2) == 2 && !close(go[1]), "release writers");
+	for (unsigned i = 0; i < 2; i++)
+		check(join(pair->pid[i]), "join writer");
+	wait_idle();
+	scope_sample(&points[1], w);
+}
+
+static void concurrent_report(const struct concurrent_pair *pair)
+{
+	const struct concurrent_write *r = pair->result;
+
+	printf("MIX_PAR_GATE ready=2 release_ns=%llu\n", (unsigned long long)pair->release);
+	for (unsigned i = 0; i < 2; i++)
+		printf("MIX_PAR_WRITE side=%u pid=%d cpu=%u cgroup=%llu ready_ns=%llu "
+		       "start_ns=%llu end_ns=%llu bytes=2097152 swappiness=100 written=%zd errno=%d\n",
+		       i, pair->pid[i], i, pair->inode[i], (unsigned long long)r[i].ready,
+		       (unsigned long long)r[i].start, (unsigned long long)r[i].end, r[i].n, r[i].error);
+	for (unsigned i = 0; i < 2; i++)
+		check(r[i].ready <= pair->release && pair->release <= r[i].start &&
+		      r[i].start < r[i].end && r[i].n == (ssize_t)strlen("2097152 swappiness=100") &&
+		      !r[i].error, "concurrent write");
+	/* Only the wall-clock intervals around write(2) must intersect. */
+	check(r[0].start < r[1].end && r[1].start < r[0].end, "no write overlap");
+	check(!munmap(pair->result, PAGE), "writer results");
+}

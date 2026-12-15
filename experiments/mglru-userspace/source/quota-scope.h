@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Two sibling groups on node zero. Keep the writes in A, B order and
+/* Two sibling groups on node zero. In serial mode keep A, B order and
  * exchange only the active-anon policy between the two fresh boots.
  */
 #include <sys/stat.h>
@@ -105,7 +105,7 @@ static void scope_report(unsigned point, const struct scope_point *p)
 /* Keep PFNs and swap entries in the guest. Report only transition counts.
  * For file pages mincore distinguishes residency, not frame identity.
  */
-static void scope_changes(const struct scope_point *a, const struct scope_point *b, unsigned writer)
+static void scope_changes(const struct scope_point *a, const struct scope_point *b, int writer)
 {
 	for (unsigned i = 0; i < 2; i++) {
 		const struct scope_side *x = &a->side[i], *y = &b->side[i];
@@ -113,17 +113,21 @@ static void scope_changes(const struct scope_point *a, const struct scope_point 
 
 		for (unsigned j = 0; j < PAGES; j++) {
 			if (x->pte[j] != y->pte[j]) {
-				check(i == writer && (x->pte[j] >> 62) == 2 &&
+				check((writer < 0 || i == (unsigned)writer) && (x->pte[j] >> 62) == 2 &&
 				      (y->pte[j] >> 62) == 1, "unexpected PTE change");
 				swapped++;
 			}
 			if (x->file[j] != y->file[j]) {
-				check(i == writer && !y->file[j], "unexpected residency change");
+				check((writer < 0 || i == (unsigned)writer) && !y->file[j], "unexpected residency change");
 				absent++;
 			}
 		}
-		printf("MIX_SCOPE_DELTA writer=%u side=%u pages=%u swapped=%u absent=%u\n",
-		       writer, i, PAGES, swapped, absent);
+		if (writer < 0)
+			printf("MIX_PAR_DELTA side=%u pages=%u swapped=%u absent=%u\n",
+			       i, PAGES, swapped, absent);
+		else
+			printf("MIX_SCOPE_DELTA writer=%d side=%u pages=%u swapped=%u absent=%u\n",
+			       writer, i, PAGES, swapped, absent);
 	}
 }
 
@@ -180,11 +184,14 @@ static struct scope_write scope_send(unsigned side)
 	return (struct scope_write){elapsed, n, error};
 }
 
-static int scope_wave(int disk, unsigned high)
+#include "quota-concurrent.h"
+
+static int scope_wave(int disk, unsigned high, int concurrent)
 {
 	struct dual_worker w[2] = {};
 	static struct scope_point p[3];
-	struct scope_write writes[2];
+	struct scope_write writes[2] = {};
+	struct concurrent_pair pair = {};
 	unsigned long long size;
 	int readonly, cg[2], ctl;
 	unsigned long current[2];
@@ -233,21 +240,29 @@ static int scope_wave(int disk, unsigned high)
 		check(scope_bind(ctl, cg[i], UP_PRE_BIND_SCOPE) == -1 && errno == EBUSY,
 		      "scope pair busy");
 
-	/* Defer serial output until both writes, samples and stop requests
-	 * are complete. Point 1 is both A's end and B's starting point.
-	 */
-	scope_sample(&p[0], w);
-	for (unsigned i = 0; i < 2; i++) {
-		check(ticket_staged(i, 1) == 2 && stamp_ns() - start < UINT64_C(2500000000),
-		      "scope second generation");
-		writes[i] = scope_send(i);
-		wait_idle();
-		scope_sample(&p[i + 1], w);
+	/* Defer serial output until both writes, samples and stops. */
+	if (concurrent) {
+		concurrent_run(&pair, cg, p, w, start);
+	} else {
+		scope_sample(&p[0], w);
+		for (unsigned i = 0; i < 2; i++) {
+			check(ticket_staged(i, 1) == 2 && stamp_ns() - start < UINT64_C(2500000000),
+			      "scope second generation");
+			writes[i] = scope_send(i);
+			wait_idle();
+			scope_sample(&p[i + 1], w);
+		}
 	}
 	for (unsigned i = 0; i < 2; i++)
 		check(!kill(daemon[i], SIGTERM), "scope stop");
 	printf("MIX_SCOPE_GUARDS high=%u nid=0 same=1 unrelated=1 mixed=2 busy=2\n", high);
-	for (unsigned i = 0; i < 3; i++) {
+	if (concurrent) {
+		scope_report(0, &p[0]);
+		concurrent_report(&pair);
+		scope_report(1, &p[1]);
+		scope_changes(&p[0], &p[1], -1);
+	}
+	for (unsigned i = 0; !concurrent && i < 3; i++) {
 		scope_report(i, &p[i]);
 		if (i)
 			scope_changes(&p[i - 1], &p[i], i - 1);
@@ -263,7 +278,7 @@ static int scope_wave(int disk, unsigned high)
 		report_quota(daemon[i], current[i], pair_logs[i]);
 		check(!close(cg[i]), "close scope group");
 	}
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned i = 0; !concurrent && i < 2; i++) {
 		check(writes[i].n == (ssize_t)strlen("2097152 swappiness=100") && !writes[i].error,
 		      "scope reclaim write");
 		scope_unchanged(&p[i].side[1 - i], &p[i + 1].side[1 - i]);
