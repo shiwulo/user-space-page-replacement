@@ -7,7 +7,7 @@ from check_mix import CLASS
 from check_quota import ROW, NAMES, split
 from check_repeat import fields, check
 
-REUSE = ("bg-reuse", "bg-reuse-zero", "bg-reuse-new")
+REUSE = ("bg-reuse", "bg-reuse-zero", "bg-reuse-new", "bg-reuse-audit")
 LOG = ("bg-log",) + REUSE
 LONG = ("bg-long",) + LOG
 PAIRED = ("bg-pair",) + LONG
@@ -237,7 +237,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False):
         check(line == f"QD_STAGED gen={gen} policy={policy} seq_anon={a} seq_file={f} "
               f"hash={digest} anon={anon_capacity} file={capacity}{extra}", line)
         reuse = policy in REUSE
-        if policy in ("bg-reuse", "bg-reuse-new"):
+        if policy in ("bg-reuse", "bg-reuse-new", "bg-reuse-audit"):
             capacities["anon"] += 1024
         clusters = []
         line = take("QD_") if timed else take("QD_RETIRE ")
@@ -344,6 +344,9 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False):
             entry["stop"] = read_stop(take, entry, policy, conserve)
             if refresh and entry["reason"] == "pri":
                 conserve = entry["stop"]["left_file"] < entry["stop"]["left_anon"]
+        if policy == "bg-reuse-audit":
+            from check_reuse import read_audit
+            read_audit(take, entry)
         if timed:
             entry["clusters"] = clusters
         result.append(entry)

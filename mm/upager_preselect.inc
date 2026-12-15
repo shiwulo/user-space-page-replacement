@@ -14,6 +14,7 @@ struct ub_chain {
 
 struct ub_reuse {
 	struct up_reuse_info info;
+	struct up_reuse_audit *audit;
 	struct ub_capture cap;
 	struct folio *held[UP_REUSE_MAX];
 	swp_entry_t entries[UP_REUSE_MAX];
@@ -930,16 +931,20 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 
 	if (cmd == UP_PRE_INDICES && t->quota && t->quota->file_only)
 		return ub_indices(t, (void __user *)arg);
-	if (cmd == UP_PRE_SCOPE_TIMES || cmd == UP_PRE_REUSE_INFO) {
+	if (cmd == UP_PRE_SCOPE_TIMES || cmd == UP_PRE_REUSE_INFO || cmd == UP_PRE_REUSE_AUDIT) {
 		struct ub_quota *q = t->quota;
 
-		if (!q || (cmd == UP_PRE_SCOPE_TIMES ? !q->times : !q->reuse))
+		if (!q || (cmd == UP_PRE_SCOPE_TIMES ? !q->times : !q->reuse) ||
+		    (cmd == UP_PRE_REUSE_AUDIT && !q->reuse->audit))
 			return -EOPNOTSUPP;
 		spin_lock(&ub_ticket_lock);
 		complete = t->retired && q->released;
 		spin_unlock(&ub_ticket_lock);
 		if (!complete)
 			return -EAGAIN;
+		if (cmd == UP_PRE_REUSE_AUDIT)
+			return copy_to_user((void __user *)arg, q->reuse->audit,
+					    sizeof(*q->reuse->audit)) ? -EFAULT : 0;
 		if (cmd == UP_PRE_REUSE_INFO)
 			return copy_to_user((void __user *)arg, &q->reuse->info,
 					    sizeof(q->reuse->info)) ? -EFAULT : 0;
@@ -1138,7 +1143,8 @@ static const struct file_operations ub_bound_ops = {
 static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *parent,
 		      enum lru_list lru, bool chain, bool background, unsigned int joint_cmd)
 {
-	bool reuse = joint_cmd == UP_PRE_BIND_BG_REUSE;
+	bool audit = joint_cmd == UP_PRE_BIND_BG_AUDIT;
+	bool reuse = audit || joint_cmd == UP_PRE_BIND_BG_REUSE;
 	bool log = reuse || joint_cmd == UP_PRE_BIND_BG_LOG;
 	bool longer = log || joint_cmd == UP_PRE_BIND_BG_LONG;
 	bool paired = longer || joint_cmd == UP_PRE_BIND_BG_PAIR;
@@ -1190,12 +1196,16 @@ static int ub_install_node(int nid, struct mem_cgroup *memcg, struct ub_ticket *
 			}
 		}
 		if (reuse) {
-			t->quota->reuse = kvzalloc(sizeof(*t->quota->reuse), GFP_KERNEL);
+			size_t len = sizeof(struct ub_reuse) + (audit ? sizeof(struct up_reuse_audit) : 0);
+
+			t->quota->reuse = kvzalloc(len, GFP_KERNEL);
 			if (!t->quota->reuse) {
 				fput(ticket);
 				rc = -ENOMEM;
 				goto put_fd;
 			}
+			if (audit)
+				t->quota->reuse->audit = (void *)(t->quota->reuse + 1);
 		}
 		if (log) {
 			t->quota->more = kcalloc(UP_LOG_EXTRA, sizeof(*t->quota->more), GFP_KERNEL);
@@ -1272,7 +1282,8 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	    cmd != UP_PRE_BIND_EARLY && cmd != UP_PRE_BIND_BUDGET &&
 	    cmd != UP_PRE_BIND_QUAD && cmd != UP_PRE_BIND_TAIL &&
 	    cmd != UP_PRE_BIND_BG_TAIL && cmd != UP_PRE_BIND_BG_WIDE &&
-	    cmd != UP_PRE_BIND_BG_REUSE && cmd != UP_PRE_BIND_BG_LOG && cmd != UP_PRE_BIND_BG_LONG && cmd != UP_PRE_BIND_BG_PAIR && cmd != UP_PRE_BIND_BG_SPAN &&
+	    cmd != UP_PRE_BIND_BG_AUDIT && cmd != UP_PRE_BIND_BG_REUSE &&
+	    cmd != UP_PRE_BIND_BG_LOG && cmd != UP_PRE_BIND_BG_LONG && cmd != UP_PRE_BIND_BG_PAIR && cmd != UP_PRE_BIND_BG_SPAN &&
 	    cmd != UP_PRE_BIND_BG_FILE && cmd != UP_PRE_BIND_BG_COMPACT && cmd != UP_PRE_BIND_BG_TRIM &&
 	    cmd != UP_PRE_BIND_BG_ALT && cmd != UP_PRE_BIND_BG_DEEP && cmd != UP_PRE_BIND_PROACTIVE &&
 	    cmd != UP_PRE_BIND_TIMED && cmd != UP_PRE_BIND_NODE && cmd != UP_PRE_BIND_SCOPE && cmd != UP_PRE_FILE_BUSY)
@@ -1320,6 +1331,7 @@ static long ub_bind(struct file *ctl, unsigned int cmd, unsigned long arg)
 	case UP_PRE_BIND_BG_FILE:
 		rc = ub_install(memcg, NULL, LRU_INACTIVE_FILE, false, true, cmd);
 		break;
+	case UP_PRE_BIND_BG_AUDIT:
 	case UP_PRE_BIND_BG_REUSE:
 	case UP_PRE_BIND_BG_LOG:
 	case UP_PRE_BIND_BG_LONG:

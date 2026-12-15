@@ -119,7 +119,7 @@ static void pair_sample(enum policy policy, unsigned gen)
 	}
 	for (unsigned b = 0; b <= 2048; b++)
 		assert(r.anon[b] == b && r.file[b] == b);
-	if (policy == BG_REUSE_NEW) {
+	if (policy == BG_REUSE_NEW || policy == BG_REUSE_AUDIT) {
 		struct up_batch_offer clean[UP_LONG_ANON_WINDOWS] = {};
 
 		for (unsigned i = 0; i < UP_LONG_ANON_WINDOWS; i++)
@@ -181,6 +181,11 @@ static void pair_sample(enum policy policy, unsigned gen)
 		       &ledger, 4, policy, proactive, policy >= BG_LOG ? more : NULL,
 		       reuse_mode(policy) ? &buf.reuse : NULL, reuse_mode(policy) ? &reuse : NULL));
 	print_bg_stop(gen, &stop);
+	if (policy == BG_REUSE_AUDIT) {
+		struct up_reuse_audit empty = {};
+
+		report_audit(gen, &empty);
+	}
 }
 
 static void file_sample(enum policy policy, unsigned gen)

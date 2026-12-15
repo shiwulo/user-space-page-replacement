@@ -5,12 +5,11 @@ from check_mix import CLASS
 from check_repeat import check, fields
 
 
-def read_reuse(take, g, policy):
-    gen = g["gen"]
-    names = "allow sent saved consumed isolated reclaimed".split()
+def read_masks(take, label, gen, keys):
+    names = keys.split()
     bits = {k: set() for k in names}
     for w in range(7):
-        prefix = f"QD_REUSE gen={gen} window={w}"
+        prefix = f"{label} gen={gen} window={w}"
         line = take(prefix + " ")
         match = re.fullmatch(prefix + "".join(" " + k + "=([0-9a-f]{128})" for k in names), line)
         check(match, line)
@@ -18,6 +17,21 @@ def read_reuse(take, g, policy):
             for j in range(8):
                 word = int(mask[16*j:16*j+16], 16)
                 bits[k].update(512*w + 64*j + i for i in range(64) if word >> i & 1)
+    return bits
+
+
+def read_audit(take, g):
+    bits = read_masks(take, "QD_AUDIT", g["gen"], "mapped ready busy other")
+    expired = g.pop("expired_slots")
+    check(set.union(*bits.values()) == expired and
+          sum(map(len, bits.values())) == len(expired) == g["reuse"]["dropped"],
+          "expiry slot partition")
+    g["audit"] = {k: len(v) for k, v in bits.items()}
+
+
+def read_reuse(take, g, policy):
+    gen = g["gen"]
+    bits = read_masks(take, "QD_REUSE", gen, "allow sent saved consumed isolated reclaimed")
     t = fields(take("QD_RETRY "), "gen " + CLASS)
     check(t.pop("gen") == gen, t)
     a = g["anon"]
@@ -26,7 +40,7 @@ def read_reuse(take, g, policy):
     check(len(flags) == 3584, "IA width")
     eligible = [i for i, f in enumerate(flags) if f & 12 != 8]
     expected = set(range(1024)) if policy == "bg-reuse" else set()
-    if policy == "bg-reuse-new":
+    if policy in ("bg-reuse-new", "bg-reuse-audit"):
         expected = set(eligible[:1024])
     check(bits["allow"] == expected, "authorization")
     check(bits["sent"] == {i for i in range(first) if flags[i] & 12 != 8}
@@ -52,6 +66,8 @@ def read_reuse(take, g, policy):
               row["isolated_anon"] == initial + len(bits["isolated"].intersection(second)) and
               row["reclaimed_anon"] == initial - len(new) + len(bits["reclaimed"].intersection(second)), row)
         pos = end
+    if policy == "bg-reuse-audit":
+        g["expired_slots"] = bits["saved"] - bits["consumed"] if t["dropped"] else set()
     g["reuse"] = t
     # The guest's strict totals check also requires every retry to succeed.
     flags.extend([8] * len(saved))

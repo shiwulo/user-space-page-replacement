@@ -42,9 +42,10 @@ def expired_reuse(t, c2, z, final):
 
 def verify_bg(take, suite):
     from check_refresh import NAMES, account, read_wave
-    remap = suite == "kswapd-bg-reuse-remap"
-    expiry = remap or suite == "kswapd-bg-reuse-expire"
-    policy = "bg-reuse-new" if expiry else suite[7:]
+    audit = suite in ("kswapd-bg-reuse-audit", "kswapd-bg-reuse-audit-map")
+    remap = suite in ("kswapd-bg-reuse-remap", "kswapd-bg-reuse-audit-map")
+    expiry = audit or remap or suite == "kswapd-bg-reuse-expire"
+    policy = "bg-reuse-audit" if audit else "bg-reuse-new" if expiry else suite[7:]
     keep = policy in KEEP
     paired = policy in PAIRED
     span = paired or suite.startswith("kswapd-bg-span")
@@ -143,6 +144,10 @@ def verify_bg(take, suite):
             t = fresh[1]
             if expiry:
                 expired_reuse(t, c2, z, final)
+                if audit:
+                    category = "mapped" if remap else "ready"
+                    check(t["audit"][category] == t["reuse"]["dropped"], t["audit"])
+                    print("expired slots", t["audit"])
             taken = account("compact second", z, v, final, vm2, w2, c2, t,
                             paired=paired, expired=expiry)
             if retired_live:

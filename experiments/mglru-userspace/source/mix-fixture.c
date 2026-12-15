@@ -321,9 +321,11 @@ int main(int argc, char **argv)
 	int file_only = argc == 2 && !strcmp(argv[1], "kswapd-bg-file");
 	int positions = argc == 2 && (!strcmp(argv[1], "kswapd-bg-span-first") ||
 					  !strcmp(argv[1], "kswapd-bg-span-last"));
-	remap_reuse = argc == 2 && !strcmp(argv[1], "kswapd-bg-reuse-remap");
-	int expire_reuse = remap_reuse || (argc == 2 && !strcmp(argv[1], "kswapd-bg-reuse-expire"));
-	const char *span = expire_reuse ? "bg-reuse-new" : argc == 2 && (positions || !strcmp(argv[1], "kswapd-bg-log") || !strcmp(argv[1], "kswapd-bg-reuse") || !strcmp(argv[1], "kswapd-bg-reuse-zero") || !strcmp(argv[1], "kswapd-bg-reuse-new") || !strcmp(argv[1], "kswapd-bg-long") || !strcmp(argv[1], "kswapd-bg-pair") || !strcmp(argv[1], "kswapd-bg-span") ||
+	int audit_map = argc == 2 && !strcmp(argv[1], "kswapd-bg-reuse-audit-map");
+	int audit = audit_map || (argc == 2 && !strcmp(argv[1], "kswapd-bg-reuse-audit"));
+	remap_reuse = audit_map || (argc == 2 && !strcmp(argv[1], "kswapd-bg-reuse-remap"));
+	int expire_reuse = audit || remap_reuse || (argc == 2 && !strcmp(argv[1], "kswapd-bg-reuse-expire"));
+	const char *span = audit ? "bg-reuse-audit" : expire_reuse ? "bg-reuse-new" : argc == 2 && (positions || !strcmp(argv[1], "kswapd-bg-log") || !strcmp(argv[1], "kswapd-bg-reuse") || !strcmp(argv[1], "kswapd-bg-reuse-zero") || !strcmp(argv[1], "kswapd-bg-reuse-new") || !strcmp(argv[1], "kswapd-bg-long") || !strcmp(argv[1], "kswapd-bg-pair") || !strcmp(argv[1], "kswapd-bg-span") ||
 		!strcmp(argv[1], "kswapd-bg-span-half") || !strcmp(argv[1], "kswapd-bg-span-cap")) ?
 		argv[1] + 7 : NULL;
 	int reuseguard = argc == 2 && !strcmp(argv[1], "kswapd-bg-reuseguard");

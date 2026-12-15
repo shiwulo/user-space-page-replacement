@@ -369,6 +369,18 @@ struct up_reuse_info {
 };
 #define UP_PRE_REUSE_INFO _IOR(0xb7, 60, struct up_reuse_info)
 
+/* Same wire reply as BG_REUSE. Classify expired, unused retry holds
+ * before putting them. This does not isolate or consume the folio.
+ */
+#define UP_PRE_BIND_BG_AUDIT _IOW(0xb7, 61, __s32)
+struct up_reuse_audit {
+	__aligned_u64 mapped[UP_LONG_ANON_WINDOWS][UP_BATCH_WORDS];
+	__aligned_u64 ready[UP_LONG_ANON_WINDOWS][UP_BATCH_WORDS];
+	__aligned_u64 busy[UP_LONG_ANON_WINDOWS][UP_BATCH_WORDS];
+	__aligned_u64 other[UP_LONG_ANON_WINDOWS][UP_BATCH_WORDS];
+};
+#define UP_PRE_REUSE_AUDIT _IOR(0xb7, 62, struct up_reuse_audit)
+
 
 struct up_bg_compact_reply {
 	struct up_batch_reply masks[UP_COMPACT_WINDOWS];

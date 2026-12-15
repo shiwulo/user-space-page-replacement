@@ -33,6 +33,33 @@ static unsigned int ub_retry_left(const struct ub_quota *q)
 	return q->reuse ? q->reuse->info.retry.queued : 0;
 }
 
+static void ub_reuse_mark(u64 map[][UP_BATCH_WORDS], unsigned int slot)
+{
+	map[slot / UP_BATCH_MAX][slot % UP_BATCH_MAX / 64] |= BIT_ULL(slot % 64);
+}
+
+/* Only the final owner can examine the unused FIFO. Do not hold
+ * ub_ticket_lock while examining a folio or dropping its reference.
+ */
+static void ub_audit_hold(struct ub_reuse *u, unsigned int i)
+{
+	struct up_reuse_audit *a = u->audit;
+	struct folio *f = u->held[i];
+	unsigned int slot = u->origin[i];
+
+	if (!folio_trylock(f)) {
+		ub_reuse_mark(a->busy, slot);
+		return;
+	}
+	if (folio_mapped(f))
+		ub_reuse_mark(a->mapped, slot);
+	else if (ub_clean_retry(f, u->entries[i]))
+		ub_reuse_mark(a->ready, slot);
+	else
+		ub_reuse_mark(a->other, slot);
+	folio_unlock(f);
+}
+
 static void ub_quota_release(struct ub_ticket *t)
 {
 	struct ub_quota *q = t->quota;
@@ -41,9 +68,13 @@ static void ub_quota_release(struct ub_ticket *t)
 	for (i = 0; i < t->stats.selected; i++)
 		if (t->pages[i])
 			folio_put(t->pages[i]);
-	if (q->reuse)
-		for (i = q->reuse->info.retry.taken; i < q->reuse->info.retry.selected; i++)
+	if (q->reuse) {
+		for (i = q->reuse->info.retry.taken; i < q->reuse->info.retry.selected; i++) {
+			if (q->late && q->reuse->audit)
+				ub_audit_hold(q->reuse, i);
 			folio_put(q->reuse->held[i]);
+		}
+	}
 	spin_lock(&ub_ticket_lock);
 	if (q->late) {
 		if (q->reuse)
@@ -284,11 +315,6 @@ static enum up_bg_stop_reason ub_quota_take(struct ub_ticket *t, struct scan_con
 	nr[LRU_INACTIVE_ANON] = a;
 	nr[LRU_INACTIVE_FILE] = f;
 	return UP_BG_STOP_NONE;
-}
-
-static void ub_reuse_mark(u64 map[][UP_BATCH_WORDS], unsigned int slot)
-{
-	map[slot / UP_BATCH_MAX][slot % UP_BATCH_MAX / 64] |= BIT_ULL(slot % 64);
 }
 
 /* Append in offer order even though isolation reverses each cluster. */

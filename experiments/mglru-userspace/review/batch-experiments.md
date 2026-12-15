@@ -2268,3 +2268,15 @@ bg-refresh 沿用命令 44。當上一次回收退役時 IF 剩餘少於 IA，da
 - kswapd-bg-reuse-remap 符合序列 `1f1d19d18332536c8bd0b2ff4c20fe0337ee32eb4bbc0e16657959dbe96f7569`
 - kswapd-bg-reuse-remap 失敗序列 `312fa83cc130a3fb477f396a3de83a6fd634337fe7deec7ec59e4b2719965581`
 - kswapd-bg-reuse-remap 失敗序列 `2432c6e98eff650028b02fb4eadbe8f306142be654b13aec7ce549cbec5542b5`
+
+### P9 到期逐槽核對（213）
+
+新增選用命令 61、62，僅在到期釋放未用引用前，以非阻塞頁鎖檢查原槽。分列已映射、乾淨未映射且交換項目一致、鎖忙與其他。只在完全退役後讀取，連讀兩次須一致。重播器驗四集合互斥、聯集恰等於到期保留槽扣除已取槽，且數量與 dropped 一致。75 項離線測試、43 種策略合成測試通過。
+
+四次開機中，未重讀組一次剩 216 槽，均符合乾淨未映射與交換項目一致的條件。另一次先拒絕，203 槽未到期，不採計。重讀組兩次整體分別重新映射 1,692、2,672 頁，其中到期的 1,024、488 個保留槽逐槽皆已映射。兩窗均未增加 pswpin。這只識別到期時的狀態，未實際發起第三波隔離，不能推論重映射時再次隔離已被拒絕。
+
+- 213 映像 SHA-256 `3e4f0cfbfaba72548500399a4786b1564abee182f7e137131c465625e047e6be`
+- kswapd-bg-reuse-audit-map 符合序列 `2ed1836b9cad5f913323450efbe07f88066223177b3733bc971908c38921f3d5`
+- kswapd-bg-reuse-audit-map 符合序列 `1b83ae05c4cbdabd8a554cb066a81e06fd0f40bf560eda0fa83a71e59e5363e5`
+- kswapd-bg-reuse-audit 符合序列 `79ea3935ab2caf3ceb4f653910baba233a7831229331c8815caf748a62f709ab`
+- kswapd-bg-reuse-audit 失敗序列 `13328919798c4ede8b26fc828a17298501327e00f191f435bf7fbed37b4de869`
