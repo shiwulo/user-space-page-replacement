@@ -4,7 +4,7 @@ static unsigned allocation_pages = 352;
 static int fixed_limit;
 
 struct concurrent_write {
-	struct up_writer_retry record;
+	struct up_writer_burst record;
 	int retry;
 	unsigned long before, limit, after, anon, cached;
 	uint64_t ready, start, end;
@@ -77,7 +77,8 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 				control(i ? SCOPE_B "cgroup.procs" : CG "cgroup.procs", "0");
 			}
 			if (ctl >= 0)
-				check(!ioctl(ctl, pair->direct && retry ? UP_PRE_DIRECT_RETRY_BEGIN :
+				check(!ioctl(ctl, burst ? UP_PRE_DIRECT_BURST_BEGIN :
+					     pair->direct && retry ? UP_PRE_DIRECT_RETRY_BEGIN :
 					     pair->direct ? UP_PRE_DIRECT_BUSY_BEGIN :
 					     retry ? UP_PRE_RETRY_BEGIN : UP_PRE_BUSY_BEGIN), "begin writer probe");
 			r->ready = stamp_ns();
@@ -97,12 +98,16 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 			uint64_t end = stamp_ns();
 
 			if (ctl >= 0) {
-				struct up_writer_retry empty;
-				unsigned long cmd = pair->direct && retry ? UP_PRE_DIRECT_RETRY_END :
+				struct up_writer_burst empty;
+				unsigned long cmd = burst ? UP_PRE_DIRECT_BURST_END :
+						    pair->direct && retry ? UP_PRE_DIRECT_RETRY_END :
 						    pair->direct ? UP_PRE_DIRECT_BUSY_END :
 						    retry ? UP_PRE_RETRY_END : UP_PRE_BUSY_END;
 				unsigned long wrong = pair->direct || retry ? UP_PRE_BUSY_END : UP_PRE_RETRY_END;
 				r->retry = retry;
+				if (burst)
+					check(ioctl(ctl, UP_PRE_DIRECT_RETRY_END, &empty) == -1 &&
+					      errno == ESTALE, "burst identity");
 				if (pair->direct && retry)
 					check(ioctl(ctl, UP_PRE_DIRECT_BUSY_END, &empty) == -1 &&
 					      errno == ESTALE && ioctl(ctl, UP_PRE_RETRY_END, &empty) == -1 &&
@@ -110,7 +115,7 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 
 				check(ioctl(ctl, wrong, &empty) == -1 && errno == ESTALE &&
 				      !ioctl(ctl, cmd, &r->record) &&
-				      r->record.busy.pid == (unsigned)getpid() && r->record.busy.cpu == i &&
+				      r->record.base.busy.pid == (unsigned)getpid() && r->record.base.busy.cpu == i &&
 				      ioctl(ctl, cmd, &empty) == -1 && errno == ESTALE,
 				      "end writer probe");
 			}
@@ -185,9 +190,15 @@ static void concurrent_report(const struct concurrent_pair *pair)
 		      r[i].start < r[i].end && (pair->direct ? r[i].n > 0 : r[i].n == (ssize_t)strlen("2097152 swappiness=100")) &&
 		      !r[i].error, "concurrent write");
 	for (unsigned i = 0; i < 2; i++) {
-		const struct up_writer_retry *t = &r[i].record;
+		const struct up_writer_retry *t = &r[i].record.base;
 		const struct up_writer_busy *b = &t->busy;
 
+		if (burst) {
+			const __u32 *a = r[i].record.acquired;
+
+			printf("MIX_BURST side=%u first=%u second=%u third=%u fourth=%u\n",
+			       i, a[0], a[1], a[2], a[3]);
+		}
 		if (r[i].retry)
 			printf("MIX_RETRY side=%u passes=%u tails=%u first_ns=%llu last_ns=%llu\n",
 			       i, t->passes, t->tails, t->first_ns, t->last_ns);

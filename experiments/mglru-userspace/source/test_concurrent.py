@@ -155,3 +155,23 @@ class ChargeOverlap(unittest.TestCase):
                          limit=16641*PAGE, after=16640*PAGE+1, errno=1, start_ns=12).items():
             with self.subTest(key=k), self.assertRaises(ValueError):
                 self.replay(**{k: v})
+
+
+class BurstDepth(unittest.TestCase):
+    def test_successes_and_misses(self):
+        from check_concurrent import read_busy
+
+        def replay(side=0, second=1, misses=1):
+            lines = [
+                f"MIX_BURST side={side} first=1 second={second} third=0 fourth=1",
+                "MIX_RETRY side=0 passes=3 tails=1 first_ns=14 last_ns=22",
+                f"MIX_BUSY side=0 pid=21 cpu=0 passes={misses} tails=0 anon=2 file=3 "
+                "active=0 active_anon=0 start_ns=23 end_ns=23",
+            ]
+            return read_busy(lambda _: lines.pop(0), dict(cpu=0, pid=21, start_ns=10, end_ns=30),
+                             retry=True, burst=True)
+
+        self.assertEqual(replay(), [2, 3, 0, 0])
+        for opts in (dict(side=1), dict(second=2), dict(second=0), dict(misses=2)):
+            with self.subTest(opts=opts), self.assertRaises(ValueError):
+                replay(**opts)

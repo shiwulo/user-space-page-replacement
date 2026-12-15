@@ -466,6 +466,13 @@ struct up_direct_result {
 	struct up_direct_extra extra;
 };
 #define UP_PRE_BIND_DIRECT_LONG _IOW(0xb7, 76, struct up_node_bind)
+/* Diagnostic only. Count successful lock acquisitions at each retry depth. */
+struct up_writer_burst {
+	struct up_writer_retry base;
+	__u32 acquired[4];
+};
+#define UP_PRE_DIRECT_BURST_BEGIN _IO(0xb7, 80)
+#define UP_PRE_DIRECT_BURST_END _IOR(0xb7, 81, struct up_writer_burst)
 #define UP_PRE_DIRECT_RETRY_BEGIN _IO(0xb7, 78)
 #define UP_PRE_DIRECT_RETRY_END _IOR(0xb7, 79, struct up_writer_retry)
 #define UP_PRE_DIRECT_RETIRE _IOR(0xb7, 77, struct up_direct_result)

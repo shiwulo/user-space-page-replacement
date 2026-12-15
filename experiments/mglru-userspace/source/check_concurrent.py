@@ -96,7 +96,10 @@ def intersections(first, second):
     return len(widths), sum(widths)
 
 
-def read_busy(take, writer, retry=False):
+def read_busy(take, writer, retry=False, burst=False):
+    if burst:
+        depths = fields(take("MIX_BURST "), "side first second third fourth")
+        check(retry and depths.pop("side") == writer["cpu"], depths)
     if retry:
         r = fields(take("MIX_RETRY "), "side passes tails first_ns last_ns")
     b = fields(take("MIX_BUSY "), "side pid cpu passes tails anon file active active_anon start_ns end_ns")
@@ -104,6 +107,8 @@ def read_busy(take, writer, retry=False):
     if retry:
         attempts = r["passes"] + r["tails"]
         check(r["side"] == b["side"] and r["passes"] >= b["passes"] and r["tails"] >= b["tails"], r)
+        if burst:
+            check(sum(depths.values()) + b["passes"] + b["tails"] == attempts, depths)
         if attempts:
             check(writer["start_ns"] <= r["first_ns"] <= r["last_ns"] <= writer["end_ns"], r)
             check(not b["start_ns"] or r["first_ns"] <= b["start_ns"], b)
@@ -122,7 +127,8 @@ def read_busy(take, writer, retry=False):
 
 def verify_concurrent(take, suite):
     retry = suite in ("qd-proactive-retry0", "qd-proactive-retry1")
-    shift = suite in ("qd-direct-shift0", "qd-direct-shift1")
+    burst = suite in ("qd-direct-burst0", "qd-direct-burst1")
+    shift = burst or suite in ("qd-direct-shift0", "qd-direct-shift1")
     adaptive = shift or suite in ("qd-direct-adaptive0", "qd-direct-adaptive1")
     ratio = adaptive or suite in ("qd-direct-ratio0", "qd-direct-ratio1")
     fixed = ratio or suite in ("qd-direct-fixed0", "qd-direct-fixed1")
@@ -160,7 +166,7 @@ def verify_concurrent(take, suite):
     ns = overlap(take, writers, direct, charge, fixed)
     requested = [[0] * 4 for _ in range(2)]
     if probe or direct_probe:
-        requested = [read_busy(take, w, retry or direct_retry) for w in writers]
+        requested = [read_busy(take, w, retry or direct_retry, burst) for w in writers]
         print(f"{suite} skipped_requests={requested}")
     v1, after = snapshot(take, 1, direct=direct, charge=charge)
     for side in range(2):

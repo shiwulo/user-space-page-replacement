@@ -2871,3 +2871,19 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - qd-direct-shift0 符合序列 `4263373d7d19e8eaed20bb4718819594d2098e4b5972cd1fb6a4267f3808916c`
 - qd-direct-shift1 失敗序列 `a6ae184033edb5d3e0b0e6e9c340bac7915f4c49bfc914e90c3ae9c3e3cba1d7`
 - qd-proactive-scope1 符合序列 `d9e5227111e43e267f1efd160af628d639b0e2147ed8d4f15a4434fb1ee20229`
+
+### 282–283 診斷 writer 逐次試取
+
+命令 80/81 限指定直接回收 writer，初次取鎖失敗後最多額外 trylock 四次，後三次前用 cpu_relax，記錄各次成功數。各次成功數之和加未恢復次數須等於遇競爭的掃描及尾端合計。三輪雙向反轉六窗與兩個舊對照均過，六窗合計四次競爭全部第一次重試成功，無第二至第四次成功樣本，無從認定增加上限有收益。舊模式維持原次數。104 項離線測試過。
+
+- 282 映像 SHA-256 `a1acd1788bdc92d9a3a9c39e104bc212ccbdc55cf699df33da90aee31c820dc5`
+- qd-direct-burst0 符合序列 `664297707ca3baa20e4ec02e1f6315047bebaef76274ad34db4db5663a04fb6e`
+- qd-direct-burst1 符合序列 `b80bb8a786238468141da5e061d93bababa68d6648b9f82b9ebe8fa800dff23c`
+- qd-direct-shift0 符合序列 `4d80b3bde77b0aa483616492a58a991690fc2772693aecf61feb23cb7685133a`
+- qd-proactive-retry1 符合序列 `a1089af0b18d07c7d84ccc92dfc8afc2057dbe90a1b4972679fbc2263ede9586`
+
+- 283 映像 SHA-256 `a1acd1788bdc92d9a3a9c39e104bc212ccbdc55cf699df33da90aee31c820dc5`
+- qd-direct-burst0 符合序列 `dbe4f6ed64b7fcceea880c82e03f54cb7da41dbf5641e1d58707ffb079773bae`
+- qd-direct-burst0 符合序列 `7e99462303e968aac74de03912ab9c0bc623ae825fa4220111da027ee1c7ee87`
+- qd-direct-burst1 符合序列 `6a3fa079091d86f3f6e13f386fe301037d7b10e4d31995ffa2a65321f88c882d`
+- qd-direct-burst1 符合序列 `eef8f4405c7659dfb97294b94c8ff762bf771ecb010e29ce5098905375baabc4`
