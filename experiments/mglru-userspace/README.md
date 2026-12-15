@@ -3,7 +3,9 @@ Linux base: Ubuntu linux-source-7.0.0 package 7.0.0-44.44 (Linux 7.0.14).
 Pristine tarball SHA-256: fc43404bae2f9ef4e4be5c772128f7995c7643014d7ae361ceaa94498eaeff3f. Baseline commit: b7e6aa71cd171a09819dcbd0557cbca1aa276a7d. Guest changes: 5ca184b1aec4eb9e209c02db25da04dd321cb000.
 The repository already contains the guest modifications. Do not reapply the historical patches.
 Existing guest regression: valid reply, invalid reply, and absent daemon pass with data readback.
-M0 inventory remains under review; M1 and live PEBS are not validated. Sources are for an isolated QEMU guest.
+M0 inventory remains under review. M1 and formal B retain separate acceptance criteria.
+The isolated Intel guest delivered [precise PEBS records](review/qemu-pebs.md).
+All recorded data addresses were zero, so the daemon still uses PTE young.
 No guest images, runtime binaries, raw host logs or credentials are included. Lab runners require the original runtime layout.
 
 ## Build the isolated ring guest
@@ -45,6 +47,42 @@ directory using the absolute path to `source/run-batch-guest.sh` with
 `mglru-ringd-cold0` or `mglru-ringd-cold1` as the argument. Each invocation
 creates fresh data and swap images in its own temporary run directory.
 The two cases reverse which half of the file is repeatedly read.
+
+## Timer sampling and reproducible tie breaking
+
+The [acceptance report](review/page-access-sampling.md) covers the PTE windows,
+stale and recently touched candidates, per-wave readback, and hardware limits.
+Pass `--tie-seed 12345` to `upager-ringd` to sample without replacement
+within a partially selected score group. The default selection order stays in
+effect when this option is absent. Each nomination logs its effective seed on
+stderr. Preserve both stdout and stderr for replay.
+
+With the guest prerequisites above, run these tests from the kernel tree root.
+Keep the raw logs private. The hardware probe records guest virtual addresses.
+
+```sh
+set -eu
+umask 077
+src=$PWD/experiments/mglru-userspace/source
+work=$(mktemp -d)
+cd "$work"
+UPAGER_QEMU_PEBS=0 "$src/run-batch-guest.sh" access-observe >control.log
+UPAGER_QEMU_PEBS=1 "$src/run-batch-guest.sh" access-observe >pebs.log
+UPAGER_TIE_SEED=12345 "$src/run-batch-guest.sh" access-tie-cold0 >first.log
+UPAGER_TIE_SEED=12345 "$src/run-batch-guest.sh" access-tie-cold0 >repeat.log
+UPAGER_TIE_SEED=67890 "$src/run-batch-guest.sh" access-tie-cold0 >reseed.log
+UPAGER_TIE_SEED=12345 "$src/run-batch-guest.sh" access-tie-cold1 >mirror.log
+python3 -B "$src/check_access_matrix.py" "$(head -1 first.log)" \
+    "$(head -1 repeat.log)" "$(head -1 reseed.log)" "$(head -1 mirror.log)"
+cat control.log pebs.log
+```
+
+The first line in each log identifies its private run directory. A successful
+`access-observe` can report unverified hardware alongside verified PTE
+observations. On the tested Granite Rapids model, use the [QEMU replay
+instructions](review/qemu-pebs.md) to check precision independently. The
+opt-in CPU configuration disables filtering for live migration. Use it only
+for disposable guests that stay on one host.
 
 ## Prepare paired benchmark configurations
 
