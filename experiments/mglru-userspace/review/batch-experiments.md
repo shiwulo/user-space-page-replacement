@@ -2354,3 +2354,15 @@ bg-refresh 沿用命令 44。當上一次回收退役時 IF 剩餘少於 IA，da
 - kswapd-bg-keep-high-one 符合序列 `530e269fe94df3cf930eba0c85a11befae953eb607e664319a918b2b858faf4b`
 - kswapd-bg-keep-low-one 符合序列 `2e67e54e8b892206b8f8633bf0fd7047b07187171f063692b526d4eff3b392b9`
 - kswapd-bg-keep-low-one 符合序列 `bf5da4b5d314b16114364c005856085dcb6529a6f7dd458cd5d89300826196a9`
+
+### P9 保留頁與被移除頁的實際讀取（221）
+
+沿用第二波單頁交換預讀對照。結算後由父程序從第二代檔案位移紀錄取得最小、最大索引。固定先讀小再讀大，逐頁確認 mincore、4 KiB 內容以及客體 vdb 的讀取次數和扇區差。測量結束才恢復子程序做完整資料讀回。此處觀察的是客體虛擬磁碟，不量宿主機或實體磁碟。
+
+低、高、高、低四窗通過。各移除 2,892 個候選頁，第二波均無票外差額。索引 3,072 和 6,434 中，使用者指定保留的那頁沒有新增讀取，另一頁恰增加一次讀取及八個 512 位元組扇區。兩種選擇都只讀取一次磁碟，證據顯示哪一頁命中可由 daemon 控制。僅一窗用到二取並實收 914 頁。80 項離線測試含對讀取順序、連續計數及命中欄位的反例。
+
+- 221 映像 SHA-256 `0a7fa47228756b4de3fa20c02a7bd5d0d80d8758ad6c03210ac0c075774f0cae`
+- kswapd-bg-probe-high 符合序列 `e95a42f1b93b52f87ebad2bc085422037226050b1d615fad301e18cc5da5031e`
+- kswapd-bg-probe-high 符合序列 `b338dcba3ba466dc5991754e5cd64bbcada1e02cbb4d1769076b5ed42c0a7a37`
+- kswapd-bg-probe-low 符合序列 `f9657d7708055053381e0e2a74ffe1a491ffc3c8bf344244bdbe4d9735c609f7`
+- kswapd-bg-probe-low 符合序列 `c64ce1fe9ac34d788df88a106deb75a6ce8338a751983c2fa5e29ec354708e12`

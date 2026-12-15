@@ -283,6 +283,8 @@ static void file_presence(unsigned char *file, unsigned point)
 	}
 }
 
+#include "quota-refault.h"
+
 int main(int argc, char **argv)
 {
 	int ready[2], resume[2];
@@ -319,8 +321,11 @@ int main(int argc, char **argv)
 	int stop = argc == 2 && !strcmp(argv[1], "kswapd-bg-stop");
 	int trim = argc == 2 && !strcmp(argv[1], "kswapd-bg-trim");
 	int file_only = argc == 2 && !strcmp(argv[1], "kswapd-bg-file");
-	const char *one = argc == 2 && !strcmp(argv[1], "kswapd-bg-keep-low-one") ? "bg-keep-low" :
-			  argc == 2 && !strcmp(argv[1], "kswapd-bg-keep-high-one") ? "bg-keep-high" : NULL;
+	int probe_low = argc == 2 && !strcmp(argv[1], "kswapd-bg-probe-low");
+	int probe_high = argc == 2 && !strcmp(argv[1], "kswapd-bg-probe-high");
+	const char *one = probe_low || (argc == 2 && !strcmp(argv[1], "kswapd-bg-keep-low-one")) ?
+			  "bg-keep-low" : probe_high || (argc == 2 && !strcmp(argv[1], "kswapd-bg-keep-high-one")) ?
+			  "bg-keep-high" : NULL;
 	int positions = argc == 2 && (one || !strcmp(argv[1], "kswapd-bg-keep-low") ||
 					  !strcmp(argv[1], "kswapd-bg-keep-high") ||
 					  !strcmp(argv[1], "kswapd-bg-span-first") ||
@@ -632,6 +637,8 @@ int main(int argc, char **argv)
 				check(end.present == z.present && end.swapped == z.swapped &&
 			      end.disk == z.disk && end.bg == z.bg, "refill disturbed workload");
 		}
+		if (probe_low || probe_high)
+			probe_extremes(file, probe_low);
 		signal_fd(resume[1]);
 		check(join(child), "background readback");
 		if (fixed) {

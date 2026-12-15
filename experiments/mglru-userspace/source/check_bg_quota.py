@@ -40,14 +40,30 @@ def expired_reuse(t, c2, z, final):
     print("expired retry", retry)
 
 
+def read_probes(take, ids, saved):
+    previous = None
+    for idx in (min(ids), max(ids)):
+        m = fields(take("MIX_PROBE "), "index hit ios0 ios1 sectors0 sectors1")
+        hit = int(idx == saved)
+        check((m["index"], m["hit"]) == (idx, hit) and
+              m["ios1"] - m["ios0"] == 1 - hit and
+              m["sectors1"] - m["sectors0"] == (1 - hit) * (PAGE // 512), m)
+        if previous:
+            check(previous == (m["ios0"], m["sectors0"]), m)
+        previous = m["ios1"], m["sectors1"]
+
+
 def verify_bg(take, suite):
     from check_refresh import NAMES, account, read_wave
     audit = suite in ("kswapd-bg-reuse-audit", "kswapd-bg-reuse-audit-map")
     remap = suite in ("kswapd-bg-reuse-remap", "kswapd-bg-reuse-audit-map")
     expiry = audit or remap or suite == "kswapd-bg-reuse-expire"
-    one = suite in ("kswapd-bg-keep-low-one", "kswapd-bg-keep-high-one")
+    probe = suite in ("kswapd-bg-probe-low", "kswapd-bg-probe-high")
+    one = probe or suite in ("kswapd-bg-keep-low-one", "kswapd-bg-keep-high-one")
     policy = "bg-reuse-audit" if audit else "bg-reuse-new" if expiry else suite[7:]
-    if one:
+    if probe:
+        policy = policy.replace("probe", "keep")
+    elif one:
         policy = policy[:-4]
     keep = policy in KEEP + JOINT
     paired = policy in PAIRED
@@ -152,6 +168,8 @@ def verify_bg(take, suite):
             check(all(set(u["offsets"]) <= before for u in fresh), suite)
             check(after == (before - set(ids)) | {saved} and final["inactive_file"] == PAGE, saved)
             check(fresh[1]["file"]["queued"] == 0 and (paired or not fresh[1]["stop"]["reason"]), suite)
+            if probe:
+                read_probes(take, ids, saved)
             print("kept offset", saved, "first", ids[0], "last", ids[-1], "removed", len(before-after))
         if carry:
             t = fresh[1]
