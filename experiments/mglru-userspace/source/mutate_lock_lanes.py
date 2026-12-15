@@ -25,6 +25,12 @@ def damaged(raw):
     for replacement in ("", line + "\n" + line, "QD_LANE gen=4 slot=2",
                         f"QD_LANE gen=4 slot={slots[1]}", f"QD_LANE gen=3 slot={slots[0]}"):
         yield raw.replace(line, replacement, 1)
+    if "MIX_REBIND " in raw:
+        for key in ("stale", "fresh", "commit_ns", "close_ns", "queued", "rejected"):
+            yield re.sub(rf"(?m)^(MIX_REBIND .*?\b{key}=)\d+", r"\g<1>0", raw, count=1)
+        for key in ("slot", "taken"):
+            yield re.sub(rf"(?m)^(MIX_REBIND .*?\b{key}=)([01])",
+                         lambda m: m[1]+str(1-int(m[2])), raw, count=1)
     if "MIX_HANDOFF " in raw:
         for key in ("exit_ns", "resume_ns"):
             yield re.sub(rf"(?m)^(MIX_HANDOFF .*?\b{key}=)\d+", r"\g<1>0", raw, count=1)
@@ -141,7 +147,7 @@ def damaged(raw):
 
 def replay(path):
     raw = path.read_text()
-    suite = re.search(r"(?m)^START (qd-direct-(?:lanes|single|epoch|renew|flush|rearm|readback|window|revisit|return|pool|dense|during|watch|choice|normal|four|spread|renewal|second|extend|tight|ref|stay|rise|override|native|nodes|survive)[01])$", raw)[1]
+    suite = re.search(r"(?m)^START (qd-direct-(?:lanes|single|epoch|renew|flush|rearm|readback|window|revisit|return|pool|dense|during|watch|choice|normal|four|spread|renewal|second|extend|tight|ref|stay|rise|override|native|nodes|survive|rebind)[01])$", raw)[1]
     with contextlib.redirect_stdout(io.StringIO()):
         verify(Stream(raw), suite)
         count = 0

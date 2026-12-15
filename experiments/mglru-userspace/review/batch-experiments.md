@@ -3497,3 +3497,11 @@ audit_file_prefix.py 另外列出配置差額，不會放寬完整檢查。六�
 - 370 映像 SHA-256 `8880f6d7fbebc869a20c03bbc8e4c99e31efd4b9d31d6ddf5e7c5efa3a136e63`
 - qd-direct-survive0 符合序列 `659c2ab51a15e551b6bc5294d228c73516cfee40fb28897d1996e8c8567634b4`
 - qd-direct-survive1 符合序列 `5d5744e8fd2b5618751bbbeb1590562660578caeb2fbbd68a04a3198607363d9`
+
+### 371 · 第一側重新綁定，另一側消費原票
+
+qd-direct-rebind0、qd-direct-rebind1 雙向通過。延續 370 的中間快照。第一側 daemon 正常退出後，客體控制程序重新綁定該群組與節點。使用原第五票首窗序號 241 搭配新票其他欄位被 ESTALE 拒絕，更正為 273 後成功使用已釋出的槽 0。原同伴票首窗序號 257，槽 1。新票在同伴寫入開始前提交、在其結束後退役。四類各保留 1536 個候選，實取、隔離、回收、丟棄、回退及尾端呼叫均為零。兩份紀錄各拒絕 126 個變造。這裡用手動提交的閒置票，尚未驗證完整 daemon 重啟。
+
+- 371 映像 SHA-256 `8880f6d7fbebc869a20c03bbc8e4c99e31efd4b9d31d6ddf5e7c5efa3a136e63`
+- qd-direct-rebind0 符合序列 `170e43cb5959d50e80a3c2e94bc666f4406d9cf7ba470163c25949aa56bbdf65`
+- qd-direct-rebind1 符合序列 `023a79c371cd43d5b5539cfe013ba496e604369b66c14546a86ea23cebe49c59`

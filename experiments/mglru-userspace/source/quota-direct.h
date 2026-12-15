@@ -407,6 +407,8 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 		memcpy(first_file, demoted, sizeof(first_file));
 		if (survive)
 			follow.primary = daemon[1-full];
+		if (rebind_pool)
+			follow.controller = ctl;
 		concurrent_run(&follow, cg, later, w, start, -1, 0);
 		if (track_file)
 			check(target == file_target(&w[touch_side], rise_file), "target file identity");

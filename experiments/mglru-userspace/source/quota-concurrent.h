@@ -107,9 +107,73 @@ struct concurrent_pair {
 	struct concurrent_write *result;
 	int direct, charge, follow;
 	pid_t primary;
+	int controller;
+	unsigned lane;
+	unsigned long long stale, fresh;
+	uint64_t committed, retired;
 	uint64_t exit_ns, resume_ns;
 	struct scope_point *mid;
 };
+
+/* An idle replacement must not receive any of the other group's work. */
+static int replace_pool(struct concurrent_pair *pair, int cg, unsigned side)
+{
+	struct up_batch_offer q[UP_QUAD_WINDOWS];
+	struct up_direct_reply d = { .tail_pages = 4 };
+	FILE *f = fopen(pair_logs[side], "r");
+	char line[1024];
+
+	check(f != NULL, "closed daemon log");
+	while (fgets(line, sizeof(line), f))
+		if (!strncmp(line, "QD_STAGED gen=5 ", sizeof("QD_STAGED gen=5 ")-1))
+			check(sscanf(line, "QD_STAGED gen=5 policy=tail-half seq_anon=%llu",
+				     &pair->stale) == 1, "previous sequence");
+	check(feof(f) && !ferror(f) && !fclose(f) && pair->stale, "previous offer");
+	int fd = scope_bind_at(pair->controller, cg, UP_PRE_BIND_DIRECT_POOL, side);
+	check(fd >= 0 && read(fd, q, sizeof(q)) == sizeof(q), "new pool");
+	pair->fresh = q[0].seq;
+	for (unsigned i = 0; i < UP_QUAD_WINDOWS; i++) {
+		check(q[i].seq == pair->fresh+i && q[i].count == 512 && q[i].limit == 512,
+		      "new offer");
+		d.base.masks[i].seq = q[i].seq;
+		memset(d.base.masks[i].mask, 255, 384/8);
+	}
+	for (unsigned b = 1; b <= 512; b++) {
+		d.base.file[b] = b;
+		d.base.age[b] = d.base.age_anon[b] = (b+1)/2;
+	}
+	d.base.masks[0].seq = pair->stale;
+	check(write(fd, &d, sizeof(d)) == -1 && errno == ESTALE, "closed sequence accepted");
+	d.base.masks[0].seq = pair->fresh;
+	check(write(fd, &d, sizeof(d)) == sizeof(d) &&
+	      !ioctl(fd, UP_PRE_DIRECT_LANE, &pair->lane) && pair->lane <= 1,
+	      "replacement commit");
+	pair->committed = stamp_ns();
+	return fd;
+}
+
+static void retire_replacement(struct concurrent_pair *pair, int fd)
+{
+	struct up_direct_result r;
+	const struct up_quad_result *q = &r.base.quad;
+	const struct up_pre_stats *queues[] = {
+		&q->tri.base.anon, &q->tri.base.file, &q->tri.active, &q->active_anon
+	};
+	unsigned lane;
+
+	check(!ioctl(fd, UP_PRE_DIRECT_RETIRE, &r) && !q->tri.base.count &&
+	      !q->tri.base.overflow && !r.base.calls &&
+	      !ioctl(fd, UP_PRE_DIRECT_LANE, &lane) && lane == pair->lane, "replacement retire");
+	for (unsigned i = 0; i < 4; i++) {
+		const struct up_pre_stats *s = queues[i];
+
+		check(s->selected == 1536 && s->queued == 1536 && !s->taken &&
+		      !s->isolated && !s->dropped && !s->direct && !s->kswapd &&
+		      !s->reclaimed && !s->fallback, "replacement not idle");
+	}
+	check(!close(fd), "replacement close");
+	pair->retired = stamp_ns();
+}
 
 static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 			   struct scope_point points[3], struct dual_worker w[2], uint64_t start, int ctl, int retry)
@@ -287,9 +351,13 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 		scope_sample(pair->mid, w);
 		scope_unchanged(&points[0].side[peer], &pair->mid->side[peer]);
 		check(ticket_staged(peer, 1) == 5, "peer still live");
+		int fresh = rebind_pool ? replace_pool(pair, cg[1-peer], 1-peer) : -1;
+
 		pair->resume_ns = stamp_ns();
 		signal_fd(next[1]);
 		check(!close(next[1]) && join(pair->pid[peer]), "peer writer exit");
+		if (rebind_pool)
+			retire_replacement(pair, fresh);
 	} else {
 		check(write(go[1], "RR", 2) == 2 && !close(go[1]), "release writers");
 		for (unsigned i = 0; i < 2; i++)
@@ -329,6 +397,10 @@ static void concurrent_report(const struct concurrent_pair *pair)
 		printf("MIX_HANDOFF first=%d peer=%d exit_ns=%llu resume_ns=%llu\n",
 		       1-touch_side, touch_side, (unsigned long long)pair->exit_ns,
 		       (unsigned long long)pair->resume_ns);
+		if (rebind_pool)
+			printf("MIX_REBIND stale=%llu fresh=%llu slot=%u commit_ns=%llu close_ns=%llu "
+			       "queued=6144 taken=0 rejected=1\n", pair->stale, pair->fresh, pair->lane,
+			       (unsigned long long)pair->committed, (unsigned long long)pair->retired);
 		scope_report(3, pair->mid);
 	}
 	printf("MIX_PAR_GATE ready=2 release_ns=%llu\n", (unsigned long long)pair->release);

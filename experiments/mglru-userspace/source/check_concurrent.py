@@ -143,7 +143,8 @@ def verify_concurrent(take, suite):
     no_extra = suite in ("qd-direct-noextra0", "qd-direct-noextra1")
     miss_probe = no_extra or suite in ("qd-direct-miss0", "qd-direct-miss1")
     flush_epoch = suite in ("qd-direct-flush0", "qd-direct-flush1")
-    survive = suite[:-1] == "qd-direct-survive"
+    rebind = suite[:-1] == "qd-direct-rebind"
+    survive = rebind or suite[:-1] == "qd-direct-survive"
     nodes = survive or suite[:-1] == "qd-direct-nodes"
     actions = nodes or suite[:-1] in ("qd-direct-override", "qd-direct-native")
     rise = nodes or suite[:-1] in ("qd-direct-rise", "qd-direct-override")
@@ -291,11 +292,17 @@ def verify_concurrent(take, suite):
         if survive:
             handoff = fields(take("MIX_HANDOFF "), "first peer exit_ns resume_ns")
             check(handoff["peer"] == high and handoff["first"] == 1-high, handoff)
+            if rebind:
+                fresh = fields(take("MIX_REBIND "), "stale fresh slot commit_ns close_ns queued taken rejected")
+                check(handoff["exit_ns"] < fresh["commit_ns"] < handoff["resume_ns"] and
+                      fresh["queued"] == 6144 and not fresh["taken"] and fresh["rejected"] == 1, fresh)
             vmid, mid = snapshot(take, 3, direct=True, charge=True, nodes=True)
             check(mid[high] == after[high], "peer changed before release")
         overlap(take, later, True, handoff=handoff)
         check(max(w["end_ns"] for w in writers) < min(w["start_ns"] for w in later), later)
         v2, end = snapshot(take, 2, direct=True, charge=True, nodes=nodes)
+        if rebind:
+            check(later[high]["end_ns"] < fresh["close_ns"], fresh)
         if survive:
             check(mid[1-high] == end[1-high], "retired side changed")
         for side in range(2):
@@ -450,6 +457,9 @@ def verify_concurrent(take, suite):
         check(sorted(slots2) == [0, 1], slots2)
         if survive:
             check(staged[1-high] + 16 <= staged[high], ("peer bound first", staged))
+            if rebind:
+                check(fresh["stale"] == staged[1-high] and fresh["fresh"] >= staged[high]+16 and
+                      fresh["slot"] == slots2[1-high] != slots2[high], fresh)
             for side, start, finish in ((1-high, v1, vmid), (high, vmid, v2)):
                 a, f = extra[side][:2]
                 check([finish[k]-start[k] for k in VM.split()] ==
