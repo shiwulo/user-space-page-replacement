@@ -179,7 +179,7 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None, bitmap=False, long_direct=False, percent=0, high=None, shift=False, volume=0, auto_volume=False):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     result = []
@@ -308,6 +308,9 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
         if high is not None:
             phase_high = 1 - high if shift and gen == 2 else high
             percent = 25 if gen > 1 and stride == phase_high else 12
+        if auto_volume:
+            check(high is not None, "missing application heat")
+            volume = 75 if percent == 25 else 100
         digest = table_hash(policy, percent, volume)
         line = take("QD_STAGED ")
         extra = f" seq_active={f+width} active={capacity} age_hash={age_hash(policy)}" if tri and not files else ""

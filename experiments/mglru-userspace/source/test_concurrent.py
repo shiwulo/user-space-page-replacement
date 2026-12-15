@@ -191,3 +191,16 @@ class DirectBudget(unittest.TestCase):
         for volume in (49, 101):
             with self.assertRaises(ValueError):
                 amounts(policy, 10, 25, volume)
+
+    def test_complete_assignment(self):
+        from check_concurrent import complete_assignment
+        ticket = dict(rows=[dict(assigned_file=35, taken_file=35, assigned_anon=12, taken_anon=12)],
+                      aging=[dict(assigned=24, taken=24)], aging_anon=[dict(assigned=8, taken=8)])
+        complete_assignment(ticket)
+        for field, key in (("rows", "taken_file"), ("rows", "taken_anon"),
+                           ("aging", "taken"), ("aging_anon", "taken")):
+            row = ticket[field][0]
+            row[key] -= 1
+            with self.assertRaises(ValueError):
+                complete_assignment(ticket)
+            row[key] += 1

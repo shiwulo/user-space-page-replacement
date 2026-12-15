@@ -2907,3 +2907,17 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - 287 映像 SHA-256 `7f7e68dcd21b3ecb355e429c22f6a153c7468110420eafb17a76eee319ea1e6e`
 - qd-direct-volume0 符合序列 `ec89ef5e807a5e1e0dcfcfcfa8397313e1ae9970f0bea034d1d0af299b0b1b4f`
 - qd-direct-volume1 符合序列 `5b74ef60b96ea9f43f052eb631aaada614ee62bd645da4ad251c92bdcaa01ea9`
+
+### 288–289 跨代同步切換總量及分配
+
+--scan-percent auto 搭配 --anon-percent auto。交集達 96 時每列總量取 75%、其中匿名目標 25%，否則分別為 100%、12%。自動總量窗加驗每列四類指派均全取用，288 在新增此條件後重新驗證。兩輪四窗三過，通過窗兩側原始／指派／取用分別為 1207／926／926 和 836／836／836。289 方向 1 尾端一次競爭用盡四次重試仍漏接，票外多降級 32，拒收。兩個舊對照、106 項離線測試和 sanitizer 回歸過。每列全取用仍不能證明票外零備援。
+
+- 288 映像 SHA-256 `7f7e68dcd21b3ecb355e429c22f6a153c7468110420eafb17a76eee319ea1e6e`
+- qd-direct-autoscan0 符合序列 `8daad09bd3ea8df2d94326acedf09a57b16ae54cfc8c13c1eb4e8a751373080b`
+- qd-direct-autoscan1 符合序列 `cef8795f5b937534f3fc32c2c1f4d94829572fa293e11a433e07baac532db8f4`
+
+- 289 映像 SHA-256 `7f7e68dcd21b3ecb355e429c22f6a153c7468110420eafb17a76eee319ea1e6e`
+- qd-direct-adaptive1 符合序列 `c23c65cac48192ab9cf64498823c9e095ce70b5f6830b664902353f5fc747a17`
+- qd-direct-autoscan0 符合序列 `6a6bff5027bb8e84ca05ff4de776e5b9d63290ca6a8a5f16362f7ad8776bfedd`
+- qd-direct-autoscan1 失敗序列 `779fb78b1bb81b5d262a4e70a1d729a16d1fa133090aabae0b8e6bc8e1235995`
+- qd-direct-volume0 符合序列 `ddf8ea37cd632a62faa1824ccb5d2540bd5fa0492c02a1fb59bb291d801ffa19`

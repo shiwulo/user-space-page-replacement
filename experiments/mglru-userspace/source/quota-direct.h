@@ -99,7 +99,7 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 	if (split)
 		first = 0;
 	direct_guards(ctl, cg);
-	if (volume_test)
+	if (volume_test || auto_scan)
 		volume_guards(ctl, cg[0]);
 	if (application_bits)
 		publish_exclusions();
@@ -107,6 +107,7 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 	for (unsigned i = 0; i < 2; i++) {
 		daemon[i] = launch_at(!ratio_test && split && i == full ? "tail-full" : "tail-half", 1, 0,
 				      pair_logs[i], scope_group[i],
+				      auto_scan ? "--volume-auto" :
 				      volume_test ? (i == full ? "--volume-full" : "--volume-trim") :
 				      adaptive ? "--ratio-auto" :
 				      ratio_test ? (i == full ? "--ratio-high" : "--ratio-low") :
