@@ -237,6 +237,28 @@ static const struct mm_walk_ops ub_mglru_walk_ops = {
 	.walk_lock = PGWALK_RDLOCK,
 };
 
+static int ub_mglru_sample_range(struct ub_mglru_walk *w, struct vm_area_struct *vma,
+				  unsigned long end)
+{
+	unsigned long pages = (end - w->start) >> PAGE_SHIFT;
+	int rc;
+
+	/* Both ring images start zeroed. Only the immutable registered slots
+	 * are ever sampled or compared. Clear their old state even for holes.
+	 * A standalone EPOCH uses a fresh zeroed buffer and no address array.
+	 */
+	if (w->phys) {
+		memset(w->out, 0, pages * sizeof(*w->out));
+		memset(w->phys + w->file * UP_MGLRU_PAGES, 0, pages * sizeof(*w->phys));
+	}
+	rc = walk_page_range(vma->vm_mm, w->start, end, &ub_mglru_walk_ops, w);
+	/* Other reclaimers can clear young without a flush on x86.
+	 * Keep a full sampling boundary even on a quiet or failed walk.
+	 */
+	flush_tlb_range(vma, w->start, end);
+	return rc;
+}
+
 static bool ub_mglru_current(struct ub_mglru_scope *s)
 {
 	struct mm_struct *mm = s->region->mm;
@@ -279,9 +301,7 @@ static int ub_mglru_sample(struct ub_mglru_scope *s, struct up_mglru_epoch *out,
 		walk.out = out->state[type];
 		walk.start = type ? r->file_start : r->start;
 		out->pages[type] = (end - walk.start) >> PAGE_SHIFT;
-		rc = walk_page_range(mm, walk.start, end, &ub_mglru_walk_ops, &walk);
-		/* A failed walk may have cleared a prefix of the range. */
-		flush_tlb_range(vmas[type], walk.start, end);
+		rc = ub_mglru_sample_range(&walk, vmas[type], end);
 		if (rc)
 			break;
 	}

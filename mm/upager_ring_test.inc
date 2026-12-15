@@ -3,6 +3,7 @@
  * No task owns the test mm, and no kswapd can match its node.
  */
 #include <kunit/test.h>
+#include <linux/mman.h>
 
 struct ub_ring_fixture {
 	struct ub_ring ring;
@@ -582,7 +583,48 @@ static void ub_ring_test_match(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, mmget_not_zero(owner));
 }
 
+/* Empty PTEs must clear recycled state in both arrays. Preserve sentinel
+ * values immediately past the immutable range, including the other half.
+ */
+static void ub_ring_test_holes(struct kunit *test)
+{
+	struct ub_ring_fixture *f = test->priv;
+	struct ub_ring_image *img = f->ring.last;
+	const unsigned int n[] = { 3, 17 };
+	struct ub_mglru_walk walk = { .scope = &f->scope, .phys = img->phys };
+	unsigned int t;
+
+	walk.start = kunit_vm_mmap(test, NULL, 0, n[1] * PAGE_SIZE,
+				   PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, 0);
+	KUNIT_ASSERT_NE(test, walk.start, 0UL);
+	KUNIT_ASSERT_LT(test, walk.start, (unsigned long)TASK_SIZE);
+	memset(img, 0xff, sizeof(*img));
+	for (t = 0; t < ARRAY_SIZE(n); t++) {
+		struct vm_area_struct *vma;
+		unsigned int base = t * UP_MGLRU_PAGES;
+		int rc;
+
+		walk.out = img->epoch.state[t];
+		walk.file = t;
+		mmap_read_lock(current->mm);
+		vma = vma_lookup(current->mm, walk.start);
+		rc = vma ? ub_mglru_sample_range(&walk, vma, walk.start + n[t] * PAGE_SIZE) :
+			   -ENOENT;
+		mmap_read_unlock(current->mm);
+		KUNIT_ASSERT_EQ(test, rc, 0);
+		for (unsigned int i = 0; i < n[t]; i++) {
+			KUNIT_EXPECT_EQ(test, walk.out[i], 0);
+			KUNIT_EXPECT_EQ(test, img->phys[base + i], 0ULL);
+		}
+		KUNIT_EXPECT_EQ(test, walk.out[n[t]], U16_MAX);
+		KUNIT_EXPECT_EQ(test, img->phys[base + n[t]], U64_MAX);
+		if (!t)
+			KUNIT_EXPECT_EQ(test, img->phys[UP_MGLRU_PAGES], U64_MAX);
+	}
+}
+
 static struct kunit_case ub_ring_test_cases[] = {
+	KUNIT_CASE(ub_ring_test_holes),
 	KUNIT_CASE(ub_ring_test_match),
 	KUNIT_CASE(ub_ring_test_validate),
 	KUNIT_CASE(ub_ring_test_indices),

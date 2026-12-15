@@ -2,8 +2,6 @@
 /* Boot with kunit.autorun=0 and run via KUnit debugfs after swapon. This suite
  * has a private mm. It never publishes a job into the charge registry.
  */
-#include <linux/mman.h>
-
 static int ub_swap_test_prepare(struct ub_ring *b, struct folio *f)
 {
 	struct ub_mglru_scope *s = b->scope;
@@ -18,9 +16,7 @@ static int ub_swap_test_prepare(struct ub_ring *b, struct folio *f)
 
 	mmap_read_lock(mm);
 	vma = vma_lookup(mm, addr);
-	rc = walk_page_range(mm, addr, addr + PAGE_SIZE, &ub_mglru_walk_ops, &walk);
-	if (vma)
-		flush_tlb_range(vma, addr, addr + PAGE_SIZE);
+	rc = vma ? ub_mglru_sample_range(&walk, vma, addr + PAGE_SIZE) : -ENOENT;
 	mmap_read_unlock(mm);
 	if (rc || !test_bit(0, s->eligible))
 		return rc ?: -EINVAL;

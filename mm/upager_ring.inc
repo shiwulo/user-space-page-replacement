@@ -134,7 +134,6 @@ static int ub_ring_refresh(struct ub_ring *b, u32 free, bool resync, u32 sq_tail
 	if (rc)
 		return rc;
 
-	memset(b->next, 0, sizeof(*b->next));
 	rc = ub_mglru_sample(s, out, b->next->phys);
 	if (rc)
 		return rc;
