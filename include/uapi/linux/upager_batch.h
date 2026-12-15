@@ -163,4 +163,9 @@ struct up_tri_result {
  * The TRI wire format and retire command are unchanged.
  */
 #define UP_PRE_BIND_EARLY _IOW(0xb7, 30, __s32)
+/* BUDGET also lets userspace set the combined inactive budget.
+ * For original b > 0 allow ceil(b/2) through b, or (0,0) to decline.
+ * No inactive scans may be introduced when b == 0.
+ */
+#define UP_PRE_BIND_BUDGET _IOW(0xb7, 31, __s32)
 #endif

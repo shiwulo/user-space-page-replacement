@@ -37,7 +37,7 @@ def check_pressure(take, suite, a, v0, used, pageout, noswap, aging=None):
         deact = delta["deact"] - aging["aged"]
         check(0 <= deact <= refill and z["active_file"] + delta["deact"] * PAGE == a["active_file"],
               (aging, delta, z))
-        if suite in ("qd-burst-tri-early", "qd-burst-tri-light"):
+        if suite in ("qd-burst-tri-early", "qd-burst-tri-light", "qd-burst-tri-trim", "qd-burst-tri-slim"):
             check(refill == deact == 0, (refill, deact))
         print(f"{suite} active={aging} other_refill={refill} other_deact={deact}")
     check(take("MIX_READ ") == "MIX_READ data_ok=1 oom=0 killed=0", suite)

@@ -75,7 +75,8 @@ static long ub_quota_retire(struct ub_ticket *t, unsigned int cmd, unsigned long
 			    q->age ? sizeof(q->ledger) : sizeof(q->ledger.base)) ? -EFAULT : 0;
 }
 
-static bool ub_quota_valid(const u16 *anon, const u16 *file, bool plan, unsigned int limit)
+static bool ub_quota_valid(const u16 *anon, const u16 *file,
+			   const struct ub_quota *q, unsigned int limit)
 {
 	unsigned int b;
 
@@ -84,7 +85,8 @@ static bool ub_quota_valid(const u16 *anon, const u16 *file, bool plan, unsigned
 
 		if (!a && !f)
 			continue;
-		if ((!plan && (!a || !f)) || a + f != b || a > limit || f > limit)
+		if ((!q->plan && (!a || !f)) || a > limit || f > limit ||
+		    a + f > b || a + f < (q->flexible ? DIV_ROUND_UP(b, 2) : b))
 			return false;
 	}
 	return true;

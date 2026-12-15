@@ -77,9 +77,10 @@ static void sample(enum policy p, unsigned gen)
 		assert(buf.tri.masks[11].seq == q[11].seq);
 		for (unsigned b = 0; b <= 512; b++) {
 			assert(buf.tri.age[b] == ((p == TRI_FULL || p == TRI_EARLY) ? b : (b + 1) / 2));
-			unsigned a = b < 2 ? 0 : b < 3 ? 1 : (b + 1) / 4;
+			unsigned total = p == TRI_TRIM ? b - b / 4 : p == TRI_SLIM ? b - b / 2 : b;
+			unsigned a = total < 2 ? 0 : total < 3 ? 1 : (total + 1) / 4;
 
-			assert(buf.tri.anon[b] == a && buf.tri.file[b] == b - a);
+			assert(buf.tri.anon[b] == a && buf.tri.file[b] == total - a);
 		}
 		assert(!r.masks[8].mask[0]);
 		for (unsigned k = 8; gen != 1 && k < 12; k++)
@@ -99,7 +100,10 @@ static void sample(enum policy p, unsigned gen)
 			assert(!r.anon[b] && r.file[b] == (b <= 384 ? b : 0));
 			continue;
 		}
-		assert(r.anon[b] && r.file[b] && r.anon[b] + r.file[b] == b);
+		if (p >= TRI_TRIM)
+			assert(r.anon[b] + r.file[b] >= (b + 1) / 2 && r.anon[b] + r.file[b] <= b);
+		else
+			assert(r.anon[b] && r.file[b] && r.anon[b] + r.file[b] == b);
 		assert(r.anon[b] <= 384 && r.file[b] <= 384);
 	}
 	staged(gen, q, r, p);

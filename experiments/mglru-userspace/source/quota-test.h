@@ -237,12 +237,12 @@ static void wide_guards(int ctl, int cg)
 	printf("MIX_WIDE guards=26 unused=3072\n");
 }
 
-static void tri_guards(int ctl, int cg, int early)
+static void tri_guards(int ctl, int cg, int early, int budget)
 {
 	struct up_batch_offer offers[UP_TRI_WINDOWS];
 	struct up_tri_reply r = {};
 	struct up_tri_result result, again;
-	int fd = ioctl(ctl, early ? UP_PRE_BIND_EARLY : UP_PRE_BIND_TRI, &cg);
+	int fd = ioctl(ctl, budget ? UP_PRE_BIND_BUDGET : early ? UP_PRE_BIND_EARLY : UP_PRE_BIND_TRI, &cg);
 
 	check(fd >= 0 && read(fd, offers, sizeof(offers)) == sizeof(offers), "tri offers");
 	for (unsigned i = 0; i < UP_TRI_WINDOWS; i++) {
@@ -269,6 +269,17 @@ static void tri_guards(int ctl, int cg, int early)
 	r.age[512] = 513;
 	check(write(fd, &r, sizeof(r)) < 0 && errno == EINVAL, "age ceiling");
 	r.age[512] = 512;
+	if (budget) {
+		r.anon[0] = 1;
+		check(write(fd, &r, sizeof(r)) < 0 && errno == EINVAL, "zero total");
+		r.anon[0] = 0;
+		r.file[33] = 16;
+		check(write(fd, &r, sizeof(r)) < 0 && errno == EINVAL, "inactive minimum");
+		r.file[33] = 17;
+		r.anon[512] = 513;
+		check(write(fd, &r, sizeof(r)) < 0 && errno == EINVAL, "inactive maximum");
+		r.anon[512] = 256;
+	}
 	check(write(fd, &r, sizeof(r)) == sizeof(r), "tri commit");
 	check(ioctl(fd, UP_PRE_QUOTA_RETIRE, &result.base) < 0 && errno == EOPNOTSUPP,
 	      "wrong retire");
@@ -277,5 +288,5 @@ static void tri_guards(int ctl, int cg, int early)
 	      result.active.queued == 1536 && !result.active.taken &&
 	      !ioctl(fd, UP_PRE_TRI_RETIRE, &again) && !memcmp(&result, &again, sizeof(result)) &&
 	      !close(fd), "tri replay");
-	printf("MIX_TRI guards=7 unused=4608\n");
+	printf("MIX_TRI guards=%d unused=4608\n", budget ? 10 : 7);
 }

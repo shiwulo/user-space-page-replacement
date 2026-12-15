@@ -15,11 +15,11 @@
 
 enum policy {
 	ANON, FILE_FIRST, BALANCED, PLAN_ANON, PLAN_FILE, PLAN_BALANCED, PLAN_ONLY,
-	WIDE_ANON, WIDE_FILE, WIDE_BALANCED, TRI_FULL, TRI_HALF, TRI_EARLY, TRI_LIGHT, POLICY_COUNT
+	WIDE_ANON, WIDE_FILE, WIDE_BALANCED, TRI_FULL, TRI_HALF, TRI_EARLY, TRI_LIGHT, TRI_TRIM, TRI_SLIM, POLICY_COUNT
 };
 static const char *const policies[] = {
 	"anon", "file", "balanced", "plan-anon", "plan-file", "plan-balanced", "plan-only",
-	"wide-anon", "wide-file", "wide-balanced", "tri-full", "tri-half", "tri-early", "tri-light"
+	"wide-anon", "wide-file", "wide-balanced", "tri-full", "tri-half", "tri-early", "tri-light", "tri-trim", "tri-slim"
 };
 static const char *const names[] = {"anon", "file", "active"};
 
@@ -96,6 +96,18 @@ static int prepare(const struct up_batch_offer *q, struct reply r,
 	if (r.age) {
 		for (unsigned b = 1; b <= 512; b++)
 			r.age[b] = (policy == TRI_FULL || policy == TRI_EARLY) ? b : (b + 1) / 2;
+		if (policy >= TRI_TRIM) {
+			for (unsigned b = 1; b <= 512; b++) {
+				unsigned total = policy == TRI_TRIM ? (3 * b + 3) / 4 : (b + 1) / 2;
+				unsigned file = (3 * total + 2) / 4;
+
+				if (file == total && total > 1)
+					file--;
+				r.anon[b] = total - file;
+				r.file[b] = file;
+			}
+			return 0;
+		}
 		policy = WIDE_FILE;
 	}
 	if (policy == PLAN_ONLY) {
@@ -311,7 +323,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p)
 		int64_t start = now_ms();
 		if (start < 0)
 			return errno;
-		int fd = ioctl(ctl, p >= TRI_EARLY ? UP_PRE_BIND_EARLY :
+		int fd = ioctl(ctl, p >= TRI_TRIM ? UP_PRE_BIND_BUDGET :
+			       p >= TRI_EARLY ? UP_PRE_BIND_EARLY :
 			       r.age ? UP_PRE_BIND_TRI : p >= WIDE_ANON ? UP_PRE_BIND_WIDE :
 			       p >= PLAN_ANON ? UP_PRE_BIND_PLAN : UP_PRE_BIND_QUOTA, &cg);
 		if (fd < 0) {
@@ -391,7 +404,7 @@ int main(int argc, char **argv)
 		;
 	if (argc != 5 || !path || !name || p >= POLICY_COUNT) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

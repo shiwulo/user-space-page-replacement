@@ -10,13 +10,21 @@ from check_repeat import fields, check
 POLICIES = ("anon", "file", "balanced")
 PLANS = ("plan-file", "plan-anon", "plan-balanced", "plan-only")
 WIDE = ("wide-anon", "wide-file", "wide-balanced")
-EARLY = ("tri-early", "tri-light")
+BUDGET = ("tri-trim", "tri-slim")
+EARLY = ("tri-early", "tri-light") + BUDGET
 TRI = ("tri-full", "tri-half") + EARLY
 U64 = (1 << 64) - 1
 UINT = r"([0-9]{1,20})"
 
 
+def budget(policy, b):
+    if policy in BUDGET:
+        return b - b // (4 if policy == "tri-trim" else 2)
+    return b
+
+
 def amounts(policy, b):
+    b = budget(policy, b)
     if policy == "plan-only":
         return (0, b) if b <= 384 else (0, 0)
     if policy in PLANS + WIDE + TRI:
@@ -137,7 +145,7 @@ def verify_daemon(take, policy):
             b = row["before_anon"] + row["before_file"]
             minimum = 0 if policy in EARLY else 2 if policy in POLICIES else 1
             check(minimum <= b <= 512 and 1 <= row["priority"] <= 12, row)
-            check(sum(amounts(policy, b)) == b, row)
+            check(sum(amounts(policy, b)) == budget(policy, b), row)
             for name, n in zip(NAMES, amounts(policy, b)):
                 t = totals[name]
                 cap = row["cap_" + name]
