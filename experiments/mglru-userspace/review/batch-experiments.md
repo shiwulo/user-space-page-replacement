@@ -3817,3 +3817,30 @@ daemon 將優先位元組成的子集依原順序移到最前，其餘候選維�
 
 - 403 映像 SHA-256 `0ec57a1ccec5aac5a7ee116aedec1c6a9feb067f17f61713dc5c60dc484ae8b5`
 - mglru-epoch 符合序列 `2ccdc011b286b2e7c5b88ebd59559b146327a8d744e7eb2942d5ed77530370f2`
+
+### 404–405 · 使用者空間 MGLRU 提名與逐頁回收
+
+工作程序在非 root 群組內登記各 64 頁的匿名和唯讀檔案區間。另一個程序 `upager-mglrud` 取得授權描述符，使用四代視窗、swappiness 0、每批 8 頁。初次觸碰全部頁，後續四次只讀檔案的熱半區。前幾輪只取樣，放回未送出的 24 個提名。第五輪才把使用者空間 MGLRU 選定的順序交給核心。原生核心 MGLRU 關閉。
+
+第 404 組的兩個方向都在啟動時失敗。子程序複製區間描述符至 fd 3 後又關閉舊控制 fd 3。此時尚未選頁。第 405 組修正描述符交接後重跑。核心也調整批次執行順序，在解除映射失敗時嘗試歸還本次新增的交換空間，並重查唯讀條件。
+
+| 模式 | 冷區，從 0 起算 | 第五輪提名的檔案頁 | mincore 實際消失 | 熱頁、匿名頁消失 |
+|---|---|---|---|---|
+| mglru-file-cold0 | 0–31 | 24–31 | 24–31 | 0、0 |
+| mglru-file-cold1 | 32–63 | 56–63 | 56–63 | 0、0 |
+
+兩次隔離和實收遮罩均為 `0xff`，pageout 和 recent 均為零，讀回與 OOM 檢查通過。獨立區間另驗證啟用與撤銷、空結果、過長與重複提名、保留欄、越界、序號錯誤與重送、結果重讀、取樣後再讀的頁受保護。兩組原觀測測試均通過。
+
+核心 `APPLY` 每個已交付樣本只接受一次，最多 32 個合格位置。隔離後，核心在反向映射中核對同一 mm 和頁位址，並檢查清掉的 PTE 是否又變成 young，有新存取就還原。未成功解除指定映射的頁不算本次實收。未選取替代頁。結果是當下的不可變快照，pageout 僅代表 PAGE_SUCCESS，無法證明寫入完成或記憶體已釋放。上述測試沒有穩定重現 COW 和解除映射之間的競爭。
+
+AGY-52 修正測試的殘留輸出、錯誤遮罩及匿名頁升代時機。一般和 ASan/UBSan 各通過 daemon 425 項、政策 22,630 項，另通過 126 項 Python 測試。核心啟用版建置映像，停用版另編譯 rmap 和 vmscan。這裡只證明小範圍主動回收，尚未連接 memory.max 或 kswapd 的 MGLRU 提名，也沒有與原生 MGLRU 比較效能。
+
+- 404 映像 SHA-256 `f6784ad54841b52e1aee7b756a7d74a9fd64d3a595e0e379ab2de93d241508df`
+- mglru-epoch 符合序列 `3ed8ddbcaf32fd0a8b95af895f30260d41f204faa128dc3772a5d3af48318f1c`
+- mglru-file-cold0 失敗序列 `a634782e41a494f7898b0defa8081467a2e48073bec7265b8c87e8fc7828f646`
+- mglru-file-cold1 失敗序列 `d76438d8c01e54a8d6dceb68b72d8e5395e18af00706d3b3805bcd17479e19ca`
+
+- 405 映像 SHA-256 `124d2198bb7fe86fd2cde637323d18afb5c2f4344429fb2215dfaaf1895ac07c`
+- mglru-epoch 符合序列 `7eaffbc7bacceab3e36bd7202efd9222b571dd28ae4f0c7a1a96c3a0a6a6d9c6`
+- mglru-file-cold0 符合序列 `b79175eea6a7f7774e2dcaa5291bc3393d91e9d74bb69ead65b1a2e7ae2e0b09`
+- mglru-file-cold1 符合序列 `d7625988b9a2a5ed8a0b6c40319bce7c7110ecf9bbf4ed02aa06184459344893`

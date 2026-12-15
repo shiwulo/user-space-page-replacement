@@ -579,9 +579,6 @@ struct up_region_file_epoch {
 #define UP_PRE_FILE_YOUNG _IOWR(0xb7, 91, struct up_pre_indices)
 #define UP_PRE_REGION_INDICES _IOWR(0xb7, 86, struct up_pre_indices)
 #define UP_PRE_ACTIVE_INDICES _IOWR(0xb7, 83, struct up_pre_indices)
-/* Same reply as VOLUME. Permit four additional nonblocking lock attempts
- * only for this direct-reclaim target while its policy is committed.
- */
 /* Optional raw observations for a userspace multi-gen LRU. The owner
  * registers both ranges, then enables a single (memcg, node) scope.
  * Slots are logical offsets for this region fd, never physical identities.
@@ -615,9 +612,32 @@ struct up_mglru_query {
 	__aligned_u64 data;
 	__u32 bytes, reserved;
 };
-#define UP_PRE_MGLRU_ENABLE _IOW(0xb7, 109, __u32) /* owner supplies node */
+#define UP_PRE_MGLRU_ENABLE _IOW(0xb7, 109, __u32) /* owner opts into sampling and reclaim on node */
 #define UP_PRE_MGLRU_EPOCH _IOW(0xb7, 110, struct up_mglru_query)
-#define UP_PRE_MGLRU_REVOKE _IO(0xb7, 111) /* owner, terminal */
+#define UP_PRE_MGLRU_REVOKE _IO(0xb7, 111) /* owner, terminal for MGLRU */
+
+/* One proactive selection per delivered epoch. slot is an offset in
+ * state[0] for anon or UP_MGLRU_PAGES + a state[1] offset for file.
+ * Only eligible offsets may be selected. Zero unused entries. No
+ * automatic replacement on stale mappings or busy folios.
+ */
+#define UP_MGLRU_BATCH 32
+struct up_mglru_apply {
+	__aligned_u64 seq;
+	__u32 count, reserved;
+	__u16 slot[UP_MGLRU_BATCH];
+};
+/* Bit i describes request entry i. An isolated page may be put back.
+ * Recent is a young PTE at lookup or final unmap, even after isolation.
+ * Pageout records PAGE_SUCCESS, not a completed write or a free. The
+ * snapshot is immutable until the next successful APPLY.
+ */
+struct up_mglru_result {
+	__aligned_u64 seq;
+	__u32 count, isolated, pageout, reclaimed, recent, reserved;
+};
+#define UP_PRE_MGLRU_APPLY _IOW(0xb7, 112, struct up_mglru_apply)
+#define UP_PRE_MGLRU_RESULT _IOR(0xb7, 113, struct up_mglru_result)
 
 /* DIRECT_ONCE with a 1536-page total per class across four masks. */
 #define UP_PRE_BIND_DIRECT_POOL _IOW(0xb7, 98, struct up_node_bind)
@@ -639,6 +659,9 @@ struct up_file_actions {
 #define UP_PRE_FILE_ACTIONS _IOR(0xb7, 100, struct up_file_actions)
 /* Same lanes and meters as DIRECT_TRY, no additional lock attempts. */
 #define UP_PRE_BIND_DIRECT_ONCE _IOW(0xb7, 94, struct up_node_bind)
+/* Same reply as VOLUME. Permit four additional nonblocking lock attempts
+ * only for this direct-reclaim target while its policy is committed.
+ */
 #define UP_PRE_BIND_DIRECT_TRY _IOW(0xb7, 87, struct up_node_bind)
 /* Successful additional lock acquisitions by attempt, before route checks. */
 struct up_direct_tries {

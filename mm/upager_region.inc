@@ -136,7 +136,9 @@ static long ub_region_set(struct file *file, unsigned int cmd, unsigned long arg
 	bool valid;
 
 #ifdef CONFIG_UPAGER_MGLRU
-	if (cmd == UP_PRE_MGLRU_ENABLE || cmd == UP_PRE_MGLRU_EPOCH || cmd == UP_PRE_MGLRU_REVOKE)
+	if (cmd == UP_PRE_MGLRU_ENABLE || cmd == UP_PRE_MGLRU_EPOCH ||
+	    cmd == UP_PRE_MGLRU_REVOKE || cmd == UP_PRE_MGLRU_APPLY ||
+	    cmd == UP_PRE_MGLRU_RESULT)
 		return ub_mglru_ioctl(r, cmd, arg);
 #endif
 	if (cmd == UP_PRE_REGION_ALLOW_EPOCH || cmd == UP_PRE_REGION_ALLOW_FILE_MAP) {

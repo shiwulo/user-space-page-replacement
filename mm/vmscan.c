@@ -71,6 +71,7 @@
 #include <linux/sched/sysctl.h>
 
 #include "internal.h"
+#include "upager_unmap.h"
 #include "swap.h"
 
 #define CREATE_TRACE_POINTS
@@ -1112,6 +1113,7 @@ struct ub_capture {
 	unsigned long allow, sent, reclaimed;
 	unsigned long busy, mapped, writeback, dirty, stale;
 	bool retry;
+	struct ub_unmap *exact;
 };
 
 enum ub_retry_state {
@@ -1155,7 +1157,8 @@ static unsigned int __shrink_folio_list(struct list_head *folio_list,
 	folio_batch_init(&free_folios);
 	memset(stat, 0, sizeof(*stat));
 	cond_resched();
-	do_demote_pass = !(cap && cap->retry) && can_demote(pgdat->node_id, sc, memcg);
+	do_demote_pass = !(cap && (cap->retry || cap->exact)) &&
+			 can_demote(pgdat->node_id, sc, memcg);
 
 retry:
 	while (!list_empty(folio_list)) {
@@ -1164,7 +1167,7 @@ retry:
 		enum folio_references references = FOLIOREF_RECLAIM;
 		bool dirty, writeback;
 		unsigned int nr_pages, slot = 0;
-		bool sent = false;
+		bool sent = false, new_swap = false;
 
 		cond_resched();
 
@@ -1184,6 +1187,14 @@ retry:
 				cap->paths->busy++;
 			goto keep;
 		}
+
+		if (cap && cap->exact &&
+		    (folio_mapcount(folio) != 1 || folio_contain_hwpoisoned_page(folio) ||
+		     folio_memcg(folio) != memcg || folio_maybe_dma_pinned(folio) ||
+		     folio_test_writeback(folio) || READ_ONCE(*cap->exact[slot].stale) ||
+		     (folio_test_anon(folio) ? !folio_test_swapbacked(folio) :
+					       folio_test_dirty(folio))))
+			goto keep_locked;
 
 		if (cap && cap->retry && !ub_clean_retry(folio, cap->entry[slot]))
 			goto keep_locked;
@@ -1399,6 +1410,7 @@ retry:
 				if (folio_alloc_swap(folio))
 					goto activate_locked_split;
 			}
+			new_swap = true;
 			/*
 			 * Normally the folio will be dirtied in unmap because
 			 * its pte should be dirty. A special case is MADV_FREE
@@ -1428,7 +1440,7 @@ retry:
 		 * The folio is mapped into the page tables of one or more
 		 * processes. Try to unmap it here.
 		 */
-		if (folio_mapped(folio)) {
+		if (folio_mapped(folio) || (cap && cap->exact)) {
 			enum ttu_flags flags = TTU_BATCH_FLUSH;
 			bool was_swapbacked = folio_test_swapbacked(folio);
 
@@ -1452,7 +1464,16 @@ retry:
 			if (folio_test_large(folio))
 				flags |= TTU_SYNC;
 
-			try_to_unmap(folio, flags);
+#ifdef CONFIG_UPAGER_MGLRU
+			if (cap && cap->exact) {
+				if (!ub_try_to_unmap(folio, &cap->exact[slot])) {
+					if (new_swap)
+						folio_free_swap(folio);
+					goto keep_locked;
+				}
+			} else
+#endif
+				try_to_unmap(folio, flags);
 			if (folio_mapped(folio)) {
 				if (cap && cap->paths)
 					cap->paths->unmap++;
@@ -1630,7 +1651,7 @@ free_it:
 		 * all pages in it.
 		 */
 		nr_reclaimed += nr_pages;
-		if (cap && cap->retry)
+		if (cap && (cap->retry || cap->exact))
 			cap->reclaimed |= BIT(slot);
 
 		folio_unqueue_deferred_split(folio);

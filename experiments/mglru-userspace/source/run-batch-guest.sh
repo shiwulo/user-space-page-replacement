@@ -23,6 +23,12 @@ if [[ $suite == mglru-epoch ]]; then
     "${CC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror -static -Iinclude \
         "$src/mglru-epoch-fixture.c" -o "root/bin/mglru-epoch-fixture"
 fi
+if [[ $suite == mglru-file-cold0 || $suite == mglru-file-cold1 ]]; then
+    "${CC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror -static -Iinclude \
+        "$src/mglru-file-fixture.c" -o "root/bin/mglru-file-fixture"
+    "${CC:-gcc}" -std=c11 -O2 -Wall -Wextra -Werror -static -Iinclude \
+        "$src/upager-mglrud.c" "$src/upager_mglru.c" -o "root/bin/upager-mglrud"
+fi
 truncate -s 256M swap.raw
 drives=(-drive file=swap.raw,if=virtio,format=raw,cache=none)
 if [[ $suite == kswapd* ]]; then

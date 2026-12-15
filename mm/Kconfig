@@ -1403,7 +1403,7 @@ config UPAGER_MGLRU
 	select MMU_NOTIFIER
 	help
 	  Let a privileged owner opt in to accessed-bit sampling on two
-	  bounded registered ranges. Invalidation revokes the registration.
+	  bounded registered ranges. Unmapping either range revokes access.
 	  Userspace manages aging generations and eviction policy. This
 	  experimental interface is intended for disposable test guests.
 # }

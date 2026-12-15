@@ -82,6 +82,7 @@
 #include <trace/events/migrate.h>
 
 #include "internal.h"
+#include "upager_unmap.h"
 #include "swap.h"
 
 static struct kmem_cache *anon_vma_cachep;
@@ -1976,11 +1977,9 @@ static inline unsigned int folio_unmap_pte_batch(struct folio *folio,
 				     FPB_RESPECT_WRITE | FPB_RESPECT_SOFT_DIRTY);
 }
 
-/*
- * @arg: enum ttu_flags will be passed to this argument
- */
-static bool try_to_unmap_one(struct folio *folio, struct vm_area_struct *vma,
-		     unsigned long address, void *arg)
+static bool unmap_one(struct folio *folio, struct vm_area_struct *vma,
+		      unsigned long address, enum ttu_flags flags,
+		      struct ub_unmap *target)
 {
 	struct mm_struct *mm = vma->vm_mm;
 	DEFINE_FOLIO_VMA_WALK(pvmw, folio, vma, address, 0);
@@ -1988,7 +1987,6 @@ static bool try_to_unmap_one(struct folio *folio, struct vm_area_struct *vma,
 	pte_t pteval;
 	struct page *subpage;
 	struct mmu_notifier_range range;
-	enum ttu_flags flags = (enum ttu_flags)(long)arg;
 	unsigned long nr_pages = 1, end_addr;
 	unsigned long pfn;
 	unsigned long hsz = 0;
@@ -2028,6 +2026,16 @@ static bool try_to_unmap_one(struct folio *folio, struct vm_area_struct *vma,
 	mmu_notifier_invalidate_range_start(&range);
 
 	while (page_vma_mapped_walk(&pvmw)) {
+		/* A child can inherit the original folio and be its last
+		 * mapper after COW. Only this PTE may be removed, regardless
+		 * of the mapcount observed during isolation.
+		 */
+		if (IS_ENABLED(CONFIG_UPAGER_MGLRU) && target &&
+		    (!pvmw.pte || pvmw.address != target->addr ||
+		     !pte_present(ptep_get(pvmw.pte)) || folio_mapcount(folio) != 1 ||
+		     !(vma->vm_flags & VM_READ) || READ_ONCE(*target->stale) ||
+		     (!folio_test_anon(folio) && (vma->vm_flags & VM_WRITE))))
+			goto walk_abort;
 		nr_pages = 1;
 
 		/*
@@ -2186,6 +2194,16 @@ static bool try_to_unmap_one(struct folio *folio, struct vm_area_struct *vma,
 				set_tlb_ubc_flush_pending(mm, pteval, address, end_addr);
 			else
 				flush_tlb_range(vma, address, end_addr);
+			/* Check the value returned by the atomic clear. A CPU
+			 * can set young even while we hold the page table lock.
+			 */
+			if (IS_ENABLED(CONFIG_UPAGER_MGLRU) && target &&
+			    (pte_young(pteval) || (!folio_test_anon(folio) &&
+			     (pte_write(pteval) || pte_dirty(pteval))))) {
+				set_pte_at(mm, address, pvmw.pte, pteval);
+				target->recent = pte_young(pteval);
+				goto walk_abort;
+			}
 			if (pte_dirty(pteval))
 				folio_mark_dirty(folio);
 		} else {
@@ -2351,6 +2369,8 @@ discard:
 		}
 		if (vma->vm_flags & VM_LOCKED)
 			mlock_drain_local();
+		if (IS_ENABLED(CONFIG_UPAGER_MGLRU) && target)
+			target->removed = true;
 		folio_put_refs(folio, nr_pages);
 
 		/*
@@ -2371,6 +2391,40 @@ walk_done:
 
 	return ret;
 }
+
+static bool try_to_unmap_one(struct folio *folio, struct vm_area_struct *vma,
+			     unsigned long address, void *arg)
+{
+	return unmap_one(folio, vma, address, (enum ttu_flags)(long)arg, NULL);
+}
+
+#ifdef CONFIG_UPAGER_MGLRU
+static bool ub_unmap_one(struct folio *folio, struct vm_area_struct *vma,
+			 unsigned long address, void *arg)
+{
+	struct ub_unmap *target = arg;
+
+	if (vma->vm_mm != target->mm || address != target->addr)
+		return true;
+	unmap_one(folio, vma, address, TTU_SYNC, target);
+	return false;
+}
+
+/* Reclaim must not credit another task's zap or unmap an alias. */
+bool ub_try_to_unmap(struct folio *folio, struct ub_unmap *target)
+{
+	struct rmap_walk_control rwc = {
+		.rmap_one = ub_unmap_one,
+		.arg = target,
+		.anon_lock = folio_lock_anon_vma_read,
+	};
+
+	if (folio_test_large(folio) || folio_test_ksm(folio) || folio_mapcount(folio) != 1)
+		return false;
+	rmap_walk(folio, &rwc);
+	return target->removed;
+}
+#endif
 
 static bool invalid_migration_vma(struct vm_area_struct *vma, void *arg)
 {

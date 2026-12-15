@@ -7,7 +7,9 @@ struct ub_mglru_scope {
 	struct ub_region *region;
 	struct mem_cgroup *memcg;
 	unsigned int nid;
-	u64 seq;
+	u64 seq, ready;
+	DECLARE_BITMAP(eligible, 2 * UP_MGLRU_PAGES);
+	struct up_mglru_result result;
 	bool stale;
 };
 
@@ -172,11 +174,13 @@ static int ub_mglru_pte(pte_t *ptep, unsigned long addr, unsigned long end,
 	bits |= folio_lru_refs(f) << UP_MGLRU_REFS_SHIFT;
 
 	/* Eligibility is a hint. Isolation must recheck live state. */
-	if (!lru_gen_enabled() && folio_test_lru(f) && !folio_test_unevictable(f) &&
+	if (!lru_gen_enabled() && folio_evictable(f) && folio_test_lru(f) && !folio_test_unevictable(f) &&
 	    !folio_maybe_dma_pinned(f) && !(bits & UP_MGLRU_WRITEBACK) &&
 	    folio_mapcount(f) == 1 &&
 	    (w->file ? !(bits & UP_MGLRU_DIRTY) : folio_test_swapbacked(f)))
 		bits |= UP_MGLRU_ELIGIBLE;
+	if (bits & UP_MGLRU_ELIGIBLE)
+		__set_bit(i + w->file * UP_MGLRU_PAGES, s->eligible);
 	folio_unlock(f);
 	w->out[i] = bits;
 	return 0;
@@ -218,6 +222,8 @@ static int ub_mglru_sample(struct ub_mglru_scope *s, struct up_mglru_epoch *out)
 	rc = -EOVERFLOW;
 	if (s->seq == U64_MAX)
 		goto unlock;
+	s->ready = 0;
+	bitmap_zero(s->eligible, 2 * UP_MGLRU_PAGES);
 	out->seq = ++s->seq;
 	out->nid = s->nid;
 	for (unsigned int type = 0; type < 2; type++) {
@@ -242,9 +248,223 @@ put:
 	return rc;
 }
 
+/* References last only from the live PTE lookup to isolation. A cookie
+ * identifies a slot in a registered logical mapping, never a struct page.
+ */
+struct ub_mglru_lookup {
+	struct folio *folio;
+	bool recent;
+};
+
+static int ub_mglru_lookup_pte(pte_t *ptep, unsigned long addr, unsigned long end,
+				struct mm_walk *walk)
+{
+	struct ub_mglru_lookup *lookup = walk->private;
+	pte_t pte = ptep_get(ptep);
+	struct page *page;
+	struct folio *f;
+
+	if (!pte_present(pte))
+		return 0;
+	/* Do not consume a new access on a nomination from the old epoch. */
+	if (pte_young(pte)) {
+		lookup->recent = true;
+		return 0;
+	}
+	page = vm_normal_page(walk->vma, addr, pte);
+	if (!page)
+		return 0;
+	f = page_folio(page);
+	if (!folio_test_large(f) && !folio_test_ksm(f) && folio_try_get(f))
+		lookup->folio = f;
+	return 0;
+}
+
+static const struct mm_walk_ops ub_mglru_lookup_ops = {
+	.pmd_entry = ub_epoch_pmd,
+	.pte_entry = ub_mglru_lookup_pte,
+	.walk_lock = PGWALK_RDLOCK,
+};
+
+static bool ub_mglru_isolate(struct ub_mglru_scope *s, struct folio *f, u16 slot,
+			     struct scan_control *sc, struct list_head *list,
+			     bool *active)
+{
+	struct lruvec *lv = mem_cgroup_lruvec(s->memcg, NODE_DATA(s->nid));
+	bool file = slot >= UP_MGLRU_PAGES;
+	bool isolated = false;
+	enum lru_list lru = file ? LRU_INACTIVE_FILE : LRU_INACTIVE_ANON;
+
+	spin_lock_irq(&lv->lru_lock);
+	if (folio_mapcount(f) != 1 || folio_test_large(f) || folio_test_ksm(f))
+		goto unlock;
+	if (file) {
+		if (folio_mapping(f) != s->region->mapping_file->f_mapping ||
+		    f->index != s->region->file_index + (slot - UP_MGLRU_PAGES))
+			goto unlock;
+	} else if (!folio_test_anon(f) || !folio_test_swapbacked(f)) {
+		goto unlock;
+	}
+	if (folio_test_active(f))
+		lru++;
+	isolated = up_classic_isolate(f, lv, sc, list, lru);
+	/* up_classic_isolate pushes at head, reclaim consumes from tail. */
+	if (isolated)
+		*active = folio_test_clear_active(f);
+unlock:
+	spin_unlock_irq(&lv->lru_lock);
+	return isolated;
+}
+
+static int ub_mglru_validate(const struct ub_mglru_scope *s,
+			      const struct up_mglru_apply *req)
+{
+	unsigned int i, j;
+
+	if (!req->count || req->count > UP_MGLRU_BATCH || req->reserved ||
+	    memchr_inv(req->slot + req->count, 0,
+		       (UP_MGLRU_BATCH - req->count) * sizeof(req->slot[0])))
+		return -EINVAL;
+	if (!req->seq || req->seq != s->ready)
+		return -ESTALE;
+	for (i = 0; i < req->count; i++) {
+		if (req->slot[i] >= 2 * UP_MGLRU_PAGES ||
+		    !test_bit(req->slot[i], s->eligible))
+			return -EINVAL;
+		for (j = 0; j < i; j++)
+			if (req->slot[j] == req->slot[i])
+				return -EINVAL;
+	}
+	return 0;
+}
+
+/* Explicit, proactive requests only. No native page may substitute for an
+ * ineligible pick. As with reclaim_pages(), drop all mapping locks before
+ * unmapping or issuing I/O. The isolation reference is the only extra ref
+ * held during reclaim. No callback into the userspace policy is needed.
+ */
+static int ub_mglru_apply(struct ub_mglru_scope *s, const struct up_mglru_apply *req)
+{
+	struct ub_region *r = s->region;
+	struct mm_struct *mm = r->mm;
+	struct vm_area_struct *vmas[2];
+	struct up_mglru_result result = { .seq = req->seq, .count = req->count };
+	struct scan_control sc = {
+		.gfp_mask = GFP_KERNEL,
+		.may_writepage = 1, .may_unmap = 1, .may_swap = 1,
+		.no_demotion = 1, .proactive = 1,
+		.target_mem_cgroup = s->memcg,
+		.reclaim_idx = MAX_NR_ZONES - 1,
+	};
+	struct ub_capture *cap;
+	struct reclaim_stat stat;
+	unsigned int i, noreclaim;
+	bool active[UP_MGLRU_BATCH] = {};
+	LIST_HEAD(list);
+	int rc;
+
+	BUILD_BUG_ON(UP_MGLRU_BATCH > SWAP_CLUSTER_MAX);
+	if (!ub_mglru_current(s))
+		return -ESTALE;
+	rc = ub_mglru_validate(s, req);
+	if (rc)
+		return rc;
+	if (lru_gen_enabled())
+		return -EOPNOTSUPP;
+	cap = kzalloc(sizeof(*cap), GFP_KERNEL);
+	if (!cap)
+		return -ENOMEM;
+	cap->exact = kcalloc(req->count, sizeof(*cap->exact), GFP_KERNEL);
+	if (!cap->exact) {
+		kfree(cap);
+		return -ENOMEM;
+	}
+	cap->count = req->count;
+	rc = -ESTALE;
+	if (!mmget_not_zero(mm))
+		goto free;
+	rc = mmap_read_lock_killable(mm);
+	if (rc)
+		goto put;
+	rc = -ESTALE;
+	if (!ub_mglru_current(s) || !ub_mglru_ranges(r, vmas))
+		goto unlock;
+
+	/* Validate all logical locations before changing any LRU. */
+	for (i = 0; i < req->count; i++) {
+		struct ub_mglru_lookup lookup = {};
+		u16 slot = req->slot[i];
+		unsigned long start = slot >= UP_MGLRU_PAGES ? r->file_start : r->start;
+		unsigned long addr = start + ((unsigned long)(slot % UP_MGLRU_PAGES) << PAGE_SHIFT);
+
+		cap->exact[i].mm = mm;
+		cap->exact[i].stale = &s->stale;
+		cap->exact[i].addr = addr;
+		rc = walk_page_range(mm, addr, addr + PAGE_SIZE, &ub_mglru_lookup_ops, &lookup);
+		cap->original[i] = lookup.folio;
+		if (rc)
+			goto unlock;
+		if (lookup.recent)
+			result.recent |= BIT(i);
+	}
+	rc = -ESTALE;
+	if (!ub_mglru_current(s))
+		goto unlock;
+	s->ready = 0;
+	for (i = 0; i < req->count; i++) {
+		struct folio *f = cap->original[i];
+
+		if (!f)
+			continue;
+		if (ub_mglru_isolate(s, f, req->slot[i], &sc, &list, &active[i]))
+			result.isolated |= BIT(i);
+		else
+			cap->original[i] = NULL;
+		folio_put(f);
+	}
+	mmap_read_unlock(mm);
+	if (result.isolated) {
+		noreclaim = memalloc_noreclaim_save();
+		__shrink_folio_list(&list, NODE_DATA(s->nid), &sc, &stat, true, s->memcg, cap);
+		while (!list_empty(&list)) {
+			struct folio *f = lru_to_folio(&list);
+
+			list_del(&f->lru);
+			for (i = 0; i < req->count; i++)
+				if (cap->original[i] == f && active[i])
+					folio_set_active(f);
+			folio_putback_lru(f);
+		}
+		memalloc_noreclaim_restore(noreclaim);
+		trace_mm_vmscan_reclaim_pages(s->nid, sc.nr_scanned,
+					       hweight_long(cap->reclaimed), &stat);
+	}
+	for (i = 0; i < req->count; i++)
+		if (cap->exact[i].recent)
+			result.recent |= BIT(i);
+	result.reclaimed = cap->reclaimed;
+	result.pageout = cap->sent;
+	s->result = result;
+	rc = 0;
+	goto put;
+unlock:
+	mmap_read_unlock(mm);
+	for (i = 0; i < req->count; i++)
+		if (cap->original[i])
+			folio_put(cap->original[i]);
+put:
+	mmput(mm);
+free:
+	kfree(cap->exact);
+	kfree(cap);
+	return rc;
+}
+
 static long ub_mglru_ioctl(struct ub_region *r, unsigned int cmd, unsigned long arg)
 {
 	struct up_mglru_query query;
+	struct up_mglru_apply req;
+	struct up_mglru_result result;
 	struct up_mglru_epoch *out = NULL;
 	u32 nid = 0;
 	int rc;
@@ -261,6 +481,9 @@ static long ub_mglru_ioctl(struct ub_region *r, unsigned int cmd, unsigned long 
 		out = kvzalloc(sizeof(*out), GFP_KERNEL);
 		if (!out)
 			return -ENOMEM;
+	} else if (cmd == UP_PRE_MGLRU_APPLY) {
+		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+			return -EFAULT;
 	} else if (cmd == UP_PRE_MGLRU_ENABLE && get_user(nid, (u32 __user *)arg)) {
 		return -EFAULT;
 	}
@@ -269,6 +492,11 @@ static long ub_mglru_ioctl(struct ub_region *r, unsigned int cmd, unsigned long 
 		rc = ub_mglru_enable(r, nid);
 	} else if (!r->mglru) {
 		rc = -EACCES;
+	} else if (cmd == UP_PRE_MGLRU_APPLY) {
+		rc = ub_mglru_apply(r->mglru, &req);
+	} else if (cmd == UP_PRE_MGLRU_RESULT) {
+		result = r->mglru->result;
+		rc = result.seq ? 0 : -EAGAIN;
 	} else if (cmd == UP_PRE_MGLRU_REVOKE) {
 		if (current->mm != r->mm) {
 			rc = -EXDEV;
@@ -280,8 +508,22 @@ static long ub_mglru_ioctl(struct ub_region *r, unsigned int cmd, unsigned long 
 		rc = ub_mglru_sample(r->mglru, out);
 	}
 	mutex_unlock(&r->lock);
-	if (!rc && out && copy_to_user(u64_to_user_ptr(query.data), out, sizeof(*out)))
+	if (!rc && cmd == UP_PRE_MGLRU_RESULT &&
+	    copy_to_user((void __user *)arg, &result, sizeof(result)))
 		rc = -EFAULT;
+	if (!rc && out) {
+		if (copy_to_user(u64_to_user_ptr(query.data), out, sizeof(*out))) {
+			rc = -EFAULT;
+		} else {
+			/* Do not arm a partially delivered, stale or superseded epoch. */
+			mutex_lock(&r->lock);
+			if (r->mglru->seq != out->seq || !ub_mglru_current(r->mglru))
+				rc = -ESTALE;
+			else
+				r->mglru->ready = out->seq;
+			mutex_unlock(&r->lock);
+		}
+	}
 	kvfree(out);
 	return rc;
 }
