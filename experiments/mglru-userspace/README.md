@@ -39,6 +39,11 @@ The [second PTE observation](review/charge-cooling.md) lets the daemon
 fill the final slot after a group of pages stops receiving reads for
 500 ms. A renewed read after nomination caused the kernel to skip the
 page in both directions. This option defaults to off.
+The [conditional spare test](review/charge-spare.md) gives the daemon one
+more choice for that final position. When the primary became hot, the
+kernel reclaimed the preselected spare in all three trials where it
+remained cold. When both were hot, native reclaim supplied one page.
+The final charge stack and per-page outcomes are checked together.
 In a separate [paired memory.max test](review/host-pebs-selection.md),
 the daemon uses corroborated host PEBS hits to protect hot file pages
 accessed through a second mapping. Optional [same-boot kernel stacks](review/host-pebs-selection.md#同一次開機的核心回傳與呼叫堆疊)
