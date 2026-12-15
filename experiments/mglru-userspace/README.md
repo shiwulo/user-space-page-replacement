@@ -30,6 +30,11 @@ The [in-place replacement experiment](review/charge-handoff.md) keeps the
 original file batch available while the daemon checks PTEs and prepares a
 new list. Both winners of the claim race are verified against one DONE,
 the kernel charge path and the actual file offsets that disappeared.
+The [four-batch test](review/charge-series.md) changes the hot set twice
+while memory.max consumes the same run. It checks stale updates, allows
+an optional shorter last batch and identifies native losses by file offset.
+The two four-batch replay tools also use read-only `debugfs` to verify
+the contents of the archived ext4 image.
 In a separate [paired memory.max test](review/host-pebs-selection.md),
 the daemon uses corroborated host PEBS hits to protect hot file pages
 accessed through a second mapping. Optional [same-boot kernel stacks](review/host-pebs-selection.md#同一次開機的核心回傳與呼叫堆疊)
