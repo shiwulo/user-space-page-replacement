@@ -7,7 +7,7 @@
 
 enum { COLD = 3072, COLD_LEN = COLD * PAGE, DROP = 128 * PAGE };
 
-static int target_node = -1;
+static int target_node = -1, touch_side = -1;
 static unsigned anon_pages = COLD;
 static int refresh_bg, remap_reuse, history_run;
 static unsigned prefix;
@@ -111,6 +111,12 @@ reload:
 	check(!madvise(scratch, PAGE, MADV_COLD), "drain");
 	signal_fd(ready);
 	await_fd(resume);
+	if (touch_side >= 0 && offset == (unsigned)touch_side * LEN) {
+		for (unsigned i = 0; i < COLD_LEN; i += 16 * PAGE)
+			check(((volatile unsigned char *)file)[i] == tag(offset + i), "late file read");
+		signal_fd(ready);
+		await_fd(resume);
+	}
 	if (prefix) {
 		for (unsigned j = prefix; j < 6; j++) {
 			unsigned off = trace_pages[j] * PAGE;
@@ -398,6 +404,14 @@ int main(int argc, char **argv)
 		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', SCOPE_SURVIVE);
 	if (argc == 2 && (!strcmp(argv[1], "qd-proactive-offline0") || !strcmp(argv[1], "qd-proactive-offline1")))
 		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', SCOPE_OFFLINE);
+	if (argc == 2 && (!strcmp(argv[1], "qd-direct-stride0") || !strcmp(argv[1], "qd-direct-stride1"))) {
+		touch_side = argv[1][strlen(argv[1]) - 1] - '0';
+		return scope_wave(disk, touch_side, SCOPE_DIRECT_STRIDE);
+	}
+	if (argc == 2 && (!strcmp(argv[1], "qd-direct-touch0") || !strcmp(argv[1], "qd-direct-touch1"))) {
+		touch_side = argv[1][strlen(argv[1]) - 1] - '0';
+		return scope_wave(disk, touch_side, SCOPE_DIRECT_TOUCH);
+	}
 	if (argc == 2 && (!strcmp(argv[1], "qd-direct-audit0") || !strcmp(argv[1], "qd-direct-audit1")))
 		return scope_wave(disk, argv[1][strlen(argv[1]) - 1] - '0', SCOPE_DIRECT_AUDIT);
 	if (argc == 2 && (!strcmp(argv[1], "qd-direct-lock0") || !strcmp(argv[1], "qd-direct-lock1")))

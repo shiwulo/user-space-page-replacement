@@ -2729,3 +2729,25 @@ daemon 可選用 `--retry-pair`（68）。首次送出後留下的引用依序�
 - qd-direct-audit1 符合序列 `85e4e88ea6adfea07cc8474114984bda514f739c79cf150cc8a6558d6472a58e`
 - qd-direct-audit1 符合序列 `ce3ff5e49a1777a4aa0c4e92fc547cb4470ecd7387036391ed831b0f5f8d3381`
 - qd-direct-lock0 符合序列 `0220e387535cd66d001be0d02397320469792bb1f94703838d45e322e1488d70`
+
+### 263–265　直接回收保留應用指定的間隔頁
+
+263 兩窗在第二張票提交後，由全額組的 worker 每隔 16 頁對原先冷區做一次映射讀取，核對 192 個位元組後才放行兩個降限程序。兩次皆有 37 個重讀頁不再駐留，引用判讀保留數均為零，拒收。僅憑這組結果不能定位核心未保留的原因。
+
+264–265 僅在直接診斷票開放第 4–7 個非活躍檔案窗的 UP_PRE_INDICES，依傳入的可讀映射及世代取得頁號。daemon 接受 `--direct-audit 0 --mapping /dev/vdb --avoid-every 16`，在各窗依序取前 384 個非指定位置，數量不足拒收。此處間隔由實驗事前給定，應用重讀仍在提交之後。獨立重建 2048 個相異位置、逐窗核對 QD_PICK 和 QD_STRIDE，消費前綴須與 8192 位 mincore 缺頁集合完全相等。
+
+264 初判仍使用冷頁排序，兩窗誤用舊遮罩。修正後重播兩側均保留全部 192 頁，且各實收對應 583 頁。第一窗對側有一次取票鎖忙，跳過四類需求 2、3、5、3，額外換出 2、實收檔案 2、降級 8，整窗仍拒收。第二窗符合。265 三個間隔窗與未排除的診斷對照皆過，三窗各實收 583 頁且無重讀頁損失。100 項離線測試通過。待以工作程序實際讀取紀錄取代事前指定的間隔。
+
+- 263 映像 SHA-256 `d1f8d0930adfd5f00b905ab41f7aef21a6a7bc0885d56a74d9bd7c82279f9412`
+- qd-direct-touch0 失敗序列 `ef187f3edb6281a3b255ce6706812b55b1867e466763a2cf02cc253656b0ac11`
+- qd-direct-touch1 失敗序列 `9fa905607b557ad2713dcdbeddd53077998d271b6759b0ba928d81aea8fe33b2`
+
+- 264 映像 SHA-256 `6c2f4e9b509998c9baac82b0395b0e50f58a20ce86b6bf6d2e54172e6c74bfe4`
+- qd-direct-stride0 失敗序列 `cf44da3d23a17b409059ec595e1bb8a72866ad6c9b9ad6ee3231d2f3891680b2`
+- qd-direct-stride1 初判使用預設冷頁遮罩而拒收，修正後重播符合，序列 `00964bae5d3979f1694f3cb98d1f533679f024321d3e1241f64234397743699f`
+
+- 265 映像 SHA-256 `6c2f4e9b509998c9baac82b0395b0e50f58a20ce86b6bf6d2e54172e6c74bfe4`
+- qd-direct-audit1 符合序列 `f042080ca92cc4cf23eb02a007d12d6d29b95ed441f7098109d6a4819e9d3b25`
+- qd-direct-stride0 符合序列 `8a22ee905c46c5e5b66abf4c1fdb723ca25487ac88daffa6f98773c72bcb2c43`
+- qd-direct-stride0 符合序列 `c455d967f951f9f555a8edc9b69c7a241ac19ef9614930a38541367b9f502058`
+- qd-direct-stride1 符合序列 `da804c61cfba060774eb28978dcaf6ff175a1849b7f5dc9d08cf095e25a39633`

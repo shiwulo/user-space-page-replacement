@@ -103,14 +103,17 @@ def cold_mask(flags, seq, start=0, limit=384):
     return "".join(f"{mask >> i & U64:016x}" for i in range(0, 512, 64))
 
 
-def pick(line, gen, name, window=None, limit=384, size=512, omit=None):
+def pick(line, gen, name, window=None, limit=384, size=512, omit=None, stride_masks=None):
     extra = "" if window is None else f" window={window}"
     alphabet = "014589cd" if name == "anon" else "2367abef" if name == "active_anon" else "23" if name == "active" else "01"
     m = re.fullmatch(rf"QD_PICK gen={gen} name={name}{extra} seq={UINT} flags=([{alphabet}]{{{size}}}) "
                      r"mask=([0-9a-f]{128})", line)
     start = 64 if name.startswith("active") and window == 0 else 0
     check(m and 0 < int(m[1]) <= U64, line)
-    if omit is None:
+    if stride_masks is not None:
+        check(name == "file" and size == 512 and limit == 384 and omit is None, line)
+        stride_masks.append(m[3])
+    elif omit is None:
         check(m[3] == cold_mask(m[2], int(m[1]), start, limit), line)
     else:
         slots = [omit] if isinstance(omit, int) else omit
@@ -164,7 +167,7 @@ def file_paths(line, gen, ticket):
     return dict(result, other=result["kept"]-reasons)
 
 
-def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False):
+def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=None, warm=False, clocked=False, partner=False, mirror=False, audit_file=False, stride=None):
     """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
     check(policy in POLICIES + PLANS + WIDE + TRI + SPAN + ("bg-file",) + PAIRED, policy)
     result = []
@@ -245,6 +248,7 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                 check(policy in TWO and line == f"QD_WARM gen=2 index={extreme} reads=3", line)
                 line = take("QD_PICK ")
         selected = []
+        stride_masks = []
         sizes = []
         if span or pair:
             capacity = 0
@@ -273,7 +277,8 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
                 omit = size - 1
             if omit is not None:
                 capacity -= 1 if isinstance(omit, int) else len(omit)
-            seq, flags = pick(line, gen, name, window if width > 1 else None, limit, size, omit)
+            seq, flags = pick(line, gen, name, window if width > 1 else None, limit, size, omit,
+                              stride_masks if stride is not None and name == "file" else None)
             if slot == 0:
                 a = seq
                 check(not result or (result[-1]["first_seq"] + len(layout) <= a and
@@ -309,6 +314,9 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
         if policy in ORDER:
             from check_reuse import read_order
             order = read_order(take, gen, policy, selected)
+        if stride is not None:
+            from check_stride import read_stride
+            fifo = read_stride(take, gen, stride, stride_masks)
         if audit_file:
             path_line = take("QD_PATHS ")
         clusters = []
@@ -431,6 +439,8 @@ def verify_daemon(take, policy, stop=False, refresh=False, timed=False, reject=N
             read_audit(take, entry)
         if timed:
             entry["clusters"] = clusters
+        if stride is not None:
+            entry["fifo"] = fifo
         if audit_file:
             entry["paths"] = file_paths(path_line, gen, entry["file"])
             print("file paths", entry["paths"])

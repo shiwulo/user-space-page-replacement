@@ -1000,6 +1000,51 @@ static int log_times(int fd, uint64_t gen, const struct up_quota_result *ledger)
 	return ferror(stdout) ? EIO : 0;
 }
 
+/* Only the 4 inactive file windows, in the order used at commit. */
+static unsigned avoid_every;
+static __u64 file_ids[4][UP_BATCH_MAX];
+
+static int select_stride(int fd, int disk, const struct up_batch_offer *q, struct reply r)
+{
+	for (unsigned k = 0; k < 4; k++) {
+		unsigned w = k + 4, selected = 0;
+		struct up_batch_reply *m = &r.masks[w];
+
+		memset(m->mask, 0, sizeof(m->mask));
+		for (unsigned j = 0; j < UP_BATCH_MAX; j += 64) {
+			struct up_pre_indices ix = { .fd = disk, .window = w, .seq = q[w].seq, .start = j };
+
+			if (ioctl(fd, UP_PRE_INDICES, &ix))
+				return errno;
+			if (ix.count != 64)
+				return EPROTO;
+			memcpy(&file_ids[k][j], ix.index, sizeof(ix.index));
+		}
+		for (unsigned j = 0; j < UP_BATCH_MAX && selected < q[w].limit; j++) {
+			if (!(file_ids[k][j] % avoid_every))
+				continue;
+			m->mask[j / 64] |= UINT64_C(1) << (j % 64);
+			selected++;
+		}
+		if (selected != q[w].limit)
+			return ENOSPC;
+	}
+	return 0;
+}
+
+static void log_stride(uint64_t gen, struct reply r)
+{
+	for (unsigned k = 0; k < 4; k++) {
+		for (unsigned j = 0; j < UP_BATCH_MAX; j += 32) {
+			printf("QD_STRIDE gen=%" PRIu64 " window=%u start=%u mask=%08x ids=",
+			       gen, k + 4, j, (unsigned)(r.masks[k + 4].mask[j / 64] >> (j % 64)));
+			for (unsigned i = 0; i < 32; i++)
+				printf("%016llx", file_ids[k][j + i]);
+			putchar('\n');
+		}
+	}
+}
+
 static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, int nid, int scope, int show_stop, int refresh, int disk)
 {
 	static const char *const reasons[] = {"timer", "stop", "pri"};
@@ -1119,7 +1164,9 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 				return rc;
 			}
 		}
-		if (!rc && disk >= 0)
+		if (!rc && avoid_every)
+			rc = select_stride(fd, disk, q, r);
+		else if (!rc && disk >= 0)
 			rc = file_offsets(fd, disk, q, &r, gen + 1, p, &best);
 		if (!rc && conserve_file)
 			for (unsigned b = 4; b <= 512; b++)
@@ -1148,6 +1195,8 @@ static int serve(int ctl, int cg, int ep, int sig, enum policy p, int single, in
 		if (refresh)
 			refresh_log(gen + 1, errors);
 		staged(++gen, q, r, p);
+		if (avoid_every)
+			log_stride(gen, r);
 		rc = wait_event(ep, sig, start + 1400, &why);
 		int err = p >= BG_LOG ? retire_cmd(fd, UP_PRE_LOG_RETIRE, &log, &waits) :
 			  proactive_mode(p) ? retire_cmd(fd, UP_PRE_PROACTIVE_RETIRE, &result, &waits) :
@@ -1312,7 +1361,13 @@ int main(int argc, char **argv)
 			events = argv[i + 1];
 		else if (!strcmp(argv[i], "--mapping") && !mapping)
 			mapping = argv[i + 1];
-		else if (!strcmp(argv[i], "--policy") && !name)
+		else if (!strcmp(argv[i], "--avoid-every") && !avoid_every) {
+			int step = parse_node(argv[i + 1]);
+
+			if (step < 4)
+				return 2;
+			avoid_every = step;
+		} else if (!strcmp(argv[i], "--policy") && !name)
 			name = argv[i + 1];
 		else if ((!strcmp(argv[i], "--node") || !strcmp(argv[i], "--scope") || !strcmp(argv[i], "--timed-scope") ||
 			  !strcmp(argv[i], "--direct-scope") || !strcmp(argv[i], "--direct-audit")) && nid < 0) {
@@ -1338,11 +1393,11 @@ int main(int argc, char **argv)
 	for (p = ANON; p < POLICY_COUNT && name && strcmp(name, policies[p]); p++)
 		;
 	if ((retry_clock && !watch_mode(p)) || (warm_best && !two_mode(p)) || (history_fd >= 0) != live_mode(p) || !!events != history_mode(p) || (events && parse_history(events)) ||
-	    !!mapping != (joint_mode(p) || p == BG_SPAN_FIRST || p == BG_SPAN_LAST) ||
+	    (avoid_every && scope != 4) || !!mapping != (avoid_every || joint_mode(p) || p == BG_SPAN_FIRST || p == BG_SPAN_LAST) ||
 	    (refresh && single) || i != argc - single || !path || !name || p >= POLICY_COUNT ||
 	    (scope >= 3 ? (p != TAIL_HALF && p != TAIL_FULL) : nid >= 0 && !proactive_mode(p))) {
 		fprintf(stderr, "usage: upager-quota --cgroup PATH --policy "
-			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only) | --direct-scope N | --direct-audit N (tail policies only)] [--mapping PATH (file retention)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)] [--retry-clock | --retry-pair | --retry-mirror]\n");
+			"file|anon|balanced|plan-file|plan-anon|plan-balanced|plan-only|wide-file|wide-anon|wide-balanced|tri-full|tri-half|tri-early|tri-light|tri-trim|tri-slim|quad-full|quad-half|tail-full|tail-half|bg-half|bg-wide|proactive-half|bg-deep|bg-stop|bg-reserve|bg-alt|bg-compact|bg-trim|bg-file|bg-span|bg-span-half|bg-span-cap|bg-span-first|bg-span-last|bg-pair|bg-long|bg-log|bg-reuse|bg-reuse-zero|bg-reuse-new|bg-reuse-audit|bg-order-cache|bg-order-write|bg-watch-cache|bg-watch-write|bg-watch-split|bg-keep-low|bg-keep-high|bg-lfu|bg-lru|bg-lfu-live|bg-lru-live|bg-lfu-two|bg-lru-two|bg-compact-stop|bg-refresh|proactive-aa-full|proactive-aa-75 [--node N | --scope N | --timed-scope N (proactive policies only) | --direct-scope N | --direct-audit N (tail policies only)] [--mapping PATH (file retention)] [--avoid-every N (direct audit)] [--history PAGE,... (LFU/LRU only)] [--history-fd FD (live only)] [--single-wave | --warm-best (two only)] [--retry-clock | --retry-pair | --retry-mirror]\n");
 		return 2;
 	}
 	setvbuf(stdout, NULL, _IOLBF, 0);

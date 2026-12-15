@@ -926,6 +926,12 @@ static long ub_indices(struct ub_ticket *t, void __user *arg)
 		rc = -EFAULT;
 		goto free;
 	}
+	/* Direct audit tickets expose only the four inactive file windows. */
+	if (t->quota && t->quota->file_cap &&
+	    (out->window < UP_QUAD_WINDOWS / 4 || out->window >= UP_QUAD_WINDOWS / 2)) {
+		rc = -EOPNOTSUPP;
+		goto free;
+	}
 	/* Mixed ordered tickets expose only the six file windows. */
 	if (t->quota && t->quota->paired && out->window < UP_LONG_ANON_WINDOWS) {
 		rc = -EOPNOTSUPP;
@@ -1000,7 +1006,7 @@ static long ub_ticket_ioctl(struct file *file, unsigned int cmd, unsigned long a
 	bool notify = false, complete;
 
 	if (cmd == UP_PRE_INDICES && t->quota &&
-	    (t->quota->file_only || (t->quota->reuse && t->quota->reuse->ordered)))
+	    (t->quota->file_cap || t->quota->file_only || (t->quota->reuse && t->quota->reuse->ordered)))
 		return ub_indices(t, (void __user *)arg);
 	if (cmd == UP_PRE_FILE_PATHS) {
 		struct ub_quota *q = t->quota;

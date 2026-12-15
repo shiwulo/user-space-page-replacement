@@ -111,7 +111,9 @@ def read_busy(take, writer, retry=False):
 
 def verify_concurrent(take, suite):
     retry = suite in ("qd-proactive-retry0", "qd-proactive-retry1")
-    audit = suite in ("qd-direct-audit0", "qd-direct-audit1")
+    touch = suite in ("qd-direct-touch0", "qd-direct-touch1")
+    stride = suite in ("qd-direct-stride0", "qd-direct-stride1")
+    audit = touch or stride or suite in ("qd-direct-audit0", "qd-direct-audit1")
     direct_probe = audit or suite in ("qd-direct-lock0", "qd-direct-lock1")
     probe = retry or suite in ("qd-proactive-lock0", "qd-proactive-lock1")
     timed = probe or suite in ("qd-proactive-timed0", "qd-proactive-timed1")
@@ -123,6 +125,11 @@ def verify_concurrent(take, suite):
     else:
         check(take("MIX_SCOPE_GUARDS ") ==
               f"MIX_SCOPE_GUARDS high={high} nid=0 same=1 unrelated=1 mixed=2 busy=2", suite)
+    if touch or stride:
+        check(take("MIX_TOUCH ") == f"MIX_TOUCH side={high} stride=16 reads=192 lost=0", suite)
+    if stride:
+        from check_stride import read_absent
+        absent = read_absent(take, high)
     v0, before = snapshot(take, 0, direct=direct)
     writers, clusters = [], []
     ns = overlap(take, writers, direct)
@@ -144,7 +151,8 @@ def verify_concurrent(take, suite):
         policy = "proactive-aa-75" if side == high else "proactive-half"
         if direct:
             policy = "tail-full" if side == high else "tail-half"
-        gens = verify_daemon(take, policy, timed=timed, audit_file=audit)
+        gens = verify_daemon(take, policy, timed=timed, audit_file=audit,
+                             stride=side if stride and side == high else None)
         check(len(gens) == 2, suite)
         idle, live = gens
         check(idle["reason"] == "timer" and not idle["count"] and not idle["tail"]["calls"]
@@ -153,7 +161,14 @@ def verify_concurrent(take, suite):
             check(not idle["clusters"], suite)
             clusters.append(cluster_intervals(live, writers[side]))
         seq.extend(g["seq_anon"] for g in gens)
-        used.append(side_result(before[side], after[side], live, suite, requested[side], direct))
+        if stride and side == high:
+            check(absent == set(live["fifo"][:live["file"]["taken"]]), "actual file losses")
+            print(suite, "selected absent", len(absent))
+        if touch and side == high:
+            check(not any(requested[side]), requested)
+            used.append(touch_result(before[side], after[side], live, suite))
+        else:
+            used.append(side_result(before[side], after[side], live, suite, requested[side], direct))
         check(fields(take("MIX_EXIT "), "current")["current"] > 0, suite)
     if timed:
         count, joint = intersections(*clusters)
@@ -174,3 +189,26 @@ def verify_concurrent(take, suite):
     if any(map(any, requested)):
         raise ValueError(f"skipped requests match scan and age deltas {requested}, not full coverage")
     print(f"{suite} write_interval_overlap_ns={ns} taken={used}")
+
+
+def touch_result(before, after, ticket, suite):
+    state, c1 = after
+    c0 = before[1]
+    c = {k: c1[k]-c0[k] for k in c0}
+    used = [ticket[k]["taken"] for k in NAMES]
+    ia, fi, af, aa = used
+    paths = ticket["paths"]
+    check(0 < paths["kept"] == paths["referenced"] <= 192 and
+          paths["freed"] == fi-paths["kept"] >= REQUEST // PAGE, paths)
+    check(ticket["reason"] in ("stop", "pri") and ticket["count"] and
+          all(ticket[k]["taken"] == ticket[k]["isolated"] > 0 and not ticket[k]["dropped"]
+              for k in NAMES), suite)
+    check(ticket["tail"]["calls"] and ticket["tail"]["taken"] < aa and
+          ticket["pageout"] == ia and not ticket["anon"]["reclaimed"], ticket["tail"])
+    check(sum(row["aged"] for row in ticket["aging"]) == af and
+          sum(row["aged"] for row in ticket["aging_anon"]) + ticket["tail"]["aged"] == aa, used)
+    local_result(state, (ia, paths["freed"], af, aa))
+    check(c["pgscan"] == c["pgscan_direct"] == ia+fi and
+          c["pgsteal"] == c["pgsteal_direct"] == paths["freed"] and
+          c["pgrefill"] == c["pgdeactivate"] == af+aa, c)
+    return used
