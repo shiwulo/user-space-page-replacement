@@ -34,3 +34,19 @@ python3 -B check_inventory.py "$candidate" > inventory.json
 ```
 
 跨物件分支要求有重定位、來源物件中的未定義符號與封存中唯一的外部定義。連結後另要求名稱唯一、長度非零、指令位於來源函式範圍、操作碼相同且目標名稱與入口位址相符。linked 記錄相對偏移，並未逐位元組比對整個函式。間接跳轉、動態修補及執行當時的路徑仍須核對。索引不含開機證明，不能替代 A1P 寬探或正式 B。
+
+### 缺少獨立符號時可再核對的線索
+
+在受控目錄以同一候選重跑。第二個命令會先重跑既有索引，再查三個物件、vmlinux、vmlinux.o 與 vmlinux.unstripped。輸出只留在當地。
+
+```sh
+umask 077
+python3 -B -m unittest test_inline
+python3 -B check_inline.py "$candidate" > inline.json
+```
+
+原來的 21 組缺口全數保留。六個 ELF 都未發現 DWARF 或 BTF 區段，未檢查外部分離除錯檔。內聯、最佳化消除與條件編譯仍待區分。工具只比對 x86-64 的具名函式與相關 .text 位置。對應指令和立即數相同仍無法證明參數資料流或實際執行。
+
+- workingset_eviction 和 workingset_refault 各有兩處對 upager_native 的直接呼叫。物件與最終核心的相對偏移、目標、附近 ID 7 或 8 和動作立即數吻合。shrink_node 與 balance_pgdat 的特化版本只保留 ID 線索，參數位置可能已變。
+- lru_gen_seq_write 可核對至 try_to_inc_max_seq 及 evict_folios 的直接呼叫。它們提供同一路徑上的其他位置，未還原缺少的中間函式。
+- NUMA 與 JUMP_LABEL 均未啟用。標頭依賴、條件宣告與 lru_gen_caps 資料引用都不足以判斷執行時的分支選擇。

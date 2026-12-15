@@ -22,7 +22,7 @@
 
 | ID | 前置 | 負責 | 完成條件與現況 |
 |---|---|---|---|
-| I1 | — | 整合端 | [公開版指紋](i1-fingerprints.md)已核對。[G7/G8 候選](candidate-inventory.md)已核對九處文字與定義符號。[物件與連結檢查](candidate-objects.md)核對 24 組分支，另 21 組仍缺獨立符號。待確認正式端點、loader、runner 與開機身分。缺件先補，保存回退映像。待整合證據 |
+| I1 | — | 整合端 | [公開版指紋](i1-fingerprints.md)已核對。[G7/G8 候選](candidate-inventory.md)已核對九處文字與定義符號。[物件與連結檢查](candidate-objects.md)核對 24 組分支，另 21 組仍缺獨立符號。已比對 ID 7、8 的四處呼叫提示與 debugfs 的兩處直接呼叫，尚無內聯證明。待確認正式端點、loader、runner 與開機身分。缺件先補，保存回退映像。待整合證據 |
 | I2 | I1 | 整合端 | 凍結 commit、patch、config、vmlinux、映像及工具 SHA，固定 CPU 與開機身分。建置改變要重做受影響項目 |
 | A0 | I2 | 整合端 | [候選映像診斷](a0/README.md)完成 81 欄與 18 次 perf 開啟核對。最終映像待 I2 固定後重取。
 | A1P | C3,A0 | 整合端、agy | [root 診斷](diagnostic-findings.md)兩個 vCPU 各見 58 次 ID 1，仍缺完整對照。清冊與同建置物件、語意邊及寬探逐一對帳，交代未解析項和正式 fixture，不跨窗補證 |
