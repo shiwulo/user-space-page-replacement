@@ -3644,3 +3644,19 @@ qd-direct-inherit0、1 與 377 相同的 256 頁壓力和 75% 首票備選量。
 - qd-proactive-rebind1 符合序列 `fddb3b935c1a57b3ef3c6f93a0c4cb7611acab026877a23f6bba921a98ceafa0`
 - qd-proactive-rolling0 符合序列 `9ff2cbbfae1b32b209dfcad0b2bb6d0b2d05ddb25b392c63493aff5e95bf8d0f`
 - qd-proactive-rolling1 符合序列 `5d9d2a7ab29c9c463b2757496ebe9bf718ac28ff6161bc78e2645bfca3f007e0`
+
+### 389–390 · 同名換代後同時主動回收
+
+389 的 rollpair0 共用讀取側設定，舊工作程序等待額外訊號，兩側票據輸出後仍未完成。終止該客體，保留未完成序列。分離換代側與讀取側設定後，389 的方向 1 及 390 的雙向和兩個循序對照通過。
+
+同名重建時以 cgroup inode 確認換代，舊第二票正常退役且未消費，新程序第一票使用釋出的槽位，對側使用原第二票。兩個寫入者在不同 CPU 同時執行 memory.reclaim，位置、時間、槽位、群組與全機計數及三組內容逐一核對。390 新側各換出 169、移除檔案 512、降級檔案 371 與匿名 1401 頁。存續側各為 180、532、398、894。兩方向無跳過，各拒絕 23 個變造。此結果限單節點的主動回收。
+
+- 389 映像 SHA-256 `2ef0f0c1693cda53776d080010b91ae364c86ac28e54ddb887e35e264fe9110b`
+- qd-proactive-rollpair0 失敗序列 `36c094bd445ef2158e9c032dc4f1ce89f91e930bb06a997d6f5cecae652812d8`
+- qd-proactive-rollpair1 符合序列 `79e1e72ea7a6fe88739b5198c688d7e9d22268d90fcae349754601d54da541bb`
+
+- 390 映像 SHA-256 `2ef0f0c1693cda53776d080010b91ae364c86ac28e54ddb887e35e264fe9110b`
+- qd-proactive-rolling0 符合序列 `9c9349cecdfee7b7233bd4bf26699fe524f96d8feb0f8fd6040ac5b1aa73f3e4`
+- qd-proactive-rolling1 符合序列 `b10b127db856270d3286f3dbf5184acf4506ba0a9dfaa1dc4ac1540f73a46f40`
+- qd-proactive-rollpair0 符合序列 `fac1706542d92fb9266f03b411abd01b15146cd5a0bab19ffeba55324ef0a35b`
+- qd-proactive-rollpair1 符合序列 `2985fb41ba5cf778aac68008a860957a7c3bb43731dfdf5c03466fa61bafd993`

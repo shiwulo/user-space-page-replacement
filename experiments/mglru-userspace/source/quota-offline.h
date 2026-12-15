@@ -118,6 +118,7 @@ static int scope_rolling(int ctl, int cg[2], struct dual_worker w[2], unsigned g
 {
 	unsigned live = 1 - gone;
 	struct scope_write results[2];
+	struct concurrent_pair pair = {};
 	uint64_t start = stamp_ns();
 	int replacement = open(scope_group[gone], O_DIRECTORY | O_RDONLY | O_CLOEXEC);
 
@@ -128,15 +129,20 @@ static int scope_rolling(int ctl, int cg[2], struct dual_worker w[2], unsigned g
 	report_quota(daemon[gone], value(gone ? SCOPE_B "memory.current" : CG "memory.current"),
 		     pair_logs[gone]);
 	check(!unlink(pair_logs[gone]), "rotate old log");
-	daemon[gone] = launch_at("proactive-aa-75", 1, 0, pair_logs[gone], scope_group[gone], "--scope");
+	daemon[gone] = launch_at("proactive-aa-75", 1, 0, pair_logs[gone], scope_group[gone], roll_pair ? "--lane-scope" : "--scope");
 	while (!ticket_staged(gone, 1)) {
 		check(stamp_ns() - start < UINT64_C(500000000), "first replacement generation");
 		usleep(2000);
 	}
-	check(scope_bind(ctl, replacement, UP_PRE_BIND_SCOPE) == -1 && errno == EBUSY &&
-	      !close(replacement), "replacement and survivor staged");
-	scope_sample(&p[0], w);
-	for (unsigned i = 0; i < 2; i++) {
+	check(scope_bind(ctl, replacement, UP_PRE_BIND_SCOPE) == -1 && errno == EBUSY,
+	      "replacement and survivor staged");
+	check(!close(cg[gone]), "close removed group");
+	cg[gone] = replacement;
+	if (roll_pair)
+		concurrent_run(&pair, cg, p, w, start, ctl, 0);
+	else
+		scope_sample(&p[0], w);
+	for (unsigned i = 0; !roll_pair && i < 2; i++) {
 		unsigned side = i ? live : gone;
 
 		check(ticket_staged(side, 1) == (i ? 2U : 1U), "writer generation");
@@ -148,7 +154,12 @@ static int scope_rolling(int ctl, int cg[2], struct dual_worker w[2], unsigned g
 	for (unsigned i = 0; i < 2; i++)
 		check(!kill(daemon[i], SIGTERM), "rolling stop");
 	scope_report(0, &p[0]);
-	for (unsigned i = 0; i < 2; i++) {
+	if (roll_pair) {
+		concurrent_report(&pair);
+		scope_report(1, &p[1]);
+		scope_changes(&p[0], &p[1], -1);
+	}
+	for (unsigned i = 0; !roll_pair && i < 2; i++) {
 		unsigned side = i ? live : gone;
 
 		printf("MIX_SCOPE_WRITE side=%u bytes=2097152 swappiness=100 written=%zd "

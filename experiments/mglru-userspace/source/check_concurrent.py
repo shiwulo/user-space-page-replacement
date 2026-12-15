@@ -216,7 +216,8 @@ def verify_concurrent(take, suite):
     stride = bitmap or suite in ("qd-direct-stride0", "qd-direct-stride1")
     audit = touch or stride or suite in ("qd-direct-audit0", "qd-direct-audit1")
     direct_probe = audit or suite in ("qd-direct-lock0", "qd-direct-lock1")
-    proactive_lane = suite[:-1] == "qd-proactive-lane"
+    roll = suite[:-1] == "qd-proactive-rollpair"
+    proactive_lane = roll or suite[:-1] == "qd-proactive-lane"
     lanes = lanes or proactive_lane
     probe = proactive_lane or retry or suite in ("qd-proactive-lock0", "qd-proactive-lock1")
     timed = probe or suite in ("qd-proactive-timed0", "qd-proactive-timed1")
@@ -226,6 +227,18 @@ def verify_concurrent(take, suite):
     if direct:
         placement = "nodes=2 guards=7" if nodes else "nid=0"
         check(take("MIX_DIRECT_PAR ") == f"MIX_DIRECT_PAR full={high} rejected=5 {placement}", suite)
+    elif roll:
+        change = fields(take("MIX_ROLL "), "removed old fresh busy")
+        check(change["removed"] == high and change["busy"] == 1 and
+              0 < change["old"] != change["fresh"] > 0, change)
+        check(take("QD_SCOPE ") == "QD_SCOPE nid=0", suite)
+        original, retired = verify_daemon(take, "proactive-aa-75", timed=True, lanes=True)
+        for ticket, reason in ((original, "timer"), (retired, "stop")):
+            check(ticket["reason"] == reason and not ticket["count"] and
+                  not ticket["tail"]["calls"] and not ticket["clusters"] and
+                  all(ticket[k]["queued"] == 1536 for k in NAMES), suite)
+        check(original["seq_anon"] + 16 <= retired["seq_anon"], change)
+        check(fields(take("MIX_EXIT "), "current")["current"] > 0, suite)
     else:
         check(take("MIX_SCOPE_GUARDS ") ==
               f"MIX_SCOPE_GUARDS high={high} nid=0 same=1 unrelated=1 mixed=2 busy=2", suite)
@@ -254,7 +267,7 @@ def verify_concurrent(take, suite):
                     check(anon_delta[side].isdisjoint(range(7936, 8128)), "dense anonymous demotions")
                     if side == high:
                         check(absent[side].isdisjoint(range(192)), "dense file losses")
-    v0, before = snapshot(take, 0, direct=direct, nodes=nodes)
+    v0, before = snapshot(take, 0, third=high if roll else None, direct=direct, nodes=nodes)
     writers, clusters = [], []
     reads_live = []
     if tight:
@@ -278,7 +291,7 @@ def verify_concurrent(take, suite):
     if miss_probe or probe or (direct_probe and not plain):
         requested = [read_busy(take, w, retry or (direct_retry and not miss_probe), burst and not miss_probe) for w in writers]
         print(f"{suite} skipped_requests={requested}")
-    v1, after = snapshot(take, 1, direct=direct, charge=charge, nodes=nodes)
+    v1, after = snapshot(take, 1, third=high if roll else None, direct=direct, charge=charge, nodes=nodes)
     for side in range(2):
         d = fields(take("MIX_PAR_DELTA "), "side pages swapped absent")
         a, z = before[side][0], after[side][0]
@@ -350,6 +363,10 @@ def verify_concurrent(take, suite):
         v3, final = snapshot(take, 4, direct=True, charge=True, nodes=True)
         check(final[high] == end[high], "peer changed during replacement pressure")
     seq, used, slots = [], [], []
+    if roll:
+        check(writers[high]["cgroup"] == change["fresh"] and
+              change["old"] not in [w["cgroup"] for w in writers], change)
+        seq.extend((original["seq_anon"], retired["seq_anon"]))
     staged = []
     for side in range(2):
         check(take("MIX_SCOPE_LOG ") == f"MIX_SCOPE_LOG side={side}", suite)
@@ -364,7 +381,13 @@ def verify_concurrent(take, suite):
                              percent=(25 if side == high or volume else 12) if ratio and not adaptive else 0,
                              volume=(100 if side == high else 75) if volume else 0,
                              stride=side if side in absent else None, bitmap="both" if both else bitmap)
-        check(len(gens) == 2 + shift + renewal, suite)
+        check(len(gens) == 2 + shift + renewal - int(roll and side == high), suite)
+        if roll:
+            if side == high:
+                replacement = gens[0]
+                check(replacement["slot"] == retired["slot"], "replacement lost freed slot")
+            else:
+                check(gens[0]["seq_anon"]+16 <= gens[1]["seq_anon"], "survivor order")
         if inherit and side != high:
             inherited = tuple(set.union(*(g["heat"][k] for g in gens[-3:])) for k in range(2))
         seq.extend(g["seq_anon"] for g in gens)
@@ -523,6 +546,8 @@ def verify_concurrent(take, suite):
         check(sorted(slots) == [0, 1], slots)
         print(suite, "live lock slots", slots)
     seq.sort()
+    if roll:
+        check(seq[-1] == replacement["seq_anon"], "early replacement")
     check(all(a + 16 <= b for a, b in zip(seq, seq[1:])), seq)
     if ratio and not volume:
         check(used[high][0] * used[1-high][1] > used[1-high][0] * used[high][1], used)
@@ -597,9 +622,11 @@ def verify_concurrent(take, suite):
                 if revisit:
                     tasks[side] = task
                 previous[side] = r
+    if roll:
+        check(take("MIX_ORIGINAL ") == "MIX_ORIGINAL data_ok=1", suite)
     for side in range(2):
         check(take("MIX_SCOPE_READ ") == f"MIX_SCOPE_READ side={side} data_ok=1", suite)
-    if not direct:
+    if not direct and not roll:
         check(take("MIX_READ ") == "MIX_READ data_ok=1 oom=0 killed=0", suite)
     check(take("END ") == f"END {suite} 0", suite)
     if any(map(any, requested)):

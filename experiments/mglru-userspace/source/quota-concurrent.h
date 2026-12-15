@@ -347,7 +347,7 @@ static void concurrent_run(struct concurrent_pair *pair, const int cg[2],
 	if (anon_map && !pair->follow)
 		sample_anon_flags(&points[0], 0);
 	for (unsigned i = 0; i < 2; i++)
-		check(ticket_staged(i, 1) == 2U + shift_heat + pair->follow &&
+		check(ticket_staged(i, 1) == 2U + shift_heat + pair->follow - (roll_pair && i == (unsigned)roll_side) &&
 		      stamp_ns() - start < UINT64_C(2500000000) + (shift_heat + pair->follow) * UINT64_C(1400000000),
 		      "concurrent live generation");
 	if (during && !pair->follow)

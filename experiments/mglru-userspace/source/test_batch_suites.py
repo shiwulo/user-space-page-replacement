@@ -22,7 +22,7 @@ class Layout(unittest.TestCase):
             self.assertIn(cpus, (2, 4))
             self.assertIn(nodes, (1, 2))
             if suite in CONCURRENT:
-                self.assertEqual(disk, "dual")
+                self.assertEqual(disk, "third" if suite.startswith("qd-proactive-rollpair") else "dual")
             if cpus == 4:
                 self.assertIn(suite, CONCURRENT)
         self.assertEqual(SUITES["qd-direct-tune0"], ("dual", 4, 2))

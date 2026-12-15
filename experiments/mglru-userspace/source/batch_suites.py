@@ -71,6 +71,8 @@ qd-direct-scope@ qd-direct-split@ qd-proactive-offline@ qd-proactive-scope@
 qd-proactive-survive@
 """)
 
+register('third', 2, 1, True, "qd-proactive-rollpair@")
+
 register('third', 2, 1, False, """
 qd-proactive-rebind@ qd-proactive-recreate@ qd-proactive-replace@ qd-proactive-rolling@
 """)

@@ -18,7 +18,17 @@ class Stream:
 
 
 def damaged(raw):
-    if "START qd-proactive-lane" in raw:
+    if "START qd-proactive-rollpair" in raw:
+        for key in ("old", "fresh", "busy"):
+            yield re.sub(rf"(?m)^(MIX_ROLL .*?\b{key}=)\d+", r"\g<1>0", raw, count=1)
+        gone = int(re.search(r"MIX_ROLL removed=([01])", raw)[1])
+        yield raw.replace(f"MIX_ROLL removed={gone}", f"MIX_ROLL removed={1-gone}", 1)
+        yield raw.replace("MIX_ORIGINAL data_ok=1", "MIX_ORIGINAL data_ok=0", 1)
+        yield re.sub(rf"(?m)^(MIX_PAR_WRITE side={gone} .*?cgroup=)\d+", r"\g<1>999999", raw, count=1)
+        head, body = raw.split(f"MIX_SCOPE_LOG side={gone}")
+        yield head + f"MIX_SCOPE_LOG side={gone}" + re.sub(
+            r"(QD_LANE gen=1 slot=)([01])", lambda m: m[1]+str(1-int(m[2])), body, count=1)
+    if "START qd-proactive-lane" in raw or "START qd-proactive-rollpair" in raw:
         slots = re.findall(r"^QD_LANE gen=2 slot=([01])$", raw, re.M)
         if sorted(slots) != ["0", "1"]:
             raise ValueError("expected two live proactive slots")
@@ -183,7 +193,7 @@ def damaged(raw):
 
 def replay(path):
     raw = path.read_text()
-    suite = re.search(r"(?m)^START (qd-proactive-lane[01]|qd-direct-(?:lanes|single|epoch|renew|flush|rearm|readback|window|revisit|return|pool|dense|during|watch|choice|normal|four|spread|renewal|second|extend|tight|ref|stay|rise|override|native|nodes|survive|rebind|restart|resume|initial|inherit|fitlow|fithigh|fixedlow|fixedhigh|fitmid|mapctl|filemap|tune)[01])$", raw)[1]
+    suite = re.search(r"(?m)^START (qd-proactive-(?:lane|rollpair)[01]|qd-direct-(?:lanes|single|epoch|renew|flush|rearm|readback|window|revisit|return|pool|dense|during|watch|choice|normal|four|spread|renewal|second|extend|tight|ref|stay|rise|override|native|nodes|survive|rebind|restart|resume|initial|inherit|fitlow|fithigh|fixedlow|fixedhigh|fitmid|mapctl|filemap|tune)[01])$", raw)[1]
     with contextlib.redirect_stdout(io.StringIO()):
         verify(Stream(raw), suite)
         count = 0
