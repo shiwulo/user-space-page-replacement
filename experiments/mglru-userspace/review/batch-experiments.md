@@ -983,3 +983,30 @@ mix-file 和 mix-anon 的策略在目標 cgroup 外執行，與測試控制端�
 - small 符合序列 `ce6ec8aaf06249735d298594560cb4fee52723d7e8f0c997bffc2a354254056c`
 - stream 符合序列 `72f85d596628f30ba4b3da4e93cb609b67404a7087b21d3def4b9a375eab4cbe`
 - swap-pipe 符合序列 `4e708e964982f02e8b24d3afce9fdad59cc12c299ce56d882900ba7c294b74b6`
+
+### P8 主動混合回收的匿名頁重試
+
+同映像追加五次 mixed，四次達標，一次 mix32 再停在 95 頁。當同一剩餘額度重複出現，原本的 daemon 只要看到未映射的 swap cache 就可能連續只選這一類。現在每重複四輪時允許用其他匿名候選補滿當輪剩餘額度，檔案頁配額仍只在首輪提交。沒有變更核心的連續無進展、輪數或等待上限。
+
+調整後十次 mixed 的 20 案都達 128 頁，檔案各為指定的 32 或 96 頁，耗用 11–74 輪，純等待 426127–5909996 ns。仍有 6–50 輪無進展，結束時 swap cache 仍有 1–182 頁。增加提名可能造成額外換出，未證明效率改善或解決所有短缺。小批次、匿名降級與大批次回歸共 21 案通過。以下依序為追加基線與調整後序列。
+
+- 映像 SHA-256 `1a5e9d62a3378904cf76cf59ea23d0e4d90dcf41a55503c2d68b90d40e39c203`
+- mixed 符合序列 `a0590354bac29167dfa41d4e3a316626c2271cddd6f27b772af0d2c6dead14eb`
+- mixed 符合序列 `6ce57e034c81abec3f87ae107ae286dd1699a32735ea3517b3992ce8c15c6c25`
+- mixed 符合序列 `5e52e8ffff5ace4777da0444f47998ac206c5dbafef01c4608b2ee3d0d468f7f`
+- mixed 符合序列 `6686385d2baf58e4f7e0e65a246e631190ab817367676aaff12fea24da1a630e`
+- mixed 失敗序列 `0b57b076a89ecf49ebbdcbd14605ad23befa1458d8e026f018e577f0e2f8413c`
+- small 符合序列 `2598da0dcfbfa54f783ca48706643f62a79ebfcab868c7f2e3ed90b7af8ba0a1`
+- age-anon 符合序列 `b8cc60702ea903705b764c0a67e12a97dcbf9a0692dfee88db3b2a6068616fd0`
+- large 符合序列 `9e49bf1efc0a86d666ed6719a10e1a2cae7568f1bfd618f8adea85bc29bcb190`
+- mixed 符合序列 `b4fa24c3f526a196cf760b29d8e2df17c6a25f8b45c62d8c68ca81b5cd679a87`
+- mixed 符合序列 `765b89295575dc234a5ee908c438baf594f04d8f037ea13f76336a412a6df43e`
+- mixed 符合序列 `d06c1d611a92dabbb95c7f78c7ddd7766ec42b2d80b6cd915c434598837993d4`
+- mixed 符合序列 `1fa34dd62b0b53ad2a7c4ff6f53ddf7e5979daa96f1ae5e4814edb68f1897cbb`
+- mixed 符合序列 `93532c0618bcaa5633426bbcafe7a447daa38d61d2fd1229f652e0bb215582f3`
+- mixed 符合序列 `ae9a5a27f43af6b836c4ba338657d2e7a158bb2e579ee8cd90d0bff5ef70aa91`
+- mixed 符合序列 `eb5dfe4373de43b344269ed8b0d2e7a75f52a424f0dda53daf07f5f0cb0ae48f`
+- mixed 符合序列 `544a59cef25399065a7d97589e15c06910ddd9a3dee8027206922626c48e24f2`
+- mixed 符合序列 `285673e16206595b70a12010a5225d89ac8a3cf04ad87999602f5bf55820a6b6`
+- mixed 符合序列 `7e3fe0137cac9e7dcbd1714fbffe95e070661f14c90f788e52eb5342b6a93653`
+- small 符合序列 `2a93877cc44d030e8070c241e6121ab88d7696e2f80e31cafa59f6debb7b74b3`

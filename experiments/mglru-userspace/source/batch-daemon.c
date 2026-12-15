@@ -110,6 +110,10 @@ int main(int argc, char **argv)
 		struct up_batch_reply r = { .seq = q.seq };
 		uint64_t masks[UP_BATCH_WORDS] = {0};
 		unsigned selected = 0;
+		if (mixed || drain) {
+			repeats = q.limit == last_limit ? repeats + 1 : 0;
+			last_limit = q.limit;
+		}
 		if (mixed) {
 			unsigned want_file = requests == 1 ? quota : 0;
 			if (want_file > q.limit)
@@ -127,8 +131,13 @@ int main(int argc, char **argv)
 			 * with new mappings while swap I/O completes.
 			 */
 			unsigned cap = q.limit;
+			/* A perpetually short unmapped set can monopolize the
+			 * reply. Periodically add fresh anon candidates so
+			 * writeback can overlap a later retry.
+			 */
+			int refill = repeats && !(repeats % 4);
 			for (unsigned pass = 0; pass < 2; pass++) {
-				if (pass && requests > 1) {
+				if (pass && requests > 1 && !refill) {
 					if (selected)
 						break;
 					if (requests <= 3)
@@ -147,8 +156,6 @@ int main(int argc, char **argv)
 				return 9;
 		}
 		if (drain) {
-			repeats = q.limit == last_limit ? repeats + 1 : 0;
-			last_limit = q.limit;
 			for (unsigned i = 0; i < q.count && selected < q.limit; i++) {
 				if (q.flags[i] & UP_BATCH_UNMAPPED_SWAP) {
 					up_mask_set(masks, (uint16_t)i);
