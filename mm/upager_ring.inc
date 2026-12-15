@@ -61,6 +61,7 @@ struct ub_ring {
 	u64 generation, armed_generation;
 	bool sampling;
 	struct up_ring_peek peek;
+	u32 peek_index, peek_batches;
 	bool replaced;
 };
 
@@ -336,12 +337,21 @@ static int ub_ring_check_scope(struct ub_ring *b, void __user *arg)
 /* The region mutex still protects last. A successful CANCEL is tied to
  * the inventory that was withdrawn, not the next successful refresh.
  */
-static void ub_trace_file_cmd(struct ub_ring *b, unsigned int cmd, int rc)
+static void ub_trace_file_cmd(struct ub_ring *b, unsigned int cmd, int rc, u32 index, u32 batches)
 {
 	static atomic_t remaining = ATOMIC_INIT(16);
 	int left = atomic_dec_if_positive(&remaining);
 
-	if (left >= 0)
+	if (left < 0)
+		return;
+	/* Log the caller's captured cursor. A competing claim could already
+	 * have advanced the live one by the time this message is emitted.
+	 */
+	if (cmd == UP_RING_PEEK_RUN || cmd == UP_RING_REPLACE_RUN || cmd == UP_RING_REPLACE_TRIM)
+		pr_info("UP_CHARGE ring sample=%d tid=%d cgid=%llu op=%u seq=%llu rc=%d index=%u batches=%u\n",
+			16 - left, current->pid, cgroup_id(b->scope->memcg->css.cgroup),
+			_IOC_NR(cmd), b->last->seq, rc, index, batches);
+	else
 		pr_info("UP_CHARGE ring sample=%d tid=%d cgid=%llu op=%u seq=%llu rc=%d\n",
 			16 - left, current->pid, cgroup_id(b->scope->memcg->css.cgroup),
 			_IOC_NR(cmd), b->last->seq, rc);
@@ -355,6 +365,7 @@ static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		   cmd == UP_RING_ARM_BG || cmd == UP_RING_ARM_BG_SWAP ||
 		   cmd == UP_RING_ARM_FILE_RUN;
 	u32 used, posted, sq_tail;
+	u32 index = 0, batches = 0;
 	bool rejoin = false;
 	int rc;
 
@@ -362,6 +373,30 @@ static long ub_ring_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		return -EPERM;
 	if (cmd == UP_RING_CHECK_SCOPE)
 		return ub_ring_check_scope(b, (void __user *)arg);
+	if (cmd == UP_RING_PEEK_RUN || cmd == UP_RING_REPLACE_RUN || cmd == UP_RING_REPLACE_TRIM) {
+		struct up_ring_run_peek __user *q = (void __user *)arg;
+		struct up_ring_run_replace req;
+		u64 seq = 0;
+
+		if (cmd != UP_RING_PEEK_RUN) {
+			if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+				return -EFAULT;
+		} else if (get_user(req.index, &q->index) || get_user(req.batches, &q->batches) ||
+			   get_user(seq, &q->view.seq) ||
+			   fault_in_safe_writeable((char __user *)&q->view, sizeof(q->view))) {
+			return -EFAULT;
+		}
+		index = req.index;
+		batches = req.batches;
+		mutex_lock(&s->region->lock);
+		if (req.index >= req.batches || req.batches > UP_RING_FILE_RUN_MAX)
+			rc = -EINVAL;
+		else if (cmd == UP_RING_PEEK_RUN)
+			rc = ub_ring_peek_at(b, seq, req.index, req.batches, &q->view);
+		else
+			rc = ub_ring_replace_run(b, &req, cmd == UP_RING_REPLACE_TRIM);
+		goto out;
+	}
 	if (cmd == UP_RING_PEEK || cmd == UP_RING_REPLACE) {
 		struct up_mglru_apply req;
 		struct up_ring_peek __user *query = (void __user *)arg;
@@ -425,8 +460,10 @@ out:
 	if (static_branch_unlikely(&upager_trace_max) &&
 	    (cmd == UP_RING_CANCEL || cmd == UP_RING_REFRESH ||
 	     cmd == UP_RING_RESYNC || cmd == UP_RING_ARM ||
-	     cmd == UP_RING_PEEK || cmd == UP_RING_REPLACE))
-		ub_trace_file_cmd(b, cmd, rc);
+	     cmd == UP_RING_PEEK || cmd == UP_RING_REPLACE ||
+	     cmd == UP_RING_ARM_FILE_RUN || cmd == UP_RING_PEEK_RUN ||
+	     cmd == UP_RING_REPLACE_RUN || cmd == UP_RING_REPLACE_TRIM))
+		ub_trace_file_cmd(b, cmd, rc, index, batches);
 	mutex_unlock(&s->region->lock);
 	if (rejoin)
 		ub_rejoin_submit();

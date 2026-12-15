@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* One immutable submission per ring. No folio or mm_users reference is held
+/* One submission per ring, immutable once claimed. No folio or mm_users reference is held
  * between ARM and a matching reclaim. Direct charges use the owner mm,
  * kswapd takes a temporary mm_users reference. Neither waits on the
  * daemon or takes the region mutex in reclaim.
@@ -8,7 +8,8 @@
  * the original single-command operations. Only values survive a claim.
  */
 struct ub_file_run {
-	struct up_mglru_apply queued[UP_RING_FILE_RUN_MAX - 1];
+	/* Retain consumed slots too. A replacement cannot recycle them. */
+	struct up_mglru_apply cmd[UP_RING_FILE_RUN_MAX];
 	unsigned int nr, index, registry;
 	bool expired;
 };
@@ -60,7 +61,7 @@ static int ub_ring_snapshot(struct ub_ring *b, u32 head, u32 nr)
 	int rc;
 
 	for (n = 0; n < nr; n++) {
-		struct up_mglru_apply *req = n ? &j->run.queued[n - 1] : &j->req;
+		struct up_mglru_apply *req = j->run.nr ? &j->run.cmd[n] : &j->req;
 
 		memcpy(req, &b->sq->cmd[(head + n) & (UP_RING_SQ_SIZE - 1)], sizeof(*req));
 		barrier();
@@ -71,7 +72,7 @@ static int ub_ring_snapshot(struct ub_ring *b, u32 head, u32 nr)
 			if (j->anon != (req->slot[i] < UP_MGLRU_PAGES))
 				return -EOPNOTSUPP;
 		for (k = 0; k < n; k++) {
-			const struct up_mglru_apply *prev = k ? &j->run.queued[k - 1] : &j->req;
+			const struct up_mglru_apply *prev = &j->run.cmd[k];
 
 			for (i = 0; i < req->count; i++)
 				for (unsigned int p = 0; p < prev->count; p++)
@@ -132,6 +133,8 @@ static int ub_ring_arm(struct file *file, u32 free, u32 posted, unsigned int cmd
 	rc = ub_ring_snapshot(b, head, nr);
 	if (rc)
 		return rc;
+	if (j->run.nr)
+		j->req = j->run.cmd[0];
 	ub_ring_prepare(b);
 	j->expires = jiffies + 10 * HZ;
 
@@ -244,7 +247,7 @@ static bool ub_ring_advance(struct ub_ring *b, int status, u32 *tail)
 	}
 	if (!status) {
 		b->armed_generation = s->generation;
-		j->req = run->queued[run->index - 1];
+		j->req = run->cmd[run->index];
 		memset_startat(j, 0, scanned);
 		ub_ring_prepare(b);
 		return true;
@@ -253,7 +256,7 @@ static bool ub_ring_advance(struct ub_ring *b, int status, u32 *tail)
 	 * unclaimed command with no effects, even if the CQ wraps.
 	 */
 	for (; run->index < run->nr; run->index++) {
-		const struct up_mglru_apply *req = &run->queued[run->index - 1];
+		const struct up_mglru_apply *req = &run->cmd[run->index];
 		struct up_ring_event *e = ub_ring_event(b, (*tail)++, req->seq, UP_RING_DONE);
 
 		e->slot = run->index;

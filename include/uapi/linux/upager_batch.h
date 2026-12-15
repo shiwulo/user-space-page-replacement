@@ -748,6 +748,35 @@ struct up_ring_peek {
 };
 #define UP_RING_PEEK    _IOWR(0xb7, 128, struct up_ring_peek)
 #define UP_RING_REPLACE _IOW(0xb7, 129, struct up_mglru_apply)
+/* A FILE_RUN keeps one registry entry, one deadline, and one DONE per
+ * command. Supply the zero-based next unclaimed index and original
+ * number of batches on both calls. PEEK_RUN also takes view.seq and
+ * returns the same cold bitmap as PEEK minus all earlier nominations,
+ * including earlier skips. One successful peek per index.
+ *
+ * Submit the entire pending suffix at its original indices. Zero unused
+ * commands, including the consumed prefix. Each count and seq must match
+ * its predecessor. All slots must be distinct. One successful replacement
+ * per index. If a claim wins, keep the last accepted ordering and drain
+ * real DONEs before considering a new peek at the next index.
+ */
+struct up_ring_run_peek {
+	__u32 index, batches;
+	struct up_ring_peek view;
+};
+struct up_ring_run_replace {
+	__u32 index, batches;
+	struct up_mglru_apply cmd[UP_RING_FILE_RUN_MAX];
+};
+#define UP_RING_PEEK_RUN    _IOWR(0xb7, 130, struct up_ring_run_peek)
+#define UP_RING_REPLACE_RUN _IOW(0xb7, 131, struct up_ring_run_replace)
+/* Same PEEK_RUN receipt, cursor and deadline. All still-pending old
+ * commands must have 32 entries. Keep the number of commands. Only
+ * the last may be reduced, to 1..32 valid entries. Its DONE will carry
+ * that accepted count, including on cancellation or expiry. As always
+ * unmet reclaim demand can lead to native scanning.
+ */
+#define UP_RING_REPLACE_TRIM _IOW(0xb7, 132, struct up_ring_run_replace)
 /* After ARM_SWAP or ARM_BG_SWAP succeeds and before refreshing, DRAIN
  * accepts one SQ command with the same seq and a nonempty ordered subset
  * of submitted but unreclaimed logical slots. The first valid request
@@ -788,7 +817,8 @@ struct up_ring_peek {
  * latches OVERFLOW and stops submissions. Drain or discard the CQ
  * before RESYNC. Successful RESYNC drops outstanding SQ commands
  * without DONE and publishes a new full inventory. Ring ioctls take a
- * zero argument except CHECK_SCOPE, PEEK and REPLACE, which take pointers.
+ * zero argument except CHECK_SCOPE, PEEK, REPLACE, PEEK_RUN and
+ * REPLACE_RUN and REPLACE_TRIM, which take pointers.
  */
 struct up_ring_event {
 	__aligned_u64 seq;
