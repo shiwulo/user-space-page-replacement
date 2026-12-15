@@ -659,7 +659,11 @@ struct up_mglru_result {
  * running (-EBUSY) or absent (-ENOENT). On failed ARM the SQ is intact.
  * While busy, poll suppresses writable and empty-CQ invalidation hints.
  * Cancel before closing if a mapping or duplicate fd will survive.
- * Revocation does not undo an unmap already performed by a running job.
+ * HUP and ERR take precedence over readiness even with unread events.
+ * Revocation does not undo work already performed. CANCEL remains
+ * available after revocation. Check CQ tail for the actual completion,
+ * including after -ENOENT or when a running job finishes after -EBUSY.
+ * Neither poll flags nor a local timeout constitute a DONE.
  */
 #define UP_RING_ARM       _IO(0xb7, 118)
 #define UP_RING_CANCEL    _IO(0xb7, 119)

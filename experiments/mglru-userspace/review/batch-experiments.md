@@ -4032,3 +4032,13 @@ AGY-57 將兩個方向登記為 mglru-max-cold0 和 mglru-max-cold1。經由 run
 
 - 431 映像 SHA-256 `8b304f5d78e0844af6997a69ce3cea7bfe5780364869fbcbc7f22a09ab7a7b7b`，符合序列 `b3bfa24c54e7f9ac6ba13bdaadcfc50db4c93334fbaf22e210b0bb37fe426a60`
 - 431 映像 SHA-256 `8b304f5d78e0844af6997a69ce3cea7bfe5780364869fbcbc7f22a09ab7a7b7b`，符合序列 `0d92ca4d2f899643047ef8ae1dded636c22c69a4f5ba44befa275f0b0cd729a6`
+
+### 432 · 在途提名與撤權後的完成記帳
+
+兩次啟動各 20 項共享環核心測試通過。只有失效提示且完成環為空時，已預選的批次不報可讀或可寫。先前未讀的內容仍可讀。取消後讀完 DONE，未做新取樣前仍可看到失效提示。
+
+撤權會優先報告 HUP 和 ERR，即使完成環已有事件。尚未執行的提名仍可取消，產生一筆取消完成。模擬核心已開始處理並回收部分提名時，取消先得到 EBUSY，核心發布一筆完成後再取消得到 ENOENT。原本的實收位圖完整保留。此處為核心內部的固定交錯順序，未測實際程序排程引起的競爭頻率。
+
+- 432 映像 SHA-256 `8505deb416b09f56b8e8fc6d4ef160b91db7caceef7488c45c6e5e4176b8b62e`，符合序列 `7b0ac419823123f704e69a3dde10be620de2a2c6099d293c21d643dd1220cee5`
+
+- 432 映像 SHA-256 `8505deb416b09f56b8e8fc6d4ef160b91db7caceef7488c45c6e5e4176b8b62e`，符合序列 `3722a4fc07457c4de240deb91a79c240fcf7c4148c9abdccfbc88f688b65fd27`
