@@ -41,10 +41,14 @@ def check_pressure(take, suite, a, v0, used, pageout, noswap):
     if noswap:
         check(z["swapped"] == delta["scan_anon"] == 0 and delta["steal_file"] > 0, z)
     check(take("MIX_READ ") == "MIX_READ data_ok=1 oom=0 killed=0", suite)
-    other = fields(take("MIX_OTHER "), "scan_anon scan_file steal_anon steal_file")
+    total = suite.startswith("qd-")
+    other = fields(take("MIX_TOTAL " if total else "MIX_OTHER "), "scan_anon scan_file steal_anon steal_file")
     for name, t in used.items():
         for event, field in (("scan", "taken"), ("steal", "reclaimed")):
             key = event + "_" + name
+            if total:
+                check(other[key] == delta[key] >= t[field], (key, other, delta))
+                other[key] -= t[field]
             check(other[key] + t[field] == delta[key], (key, other, delta))
         check(other["steal_" + name] <= other["scan_" + name], other)
     check(take("END ") == f"END {suite} 0", suite)

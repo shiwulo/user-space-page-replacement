@@ -1,0 +1,52 @@
+"""Exercise the C policy and reporter against an independent Python replay."""
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from check_quota_daemon import POLICIES, verify_text
+
+
+class TestQuotaDaemon(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        root = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "samples"
+            subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                            "-I", str(root / "include"), "-idirafter", str(root / "../../../include/uapi"), str(root / "test-quota-daemon.c"),
+                            "-o", str(exe)], check=True)
+            cls.logs = {p: subprocess.check_output([exe, p], text=True) for p in POLICIES}
+
+    def test_policies(self):
+        for policy, log in self.logs.items():
+            cases = verify_text(log, policy)
+            self.assertEqual([e["count"] for e in cases], [0, 2, 0, 0])
+            self.assertEqual(cases[2]["anon"]["dropped"], 384)
+            self.assertEqual(cases[1]["rows"][0]["assigned_anon"],
+                             {"anon": 5, "file": 1, "balanced": 3}[policy])
+
+    def test_corruption(self):
+        log = self.logs["anon"]
+        for before, after in (
+            ("seq=2 ", "seq=3 "), ("flags=444", "flags=144"), ("mask=", "mask=0"),
+            ("policy=anon", "policy=file"), ("hash=51", "hash=52"), ("gen=2", "gen=3"),
+            ("count=2", "count=3"), ("overflow=0", "overflow=1"), ("waits=0", "waits=2001"),
+            ("reason=timer", "reason=stop"), ("priority=9", "priority=0"), ("idx=1", "idx=0"),
+            ("assigned_anon=5", "assigned_anon=4"), ("cap_anon=6", "cap_anon=4"),
+            ("taken_file=1", "taken_file=2"), ("isolated_anon=5", "isolated_anon=4"),
+            ("reclaimed_file=1", "reclaimed_file=0"), ("pageout=5", "pageout=6"),
+            ("queued=384", "queued=383"), ("dropped=384", "dropped=0"),
+            ("fallback=0", "fallback=1"), ("retired=4", "retired=3"), ("QD_DONE", "QD_STAGED"),
+        ):
+            with self.subTest(before=before):
+                self.assertIn(before, log)
+                with self.assertRaises(ValueError):
+                    verify_text(log.replace(before, after, 1), "anon")
+        for text in (log.rsplit("QD_STOP", 1)[0], log + log):
+            with self.assertRaises(ValueError):
+                verify_text(text, "anon")
+
+
+if __name__ == "__main__":
+    unittest.main()

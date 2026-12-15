@@ -1,0 +1,140 @@
+"""Strict log replay for upager-quota. Workload coverage is checked separately."""
+import re
+import sys
+from pathlib import Path
+
+from check_mix import CLASS
+from check_quota import ROW, NAMES, split
+from check_repeat import fields, check
+
+POLICIES = ("anon", "file", "balanced")
+U64 = (1 << 64) - 1
+UINT = r"([0-9]{1,20})"
+
+
+def amounts(policy, b):
+    if b < 2:
+        return 0, 0
+    if policy == "balanced":
+        return (b + 1) // 2, b // 2
+    return split("quota-" + policy, b)
+
+
+def table_hash(policy):
+    h = 0xcbf29ce484222325
+    for b in range(513):
+        for n in amounts(policy, b):
+            for byte in n.to_bytes(2, "little"):
+                h = ((h ^ byte) * 0x100000001b3) & U64
+    return f"{h:016x}"
+
+
+def shuffle(ids, seed):
+    # SplitMix64 + rejection sampling for the one bucket spanning the cut.
+    for n in range(len(ids), 1, -1):
+        while True:
+            seed = (seed + 0x9e3779b97f4a7c15) & U64
+            z = ((seed ^ (seed >> 30)) * 0xbf58476d1ce4e5b9) & U64
+            z = ((z ^ (z >> 27)) * 0x94d049bb133111eb) & U64
+            z ^= z >> 31
+            if z >= (1 << 64) % n:
+                break
+        j = z % n
+        ids[j], ids[n - 1] = ids[n - 1], ids[j]
+
+
+def cold_mask(flags, seq):
+    slots = []
+    for rank in (0, 4, 1, 5):
+        group = [i for i, f in enumerate(flags) if (int(f, 16) & 5) == rank]
+        if len(group) > 384 - len(slots):
+            shuffle(group, seq + 927351)
+        slots.extend(group[:384 - len(slots)])
+        if len(slots) == 384:
+            break
+    mask = sum(1 << i for i in slots)
+    return "".join(f"{mask >> i & U64:016x}" for i in range(0, 512, 64))
+
+
+def pick(line, gen, name):
+    alphabet = "014589cd" if name == "anon" else "01"
+    m = re.fullmatch(rf"QD_PICK gen={gen} name={name} seq={UINT} flags=([{alphabet}]{{512}}) "
+                     r"mask=([0-9a-f]{128})", line)
+    check(m and 0 < int(m[1]) <= U64 and m[3] == cold_mask(m[2], int(m[1])), line)
+    return int(m[1])
+
+
+def verify_daemon(take, policy):
+    """Consume QD_ through QD_STOP. Return per-generation outcomes in log order."""
+    check(policy in POLICIES, policy)
+    result = []
+    digest = table_hash(policy)
+    while True:
+        line = take("QD_")
+        if line.startswith("QD_STOP "):
+            end = fields(line, "staged retired retries")
+            check(end["staged"] == end["retired"] == len(result), end)
+            return result
+        gen = len(result) + 1
+        a = pick(line, gen, "anon")
+        f = pick(take("QD_PICK "), gen, "file")
+        check(a + 1 == f and (not result or result[-1]["seq_file"] < a and
+                               result[-1]["reason"] != "stop"), line)
+        line = take("QD_STAGED ")
+        check(line == f"QD_STAGED gen={gen} policy={policy} seq_anon={a} seq_file={f} "
+              f"hash={digest} anon=384 file=384", line)
+        line = take("QD_RETIRE ")
+        m = re.fullmatch(rf"QD_RETIRE gen={gen} reason=(pri|timer|stop) waits={UINT} "
+                         rf"count={UINT} overflow=0", line)
+        check(m and int(m[2]) <= 2000 and int(m[3]) <= 64, line)
+        entry = dict(gen=gen, reason=m[1], waits=int(m[2]), count=int(m[3]), overflow=0,
+                     seq_anon=a, seq_file=f, rows=[], pageout=0)
+        totals = {k: dict(taken=0, isolated=0, reclaimed=0) for k in NAMES}
+        for idx in range(entry["count"]):
+            row = fields(take("QD_ROW "), "gen " + ROW)
+            check(row.pop("gen") == gen and row["idx"] == idx and max(row.values()) < 2**32, row)
+            b = row["before_anon"] + row["before_file"]
+            check(2 <= b <= 512 and 1 <= row["priority"] <= 12, row)
+            for name, n in zip(NAMES, amounts(policy, b)):
+                t = totals[name]
+                cap = row["cap_" + name]
+                check(0 < row["before_" + name] <= cap and row["assigned_" + name] == n
+                      <= min(cap, 384 - t["taken"]), row)
+                check(row["reclaimed_" + name] <= row["isolated_" + name]
+                      <= row["taken_" + name] <= n, row)
+                for key in t:
+                    t[key] += row[key + "_" + name]
+            check(row["pageout"] <= row["isolated_anon"], row)
+            entry["rows"].append(row)
+            entry["pageout"] += row["pageout"]
+        for name in NAMES:
+            prefix = f"QD_CLASS gen={gen} name={name} "
+            t = fields("CLASS " + take(prefix)[len(prefix):], CLASS)
+            check(t["selected"] == 384 == t["taken"] + t["queued"] + t["dropped"] and
+                  t["direct"] == t["taken"] and t["kswapd"] == t["fallback"] == 0 and
+                  all(t[k] == v for k, v in totals[name].items()), t)
+            entry[name] = t
+        check(not (any(entry[k]["dropped"] for k in NAMES) and
+                   any(entry[k]["queued"] for k in NAMES)), entry)
+        check(take("QD_DONE ") == f"QD_DONE gen={gen} pageout={entry['pageout']}", gen)
+        result.append(entry)
+
+
+def verify_text(text, policy):
+    lines = iter(text.splitlines())
+
+    def take(prefix):
+        line = next(lines, "")
+        check(line.startswith(prefix), (prefix, line))
+        return line
+
+    result = verify_daemon(take, policy)
+    check(next(lines, None) is None, "extra log records")
+    return result
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3 or sys.argv[1] not in POLICIES:
+        sys.exit("usage: check_quota_daemon.py anon|file|balanced daemon.log")
+    logs = verify_text(Path(sys.argv[2]).read_text(), sys.argv[1])
+    print(f"generations={len(logs)} rounds={sum(e['count'] for e in logs)}")

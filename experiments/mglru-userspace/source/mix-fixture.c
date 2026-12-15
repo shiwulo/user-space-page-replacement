@@ -189,6 +189,7 @@ static void wait_idle(void)
 }
 
 #include "quota-test.h"
+#include "quota-guest.h"
 
 int main(int argc, char **argv)
 {
@@ -200,9 +201,11 @@ int main(int argc, char **argv)
 	struct up_pre_mix m = {};
 	struct up_quota_result ledger = {};
 	enum quota_mode table = argc == 2 ? parse_quota(argv[1]) : Q_NONE;
+	const char *policy = argc == 2 && (!strcmp(argv[1], "qd-file") || !strcmp(argv[1], "qd-anon") ||
+					!strcmp(argv[1], "qd-balanced")) ? argv[1] + 3 : NULL;
 	char path[80], limit[32];
 
-	check(argc == 2 && (table || !strcmp(argv[1], "mix-file") || !strcmp(argv[1], "mix-anon") ||
+	check(argc == 2 && (policy || table || !strcmp(argv[1], "mix-file") || !strcmp(argv[1], "mix-anon") ||
 	      !strcmp(argv[1], "mix-noswap")), "mode");
 	check(anon != MAP_FAILED && !pipe2(ready, O_CLOEXEC) && !pipe2(resume, O_CLOEXEC), "setup");
 	unsigned quota = !strcmp(argv[1], "mix-file") ? 24 : 8;
@@ -236,7 +239,8 @@ int main(int argc, char **argv)
 	      a.bytes > DROP, "baseline");
 	if (table == Q_OFF)
 		quota_guards(ctl, cg);
-	int fd = table ? nominate_quota(ctl, cg, table, 1) : nominate(ctl, cg, quota);
+	pid_t daemon = policy ? start_quota(policy) : 0;
+	int fd = policy ? -1 : table ? nominate_quota(ctl, cg, table, 1) : nominate(ctl, cg, quota);
 	if (noswap)
 		control(CG "memory.swap.max", "0");
 	unsigned long target = (a.bytes - DROP) / PAGE * PAGE;
@@ -246,7 +250,9 @@ int main(int argc, char **argv)
 	control(CG "memory.max", limit);
 	unsigned long current = value(CG "memory.current");
 	control(CG "memory.max", "max");
-	if (table) {
+	if (policy) {
+		stop_quota(daemon, current);
+	} else if (table) {
 		retire_quota(fd, &ledger, &m, current);
 	} else {
 		for (unsigned i = 0; ioctl(fd, UP_PRE_MIX_RETIRE, &m); i++) {
@@ -260,9 +266,11 @@ int main(int argc, char **argv)
 		       "priority=%u pageout=%u current=%lu\n", m.before_anon, m.before_file,
 		       m.cap_anon, m.cap_file, m.priority, m.pageout, current);
 	}
-	check(!close(fd), "close selection");
-	report("anon", &m.anon);
-	report("file", &m.file);
+	if (!policy) {
+		check(!close(fd), "close selection");
+		report("anon", &m.anon);
+		report("file", &m.file);
+	}
 	wait_idle();
 	struct state b = snapshot("after", pm, anon, file);
 	unsigned long oom = counter(CG "memory.events", "oom");
@@ -275,8 +283,8 @@ int main(int argc, char **argv)
 
 	unsigned n = m.anon.taken + m.file.taken;
 	unsigned expected_file = (n * quota + 16) / 32;
-	check(valid(&m.anon, table ? 384 : 32 - quota) && valid(&m.file, table ? 384 : quota) &&
-	      m.pageout <= m.anon.isolated,
+	check(policy || (valid(&m.anon, table ? 384 : 32 - quota) && valid(&m.file, table ? 384 : quota) &&
+	      m.pageout <= m.anon.isolated),
 	      "ticket totals");
 	check(!oom && !killed && current <= target && a.bg == b.bg &&
 	      b.steal_f >= a.steal_f && b.steal_a >= a.steal_a &&
@@ -290,6 +298,11 @@ int main(int argc, char **argv)
 	      b.disk + ffreed == PAGES && b.swapped + b.present == COLD &&
 	      b.swap == b.swapped * PAGE && b.cache + afreed * PAGE == b.swap &&
 	      b.in == a.in && b.out >= a.out && b.out - a.out >= m.pageout, "class totals");
+	if (policy) {
+		printf("MIX_TOTAL scan_anon=%lu scan_file=%lu steal_anon=%lu steal_file=%lu\n",
+		       ascan, fscan, afreed, ffreed);
+		return 0;
+	}
 	printf("MIX_OTHER scan_anon=%lu scan_file=%lu steal_anon=%lu steal_file=%lu\n",
 	       ascan - m.anon.taken, fscan - m.file.taken,
 	       afreed - m.anon.reclaimed, ffreed - m.file.reclaimed);

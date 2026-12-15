@@ -1130,3 +1130,37 @@ upager-policyd 可並用 --background 和 --prefetch，首票由背景綁定取�
 - quota-off 符合序列 `16c6de5d8704cafd2cd6f27ecdc51064b804b209ecb9193014e4193cb23aee91`
 - quota-off 符合序列 `4b8bfeea73da517ae8b2c15aaee748d9bcb5126c57d22542cbe5d989d99a0203`
 - small 符合序列 `c8ae1a537291bdea4b82e0abac40503c7facdfea8a13c597ad72f23fbc542e0b`
+
+### 獨立額度 daemon（100–102）
+
+在隔離 guest 的目標群組外執行 `upager-quota --cgroup PATH --policy file|anon|balanced`，標準輸出接普通檔。匿名與檔案各用冷頁優先排序，平分時奇數餘頁歸匿名。每代輸出候選旗標、遮罩與整數表摘要，退役後列出核心各輪計數。離線重算兩份遮罩、513 對額度的摘要及各輪分配，對照 memory.stat、全機類別差分、駐留與全量讀回。測試控制器看到首次空閒更新後才降限，結束用 SIGTERM 停機。每代單票，通知後或約 1400 ms 退役再提名。排程及輸出阻塞可能延遲退役，沒有無縫接替保證。
+
+100 三次均因核心未啟用 signalfd 而未進入選頁。101–102 改為非阻塞管線及 epoll，同時收到停止與額度通知時先停止。三策略各四次都通過，按匿名、檔案次序列出數量。
+
+- 偏檔案每次六輪取 47、137，平分七輪取 192、187，兩者均無額外掃描。
+- 偏匿名七輪取 286、96。三次另有原生掃描 96、128，實收 96、52，第三代已提交但未取用。另一次原生掃描及實收均為 64、96，僅兩代。無法據此歸因於補票時機。
+- 三策略的預選匿名均只觀察到送出，預選檔案全部實收。72 份單欄位破壞副本均被拒絕。另以合成事件核對退役重試上限及停機優先序，未對真實核心注入錯誤。
+
+- 100 映像 SHA-256 `2ff6cf8116e3f59eac18f825b302cffc27ef6e0c725b7afc86ce1f339c4bc103`
+- qd-anon 失敗序列 `d25af3a8acdeb33f831041ed351af82b1f23fd3df6cc664289a0f611c6a7bd53`
+- qd-balanced 失敗序列 `81414ca46c963225eb7d1012f8b3815630f5164a39640eacfe472cd27cc4328b`
+- qd-file 失敗序列 `5a0106e549ec41330647cf18f2edf8b514eb2cd6ac30bbedd071111ab9614b56`
+
+- 101 映像 SHA-256 `2ff6cf8116e3f59eac18f825b302cffc27ef6e0c725b7afc86ce1f339c4bc103`
+- qd-anon 符合序列 `5a371960ed5f60f89963a031672b5209eb9fa1cfe70afbd6cfd1c13739d5fbc3`
+- qd-balanced 符合序列 `d34649846ff61cda1d4177ccbda8cc05473d1debe71d2b216e59c0ca45676b27`
+- qd-file 符合序列 `b8c71bce3e5f6f5bff95752fa79b3c9de2ae0edc7e82b9d75bd295dce755e7c0`
+
+- 102 映像 SHA-256 `2ff6cf8116e3f59eac18f825b302cffc27ef6e0c725b7afc86ce1f339c4bc103`
+- mix-file 符合序列 `8f8803192764ed5be899e6026eabfb24c11319526f05871b47e604d04718e33f`
+- qd-anon 符合序列 `f605090f2df73b1e15fc268ae926a737344e13f58f2579d939f35bb5b4dea6f7`
+- qd-anon 符合序列 `1ed22dde10156b0fded67ad2a9d34f449a90aa8eab27c80854529e8d9af2453b`
+- qd-anon 符合序列 `ccab8d6856c303292563faaff66729d9299a918d440877e08feaa44b5df91dd9`
+- qd-balanced 符合序列 `a9a37c28f377d2d43eb67a084c7fe0c71e4b5b7aa70c6112bb07b97455aed9f3`
+- qd-balanced 符合序列 `7d3af3a2422c83935aceeb5c063253a1a01600a139d6c7cc5de819c8190d1408`
+- qd-balanced 符合序列 `ef8c8aa9107d49a5c276aaafed2c04c6e66653302fe82286cf65739ced830a36`
+- qd-file 符合序列 `3c86aef9a94d7c6e7e92889b8957b9079369f959ecfdfd32ed4857fcc17963da`
+- qd-file 符合序列 `7584a1ca95f61230ec6c7d76f73203053d5ea3f0931cdafe520fc2063c288e49`
+- qd-file 符合序列 `1886b712ae148fea9603355bd8b187884de3f98a6dd264a64afdd2d46ace78c0`
+- quota-off 符合序列 `c69c53272f7112ed1448045cb2fd45252392a8382623479a1654608704a4e915`
+- small 符合序列 `b452852ed1c6b98ddbcc1c8a90e01d9ab29c8b1b4db9dbfa8b04b8dffae8657b`
