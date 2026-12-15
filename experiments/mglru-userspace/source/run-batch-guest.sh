@@ -43,4 +43,4 @@ timeout -k 5 120 "${QEMU:-qemu-system-x86_64}" \
     -append 'console=ttyS0 rdinit=/init loglevel=3 upager_lab_driver=1 upager_pressure_guest=1 transparent_hugepage=never oops=panic panic=1' \
     </dev/null >serial.raw 2>qemu.err
 sha256sum serial.raw > manifest.after
-python3 "$src/check_batch_run.py" "$suite" serial.raw
+python3 -B "$src/check_batch_run.py" "$suite" serial.raw
