@@ -25,6 +25,12 @@ def damaged(raw):
     for replacement in ("", line + "\n" + line, "QD_LANE gen=4 slot=2",
                         f"QD_LANE gen=4 slot={slots[1]}", f"QD_LANE gen=3 slot={slots[0]}"):
         yield raw.replace(line, replacement, 1)
+    if "MIX_RESTORE " in raw:
+        for phase in range(3):
+            for key in ("phase", "side", "present", "resident", "pgfault", "pgmajfault",
+                        "workingset_refault_anon", "workingset_refault_file", "pswpin", "pgscan_direct"):
+                yield re.sub(rf"(?m)^(MIX_RESTORE (?=phase={phase} ).*?\b{key}=)(\d+)",
+                             lambda m: m[1]+str(int(m[2])+1), raw, count=1)
     if "QD_REARM " in raw:
         for key in ("anon", "file", "young_anon", "young_file"):
             yield re.sub(rf"(?m)^(QD_REARM gen=4 .*?\b{key}=)(\d+)",
@@ -44,7 +50,7 @@ def damaged(raw):
 
 def replay(path):
     raw = path.read_text()
-    suite = re.search(r"(?m)^START (qd-direct-(?:lanes|single|epoch|renew|flush|rearm)[01])$", raw)[1]
+    suite = re.search(r"(?m)^START (qd-direct-(?:lanes|single|epoch|renew|flush|rearm|readback)[01])$", raw)[1]
     with contextlib.redirect_stdout(io.StringIO()):
         verify(Stream(raw), suite)
         count = 0

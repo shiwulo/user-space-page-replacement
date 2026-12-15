@@ -185,6 +185,44 @@ static void direct_presence(const struct scope_point *point, unsigned side, enum
 	}
 }
 
+/* Both workers pause after each byte-checked mapping. */
+static void direct_restore(struct dual_worker w[2], struct scope_point p[3])
+{
+	static const char *const keys[] = {
+		"pgfault", "pgmajfault", "workingset_refault_anon",
+		"workingset_refault_file", "pswpin", "pgscan_direct",
+	};
+
+	for (unsigned phase = 0; phase <= 2; phase++) {
+		for (unsigned i = 0; phase && i < 2; i++) {
+			signal_fd(w[i].resume);
+			await_fd(w[i].touched);
+			if (phase == 2)
+				close(w[i].touched);
+		}
+		wait_idle();
+		memset(&p[2], 0, sizeof(p[2]));
+		scope_sample(&p[2], w);
+		for (unsigned i = 0; i < 2; i++) {
+			const struct scope_side *before = &p[1].side[i], *now = &p[2].side[i];
+			unsigned long stats[SCOPE_N(keys)];
+
+			for (unsigned j = 0; j < PAGES; j++) {
+				check(phase ? now->pte[j] >> 62 == 2 : now->pte[j] == before->pte[j],
+				      "readback anonymous position");
+				check(now->file[j] == (phase == 2 ? 1 : before->file[j]),
+				      "readback file position");
+			}
+			zone_keys(i ? SCOPE_B "memory.stat" : CG "memory.stat", keys, SCOPE_N(keys), stats);
+			printf("MIX_RESTORE phase=%u side=%u present=%u resident=%u",
+			       phase, i, now->present, now->resident);
+			for (unsigned k = 0; k < SCOPE_N(keys); k++)
+				printf(" %s=%lu", keys[k], stats[k]);
+			putchar('\n');
+		}
+	}
+}
+
 static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned first,
 		       struct scope_point p[3], enum scope_mode mode)
 {
@@ -241,7 +279,7 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 				continue;
 			signal_fd(w[i].resume);
 			await_fd(w[i].touched);
-			if (phase == (unsigned)shift_heat)
+			if (!verify_restore && phase == (unsigned)shift_heat)
 				close(w[i].touched);
 		}
 		if (!sample_file)
@@ -315,6 +353,8 @@ static int direct_wave(int ctl, int cg[2], struct dual_worker w[2], unsigned fir
 		report_quota(daemon[i], value(i ? SCOPE_B "memory.current" : CG "memory.current"), pair_logs[i]);
 		check(!close(cg[i]), "direct close cgroup");
 	}
+	if (verify_restore)
+		direct_restore(w, p);
 	for (unsigned i = 0; i < 2; i++) {
 		signal_fd(w[i].resume);
 		check(join(w[i].pid), "direct data");

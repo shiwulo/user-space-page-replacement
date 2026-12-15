@@ -139,7 +139,8 @@ def verify_concurrent(take, suite):
     no_extra = suite in ("qd-direct-noextra0", "qd-direct-noextra1")
     miss_probe = no_extra or suite in ("qd-direct-miss0", "qd-direct-miss1")
     flush_epoch = suite in ("qd-direct-flush0", "qd-direct-flush1")
-    rearm = suite in ("qd-direct-rearm0", "qd-direct-rearm1")
+    restore = suite in ("qd-direct-readback0", "qd-direct-readback1")
+    rearm = restore or suite in ("qd-direct-rearm0", "qd-direct-rearm1")
     renew = rearm or flush_epoch or suite in ("qd-direct-renew0", "qd-direct-renew1")
     reset_refs = renew or suite in ("qd-direct-epoch0", "qd-direct-epoch1")
     single_try = reset_refs or suite in ("qd-direct-single0", "qd-direct-single1")
@@ -302,6 +303,27 @@ def verify_concurrent(take, suite):
     anon, file = (sum(row[k] for row in used) for k in (0, 1))
     file_steal = sum(8192 - z[0]["resident"] for z in after)
     check(delta == [anon, file, 0, file_steal, 0, 0], delta)
+    if restore:
+        previous = {}
+        keys = "pgfault pgmajfault workingset_refault_anon workingset_refault_file pswpin pgscan_direct"
+        for phase in range(3):
+            for side in range(2):
+                r = fields(take("MIX_RESTORE "), "phase side present resident " + keys)
+                base = after[side][0]
+                check((r["phase"], r["side"]) == (phase, side) and
+                      r["present"] == (8192 if phase else base["present"]) and
+                      r["resident"] == (8192 if phase == 2 else base["resident"]), r)
+                check(r["pgscan_direct"] == after[side][1]["pgscan_direct"] and
+                      r["pswpin"] == base["in"] == 0, r)
+                if phase:
+                    delta = [r[k] - previous[side][k] for k in keys.split()]
+                    # Strict signature of this swapcache and MADV_RANDOM fixture only.
+                    lost = 8192 - base["resident"]
+                    expected = ([base["swapped"], 0, 0, 0, 0, 0] if phase == 1 else
+                                [lost, lost, 0, lost, 0, 0])
+                    check(delta == expected, (side, phase, delta, expected))
+                    print(suite, "readback", phase, side, delta)
+                previous[side] = r
     for side in range(2):
         check(take("MIX_SCOPE_READ ") == f"MIX_SCOPE_READ side={side} data_ok=1", suite)
     if not direct:

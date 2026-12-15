@@ -3222,3 +3222,15 @@ audit_file_prefix.py 另外列出配置差額，不會放寬完整檢查。六�
 - qd-direct-flush1 符合序列 `b9c2fb20b1f03a032b9b5066fd0c736522b05182c6d542352f24eb36264655fa`
 - qd-direct-rearm0 符合序列 `6274340bd5ea7c53f2e2550996193c9a7b42bc69aa2c18ec9e35e3a275945963`
 - qd-direct-rearm1 符合序列 `a8de9056e50d8252eefccd49ccd69d2e7a4ace456a4ff9e26fc60a0bb60d4aa4`
+
+### 334–335 · 兩段讀回的駐留與缺頁
+
+雙向各兩次，交換最後一輪熱區。每次高讀取側與低讀取側的匿名交換 PTE 分別為 230、107，壓力後仍全部計入 swapcached。匿名逐位元組讀回恢復兩側各 8192 個在場 PTE，pgfault 分別增加 230、107，pgmajfault、pswpin 與兩類 workingset_refault 皆無增量，檔案駐留逐頁不變。隨後讀回檔案，兩側各恢復至 8192 個駐留頁，pgfault、pgmajfault、workingset_refault_file 各增加 713、711，期間 pgscan_direct 不變。重播強制逐階段差值，這些關係只描述本負載。這次完整讀回是刻意施加的驗證，無法據此推論日常重用率或預測收益。
+
+- 334 映像 SHA-256 `dfb93aa043cb14ce096d94862fd31a795ab8a4a8179d8afe30de978f896c87df`
+- qd-direct-readback0 符合序列 `c555676a7d34da9a2f3d464ffcbbc7b436725a47a6ab08b0e7016831901b1907`
+- qd-direct-readback1 符合序列 `ae9dde58dc2fa5b4d89ab97c7589748d627f96b3e7b877a721625c804a1e0eb5`
+
+- 335 映像 SHA-256 `dfb93aa043cb14ce096d94862fd31a795ab8a4a8179d8afe30de978f896c87df`
+- qd-direct-readback0 符合序列 `b246391632fc2b26e3bb91e6ed25651c0a2953d6a5a282b2e8441fb2b8ac8027`
+- qd-direct-readback1 符合序列 `34c8f0f2b9660d29aec71669458c73b551659d5a026dd33c3c649f73873977d2`

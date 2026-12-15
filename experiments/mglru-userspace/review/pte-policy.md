@@ -40,3 +40,7 @@ python3 -B "$s/mutate_lock_lanes.py" "$RUN/serial.raw"
 - 每次提交後呼叫命令 97，再發布當輪就緒訊號。核心在兩段各最多 8192 個基頁的範圍內檢查普通在場 PTE，清除 young 並要求刷新對應位址轉譯。保留 folio 的 referenced 與 young 狀態。x86 可將大範圍刷新擴大到整個 mm。遇到部分走訪失敗或結果複製失敗，先前清除的位元不會還原。
 - 匿名登記只綁定 mm 與數值區間，無法保證 VMA 從未被替換。檔案區另驗同一檔案物件與起始頁索引。THP 關閉。測試用同步點讓工作程序在取樣及清除期間暫停，連續執行中的程序可能在兩步之間讀取頁面。
 - qd-direct-renew 使用另一種實驗對照。測試控制程序開啟 guest 工作者的 clear_refs，將可寫 fd 交給 daemon。此法涉及整個 mm，fd 與區域配對由測試控制程序負責。qd-direct-flush 在其後對登記區間另要求刷新。這兩種對照都不應用在未隔離的工作程序。
+
+## 分開讀回
+
+qd-direct-readback0 與 qd-direct-readback1 在壓力結束、上限解除且 daemon 退出後，依序讀回匿名區與檔案區。每一段逐位元組核對後暫停兩個工作程序，控制端重讀 pagemap、mincore 與各組 memory.stat。檢查器對這個固定負載要求匿名階段只有一般缺頁增加，檔案階段的重大缺頁和 workingset_refault_file 增量各自等於原缺頁數。若更換預讀、快取、頁面大小或負載，這些數量關係需要重新驗證。
