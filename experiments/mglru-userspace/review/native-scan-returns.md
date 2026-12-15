@@ -62,3 +62,49 @@ a0e03f55a3c043f0d6730263058fdae9a1384ef72502afa9d3b4d4489ed3830e
 2edeef62b38d78af41be6e7fd2e5b383e9e9cbd181df02695ef55a8571166b3f
 ccd8fa44d02be2f4449fd6f8c7fe51ac9ffd998cf086d8d84c0733d68870fcf0
 ```
+
+## 單頁與連續映射的回傳路徑
+
+2026-12-15，`6f8b1f5bf`，另兩次 Linux 7.0.14 KVM 開機。**`lru_gen_look_around()` 回傳 true 時，可能只清除了當前 PTE 的 young 位元。** [呼叫端](../../../mm/rmap.c#L973)必須立刻用此結果累計 referenced，不能將 true 解讀為鄰頁數。
+
+兩組在獨立非 root cgroup 使用 8,192 個 4 KiB 檔案頁。先逐頁讀取以控制預讀，再對 owner 的映射執行 `MADV_NORMAL`，在 owner 休眠時進行四次各請求 128 頁的 `memory.reclaim`。分割組用交錯的 `MADV_DONTDUMP` 製造單頁 VMA，於 fork 前及恢復一般存取建議後核對每個 VMA 邊界、權限及映射偏移。兩組都在讀回前切換原生 MGLRU 關閉再開啟，逐頁核對切換前、關閉時及恢復後的 `mincore` 位元相同。最後逐位元組驗證 32 MiB，均恢復 8,192 頁駐留。
+
+| 路徑與帳務 | 連續 1 個 VMA | 單頁 8,192 個 VMA |
+| --- | ---: | ---: |
+| 掃描及成功隔離的基礎頁次數 | 1,162 | 8,854 |
+| 目標 young 未命中，回 false | 652 | 662 |
+| 單頁範圍直接回 true | 0 | 8,192 |
+| 進入鄰頁掃描再回 true | 510 | 0 |
+| 掃描中額外清除 young 的 PTE 次數 | 654 | 0 |
+| 實收頁數及讀回前消失頁數 | 652 | 662 |
+| 關閉時移出世代、恢復時移入世代，各自成功次數 | 7,540 | 7,530 |
+| 掃描記錄數 | 68 | 193 |
+
+隔離、查詢與清除 young 均按發生次數統計，同一頁可再次被掃到。這兩次受控實驗的 false 次數與實收量相等，不能據此斷言任一頁回 false 就一定能回收。兩組的 direct、kswapd、其他 cgroup、複合頁、切換失敗、鎖競爭和特殊 VMA 計數均為 0。鎖競爭及特殊 VMA 的提早回傳尚未實測。
+
+### 哪些回傳立即決定下一步
+
+- [`lru_gen_add_folio()` 和 `lru_gen_del_folio()`](../../../include/linux/mm_inline.h#L254) 會同步更新旗標、串列及頁數。通用 `lruvec_*` 包裝函式用布林值決定是否繼續走傳統 LRU。這次只計 [`isolate_folio()`](../../../mm/vmscan.c#L4809)、[`fill_evictable()`](../../../mm/vmscan.c#L5497) 和 [`drain_evictable()`](../../../mm/vmscan.c#L5526) 直接呼叫的結果。三處用成功值做一致性警告，未量測通用包裝函式的所有 fallback。
+- [`lru_gen_look_around()`](../../../mm/vmscan.c#L4501) 在頁表鎖下執行。`folio_referenced_one()` 當場累計結果，再供 `folio_check_references()` 決定保留、啟用或繼續嘗試回收。鄰頁統計可延後讀取。
+- 單頁組序號 133 的 [`evict_folios()`](../../../mm/vmscan.c#L4991) 有 `raw=2 advanced=1 forced=1`，回傳進度為 0，當輪 `no_progress`，實收也是 0。序號 134 的預算右移為 0，沒有呼叫驅逐。序號 135、136 的 [`try_to_inc_max_seq()`](../../../mm/vmscan.c#L5167) 成功，世代由 3 變 4 再到 5，`get_nr_to_scan()` 各回 −1，`try_to_shrink_lruvec()` 各回 true。[呼叫端](../../../mm/vmscan.c#L5400) 因此要求輪轉。這兩筆補上先前三組未觸發的 true 分支。另有 120 次 `should_abort_scan()` 回 false，沒有測到 true。
+
+### 診斷範圍和重跑方式
+
+[記錄器](../../../mm/upager_lru_flow.inc) 預設關閉。開機指定 `upager_lru_flow=1` 才計第一個非 root cgroup 的檔案頁，其他 cgroup 計入 foreign 並拒收。第一次讀取 debugfs 時停止收集並等待既有 RCU 讀者退出，才由讀取端印出一份摘要。debugfs 和 dmesg 的兩行來自同一份快照。兩者相等驗的是輸出完整性，另由 memcg 計數和駐留狀態交叉檢查。只有此選項將掃描詳細輸出提高至原有陣列的 256 筆上限，兩次均無遺漏、待發布或丟棄。
+
+先導測試若保留 `MADV_RANDOM`，[`vma_has_recency()`](../../../include/linux/mm_inline.h#L610) 會讓反向映射檢查略過這些映射，兩組都沒有觸發 look-around。恢復 `MADV_NORMAL` 後，單頁組首次少了 65 筆詳細日誌。這些先導紀錄都未列入表格。停用 `CONFIG_UPAGER_MGLRU` 另行編譯 `mm/vmscan.o` 通過，該組只做編譯檢查。
+
+沿用前節的建置與環境，在獨立工作目錄執行。
+
+```bash
+UPAGER_LRU_FLOW=1 "$src/run-batch-guest.sh" access-scan-path
+UPAGER_LRU_FLOW=2 "$src/run-batch-guest.sh" access-scan-path
+```
+
+依序為 bzImage、連續映射及單頁映射的 serial.raw SHA-256。
+
+```text
+04abd0e1155304db99a9bc39dbd9aaa608d8d90337b96c7bc7890b599efaad71
+b5eea97a84117b5434b7ed538ee5d8650e3c30c68594b31f71296120ff4fc9cc
+fa83e738a4590786dd4b1e8b43ca7c71c01835869a01047844e45ad69bb36130
+```
